@@ -1,0 +1,37 @@
+// L4 测试计划参数模板（GPOL 寻优扫参 + 3D 噪声/盲元 + 可扩展 GJB 三温测试）
+// 执行顺序由上位机 Program 代码保障，本文件只描述参数与人工门开关；支持 archive_raw: false 免写大体积 RAW。
+{
+  schema_version: 1,
+  plan_id: "gpol_3d_sweep_and_gjb",
+  archive_raw: false,
+
+  baseline: {
+    batches: 10,
+    frames: 100,
+    discard: 12,
+  },
+
+  gpol_sweep: {
+    center_v: 2.7,
+    step_v: 0.1,
+    points: [2.5, 2.6, 2.7, 2.8, 2.9],
+    batches: 10,
+    frames: 100,
+    discard: 12,
+  },
+
+  gjb_eval: {
+    enabled: true,
+    analysis_config: "../analysis/gjb_tc002a.jsonc",
+    temperatures_c: { v1_vn1: 20.0, v2: 35.0, vm: 27.5 },
+    tolerance_c: 0.1,
+    stable_window_ms: 500,
+    timeout_ms: 300000,
+  },
+
+  gates: {
+    after_gpol_sweep: true,
+    before_gjb_temp_change_if_manual: true,
+    after_gjb_eval: true,
+  },
+}

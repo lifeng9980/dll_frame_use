@@ -1,0 +1,60 @@
+// L4 GJB / GB / 3D 噪声 / 闪烁像元评价物理参数与判据（取证自 FPA测试上位机-v1.1.3 / optmeas-usb）
+// 注意：
+// - vmax_per_count 为“最大有效输出值 (Count)”，默认 60000 DN（非 2.0 V！误填 2.0 会导致动态范围算低 ~89.5 dB）。
+// - Vn1 固定在低温 T0=20°C 采集，且进入 GB/GJB 评价时使用总体标准差 sample_std=0（分母 N）。
+{
+  schema_version: 1,
+  detector_id: "TC002A",
+
+  calc_params: {
+    t0_c: 20.0,                    // 低温黑体 T0 (V1 / Vn1)
+    t1_c: 35.0,                    // 高温黑体 T1 (V2 / Vn2)
+    tm_c: 27.5,                    // 中温黑体 Tm (Vm，两点 NUC RFPN 验证；不直接进入辐射功率公式)
+    pixel_pitch_um: 15.0,          // 像元间距 (µm)
+    emissivity: 1.0,               // 黑体发射率
+    system_gain: 1.0,              // 系统增益
+    adc_swing_v: 2.0,              // ADC 摆幅 (V)
+    f_number: 4.0,                 // 光学 F#（现役上位机默认 4）
+    vmax_per_count: 60000.0,       // 最大有效输出值 (Count/DN)
+    integration_time_us: 1200,     // 默认请求积分时间 (µs)；实测时按实际设定同步覆盖
+    invalid_integration_us: 308,   // 无效积分时间 (µs)
+    digital_full: 65535,           // 数字满值 (DN)
+    frames_per_temp: 100,          // 每温点采集帧数
+    vn_source: "T0",               // VN 来源：T0 低温 Vn1
+    vn_sample_std: 0,              // 0=总体标准差 N（GB/GJB 口径）
+  },
+
+  gjb_criteria: {
+    k1: 0.3,
+    k2: 0.3,
+    k3: 0.3,
+    k4: 0.3,
+    cycle_upper: 99,
+  },
+
+  gb_criteria: {
+    response_upper: 1.3,
+    response_lower: 0.7,
+    noise_upper: 1.5,
+    netd_upper: 2.0,
+    cycle_upper: 99,
+    short_bad_threshold: 45000.0,
+    open_bad_threshold: 20000.0,
+  },
+
+  noise3d_criteria: {
+    response_lower_mul: 0.6,
+    response_upper_mul: 1.6,
+    rms_lower_mul: 0.0,
+    rms_upper_mul: 2.0,
+    k_epsilon: 1.0e-5,
+    hist_interval: 100,
+    frames: 100,
+  },
+
+  flicker_criteria: {
+    frames: 100,
+    std_dev_multiplier: 5.0,
+    exceed_count_threshold: 5,
+  },
+}

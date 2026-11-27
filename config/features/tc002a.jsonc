@@ -1,0 +1,33 @@
+// L2.5 GenICam-lite 相机与探测器特性描述符（TC002A）
+// 参考 GenICam SFNC/GenApi 节点语义：Category / Type / Access / Visibility / Unit / Min-Max-Inc / LockedWhileStreaming / Invalidates
+{
+  schema_version: 1,
+  model: "TC002A",
+  features: [
+    // --- ImageFormat (FX3 采图格式，流采期间锁定) ---
+    { name: "Width",       category: "ImageFormat", type: "int",    access: "rw", visibility: "beginner", unit: "px",  min: 4, max: 4096, inc: 4, default: 640, locked_while_streaming: true,  binding: { transport: "fx3_capture", key: "width" } },
+    { name: "Height",      category: "ImageFormat", type: "int",    access: "rw", visibility: "beginner", unit: "px",  min: 4, max: 4096, inc: 2, default: 512, locked_while_streaming: true,  binding: { transport: "fx3_capture", key: "height" } },
+    { name: "PixelFormat", category: "ImageFormat", type: "enum",   access: "ro", visibility: "beginner", enum: ["Mono16"], default: "Mono16", locked_while_streaming: true, binding: { transport: "fx3_capture", key: "pixel_format" } },
+    { name: "ValidBits",   category: "ImageFormat", type: "int",    access: "ro", visibility: "expert",   unit: "bit", min: 8, max: 16, inc: 1, default: 16, locked_while_streaming: true, binding: { transport: "fx3_capture", key: "valid_bits" } },
+
+    // --- Timing (探测器时序与采样参数) ---
+    { name: "ClockFrequencyMHz",      category: "Timing", type: "int", access: "rw", visibility: "expert",   unit: "MHz", min: 2, max: 320,     inc: 1, default: 10,    invalidates: ["AcquisitionFrameRateHz"], binding: { transport: "detector_cmd", cmd: "0x65", setting: "clock_mhz" } },
+    { name: "IntegrationTimeUs",      category: "Timing", type: "int", access: "rw", visibility: "beginner", unit: "us",  min: 1, max: 1000000, inc: 1, default: 5000,  invalidates: ["AcquisitionFrameRateHz"], binding: { transport: "detector_cmd", cmd: "0x50", setting: "integration_us" } },
+    { name: "AcquisitionFrameRateHz", category: "Timing", type: "int", access: "rw", visibility: "beginner", unit: "Hz",  min: 1, max: 1000000, inc: 1, default: 50,    invalidates: ["IntegrationTimeUs"],      binding: { transport: "detector_cmd", cmd: "0x50", setting: "frame_hz" } },
+    { name: "EmptyTimeUs",            category: "Timing", type: "int", access: "rw", visibility: "expert",   unit: "us",  min: 0, max: 16777215, inc: 1, default: 15000, binding: { transport: "detector_cmd", cmd: "0x51", setting: "empty_us" } },
+    { name: "SamplePoint",            category: "Timing", type: "int", access: "rw", visibility: "expert",   unit: "step", min: 0, max: 255,    inc: 1, default: 3,     binding: { transport: "detector_cmd", cmd: "0x62", setting: "sample" } },
+    { name: "PhaseNs",                category: "Timing", type: "int", access: "rw", visibility: "expert",   unit: "ns",  min: 0, max: 1828,    inc: 1, default: 70,    binding: { transport: "detector_cmd", cmd: "0x66", setting: "phase_ns" } },
+
+    // --- AnalogBias (偏压设置；0x21 为 GPOL 主调参入口) ---
+    { name: "GpolVoltageV", category: "AnalogBias", type: "float", access: "rw", visibility: "beginner", unit: "V", min: 0.0, max: 5.0, inc: 0.01, default: 2.75, binding: { transport: "detector_cmd", cmd: "0x21", scale: 13107.0 } },
+
+    // --- RoicConfig256 (0x52 32B/256-bit 影子配置字 + CommitConfigBits 提交命令) ---
+    { name: "RoicItrMode",    category: "RoicConfig256", type: "enum", access: "rw", visibility: "expert", enum: ["ITR", "IWR"], default: "ITR", binding: { transport: "bitfield_blob", blob_id: "roic_cfg_256", bit_offset: 0, bit_length: 1 } },
+    { name: "UpCol",          category: "RoicConfig256", type: "bool", access: "rw", visibility: "expert", default: false, binding: { transport: "bitfield_blob", blob_id: "roic_cfg_256", bit_offset: 1, bit_length: 1 } },
+    { name: "UpRow",          category: "RoicConfig256", type: "bool", access: "rw", visibility: "expert", default: false, binding: { transport: "bitfield_blob", blob_id: "roic_cfg_256", bit_offset: 2, bit_length: 1 } },
+    { name: "SizeA",          category: "RoicConfig256", type: "bool", access: "rw", visibility: "guru",   default: true,  binding: { transport: "bitfield_blob", blob_id: "roic_cfg_256", bit_offset: 3, bit_length: 1 } },
+    { name: "SizeB",          category: "RoicConfig256", type: "bool", access: "rw", visibility: "guru",   default: true,  binding: { transport: "bitfield_blob", blob_id: "roic_cfg_256", bit_offset: 4, bit_length: 1 } },
+    { name: "DetectorEnable", category: "RoicConfig256", type: "bool", access: "rw", visibility: "guru",   default: false, binding: { transport: "bitfield_blob", blob_id: "roic_cfg_256", bit_offset: 5, bit_length: 1 } },
+    { name: "CommitConfigBits", category: "RoicConfig256", type: "command", access: "wo", visibility: "expert", binding: { transport: "detector_cmd", cmd: "0x52", byte_length: 32 } },
+  ],
+}
