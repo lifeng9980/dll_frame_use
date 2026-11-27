@@ -339,6 +339,15 @@ class DetectorPowerSession(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "不兼容字段"):
             normalize_station_config(bad_visa_with_port)
 
+        bad_dmm_with_head = copy.deepcopy(raw)
+        bad_dmm_with_head["devices"]["dmm_main"]["connection"] = {
+            "type": "tcp",
+            "host": "127.0.0.1",
+            "head": 0,
+        }
+        with self.assertRaisesRegex(ValueError, "不兼容字段"):
+            normalize_station_config(bad_dmm_with_head)
+
 
 class Step3StateAndDiagnostics(unittest.TestCase):
     def _base_config(self, tmp_dir):
@@ -731,6 +740,33 @@ class Step3StateAndDiagnostics(unittest.TestCase):
                 ev.set()
                 srv.close()
                 t.join(2)
+
+    def test_capture_power_guard_blocks_capture_and_preview_without_detector_power(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._base_config(tmp)
+            cfg["capture_requires_detector_power"] = True
+            station = Station(cfg, lambda _m: None)
+            station.read_role_with_retry = lambda *_a, **_k: {"enabled": False}
+            station.sdk = SimpleNamespace(close_camera=lambda: None, close_detector=lambda *_a: None)
+            with self.assertRaisesRegex(RuntimeError, "detector_power"):
+                station.run([], cfg["settings"], cfg["profile"])
+            with self.assertRaisesRegex(RuntimeError, "detector_power"):
+                station.preview()
+            attempt = next((Path(tmp) / "runs").iterdir())
+            result = json.loads((attempt / "result.json").read_text(encoding="utf-8"))
+            self.assertEqual(result["failure_category"], "power_precheck")
+            self.assertFalse((attempt / "frames.raw").exists())
+
+    def test_pcn_config_accepts_head_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._base_config(tmp)
+            conn = {"type": "tcp", "host": "127.0.0.1", "tcp_port": 2101,
+                    "head": 0, "expected_head_serial": "HEAD-SIMULATOR"}
+            cfg["devices"]["blackbody"] = {"driver": "pcn7-lt", "connection": conn}
+            cfg["roles"]["blackbody"] = {"device": "blackbody"}
+            path = Path(tmp) / "station.json"
+            path.write_text(json.dumps(cfg), encoding="utf-8")
+            self.assertEqual(load_station(path)["devices"]["blackbody"]["connection"], conn)
 
     def test_write_steps_without_detector_role_fails_before_write_without_uncertain(self):
         with tempfile.TemporaryDirectory() as tmp:

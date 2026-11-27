@@ -41,6 +41,11 @@ _CONN_ALLOWED_FIELDS = {
     "external": {"type", "driver_path", "driver_id", "driver_config"},
 }
 
+_DRIVER_CONN_FIELDS = {
+    "pcn7-lt": {"head", "expected_head_serial"},
+    "dcn1000": {"expected_head_serial"},
+}
+
 _ROLE_EXPECTED_DRIVERS = {
     "dmm": {"dmm6500"},
     "detector": {"detector-serial"},
@@ -159,7 +164,8 @@ def normalize_station_config(raw_config, base_dir=None):
         conn_type = conn.get("type")
         if conn_type not in _ALLOWED_CONN_TYPES[driver]:
             raise ValueError(f"devices.{dev_id}.connection.type={conn_type!r} 不适用于驱动 {driver}")
-        unexpected = set(conn.keys()) - _CONN_ALLOWED_FIELDS[conn_type]
+        allowed_fields = _CONN_ALLOWED_FIELDS[conn_type] | _DRIVER_CONN_FIELDS.get(driver, set())
+        unexpected = conn.keys() - allowed_fields
         if unexpected:
             raise ValueError(
                 f"devices.{dev_id}.connection (type={conn_type}) 包含不兼容字段: {', '.join(sorted(unexpected))}"
@@ -212,6 +218,8 @@ def normalize_station_config(raw_config, base_dir=None):
     steps = config.get("steps")
     if not isinstance(steps, list) or not steps or len(set(steps)) != len(steps) or set(steps) - STEPS.keys():
         raise ValueError("steps 必须为有效、无重复的步骤列表")
+    if not isinstance(config.get("capture_requires_detector_power", False), bool):
+        raise ValueError("capture_requires_detector_power 必须为布尔值")
     return config
 
 
@@ -307,6 +315,19 @@ class Station:
                 self.sdk.close_camera()
             finally:
                 self.sdk.close_detector(det_id)
+
+    def require_capture_power(self):
+        if not self.config.get("capture_requires_detector_power", False):
+            return
+        try:
+            state = self.read_role_with_retry("detector_power", max_retries=1)
+        except Exception:
+            if self.sdk is not None:
+                self.sdk.close_camera()
+            raise
+        if not state["enabled"]:
+            self.release_detector()
+            raise RuntimeError("detector_power 输出未开启，无法采集")
 
     def _power_command_snapshot(self):
         return {
@@ -432,6 +453,11 @@ class Station:
                 report["command_ok"] = True
                 self.write_uncertain = False
 
+            try:
+                self.require_capture_power()
+            except Exception:
+                report["failure_category"] = "power_precheck"
+                raise
             last_capture_err = None
             for cap_attempt in range(max_capture_retries + 1):
                 try:
@@ -494,6 +520,7 @@ class Station:
             (attempt / "result.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
 
     def preview(self):
+        self.require_capture_power()
         if self.pending_discard:
             self.bench().start_camera()
             self.bench().call("IR_FlushFrames", self.pending_discard, 2000, None)
