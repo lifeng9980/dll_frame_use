@@ -1,0 +1,1276 @@
+"""Shared engine for the 13 production-test purposes (2nd-class flow, FPA & component sheets).
+
+Design boundaries
+- Pure Python on top of ``Station`` / ``Bench`` / ``analysis_api`` (SDK untouched).
+- No ``.raw`` archiving: synthetic frames live in a temp dir and are removed immediately.
+- Every purpose runs through the strict power-cycle wrapper: off -> on -> init -> purpose -> finally off.
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import math
+import os
+import shutil
+import socket
+import sys
+import tempfile
+import threading
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+
+import numpy as np
+
+from bench import Bench, PowerReading, commands, read_profile
+from ctypes import byref
+import urllib.error
+import urllib.request
+from config_loader import load_analysis_config, load_station, validate_calc_integration_sync
+
+STATION_DIR = Path(__file__).resolve().parents[1]
+USE_ROOT = STATION_DIR.parents[1]
+DEFAULT_STATION = USE_ROOT / "station.json"
+DEFAULT_SIM_BENCH = USE_ROOT / "config" / "bench.example.jsonc"
+DEFAULT_ANALYSIS = USE_ROOT / "config" / "analysis" / "gjb_tc002a.jsonc"
+SDK_RELEASE_BIN = USE_ROOT.parent / "dll_frame" / "实验" / "build-release" / "bin"
+
+DETECTOR_STEPS = ("voltage", "clock", "config", "timing", "sample", "phase")
+
+POWER_ON_I_DETECTOR_A = 0.01
+POWER_ON_I_COOLER_A = 0.1
+POWER_OFF_I_DETECTOR_A = 0.01
+POWER_OFF_I_COOLER_A = 0.1
+COOLER_ON_WAIT_S = 2.0
+COOLER_OFF_WAIT_S = 1.0
+DETECTOR_OFF_RETRIES = 2
+COOLER_OFF_RETRIES = 2
+POWER_ON_RETRIES = 2
+
+BLACKBODY_MIN_POINTS = 30
+BLACKBODY_TAIL_POINTS = 15
+BLACKBODY_RT_TOL_C = 0.002
+BLACKBODY_REL_TOL = 0.0004
+BLACKBODY_FAST_POINTS = 6
+BLACKBODY_FAST_TAIL = 4
+BLACKBODY_DRIVER_MAX_C = {"pcn7-lt": 100.0, "dcn1000": 100.0}
+
+DMM_TAIL_POINTS = 10
+DMM_TOL_K = 0.01
+DMM_TOL_V = 0.003
+DMM_FAST_POINTS = 6
+DMM_FAST_TAIL = 4
+DIODE_MV_PER_K = 2.0
+
+SIM_SIZE = 64
+SIM_KNEE_DN = 55000.0
+SIM_K_DN_PER_US = 1.54
+SIM_TEMPORAL_NOISE_DN = 9.0
+SIM_FLICKER_DN = 200.0
+SIM_FLICKER_PIXELS = 5
+SIM_DMM_DIODE_V = 1.080
+
+
+def utc_now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _json_default(value):
+    if isinstance(value, (np.integer,)):
+        return int(value)
+    if isinstance(value, (np.floating,)):
+        return float(value)
+    if isinstance(value, (np.ndarray,)):
+        return value.tolist()
+    if isinstance(value, Path):
+        return str(value)
+    return str(value)
+
+
+# --------------------------------------------------------------------------- criteria
+
+
+def evaluate_blackbody_stability(samples, setpoint_c, *, fast=False, min_points=None,
+                                 tail_points=None, rt_tol_c=None, rel_tol=None):
+    """Blackbody criterion from the flow sheet: tail range below 0.002 °C (<=35) or 0.0004*Tset (>35)."""
+    min_points = int(min_points if min_points is not None else (BLACKBODY_FAST_POINTS if fast else BLACKBODY_MIN_POINTS))
+    tail_points = int(tail_points if tail_points is not None else (BLACKBODY_FAST_TAIL if fast else BLACKBODY_TAIL_POINTS))
+    rt_tol_c = BLACKBODY_RT_TOL_C if rt_tol_c is None else float(rt_tol_c)
+    rel_tol = BLACKBODY_REL_TOL if rel_tol is None else float(rel_tol)
+    values = [float(v) for v in samples if v is not None and math.isfinite(float(v))]
+    tolerance = rt_tol_c if float(setpoint_c) <= 35.0 else rel_tol * float(setpoint_c)
+    result = {
+        "criterion": "blackbody_stability",
+        "setpoint_c": float(setpoint_c),
+        "sample_count": len(values),
+        "required_points": min_points,
+        "tail_points": tail_points,
+        "tolerance_c": tolerance,
+        "tolerance_rule": "abs(0.002)" if float(setpoint_c) <= 35.0 else "0.0004*Tset",
+        "fast_mode": bool(fast),
+        "tail_range_c": None,
+        "mean_c": None,
+        "passed": False,
+    }
+    if len(values) < max(min_points, tail_points):
+        return result
+    tail = values[-tail_points:]
+    tail_range = max(tail) - min(tail)
+    result["tail_range_c"] = tail_range
+    result["mean_c"] = sum(values) / len(values)
+    result["passed"] = tail_range < tolerance
+    return result
+
+
+def evaluate_dmm_stability(samples, *, profile="FPA", fast=False, tail_points=None,
+                           tol_k=None, tol_v=None, diode_mv_per_k=None):
+    """DMM diode stability: FPA 0.01 K (converted via mV/K) or component 0.003 V."""
+    profile = str(profile).lower()
+    tail_points = int(tail_points if tail_points is not None else (DMM_FAST_TAIL if fast else DMM_TAIL_POINTS))
+    diode_mv_per_k = DIODE_MV_PER_K if diode_mv_per_k is None else float(diode_mv_per_k)
+    values = [float(v) for v in samples if v is not None and math.isfinite(float(v))]
+    if profile == "component":
+        tolerance = DMM_TOL_V if tol_v is None else float(tol_v)
+        unit = "V"
+    else:
+        tolerance = (DMM_TOL_K if tol_k is None else float(tol_k)) * diode_mv_per_k / 1000.0
+        unit = "V"
+    result = {
+        "criterion": "dmm_diode_stability",
+        "profile": profile,
+        "sample_count": len(values),
+        "tail_points": tail_points,
+        "tolerance": tolerance,
+        "unit": unit,
+        "diode_mv_per_k": diode_mv_per_k,
+        "fast_mode": bool(fast),
+        "tail_range": None,
+        "mean": None,
+        "passed": False,
+    }
+    if len(values) < tail_points:
+        return result
+    tail = values[-tail_points:]
+    tail_range = max(tail) - min(tail)
+    result["tail_range"] = tail_range
+    result["mean"] = sum(values) / len(values)
+    result["passed"] = tail_range < tolerance
+    return result
+
+
+def evaluate_power_on(reading, threshold_a):
+    current = float(reading.get("current") or 0.0)
+    ok = bool(reading.get("enabled")) and current > float(threshold_a)
+    return {"phase": "on", "enabled": bool(reading.get("enabled")), "current_a": current,
+            "threshold_a": float(threshold_a), "passed": ok}
+
+
+def evaluate_power_off(reading, threshold_a):
+    current = float(reading.get("current") or 0.0)
+    ok = (not bool(reading.get("enabled"))) and current <= float(threshold_a)
+    return {"phase": "off", "enabled": bool(reading.get("enabled")), "current_a": current,
+            "threshold_a": float(threshold_a), "passed": ok}
+
+
+# --------------------------------------------------------------------------- state file
+
+
+class StateFile:
+    """Cross-purpose parameter relay (Gpol0/1/3, Tint0/1/3, half_well_dn, npz paths)."""
+
+    def __init__(self, path=None, initial=None):
+        self.path = Path(path) if path else None
+        self.values = dict(initial or {})
+        if self.path is not None and self.path.is_file():
+            try:
+                loaded = json.loads(self.path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    self.values.update(loaded)
+            except (OSError, json.JSONDecodeError):
+                pass
+
+    def get(self, key, default=None):
+        return self.values.get(key, default)
+
+    def set(self, key, value):
+        self.values[key] = value
+
+    def update(self, mapping):
+        self.values.update(mapping)
+
+    def save(self):
+        if self.path is None:
+            return None
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        tmp.write_text(json.dumps(self.values, indent=2, ensure_ascii=False, default=_json_default),
+                       encoding="utf-8")
+        os.replace(tmp, self.path)
+        return self.path
+
+    def snapshot(self):
+        return dict(self.values)
+
+
+# --------------------------------------------------------------------------- artifacts
+
+
+def _md_table(rows, headers):
+    if not rows:
+        return ""
+    out = ["| " + " | ".join(headers) + " |", "|" + "|".join(["---"] * len(headers)) + "|"]
+    for row in rows:
+        out.append("| " + " | ".join(str(row.get(h, "")) for h in headers) + " |")
+    return "\n".join(out)
+
+
+def render_report(title, summary, curves=None, notes=None):
+    lines = [f"# {title}", ""]
+    meta = summary.get("meta", {})
+    lines += ["## 运行信息", ""]
+    for key in ("purpose_id", "target", "profile", "fast_mode", "started_utc", "finished_utc", "sdk_dir"):
+        if key in meta:
+            lines.append(f"- {key}: `{meta[key]}`")
+    if notes:
+        lines += ["", "## 说明", ""] + [f"- {n}" for n in notes]
+    lines += ["", "## 结果", "", "```json",
+              json.dumps({k: v for k, v in summary.items() if k not in ("curves", "meta")},
+                         indent=2, ensure_ascii=False, default=_json_default), "```"]
+    if curves:
+        headers = list(curves[0].keys())
+        lines += ["", "## 曲线数据", "", _md_table(curves, headers)]
+    audit = summary.get("power_cycle_audit") or []
+    if audit:
+        lines += ["", "## 上下电审计", "", _md_table(audit, list(audit[0].keys()))]
+    return "\n".join(lines) + "\n"
+
+
+def write_artifacts(out_dir, stem, summary, *, curves=None, notes=None, npz_payload=None):
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    written = {}
+    if curves is not None:
+        fieldnames = []
+        for row in curves:
+            for key in row:
+                if key not in fieldnames:
+                    fieldnames.append(key)
+        fieldnames = fieldnames or ["index"]
+        normalized = [{key: row.get(key, "") for key in fieldnames} for row in curves]
+        path = out_dir / "curves.csv"
+        with path.open("w", newline="", encoding="utf-8") as fh:
+            writer = csv.DictWriter(fh, fieldnames=fieldnames)
+            writer.writeheader()
+            writer.writerows(normalized)
+        written["curves_csv"] = str(path)
+        summary["curves"] = list(curves)
+    if npz_payload is not None:
+        path = out_dir / (stem + ".npz") if stem else out_dir / "cache.npz"
+        np.savez_compressed(path, **npz_payload)
+        written["npz"] = str(path)
+    summary.setdefault("artifacts", {}).update(written)
+    path = out_dir / "summary.json"
+    path.write_text(json.dumps(summary, indent=2, ensure_ascii=False, default=_json_default), encoding="utf-8")
+    written["summary_json"] = str(path)
+    report = out_dir / "report.md"
+    report.write_text(render_report(summary.get("meta", {}).get("title", stem or "purpose"), summary,
+                                    curves=curves, notes=notes), encoding="utf-8")
+    written["report_md"] = str(report)
+    return written
+
+
+# --------------------------------------------------------------------------- capture results
+
+
+@dataclass
+class CaptureResult:
+    integration_us: int
+    frame_hz: int
+    gpol_v: float
+    frames: int
+    mean_dn: float
+    temporal_noise_dn: float
+    spatial_rms_dn: float
+    min_dn: float
+    max_dn: float
+    saturated_fraction: float
+    mean_map: np.ndarray = field(repr=False)
+    noise_map: np.ndarray = field(repr=False)
+    pixels: np.ndarray | None = field(default=None, repr=False)
+    started_mono_ns: int = 0
+
+    def to_summary(self):
+        return {
+            "integration_us": self.integration_us,
+            "frame_hz": self.frame_hz,
+            "gpol_v": round(float(self.gpol_v), 6),
+            "frames": self.frames,
+            "mean_dn": round(float(self.mean_dn), 4),
+            "temporal_noise_dn": round(float(self.temporal_noise_dn), 4),
+            "spatial_rms_dn": round(float(self.spatial_rms_dn), 4),
+            "min_dn": round(float(self.min_dn), 4),
+            "max_dn": round(float(self.max_dn), 4),
+            "saturated_fraction": round(float(self.saturated_fraction), 6),
+        }
+
+
+def _result_from_maps(integration_us, frame_hz, gpol_v, frames, mean_map, noise_map, summary, pixels, mono):
+    sat_threshold = 65535.0 * 0.995
+    saturated = float(np.mean(mean_map >= sat_threshold)) if mean_map.size else 0.0
+    return CaptureResult(
+        integration_us=int(integration_us),
+        frame_hz=int(frame_hz),
+        gpol_v=float(gpol_v),
+        frames=int(frames),
+        mean_dn=float(summary[0]),
+        temporal_noise_dn=float(summary[1]),
+        spatial_rms_dn=float(np.sqrt(np.mean((mean_map - float(np.mean(mean_map))) ** 2))) if mean_map.size else 0.0,
+        min_dn=float(np.min(pixels)) if pixels is not None else float(np.min(mean_map)),
+        max_dn=float(np.max(pixels)) if pixels is not None else float(np.max(mean_map)),
+        saturated_fraction=saturated,
+        mean_map=np.asarray(mean_map, dtype=np.float64),
+        noise_map=np.asarray(noise_map, dtype=np.float64),
+        pixels=pixels,
+        started_mono_ns=int(mono),
+    )
+
+
+# --------------------------------------------------------------------------- synthetic model
+
+
+_PRNU_CACHE = {}
+
+
+def _prnu_maps(size):
+    if size not in _PRNU_CACHE:
+        rng = np.random.default_rng(20261127)
+        prnu = 1.0 + 0.03 * rng.standard_normal((size, size))
+        fpn = 200.0 * rng.standard_normal((size, size))
+        flicker = np.zeros(size * size, dtype=bool)
+        flicker[rng.choice(size * size, size=SIM_FLICKER_PIXELS, replace=False)] = True
+        _PRNU_CACHE[size] = (prnu, fpn, flicker.reshape(size, size))
+    return _PRNU_CACHE[size]
+
+
+def sim_response_dn(integration_us, gpol_v, blackbody_c, *, k=SIM_K_DN_PER_US):
+    """Monotonic, integration-linear response with a soft knee above 55000 DN."""
+    bb_factor = 1.0 + max(0.0, float(blackbody_c) - 20.0) / 50.0
+    gpol_factor = 1.0 / max(0.1, float(gpol_v))
+    raw = float(k) * float(integration_us) * bb_factor * gpol_factor
+    if raw > SIM_KNEE_DN:
+        raw = SIM_KNEE_DN + 0.02 * (raw - SIM_KNEE_DN)
+    return raw
+
+
+def synthesize_frames(*, integration_us, gpol_v, blackbody_c, frames, size=SIM_SIZE):
+    prnu, fpn, flicker = _prnu_maps(size)
+    level = sim_response_dn(integration_us, gpol_v, blackbody_c)
+    mean_map = level * prnu + fpn
+    seed = (int(level * 1000) ^ int(float(gpol_v) * 1000) ^ int(integration_us) ^ int(frames)) & 0x7FFFFFFF
+    rng = np.random.default_rng(seed)
+    out = np.empty((int(frames), size, size), dtype=np.float64)
+    for index in range(int(frames)):
+        frame = mean_map + SIM_TEMPORAL_NOISE_DN * rng.standard_normal((size, size))
+        frame[flicker] += SIM_FLICKER_DN
+        out[index] = frame
+    np.clip(out, 0.0, 65535.0, out=out)
+    return out.astype(np.uint16)
+
+
+# --------------------------------------------------------------------------- providers
+
+
+class SimProvider:
+    """Synthetic FPA target: model -> temp RAW -> real IR_station/IR_analysis C ABI."""
+
+    name = "sim-fpa"
+
+    def __init__(self, sdk_dir=None, *, size=SIM_SIZE, control_port=None, use_server=False):
+        self.sdk_dir = Path(sdk_dir or SDK_RELEASE_BIN)
+        self.size = int(size)
+        self.control_port = int(control_port) if control_port is not None else None
+        self.use_server = bool(use_server)
+        self.blackbody_target_c = 20.0
+        self.blackbody_actual_c = 20.0
+        self.dmm_voltage_v = SIM_DMM_DIODE_V
+        self.dmm_jitter_v = 0.0
+        self._dmm_tick = 0
+        self.gpol_v = 1.0
+        self.integration_us = 1000
+        self.frame_hz = 50
+        self._bench = None
+
+    # ---- virtual-bench plumbing
+    def _station_bench(self, ctx):
+        return ctx.station.bench()
+
+    def _role_device(self, ctx, role_name):
+        role = ctx.role(role_name)
+        dev_id = role.get("device") if role else None
+        if dev_id is None:
+            raise RuntimeError(f"虚拟台架模式需要配置 {role_name} 设备")
+        return dev_id, ctx.device(dev_id)
+
+    def prepare(self, ctx):
+        # Program the IT6332A channel limits before the power-cycle precheck (virtual default is 1.0 A).
+        if not self.use_server:
+            return
+        cool_role = ctx.role("cooler_power") or {}
+        det_role = ctx.role("detector_power") or {}
+        dev_id = det_role.get("device") or cool_role.get("device")
+        if dev_id is None:
+            return
+        bench = self._station_bench(ctx)
+        handle = bench.open_device(dev_id, ctx.device(dev_id))
+        reading = PowerReading()
+        for role, default_channel, default_amps in ((cool_role, 1, 2.0), (det_role, 2, 1.5)):
+            if not role:
+                continue
+            channel = int(role.get("channel") or default_channel)
+            volts = float(role.get("expected_voltage_v", 12.0))
+            amps = float(role.get("expected_current_a", default_amps))
+            bench.call("IR_SetPowerChannel", handle, channel, volts, amps, byref(reading))
+            ctx.log(f"[sim] IR_SetPowerChannel CH{channel} {volts:.2f}V/{amps:.3f}A")
+
+    def _server_state(self):
+        if self.control_port is None:
+            raise RuntimeError("SimProvider(use_server=True) 需要 control_port")
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        request = urllib.request.Request(f"http://127.0.0.1:{self.control_port}/state")
+        try:
+            with opener.open(request, timeout=5) as reply:
+                return json.loads(reply.read().decode("utf-8"))
+        except (urllib.error.URLError, OSError) as err:
+            raise RuntimeError(f"无法读取虚拟台架 /state: {err}") from err
+
+    # blackbody / dmm
+    def set_blackbody(self, ctx, target_c):
+        if self.use_server:
+            dev_id, dev_cfg = self._role_device(ctx, "blackbody")
+            setpoint = self._station_bench(ctx).set_blackbody(dev_id, dev_cfg, float(target_c))
+            self.blackbody_target_c = float(target_c)
+            self.blackbody_actual_c = float(setpoint)
+            ctx.log(f"[sim] IR_SetBlackbody {target_c:.3f} °C -> {self.blackbody_actual_c:.3f}")
+            return {"actual_c": self.blackbody_actual_c, "setpoint_c": self.blackbody_actual_c, "stable": True}
+        self.blackbody_target_c = float(target_c)
+        self.blackbody_actual_c = float(target_c)
+        ctx.log(f"[sim] blackbody setpoint -> {target_c:.3f} °C")
+        return {"actual_c": self.blackbody_actual_c, "setpoint_c": self.blackbody_target_c, "stable": True}
+
+    def read_blackbody(self, ctx):
+        if self.use_server:
+            dev_id, dev_cfg = self._role_device(ctx, "blackbody")
+            return self._station_bench(ctx).read_blackbody(dev_id, dev_cfg)
+        return {"actual_c": self.blackbody_actual_c, "setpoint_c": self.blackbody_target_c, "stable": True}
+
+    def read_dmm(self, ctx):
+        if self.use_server:
+            dev_id, dev_cfg = self._role_device(ctx, "dmm")
+            return float(self._station_bench(ctx).read_dmm(dev_id, dev_cfg))
+        value = float(self.dmm_voltage_v)
+        if self.dmm_jitter_v:
+            value += self.dmm_jitter_v if self._dmm_tick % 2 else -self.dmm_jitter_v
+            self._dmm_tick += 1
+        return value
+
+    # detector knobs
+    def initialize(self, ctx):
+        if self.use_server:
+            ctx.log("[sim] detector initialisation over COM16 (6 steps / 25 commands)")
+            dev_id, dev_cfg = ctx.detector_device()
+            bench = self._station_bench(ctx)
+            for step in ctx.steps:
+                bench.apply(commands(step, ctx.settings, ctx.profile_data), ctx.log, dev_id, dev_cfg)
+            return
+        ctx.log("[sim] detector initialisation skipped (synthetic RAW replay)")
+
+    def set_gpol(self, ctx, gpol_v):
+        self.gpol_v = float(gpol_v)
+        if self.use_server:
+            dev_id, dev_cfg = ctx.detector_device()
+            self._station_bench(ctx).set_detector_gpol(dev_id, dev_cfg, float(gpol_v))
+
+    def apply_timing(self, ctx, integration_us, frame_hz):
+        self.integration_us = int(integration_us)
+        self.frame_hz = int(frame_hz)
+        if self.use_server:
+            dev_id, dev_cfg = ctx.detector_device()
+            empty_us = max(0, 1_000_000 // int(frame_hz) - int(integration_us))
+            settings = dict(ctx.settings, integration_us=int(integration_us), frame_hz=int(frame_hz),
+                            empty_us=empty_us)
+            self._station_bench(ctx).apply(commands("timing", settings, ctx.profile_data),
+                                           ctx.log, dev_id, dev_cfg)
+
+    def close(self):
+        if self._bench is not None:
+            try:
+                self._bench.close()
+            except Exception:  # pragma: no cover
+                pass
+            self._bench = None
+
+    def capture(self, ctx, *, integration_us, frame_hz, gpol_v, frames, discard, keep=False):
+        if self.use_server:
+            state = self._server_state()
+            detector = state.get("detector") or {}
+            power = state.get("power") or {}
+            outputs = power.get("output") or []
+            if not detector.get("powered"):
+                raise RuntimeError("虚拟台架 state.detector.powered=False，拒绝合成采集")
+            if len(outputs) < 2 or not outputs[1]:
+                raise RuntimeError("虚拟台架 state.power.output[1]=False（探测器通道未上电），拒绝合成采集")
+            self.set_gpol(ctx, gpol_v)
+            self.apply_timing(ctx, integration_us, frame_hz)
+            state = self._server_state()
+            detector = state.get("detector") or {}
+            blackbody = state.get("blackbody") or {}
+            if blackbody.get("actual_c") is not None:
+                self.blackbody_actual_c = float(blackbody["actual_c"])
+            integration_us = int(detector.get("integration_us") or integration_us)
+            gpol_v = float(detector.get("gpol_v") if detector.get("gpol_v") is not None else gpol_v)
+        total = int(frames) + int(discard)
+        data = synthesize_frames(integration_us=integration_us, gpol_v=gpol_v,
+                                 blackbody_c=self.blackbody_actual_c, frames=total, size=self.size)
+        tmp = Path(tempfile.mkdtemp(prefix="ir_purpose_raw_"))
+        try:
+            (tmp / "frames.raw").write_bytes(data.tobytes())
+            with (tmp / "frames.csv").open("w", newline="", encoding="utf-8") as fh:
+                writer = csv.writer(fh)
+                writer.writerow(["frame_index", "width", "height", "stride_bytes", "pixel_format", "bit_depth",
+                                 "endianness", "sequence", "timestamp_ns", "time_origin", "lost_frames"])
+                for index in range(total):
+                    writer.writerow([index, self.size, self.size, self.size * 2, "RAW16_LE", 16, "little",
+                                     index + 1, (index + 1) * 20_000_000, 1, 0])
+            if self._bench is None:
+                self._bench = Bench({"sdk_dir": str(self.sdk_dir), "raw_source": str(tmp), "camera": "FX3"})
+            else:
+                self._bench.config["raw_source"] = str(tmp)
+            pixels, _stamps, mean_map, noise_map, summary, mono = self._bench.capture_with_maps(
+                int(frames), int(discard), sample_std=0)
+        finally:
+            if self._bench is not None:
+                try:
+                    self._bench.close_camera()
+                except Exception:  # pragma: no cover
+                    pass
+            shutil.rmtree(tmp, ignore_errors=True)
+        return _result_from_maps(integration_us, frame_hz, gpol_v, frames, mean_map, noise_map, summary,
+                                 pixels if keep else None, mono)
+
+
+class LiveProvider:
+    """Real bench: detector serial writes + FX3 capture through the SDK C ABI."""
+
+    name = "live"
+
+    def initialize(self, ctx):
+        ctx.log("[live] detector initialisation (6 steps)")
+        det_id, det_cfg = ctx.detector_device()
+        bench = ctx.station.bench()
+        for step in ctx.steps:
+            wire = commands(step, ctx.settings, ctx.profile_data)
+            bench.apply(wire, ctx.log, det_id, det_cfg)
+        ctx.state.set("detector_initialized", True)
+
+    def set_gpol(self, ctx, gpol_v):
+        det_id, det_cfg = ctx.detector_device()
+        ctx.station.bench().set_detector_gpol(det_id, det_cfg, float(gpol_v))
+
+    def apply_timing(self, ctx, integration_us, frame_hz):
+        det_id, det_cfg = ctx.detector_device()
+        empty_us = max(0, 1_000_000 // int(frame_hz) - int(integration_us))
+        settings = dict(ctx.settings, integration_us=int(integration_us), frame_hz=int(frame_hz),
+                        empty_us=empty_us)
+        wire = commands("timing", settings, ctx.profile_data)
+        ctx.station.bench().apply(wire, ctx.log, det_id, det_cfg)
+
+    def capture(self, ctx, *, integration_us, frame_hz, gpol_v, frames, discard, keep=False):
+        self.set_gpol(ctx, gpol_v)
+        self.apply_timing(ctx, integration_us, frame_hz)
+        pixels, _stamps, mean_map, noise_map, summary, mono = ctx.station.bench().capture_with_maps(
+            int(frames), int(discard), sample_std=0)
+        return _result_from_maps(integration_us, frame_hz, gpol_v, frames, mean_map, noise_map, summary,
+                                 pixels if keep else None, mono)
+
+
+# --------------------------------------------------------------------------- context
+
+
+@dataclass
+class PurposeOptions:
+    target: str = "sim-fpa"
+    profile: str = "FPA"
+    out_dir: Path = Path("runs/purposes")
+    state_file: Path | None = None
+    use_hub: bool = False
+    control_port: int = 29101
+    fast: bool = False
+    skip: bool = False
+    power_wait_s: float = COOLER_ON_WAIT_S
+    frames: int = 0
+    discard: int | None = None
+    station: Path = DEFAULT_STATION
+    sim_bench: Path = DEFAULT_SIM_BENCH
+    analysis_config: Path = DEFAULT_ANALYSIS
+    sdk_dir: Path | None = None
+
+
+class PurposeContext:
+    def __init__(self, options, station, provider, state, log=None):
+        self.options = options
+        self.station = station
+        self.provider = provider
+        self.state = state
+        self._log_fn = log
+        self.audit = []
+        self.profile_data = read_profile(self.config.get("profile"))
+        self.steps = list(self.config.get("steps") or DETECTOR_STEPS)
+        self.settings = dict(self.config.get("settings") or {})
+        self.sdk_dir = Path(self.config.get("sdk_dir") or (options.sdk_dir or SDK_RELEASE_BIN))
+        self.blackbody_c = float(state.get("blackbody_c", 20.0))
+        self._bb_requested_c = None
+        self._bb_effective_c = None
+        self._bb_clamped = False
+        self._bb_driver_max_c = None
+
+    # ---- logging / config helpers
+    def log(self, message):
+        if self._log_fn is not None:
+            self._log_fn(str(message))
+        else:
+            print(message, flush=True)
+
+    @property
+    def config(self):
+        return self.station.config
+
+    @property
+    def fast(self):
+        return bool(self.options.fast)
+
+    def role(self, name):
+        return (self.config.get("roles") or {}).get(name) or {}
+
+    def device(self, name):
+        return (self.config.get("devices") or {}).get(name) or {}
+
+    def detector_device(self):
+        role = self.role("detector")
+        dev_id = role.get("device")
+        if dev_id is None:
+            raise RuntimeError("工位配置缺少 detector 设备")
+        return dev_id, self.device(dev_id)
+
+    def default_frames(self, default=8):
+        if self.options.frames:
+            return int(self.options.frames)
+        if self.fast:
+            return min(int(default), int(self.settings.get("frames") or default) if self.settings else default)
+        return int(self.settings.get("frames") or default)
+
+    def default_discard(self, default=12):
+        return int(default if self.options.discard is None else self.options.discard)
+
+    # ---- power / detector lifecycle primitives
+    def power(self, role):
+        return self.station.supply(role).read()
+
+    def output(self, role, enabled):
+        return self.station.output(role, enabled).get(role)
+
+    def close_detector(self):
+        self.station.close_detector_connections()
+
+    def initialize(self):
+        self.provider.initialize(self)
+
+    # ---- blackbody / dmm
+    def _resolve_blackbody_setpoint(self, target_c):
+        requested = float(target_c)
+        if isinstance(self.provider, SimProvider) and not self.provider.use_server:
+            return requested, False, None
+        bb_role = self.role("blackbody")
+        bb_id = bb_role.get("device")
+        bb_dev = self.device(bb_id) if bb_id else {}
+        driver = bb_dev.get("driver")
+        max_c = BLACKBODY_DRIVER_MAX_C.get(driver)
+        if max_c is not None and requested > max_c:
+            if self.fast or self.options.target == "sim-fpa" or bb_dev.get("source") == "simulated":
+                self.log(f"[warn] 黑体驱动 {driver} 软件上限 {max_c:.1f} °C < 目标 {requested:.1f} °C，"
+                         f"按上限 {max_c:.1f} °C 控温并记录 clamped=True")
+                return float(max_c), True, float(max_c)
+            raise ValueError(
+                f"黑体目标 {requested:.1f} °C 超过 {driver} 软件上限 {max_c:.1f} °C；"
+                "非 --fast 实测请改用高温黑体/人工控温或显式覆盖目标"
+            )
+        return requested, False, float(max_c) if max_c is not None else None
+
+    def set_blackbody(self, target_c):
+        target_c = float(target_c)
+        effective_c, clamped, max_c = self._resolve_blackbody_setpoint(target_c)
+        self._bb_requested_c = target_c
+        self._bb_effective_c = effective_c
+        self._bb_clamped = clamped
+        self._bb_driver_max_c = max_c
+        provider_set = getattr(self.provider, "set_blackbody", None)
+        if provider_set is not None:
+            reading = provider_set(self, effective_c)
+        else:
+            bb_role = self.role("blackbody")
+            bb_id = bb_role.get("device")
+            reading = self.station.bench().set_blackbody(bb_id, self.device(bb_id), effective_c)
+        if not isinstance(reading, dict):
+            val = float(reading if reading is not None else effective_c)
+            reading = {"actual_c": val, "setpoint_c": val, "stable": True}
+        else:
+            reading = dict(reading)
+        reading["requested_c"] = target_c
+        reading["effective_setpoint_c"] = float(effective_c)
+        reading["clamped"] = bool(clamped)
+        if max_c is not None:
+            reading["driver_max_c"] = float(max_c)
+        self.blackbody_c = float(reading.get("actual_c", effective_c))
+        self.state.set("blackbody_c", self.blackbody_c)
+        return reading
+
+    def read_blackbody(self):
+        provider_read = getattr(self.provider, "read_blackbody", None)
+        if provider_read is not None:
+            reading = provider_read(self)
+        else:
+            bb_role = self.role("blackbody")
+            bb_id = bb_role.get("device")
+            reading = self.station.bench().read_blackbody(bb_id, self.device(bb_id))
+        if isinstance(reading, dict) and reading.get("actual_c") is not None:
+            self.blackbody_c = float(reading["actual_c"])
+        return reading
+
+    def read_dmm(self):
+        provider_read = getattr(self.provider, "read_dmm", None)
+        if provider_read is not None:
+            return float(provider_read(self))
+        dmm_role = self.role("dmm")
+        dmm_id = dmm_role.get("device")
+        if dmm_id is None:
+            raise RuntimeError("工位配置缺少 dmm 设备，无法读取 DMM")
+        return float(self.station.bench().read_dmm(dmm_id, self.device(dmm_id)))
+
+    def sample_blackbody(self, *, points, interval_s):
+        out = []
+        for index in range(int(points)):
+            reading = self.read_blackbody()
+            out.append(float(reading["actual_c"]))
+            if index + 1 < int(points) and interval_s > 0:
+                time.sleep(float(interval_s))
+        return out
+
+    def sample_dmm(self, *, points, interval_s):
+        out = []
+        for index in range(int(points)):
+            out.append(self.read_dmm())
+            if index + 1 < int(points) and interval_s > 0:
+                time.sleep(float(interval_s))
+        return out
+
+    def wait_blackbody(self, setpoint_c, *, timeout_s=600.0, interval_s=None, criteria_kwargs=None):
+        fast = self.fast
+        interval_s = 0.05 if interval_s is None else float(interval_s)
+        requested_c = float(setpoint_c)
+        clamped_match = (
+            self._bb_clamped
+            and self._bb_requested_c is not None
+            and abs(requested_c - self._bb_requested_c) < 1e-6
+        )
+        effective = float(self._bb_effective_c) if clamped_match else requested_c
+        points = int((criteria_kwargs or {}).get("min_points") or (BLACKBODY_FAST_POINTS if fast else BLACKBODY_MIN_POINTS))
+        deadline = time.monotonic() + float(timeout_s)
+        samples = []
+        result = None
+        while True:
+            samples.append(float(self.read_blackbody()["actual_c"]))
+            result = evaluate_blackbody_stability(samples, effective, fast=fast, **(criteria_kwargs or {}))
+            if clamped_match:
+                result["requested_c"] = requested_c
+                result["effective_setpoint_c"] = effective
+                result["clamped"] = True
+                result["driver_max_c"] = self._bb_driver_max_c
+            if result["passed"]:
+                return result
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"黑体 {effective:.2f} °C 稳定超时: {json.dumps(result, ensure_ascii=False)}")
+            if len(samples) > max(4000, points * 4):
+                samples = samples[-max(points * 2, 64):]
+            time.sleep(interval_s)
+
+    def wait_dmm_stable(self, *, timeout_s, interval_s=None, criteria_kwargs=None,
+                        alarm_on_timeout=False):
+        fast = self.fast
+        interval_s = 0.05 if interval_s is None else float(interval_s)
+        points = int((criteria_kwargs or {}).get("tail_points") or (DMM_FAST_POINTS if fast else DMM_TAIL_POINTS))
+        deadline = time.monotonic() + float(timeout_s)
+        samples = []
+        while True:
+            samples.append(self.read_dmm())
+            result = evaluate_dmm_stability(samples, profile=self.options.profile, fast=fast, **(criteria_kwargs or {}))
+            if result["passed"]:
+                return result
+            if time.monotonic() >= deadline:
+                if alarm_on_timeout:
+                    result["alarm"] = True
+                    result["alarm_reason"] = "dmm_stable_timeout_fast_mode"
+                    self.log(f"[warn] DMM 温稳超时（--fast 容错继续）: {json.dumps(result, ensure_ascii=False)}")
+                    return result
+                raise TimeoutError(f"DMM 温稳超时: {json.dumps(result, ensure_ascii=False)}")
+            if len(samples) > max(4000, points * 4):
+                samples = samples[-max(points * 2, 64):]
+            time.sleep(interval_s)
+
+    # ---- capture
+    def capture(self, *, integration_us, frame_hz, gpol_v, frames=None, discard=None, keep=False):
+        frames = int(frames if frames is not None else self.default_frames())
+        discard = int(discard if discard is not None else self.default_discard())
+        return self.provider.capture(self, integration_us=int(integration_us), frame_hz=int(frame_hz),
+                                     gpol_v=float(gpol_v), frames=frames, discard=discard, keep=keep)
+
+    # ---- artifact helpers
+    def out_dir(self, purpose_id):
+        return Path(self.options.out_dir) / purpose_id
+
+    def write(self, purpose_id, title, summary, *, curves=None, notes=None, npz_payload=None):
+        return write_artifacts(self.out_dir(purpose_id), purpose_id, summary, curves=curves, notes=notes,
+                               npz_payload=npz_payload)
+
+
+# --------------------------------------------------------------------------- power cycle
+
+
+def _record(audit, action, role, detail, ok):
+    entry = {"timestamp_utc": utc_now(), "action": action, "role": role, "detail": detail, "ok": bool(ok)}
+    audit.append(entry)
+    return entry
+
+
+def _safe_off(ctx, role, *, threshold, wait_s, retries, audit):
+    for attempt in range(1, int(retries) + 2):
+        try:
+            reading = ctx.power(role)
+        except Exception as exc:
+            _record(audit, "read_before_off", role, f"读取失败: {exc}", False)
+            reading = {"enabled": False, "current": 0.0}
+        if reading.get("enabled"):
+            ctx.output(role, False)
+            if wait_s:
+                time.sleep(float(wait_s))
+        check = evaluate_power_off(ctx.power(role), threshold)
+        _record(audit, "safe_off", role, json.dumps(check, ensure_ascii=False), check["passed"])
+        if check["passed"]:
+            return check
+    raise RuntimeError(f"{role} 关断未通过电流门槛: {json.dumps(check, ensure_ascii=False)}")
+
+
+def _safe_on(ctx, role, *, threshold, wait_s, retries, audit):
+    for _attempt in range(1, int(retries) + 2):
+        ctx.output(role, True)
+        if wait_s:
+            time.sleep(float(wait_s))
+        check = evaluate_power_on(ctx.power(role), threshold)
+        _record(audit, "safe_on", role, json.dumps(check, ensure_ascii=False), check["passed"])
+        if check["passed"]:
+            return check
+    raise RuntimeError(f"{role} 上电未通过电流门槛: {json.dumps(check, ensure_ascii=False)}")
+
+
+safe_power_on = _safe_on
+
+
+def run_with_power_cycle(ctx, body, *, skip_detector_on_initially=False, power_off_only=False,
+                         cooler_wait_s=None):
+    """Strict lifecycle: pre-off -> safe on -> init -> body -> finally safe off (detector before cooler)."""
+    audit = ctx.audit
+    cooler_wait_s = COOLER_ON_WAIT_S if cooler_wait_s is None else float(cooler_wait_s)
+    prepare = getattr(ctx.provider, "prepare", None)
+    if callable(prepare):
+        prepare(ctx)
+    try:
+        ctx.close_detector()
+        _record(audit, "close_detector", None, "释放探测器串口与 FX3", True)
+        _safe_off(ctx, "detector_power", threshold=POWER_OFF_I_DETECTOR_A, wait_s=0.0,
+                  retries=DETECTOR_OFF_RETRIES, audit=audit)
+        _safe_off(ctx, "cooler_power", threshold=POWER_OFF_I_COOLER_A, wait_s=COOLER_OFF_WAIT_S,
+                  retries=COOLER_OFF_RETRIES, audit=audit)
+        if not power_off_only:
+            _safe_on(ctx, "cooler_power", threshold=POWER_ON_I_COOLER_A, wait_s=cooler_wait_s,
+                     retries=POWER_ON_RETRIES, audit=audit)
+            if not skip_detector_on_initially:
+                _safe_on(ctx, "detector_power", threshold=POWER_ON_I_DETECTOR_A, wait_s=0.0,
+                         retries=POWER_ON_RETRIES, audit=audit)
+                wait_s = float(ctx.config.get("detector_boot_wait_sec", 0) or 0)
+                if wait_s > 0:
+                    _record(audit, "detector_boot_wait", "detector_power", f"等待 {wait_s}s", True)
+                    time.sleep(wait_s)
+                ctx.initialize()
+        return body()
+    finally:
+        try:
+            ctx.close_detector()
+            _record(audit, "close_detector", None, "收尾释放探测器串口与 FX3", True)
+        except Exception as exc:  # pragma: no cover
+            _record(audit, "close_detector", None, f"失败: {exc}", False)
+        try:
+            _safe_off(ctx, "detector_power", threshold=POWER_OFF_I_DETECTOR_A, wait_s=0.0,
+                      retries=DETECTOR_OFF_RETRIES, audit=audit)
+        finally:
+            try:
+                _safe_off(ctx, "cooler_power", threshold=POWER_OFF_I_COOLER_A, wait_s=COOLER_OFF_WAIT_S,
+                          retries=COOLER_OFF_RETRIES, audit=audit)
+            except Exception as exc:
+                _record(audit, "safe_off", "cooler_power", f"失败: {exc}", False)
+
+
+# --------------------------------------------------------------------------- scan helpers
+
+
+def find_integration_for_target(ctx, target_dn, tolerance_dn, *, gpol_v, frame_hz, lo_us, hi_us,
+                                frames=None, discard=None, max_iterations=14):
+    lo, hi = int(lo_us), int(hi_us)
+    best = None
+    history = []
+    for _ in range(int(max_iterations)):
+        mid = (lo + hi) // 2
+        result = ctx.capture(integration_us=mid, frame_hz=frame_hz, gpol_v=gpol_v,
+                             frames=frames, discard=discard)
+        history.append({"integration_us": mid, **result.to_summary()})
+        delta = result.mean_dn - float(target_dn)
+        if best is None or abs(delta) < abs(best[1]):
+            best = (mid, delta, result)
+        if abs(delta) <= float(tolerance_dn):
+            break
+        if delta > 0:
+            hi = mid - 1
+        else:
+            lo = mid + 1
+        if lo > hi:
+            break
+    integration, delta, result = best
+    return {
+        "target_dn": float(target_dn),
+        "tolerance_dn": float(tolerance_dn),
+        "integration_us": int(integration),
+        "mean_dn": float(result.mean_dn),
+        "delta_dn": float(result.mean_dn - float(target_dn)),
+        "reached": abs(result.mean_dn - float(target_dn)) <= float(tolerance_dn),
+        "gpol_v": float(gpol_v),
+        "frame_hz": int(frame_hz),
+        "history": history,
+    }
+
+
+def scan_integration(ctx, values, *, gpol_v, frame_hz, frames=None, discard=None):
+    rows = []
+    for integration in values:
+        result = ctx.capture(integration_us=integration, frame_hz=frame_hz, gpol_v=gpol_v,
+                             frames=frames, discard=discard)
+        rows.append(result.to_summary())
+    return rows
+
+
+def scan_gpol(ctx, values, *, integration_us, frame_hz, frames=None, discard=None):
+    rows = []
+    for gpol in values:
+        result = ctx.capture(integration_us=integration_us, frame_hz=frame_hz, gpol_v=gpol,
+                             frames=frames, discard=discard)
+        rows.append(result.to_summary())
+    return rows
+
+
+def pick_row(rows, target_dn):
+    return min(rows, key=lambda row: abs(float(row["mean_dn"]) - float(target_dn)))
+
+
+def frange(start, stop, step):
+    values = []
+    current = float(start)
+    while current <= float(stop) + 1e-9:
+        values.append(int(round(current)))
+        current += float(step)
+    return values
+
+
+# --------------------------------------------------------------------------- sim blackbody server
+
+
+class SimBlackbodyServer:
+    """Minimal DOC058 TCP blackbody used for the ``live`` target when no real blackbody is configured."""
+
+    def __init__(self, temperature=20.0, host="127.0.0.1"):
+        sys.path.insert(0, str(USE_ROOT.parent / "dll_frame" / "simulators"))
+        from ir_sim_devices import Blackbody  # noqa: E402
+        self.bb = Blackbody(tcp=True, temperature=float(temperature), stable=True)
+        self.srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.srv.bind((host, 0))
+        self.srv.listen(4)
+        self.port = self.srv.getsockname()[1]
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+
+    def start(self):
+        self.thread.start()
+        return self
+
+    def _serve(self):
+        self.srv.settimeout(0.1)
+        while not self.stop.is_set():
+            try:
+                conn, _ = self.srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            with conn:
+                conn.settimeout(0.1)
+                buf = b""
+                while not self.stop.is_set():
+                    try:
+                        chunk = conn.recv(4096)
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    buf += chunk
+                    while b"\r" in buf:
+                        request, buf = buf.split(b"\r", 1)
+                        reply = self.bb.handle(request)
+                        if reply:
+                            conn.sendall(reply)
+
+    def close(self):
+        self.stop.set()
+        try:
+            self.srv.close()
+        except OSError:
+            pass
+        self.thread.join(2)
+
+
+# --------------------------------------------------------------------------- context builder
+
+
+def build_parser(default_out="runs/purposes"):
+    parser = argparse.ArgumentParser(add_help=True)
+    parser.add_argument("--target", choices=("live", "sim-fpa"), default="sim-fpa")
+    parser.add_argument("--profile", choices=("FPA", "component"), default="FPA")
+    parser.add_argument("--out-dir", default=default_out)
+    parser.add_argument("--state-file", default=None)
+    parser.add_argument("--use-hub", action="store_true")
+    parser.add_argument("--control-port", type=int, default=29101)
+    parser.add_argument("--fast", action="store_true")
+    parser.add_argument("--skip", action="store_true")
+    parser.add_argument("--power-wait-s", type=float, default=COOLER_ON_WAIT_S)
+    parser.add_argument("--frames", type=int, default=0)
+    parser.add_argument("--discard", type=int, default=None)
+    parser.add_argument("--station", default=str(DEFAULT_STATION))
+    parser.add_argument("--sim-bench", default=str(DEFAULT_SIM_BENCH))
+    parser.add_argument("--analysis-config", default=str(DEFAULT_ANALYSIS))
+    parser.add_argument("--sdk-dir", default=None)
+    return parser
+
+
+def options_from_args(args):
+    return PurposeOptions(
+        target=args.target,
+        profile=args.profile,
+        out_dir=Path(args.out_dir),
+        state_file=Path(args.state_file) if args.state_file else None,
+        use_hub=bool(args.use_hub),
+        control_port=int(args.control_port),
+        fast=bool(args.fast),
+        skip=bool(args.skip),
+        power_wait_s=float(args.power_wait_s),
+        frames=int(args.frames or 0),
+        discard=args.discard,
+        station=Path(args.station),
+        sim_bench=Path(args.sim_bench),
+        analysis_config=Path(args.analysis_config),
+        sdk_dir=Path(args.sdk_dir) if args.sdk_dir else None,
+    )
+
+
+SIM_FPA_SERIAL_PORTS = {
+    "it6332a": ("COM10", 115200),
+    "udp6730": ("COM10", 9600),
+    "dmm6500": ("COM14", 115200),
+    "detector-serial": ("COM16", 115200),
+    "dcn1000": ("COM20", 9600),
+}
+
+_SIM_BLACKBODY = None
+
+
+def stop_sim_blackbody():
+    global _SIM_BLACKBODY
+    if _SIM_BLACKBODY is not None:
+        try:
+            _SIM_BLACKBODY.close()
+        finally:
+            _SIM_BLACKBODY = None
+
+
+def _make_station(options):
+    global _SIM_BLACKBODY
+    if options.target == "sim-fpa":
+        config = load_station(options.sim_bench, "fpa_station")
+        config["output_dir"] = str(Path(options.out_dir) / "attempts")
+        config["raw_source"] = str(Path(options.out_dir) / "replay")
+        config["allow_simulated_capture"] = True
+        config["detector_boot_wait_sec"] = 0.2
+        if options.sdk_dir is not None:
+            config["sdk_dir"] = str(Path(options.sdk_dir))
+        if not options.use_hub:
+            # Point the virtual FPA bench (ir_virtual_station --mode serial-map) at its COM endpoints
+            # and keep only the devices actually referenced by the selected system roles.
+            config.pop("hub", None)
+            used = {role.get("device") for role in (config.get("roles") or {}).values() if role.get("device")}
+            devices = {}
+            for dev_id, dev in config["devices"].items():
+                if dev_id not in used:
+                    continue
+                dev["shared"] = False
+                driver = dev.get("driver")
+                if driver in ("pcn7-lt", "dcn1000"):
+                    dev["driver"] = "dcn1000"
+                    dev["connection"] = {"type": "serial", "port": "COM20", "timeout_ms": 1500}
+                elif driver in SIM_FPA_SERIAL_PORTS:
+                    port, baud = SIM_FPA_SERIAL_PORTS[driver]
+                    dev["connection"] = {"type": "serial", "port": port, "baud_rate": baud,
+                                         "timeout_ms": 1500}
+                devices[dev_id] = dev
+            config["devices"] = devices
+    else:
+        config = load_station(options.station)
+        config["output_dir"] = str(Path(options.out_dir) / "attempts")
+        if "blackbody" not in (config.get("roles") or {}):
+            _SIM_BLACKBODY = SimBlackbodyServer(20.0).start()
+            config.setdefault("devices", {})["bb_sim"] = {
+                "driver": "pcn7-lt",
+                "source": "simulated",
+                "connection": {"type": "tcp", "host": "127.0.0.1",
+                               "tcp_port": _SIM_BLACKBODY.port, "timeout_ms": 1500},
+            }
+            config.setdefault("roles", {})["blackbody"] = {"device": "bb_sim", "mode": "managed"}
+    return config
+
+
+def build_context(argv=None, *, station=None, provider=None, station_factory=None, provider_factory=None,
+                  log=None):
+    from app import Station  # local import keeps purposes importable without PySide6 side effects
+
+    args = build_parser().parse_args(argv)
+    options = options_from_args(args)
+    custom_station = station is not None or station_factory is not None
+    state = StateFile(options.state_file)
+    if station is None:
+        if station_factory is not None:
+            station = station_factory(options)
+        else:
+            station = Station(_make_station(options), log or (lambda _m: None))
+    if provider is None:
+        if provider_factory is not None:
+            provider = provider_factory(options)
+        elif options.target == "sim-fpa":
+            provider = SimProvider(options.sdk_dir or SDK_RELEASE_BIN,
+                                   control_port=options.control_port,
+                                   use_server=not custom_station)
+        else:
+            provider = LiveProvider()
+    return PurposeContext(options, station, provider, state, log=log)
+
+
+def execute_purpose(purpose_id, title, run_fn, ctx, *, skip_detector_on_initially=False,
+                    power_off_only=False, notes=None):
+    ctx.state.set("last_purpose", purpose_id)
+    started = utc_now()
+    body_result = {}
+    error = None
+    try:
+        body_result = run_with_power_cycle(
+            ctx, lambda: run_fn(ctx), skip_detector_on_initially=skip_detector_on_initially,
+            power_off_only=power_off_only, cooler_wait_s=ctx.options.power_wait_s)
+        if body_result is None:
+            body_result = {}
+    except Exception as exc:  # keep artifacts for diagnosis
+        error = f"{type(exc).__name__}: {exc}"
+        body_result = {"error": error}
+        raise
+    finally:
+        summary = dict(body_result or {})
+        summary["meta"] = {
+            "purpose_id": purpose_id,
+            "title": title,
+            "target": ctx.options.target,
+            "profile": ctx.options.profile,
+            "fast_mode": ctx.fast,
+            "use_hub": ctx.options.use_hub,
+            "started_utc": started,
+            "finished_utc": utc_now(),
+            "sdk_dir": str(ctx.sdk_dir),
+            "state_file": str(ctx.state.path) if ctx.state.path else None,
+            "python": sys.version.split()[0],
+        }
+        summary["power_cycle_audit"] = list(ctx.audit)
+        summary["state"] = ctx.state.snapshot()
+        summary.setdefault("status", "error" if error else "ok")
+        curves = summary.pop("curves_data", None)
+        npz_payload = summary.pop("npz_payload", None)
+        ctx.state.set(f"last_{purpose_id}_status", summary["status"])
+        ctx.state.save()
+        ctx.write(purpose_id, title, summary, curves=curves, notes=notes, npz_payload=npz_payload)
+        summary["_artifacts_dir"] = str(ctx.out_dir(purpose_id))
+        ctx.last_summary = summary
+    return ctx.last_summary
+
+
+def run_purpose(purpose_id, title, run_fn, argv=None, *, skip_detector_on_initially=False,
+                power_off_only=False, notes=None, **context_kwargs):
+    ctx = build_context(argv, **context_kwargs)
+    try:
+        summary = execute_purpose(purpose_id, title, run_fn, ctx,
+                                  skip_detector_on_initially=skip_detector_on_initially,
+                                  power_off_only=power_off_only, notes=notes)
+    finally:
+        close_provider = getattr(ctx.provider, "close", None)
+        if callable(close_provider):
+            try:
+                close_provider()
+            except Exception:  # pragma: no cover
+                pass
+        stop_sim_blackbody()
+        try:
+            ctx.station.close()
+        except Exception:  # pragma: no cover
+            pass
+    print(f"[{purpose_id}] {summary['status']} -> {summary['_artifacts_dir']}", flush=True)
+    return summary
+
+
+def cli_exit_code(result):
+    return 0 if isinstance(result, dict) and result.get("status") in ("ok", "skipped") else 1
+
+
+def analysis_dll(ctx):
+    return ctx.station.bench().analysis
+
+
+def frame_statistics_maps(frames_u16, ctx, sample_std=0):
+    import analysis_api
+    return analysis_api.compute_frame_stats(analysis_dll(ctx), frames_u16, sample_std=sample_std)
+
+
+def write_state_npz(ctx, name, payload):
+    path = Path(ctx.options.out_dir) / "state" / f"{name}.npz"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(path, **payload)
+    return path
