@@ -7,11 +7,40 @@
   "detector_baud": 115200,
   "detector_boot_wait_sec": 4,
   "visa_resource": "USB0::0x05E6::0x6500::04642754::INSTR",
-  "dp100": {
-    "dll_path": "D:/Download/Compressed/【正点原子】DP100数控电源/2，上位机/ATK-DP100DLL(x64).dll",
-    "serial": "1427A905"
+  "power_devices": {
+    "dp100_main": {
+      "driver": "external-power",
+      "driver_path": "drivers/dp100_bridge/build-release/ir_dp100_bridge.dll",
+      "driver_id": "dp100",
+      "driver_config": {
+        "dll_path": "D:/Download/Compressed/【正点原子】DP100数控电源/2，上位机/ATK-DP100DLL(x64).dll",
+        "serial": "1427A905",
+        "timeout_ms": 1500
+      }
+    },
+    "udp6730_main": {
+      "driver": "udp6730",
+      "port": "COM6",
+      "baud_rate": 9600,
+      "timeout_ms": 1500
+    }
   },
-  "udp6730": {"port": "COM6", "baudrate": 9600},
+  "power_roles": {
+    "detector_power": {
+      "device": "dp100_main",
+      "channel": 1,
+      "label": "DP100 · 探测器供电",
+      "expected_voltage_v": 12.0,
+      "expected_current_a": 2.0
+    },
+    "cooler_power": {
+      "device": "udp6730_main",
+      "channel": 1,
+      "label": "UDP6730 · 制冷机供电",
+      "expected_voltage_v": 12.0,
+      "expected_current_a": 2.0
+    }
+  },
   "steps": ["voltage", "clock", "config", "timing", "sample", "phase"],
   "settings": {
     "clock_mhz": 10, "sample": 3, "phase_ns": 70,

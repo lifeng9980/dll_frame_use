@@ -1,0 +1,466 @@
+"""Step 4 live HIL acceptance: Case A (native CLI) + Case B (dual-supply power cycle, sim blackbody, 10x100 capture)."""
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+STATION_DIR = Path(__file__).resolve().parent
+USE_ROOT = STATION_DIR.parents[1]
+SDK_ROOT = USE_ROOT.parent / "dll_frame"
+SIM_DIR = SDK_ROOT / "simulators"
+sys.path.insert(0, str(STATION_DIR))
+sys.path.insert(0, str(SIM_DIR))
+
+from app import DEFAULT_STATION, Station, load_station  # noqa: E402
+from ir_sim_devices import Blackbody  # noqa: E402
+from powers import expect_rating  # noqa: E402
+
+
+def git_head(repo_dir: Path) -> str:
+    try:
+        out = subprocess.check_output(
+            ["git", "-C", str(repo_dir), "rev-parse", "--short", "HEAD"],
+            text=True,
+        ).strip()
+        dirty = bool(
+            subprocess.check_output(["git", "-C", str(repo_dir), "status", "--porcelain"], text=True).strip()
+        )
+        return f"{out}{'-dirty' if dirty else ''}"
+    except Exception:
+        return "unknown"
+
+
+class SimBlackbodyServer:
+    def __init__(self, temperature=20.0, stable=False):
+        self.bb = Blackbody(tcp=True, temperature=temperature, stable=stable)
+        self.srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.srv.bind(("127.0.0.1", 0))
+        self.srv.listen(4)
+        self.port = self.srv.getsockname()[1]
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+
+    def start(self):
+        self.thread.start()
+        return self
+
+    def _serve(self):
+        self.srv.settimeout(0.1)
+        while not self.stop.is_set():
+            try:
+                conn, _ = self.srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            with conn:
+                conn.settimeout(0.1)
+                buf = b""
+                while not self.stop.is_set():
+                    try:
+                        chunk = conn.recv(4096)
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    buf += chunk
+                    while b"\r" in buf:
+                        req, buf = buf.split(b"\r", 1)
+                        reply = self.bb.handle(req)
+                        if reply:
+                            conn.sendall(reply)
+
+    def close(self):
+        self.stop.set()
+        try:
+            self.srv.close()
+        except OSError:
+            pass
+        self.thread.join(2)
+
+
+def run_case_a_cli(cfg: dict, out_root: Path) -> dict:
+    cli_exe = Path(cfg["sdk_dir"]) / "ir_run_recipe.exe"
+    raw_replay = SDK_ROOT / "examples" / "data" / "tc002a_640"
+    dp_dev_id = cfg["power_roles"]["detector_power"]["device"]
+    udp_dev_id = cfg["power_roles"]["cooler_power"]["device"]
+    dp_dev = cfg["power_devices"][dp_dev_id]
+    udp_dev = cfg["power_devices"][udp_dev_id]
+
+    station_obj = {
+        "schemav": 1,
+        "acquisition": {"backend": "raw_replay", "source": str(raw_replay), "valid_bits": 16},
+        "devices": {
+            "detector_power": {
+                "kind": "external-power",
+                "connection": {
+                    "driver_path": dp_dev["driver_path"],
+                    "driver_id": dp_dev["driver_id"],
+                    "driver_config": dp_dev["driver_config"],
+                },
+            },
+            "cooler_power": {
+                "kind": "udp6730",
+                "connection": {k: v for k, v in udp_dev.items() if k != "driver"},
+            },
+            "dmm": {
+                "kind": "dmm6500",
+                "connection": {"visa_resource": cfg["visa_resource"], "timeout_ms": 2000},
+            },
+        },
+    }
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        st_path = tmp_path / "station_cli.json"
+        st_path.write_text(json.dumps(station_obj, indent=2), encoding="utf-8")
+
+        checks = {}
+        for role in ("detector_power", "cooler_power"):
+            bad_rec = {
+                "schemav": 1,
+                "recipe_id": f"check-set-{role}",
+                "limits": [],
+                "steps": [
+                    {
+                        "id": "set_step",
+                        "type": "power_set",
+                        "device": role,
+                        "channel": 1,
+                        "voltage_v": 12.0,
+                        "current_limit_a": 2.0,
+                    }
+                ],
+            }
+            rec_path = tmp_path / f"bad_{role}.json"
+            rec_path.write_text(json.dumps(bad_rec), encoding="utf-8")
+            proc = subprocess.run(
+                [str(cli_exe), "--check", "--station", str(st_path), "--recipe", str(rec_path)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            assert proc.returncode == 10, f"--check {role} expected 10 (IR_UNSUPPORTED), got {proc.returncode}: {proc.stderr}"
+            checks[role] = {"returncode": proc.returncode, "stderr": proc.stderr.strip()}
+
+        run_rec = {
+            "schemav": 1,
+            "recipe_id": "hil-case-a-cli",
+            "limits": [],
+            "steps": [
+                {"id": "dp_rd1", "type": "power_read", "device": "detector_power", "channel": 1},
+                {
+                    "id": "dp_on",
+                    "type": "power_output",
+                    "device": "detector_power",
+                    "channel": 1,
+                    "enabled": True,
+                    "off_after_run": True,
+                },
+                {"id": "dp_rd2", "type": "power_read", "device": "detector_power", "channel": 1},
+                {"id": "udp_rd", "type": "power_read", "device": "cooler_power", "channel": 1},
+                {"id": "dmm_rd", "type": "dmm_read", "device": "dmm", "mode": "diode", "set_mode": False},
+                {"id": "cap", "type": "capture", "frames": 2, "frame_timeout_ms": 2000, "output": "batch"},
+            ],
+        }
+        run_rec_path = tmp_path / "run_cli.json"
+        run_rec_path.write_text(json.dumps(run_rec), encoding="utf-8")
+        cli_out = out_root / "case_a_cli_out"
+        proc = subprocess.run(
+            [str(cli_exe), "--run", "--station", str(st_path), "--recipe", str(run_rec_path), "--output", str(cli_out)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        assert proc.returncode == 0, f"Case A CLI --run failed ({proc.returncode}): {proc.stdout}\n{proc.stderr}"
+        cli_result = json.loads((cli_out / "result.json").read_text(encoding="utf-8"))
+        assert cli_result["run_status"] == "COMPLETED" and cli_result["cleanup_status"] == 0
+
+    # Verify DP100 was switched off by SDK recipe cleanup
+    s_verify = Station(cfg, lambda _m: None)
+    try:
+        after_tel = s_verify.telemetry()
+    finally:
+        s_verify.close()
+    assert after_tel["detector_power"]["enabled"] is False, f"Expected DP100 off after CLI cleanup: {after_tel}"
+    return {
+        "checks_power_set_unsupported": checks,
+        "cli_result": cli_result,
+        "post_cli_telemetry": after_tel,
+    }
+
+
+def main():
+    t0_mono = time.monotonic()
+    started_utc = datetime.now(timezone.utc).isoformat()
+    free_bytes = shutil.disk_usage(USE_ROOT).free
+    assert free_bytes > 1024**3, f"Insufficient disk space: {free_bytes}"
+
+    cfg = load_station(DEFAULT_STATION)
+    run_tag = datetime.now().strftime("%Y%m%d-%H%M%S")
+    hil_root = USE_ROOT / "runs" / f"hil_step4_{run_tag}"
+    hil_root.mkdir(parents=True)
+    cfg["output_dir"] = str(hil_root / "attempts")
+    (hil_root / "attempts").mkdir()
+
+    # 0. Initial read-only snapshot
+    s0 = Station(cfg, lambda m: print(f"[SNAP] {m}"))
+    try:
+        initial_tel = s0.telemetry()
+    finally:
+        s0.close()
+    for role in ("detector_power", "cooler_power"):
+        assert isinstance(initial_tel[role], dict), f"Initial {role} read failed: {initial_tel[role]}"
+        expect_rating(initial_tel[role])
+    initial_enabled = {
+        "detector_power": bool(initial_tel["detector_power"]["enabled"]),
+        "cooler_power": bool(initial_tel["cooler_power"]["enabled"]),
+    }
+    print(f"[INIT] initial_enabled={initial_enabled}, dmm={initial_tel['dmm']}")
+
+    bb_srv = None
+    station = None
+    dp_dev_id = cfg["power_roles"]["detector_power"]["device"]
+    summary = {
+        "started_utc": started_utc,
+        "versions": {
+            "dll_frame_commit": git_head(SDK_ROOT),
+            "dll_frame_use_commit": git_head(USE_ROOT),
+            "dp100_bridge": str(cfg["power_devices"][dp_dev_id].get("driver_path", "")),
+        },
+        "blackbody_source_notice": "Blackbody is simulated via dll_frame/simulators/ir_sim_devices.py (DOC058 TCP); all other devices (FX3, COM5, DP100, UDP6730 COM6, DMM6500) are real hardware.",
+        "initial_telemetry": initial_tel,
+        "case_a_cli": None,
+        "case_b": {},
+    }
+
+    restore_errors = []
+    try:
+        # Case A: Native CLI
+        print("=== Case A: Native ir_run_recipe.exe ===")
+        summary["case_a_cli"] = run_case_a_cli(cfg, hil_root)
+        print("[PASS] Case A completed")
+
+        # Case B: Python Station HIL
+        print("=== Case B: Python Station HIL ===")
+        bb_srv = SimBlackbodyServer(temperature=20.0, stable=False).start()
+        cfg["blackbody"] = {"host": "127.0.0.1", "tcp_port": bb_srv.port, "source": "simulated"}
+
+        station = Station(cfg, lambda m: print(f"[HIL] {m}"))
+        # B1: Dual-supply power-off & power-on recovery
+        print("--- B1: Dual-supply power-off & power-on recovery ---")
+        station.release_detector()
+        tel_pre = station.telemetry()
+        b1_log = {"pre": tel_pre}
+        if tel_pre["detector_power"]["enabled"]:
+            b1_log["detector_off"] = station.output("detector_power", False)
+        if tel_pre["cooler_power"]["enabled"]:
+            b1_log["cooler_off"] = station.output("cooler_power", False)
+
+        # Power-on sequence: cooler first, wait + DMM read, then detector
+        b1_log["cooler_on"] = station.output("cooler_power", True)
+        time.sleep(2.0)
+        b1_log["cooler_on_dmm_v"] = station.bench().read_dmm()
+        b1_log["detector_on"] = station.output("detector_power", True)
+
+        _, b1_rep, b1_att = station.run(
+            cfg["steps"],
+            {**cfg["settings"], "frames": 8, "discard": 12},
+            cfg["profile"],
+            point_id="B1_init",
+            run_id=f"hil_{run_tag}",
+            read_dmm=True,
+        )
+        assert b1_rep["status"] == "ok" and b1_rep["valid_frames"] == 8
+        assert b1_rep["uniform_frame_indices"] == [], f"Uniform frames in B1: {b1_rep['uniform_frame_indices']}"
+        b1_log["init_attempt"] = str(b1_att)
+        b1_log["init_report"] = b1_rep
+        summary["case_b"]["b1_power_cycle_recovery"] = b1_log
+        print(f"[PASS] B1: 8 frames OK, noise={b1_rep['temporal_noise_dn']:.3f} DN, dmm={b1_rep['dmm_voltage_v']:.5f} V")
+
+        # B2: Simulated blackbody fault injection + re-stabilization ordering with live FX3
+        print("--- B2: Simulated blackbody fault & re-stabilization ordering ---")
+        bb_srv.bb.stable = False
+        b2_unstable_err = None
+        try:
+            station.run(
+                ["timing"],
+                {**cfg["settings"], "frames": 4, "discard": 12},
+                cfg["profile"],
+                point_id="B2_bb_unstable",
+                run_id=f"hil_{run_tag}",
+                blackbody_target={
+                    "target_c": 20.0,
+                    "tolerance_c": 0.1,
+                    "stable_window_ms": 200,
+                    "timeout_ms": 500,
+                    "require_device_stable": True,
+                },
+            )
+        except Exception as err:
+            b2_unstable_err = str(err)
+        assert b2_unstable_err is not None, "Expected unstable blackbody to fail"
+
+        bb_srv.bb.stable = True
+        bb_srv.bb.actual = 22.0
+
+        def _recover_bb():
+            time.sleep(0.35)
+            bb_srv.bb.actual = 20.0
+
+        rt = threading.Thread(target=_recover_bb, daemon=True)
+        rt.start()
+        _, b2_rep, b2_att = station.run(
+            ["timing"],
+            {**cfg["settings"], "frames": 4, "discard": 12},
+            cfg["profile"],
+            point_id="B2_bb_restabilized",
+            run_id=f"hil_{run_tag}",
+            blackbody_target={
+                "target_c": 20.0,
+                "tolerance_c": 0.1,
+                "stable_window_ms": 250,
+                "timeout_ms": 2500,
+                "require_device_stable": True,
+            },
+            read_dmm=True,
+        )
+        rt.join(2)
+        assert b2_rep["status"] == "ok" and b2_rep["blackbody"]["source"] == "simulated"
+        assert b2_rep["capture_started_mono_ns"] >= b2_rep["blackbody"]["stabilized_mono_ns"]
+        summary["case_b"]["b2_blackbody_sim"] = {
+            "unstable_error": b2_unstable_err,
+            "restabilized_attempt": str(b2_att),
+            "capture_started_mono_ns": b2_rep["capture_started_mono_ns"],
+            "blackbody": b2_rep["blackbody"],
+        }
+        print("[PASS] B2: unstable blocked capture; re-stabilized first frame strictly after stable window")
+
+        # B3: 10 batches x 100 frames (A=1000 -> B=5000 -> A=1000 -> 7x B=5000)
+        print("--- B3: 10 batches x 100 frames live capture + power-preserving retest ---")
+        off_baseline = {
+            r: station.supply(r).power_off_commands for r in ("detector_power", "cooler_power")
+        }
+        plan = [
+            ("B01_A_1000us", 1000),
+            ("B02_B_5000us", 5000),
+            ("B03_A_retest_1000us", 1000),
+            *[(f"B{i:02d}_B_5000us", 5000) for i in range(4, 11)],
+        ]
+        batches_summary = []
+        raw_bytes_total = 0
+        pixel_ptrs = set()
+        for pt_id, integ_us in plan:
+            s_batch = {**cfg["settings"], "integration_us": integ_us, "frames": 100, "discard": 12}
+            _, rep, att = station.run(
+                ["timing"],
+                s_batch,
+                cfg["profile"],
+                point_id=pt_id,
+                run_id=f"hil_{run_tag}",
+                blackbody_target={
+                    "target_c": 20.0,
+                    "tolerance_c": 0.1,
+                    "stable_window_ms": 150,
+                    "timeout_ms": 3000,
+                    "require_device_stable": True,
+                },
+                read_dmm=True,
+            )
+            assert rep["status"] == "ok" and rep["valid_frames"] == 100
+            raw_size = (att / "frames.raw").stat().st_size
+            raw_bytes_total += raw_size
+            pixel_ptrs.add(station.bench()._batch_cache[1].ctypes.data)
+            batches_summary.append({
+                "point_id": pt_id,
+                "integration_us": integ_us,
+                "attempt_dir": str(att),
+                "valid_frames": rep["valid_frames"],
+                "raw_bytes": raw_size,
+                "mean_dn": rep["mean_dn"],
+                "temporal_noise_dn": rep["temporal_noise_dn"],
+                "uniform_frame_indices": rep["uniform_frame_indices"],
+                "dmm_voltage_v": rep["dmm_voltage_v"],
+                "power_telemetry": rep["power_telemetry"],
+                "blackbody_actual_c": rep["blackbody"]["actual_c"],
+                "blackbody_source": rep["blackbody"]["source"],
+                "acknowledged_commands": rep["acknowledged_commands"],
+            })
+            print(
+                f"  [{pt_id}] 100 frames OK | mean={rep['mean_dn']:.1f} | "
+                f"noise={rep['temporal_noise_dn']:.3f} DN | dmm={rep['dmm_voltage_v']:.5f} V"
+            )
+
+        off_after = {
+            r: station.supply(r).power_off_commands for r in ("detector_power", "cooler_power")
+        }
+        off_delta = {r: off_after[r] - off_baseline[r] for r in off_baseline}
+        assert off_delta == {"detector_power": 0, "cooler_power": 0}, f"Unexpected power-off during B3: {off_delta}"
+        assert raw_bytes_total == 10 * 100 * 512 * 640 * 2, f"Unexpected RAW total bytes: {raw_bytes_total}"
+        assert len(pixel_ptrs) == 1, f"Expected single reused pixel buffer across 10 batches, got {len(pixel_ptrs)}"
+
+        summary["case_b"]["b3_10x100_capture"] = {
+            "total_batches": len(batches_summary),
+            "total_valid_frames": sum(b["valid_frames"] for b in batches_summary),
+            "total_raw_bytes": raw_bytes_total,
+            "reused_pixel_buffer_count": len(pixel_ptrs),
+            "power_off_commands_delta_during_b3": off_delta,
+            "batches": batches_summary,
+        }
+        print(f"[PASS] B3: 10 batches x 100 frames = 1000 frames ({raw_bytes_total / (1024**2):.2f} MiB), off_delta={off_delta}")
+    finally:
+        # B4: Safe restore to initial power states
+        print("--- B4: Restoring initial power states ---")
+        try:
+            if station is None:
+                station = Station(cfg, lambda m: print(f"[RESTORE] {m}"))
+            station.release_detector()
+            cur = station.telemetry()
+            cur_det = cur["detector_power"]["enabled"] if isinstance(cur["detector_power"], dict) else None
+            cur_cool = cur["cooler_power"]["enabled"] if isinstance(cur["cooler_power"], dict) else None
+
+            if cur_det is None or cur_cool is None:
+                restore_errors.append(f"Cannot confirm supply state before restore: {cur}")
+            else:
+                if initial_enabled["cooler_power"] and not cur_cool:
+                    station.output("cooler_power", True)
+                if initial_enabled["detector_power"] and not cur_det:
+                    station.output("detector_power", True)
+                if not initial_enabled["detector_power"] and cur_det:
+                    station.output("detector_power", False)
+                if not initial_enabled["cooler_power"] and cur_cool:
+                    station.output("cooler_power", False)
+            summary["case_b"]["b4_restore_telemetry"] = station.telemetry()
+        except Exception as err:
+            restore_errors.append(str(err))
+        finally:
+            if station is not None:
+                try:
+                    station.close()
+                except Exception as err:
+                    restore_errors.append(str(err))
+            if bb_srv is not None:
+                bb_srv.close()
+            summary["restore_errors"] = restore_errors
+            summary["finished_utc"] = datetime.now(timezone.utc).isoformat()
+            summary["total_duration_sec"] = round(time.monotonic() - t0_mono, 2)
+            summary_path = hil_root / "hil_summary.json"
+            summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+            print(f"[DONE] HIL summary written to {summary_path} (duration={summary['total_duration_sec']}s)")
+
+    if restore_errors:
+        raise RuntimeError(f"Restore errors: {restore_errors}")
+
+
+if __name__ == "__main__":
+    main()

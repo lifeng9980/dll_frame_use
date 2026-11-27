@@ -1,3 +1,6 @@
 __pycache__/
 runs/
 station.local.json
+.vscode/
+build-*/
+drivers/*/build*/

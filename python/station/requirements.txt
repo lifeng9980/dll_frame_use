@@ -1,5 +1,3 @@
 PySide6
 numpy
 json5
-pyserial
-pythonnet

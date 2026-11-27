@@ -2,7 +2,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import csv
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sys
@@ -13,19 +13,55 @@ import numpy as np
 from PySide6 import QtCore as C, QtGui as G, QtWidgets as W
 
 from bench import Bench, STEPS, commands, read_profile
-from powers import Dp100, Udp6730, expect_rating
+from powers import PowerRoleBinding, expect_rating
 
 
 DEFAULT_STATION = Path(__file__).resolve().parents[2] / "station.json"
 
 
+def _resolve_if_set(base_dir, value):
+    return str((base_dir / value).resolve()) if value else value
+
+
 def load_station(path):
     path = Path(path).resolve()
+    base = path.parent
     config = json.loads(path.read_text(encoding="utf-8-sig"))
     for key in ("sdk_dir", "profile", "output_dir", "raw_source"):
         if config.get(key):
-            config[key] = str((path.parent / config[key]).resolve())
-    config["dp100"]["dll_path"] = str((path.parent / config["dp100"]["dll_path"]).resolve())
+            config[key] = _resolve_if_set(base, config[key])
+
+    devices = config.get("power_devices")
+    roles = config.get("power_roles")
+    if not isinstance(devices, dict) or not devices:
+        raise ValueError("station.json 必须包含非空的 power_devices")
+    if not isinstance(roles, dict) or "detector_power" not in roles or "cooler_power" not in roles:
+        raise ValueError("station.json 的 power_roles 必须包含 detector_power 与 cooler_power")
+
+    for dev_id, dev_cfg in devices.items():
+        if not isinstance(dev_cfg, dict) or not dev_cfg.get("driver"):
+            raise ValueError(f"power_devices.{dev_id} 缺少 driver")
+        if dev_cfg.get("driver_path"):
+            dev_cfg["driver_path"] = _resolve_if_set(base, dev_cfg["driver_path"])
+        drv_cfg = dev_cfg.get("driver_config")
+        if isinstance(drv_cfg, dict) and drv_cfg.get("dll_path"):
+            drv_cfg["dll_path"] = _resolve_if_set(base, drv_cfg["dll_path"])
+
+    seen_endpoints = set()
+    for role_name, role_cfg in roles.items():
+        if not isinstance(role_cfg, dict):
+            raise ValueError(f"power_roles.{role_name} 必须为对象")
+        dev_id = role_cfg.get("device")
+        if dev_id not in devices:
+            raise ValueError(f"power_roles.{role_name} 引用了未定义的设备 {dev_id!r}")
+        channel = role_cfg.get("channel")
+        if isinstance(channel, bool) or not isinstance(channel, int) or channel < 1:
+            raise ValueError(f"power_roles.{role_name}.channel 必须为 >= 1 的整数")
+        endpoint = (dev_id, channel)
+        if endpoint in seen_endpoints:
+            raise ValueError(f"电源物理通道重复绑定: {dev_id} CH{channel}")
+        seen_endpoints.add(endpoint)
+
     if not config["steps"] or len(set(config["steps"])) != len(config["steps"]) or set(config["steps"]) - STEPS.keys():
         raise ValueError("steps 必须为有效、无重复的步骤列表")
     return config
@@ -39,87 +75,204 @@ class Station:
         self.applied = {}
         self.pending_discard = 0
         self.detector_ready_after = 0.0
+        self.state = "READY"
+        self.write_uncertain = False
+        self.attempt_counter = 0
 
     def bench(self):
         if self.sdk is None:
             self.sdk = Bench(self.config)
         return self.sdk
 
-    def supply(self, key):
-        if key not in self.supplies:
-            self.supplies[key] = {"dp100": Dp100, "udp6730": Udp6730}[key](self.config[key])
-        return self.supplies[key]
+    def supply(self, role_name):
+        if role_name not in self.supplies:
+            role_cfg = self.config["power_roles"][role_name]
+            device_cfg = self.config["power_devices"][role_cfg["device"]]
+            self.supplies[role_name] = PowerRoleBinding(
+                self.bench, role_name, role_cfg, device_cfg
+            )
+        return self.supplies[role_name]
+
+    def read_role_with_retry(self, role_name, max_retries=1):
+        binding = self.supply(role_name)
+        last_error = None
+        for _ in range(max_retries + 1):
+            try:
+                state = binding.read()
+                if binding.observation.is_fresh():
+                    return state
+            except Exception as error:
+                last_error = error
+        raise RuntimeError(f"{role_name} 回读失败或已陈旧：{last_error}") from last_error
 
     def telemetry(self):
         result = {}
-        for key in ("dp100", "udp6730", "dmm"):
+        for key in (*self.config["power_roles"].keys(), "dmm"):
             try:
                 result[key] = self.bench().read_dmm() if key == "dmm" else self.supply(key).read()
-                if key == "dp100" and not result[key]["enabled"]:
+                if key == "detector_power" and not result[key]["enabled"]:
                     self.release_detector()
             except Exception as error:
                 result[key] = str(error)
         return result
 
-    def output(self, key, enabled):
-        if key == "dp100":
+    def output(self, role_name, enabled):
+        if role_name == "detector_power":
             self.release_detector()
-        state = self.supply(key).set_output(enabled)
-        if key == "dp100" and enabled:
+        state = self.supply(role_name).set_output(enabled)
+        if role_name == "detector_power" and enabled:
             self.detector_ready_after = time.monotonic() + self.config.get("detector_boot_wait_sec", 0)
-        return {key: state}
+        return {role_name: state}
 
     def release_detector(self):
         self.applied.clear()
         self.pending_discard = 0
         self.detector_ready_after = 0.0
+        self.write_uncertain = False
+        if self.state == "AWAITING_RETEST_DECISION":
+            self.state = "READY"
         if self.sdk:
             try:
                 self.sdk.close_camera()
             finally:
                 self.sdk.close_detector()
 
-    def run(self, steps, settings, profile_path):
-        profile = read_profile(profile_path)
-        wire = [(step, commands(step, settings, profile)) for step in steps]
-        if wire:
-            if self.config.get("raw_source"):
-                raise RuntimeError("RAW 回放模式只提供采集和复算")
-            for key in ("dp100", "udp6730"):
-                state = self.supply(key).read()
-                expect_rating(state)
-                if not state["enabled"]:
-                    if key == "dp100":
-                        self.release_detector()
-                    raise RuntimeError(f"{key} 输出未开启")
-            remaining = self.detector_ready_after - time.monotonic()
-            if remaining > 0:
-                self.log(f"等待探测器上电启动 {remaining:.1f} 秒")
-                time.sleep(remaining)
-            self.pending_discard = settings["discard"]
+    def _power_command_snapshot(self):
+        return {
+            role_name: {
+                "on_commands": binding.power_on_commands,
+                "off_commands": binding.power_off_commands,
+            }
+            for role_name, binding in self.supplies.items()
+        }
+
+    def _power_observation_snapshot(self):
+        return {
+            role_name: binding.observation.to_dict()
+            for role_name, binding in self.supplies.items()
+        }
+
+    def run(self, steps, settings, profile_path, *, point_id=None, run_id=None,
+            blackbody_target=None, read_dmm=False, max_capture_retries=1,
+            acknowledge_uncertain=False):
+        self.attempt_counter += 1
         attempt = Path(self.config["output_dir"]) / (
             datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid4().hex[:8])
         attempt.mkdir(parents=True)
-        report = {"steps": steps, "settings": settings, "profile": str(profile_path),
-                  "detector": profile["detector"], "events": [], "status": "error"}
-        (attempt / "detector.json").write_text(json.dumps(profile, indent=2, ensure_ascii=False), encoding="utf-8")
+        report = {
+            "run_id": run_id or attempt.name,
+            "point_id": point_id,
+            "attempt_index": self.attempt_counter,
+            "started_utc": datetime.now(timezone.utc).isoformat(),
+            "steps": list(steps),
+            "settings": dict(settings),
+            "profile": str(profile_path),
+            "events": [],
+            "status": "error",
+            "command_ok": False,
+            "valid_frames": 0,
+            "metrics_available": False,
+            "failure_category": None,
+            "write_uncertain": self.write_uncertain,
+            "power_telemetry": {},
+            "power_commands": self._power_command_snapshot(),
+            "blackbody": None,
+            "dmm_voltage_v": None,
+        }
 
         def event(message):
             report["events"].append(message)
             self.log(message)
 
+        self.state = "RUNNING"
         try:
+            profile = read_profile(profile_path)
+            report["detector"] = profile["detector"]
+            (attempt / "detector.json").write_text(
+                json.dumps(profile, indent=2, ensure_ascii=False), encoding="utf-8"
+            )
+            wire = [(step, commands(step, settings, profile)) for step in steps]
+            if wire:
+                if self.write_uncertain:
+                    if not acknowledge_uncertain:
+                        report["failure_category"] = "write_uncertain"
+                        raise RuntimeError("上一次寄存器写入状态未知，请先重新确认或完整初始化后再继续")
+                    self.applied.clear()
+                    self.write_uncertain = False
+                    report["write_uncertain"] = False
+                if self.config.get("raw_source") and not self.config.get("allow_simulated_capture"):
+                    report["failure_category"] = "raw_replay_readonly"
+                    raise RuntimeError("RAW 回放模式只提供采集和复算")
+                for role_name, role_cfg in self.config["power_roles"].items():
+                    try:
+                        state = self.read_role_with_retry(role_name, max_retries=1)
+                        expect_rating(state, role_cfg.get("expected_voltage_v", 12.0),
+                                      role_cfg.get("expected_current_a", 2.0))
+                        report["power_telemetry"][role_name] = state
+                        if not state["enabled"]:
+                            if role_name == "detector_power":
+                                self.release_detector()
+                            raise RuntimeError(f"{role_name} 输出未开启")
+                    except Exception:
+                        report["failure_category"] = "power_precheck"
+                        raise
+                remaining = self.detector_ready_after - time.monotonic()
+                if remaining > 0:
+                    self.log(f"等待探测器上电启动 {remaining:.1f} 秒")
+                    time.sleep(remaining)
+                self.pending_discard = settings["discard"]
+
+            bb_spec = blackbody_target or self.config.get("blackbody_target")
+            if bb_spec and self.config.get("blackbody"):
+                try:
+                    report["blackbody"] = self.bench().stabilize_blackbody(
+                        self.config["blackbody"],
+                        bb_spec["target_c"],
+                        bb_spec["tolerance_c"],
+                        bb_spec["stable_window_ms"],
+                        bb_spec["timeout_ms"],
+                        bb_spec.get("require_device_stable", True),
+                    )
+                except Exception:
+                    report["failure_category"] = "blackbody_unstable"
+                    raise
+
             for step, frames in wire:
                 self.applied.pop(step, None)
                 event(STEPS[step])
-                self.bench().apply(frames, event)
+                try:
+                    self.bench().apply(frames, event)
+                except Exception:
+                    self.write_uncertain = True
+                    self.state = "AWAITING_RETEST_DECISION"
+                    report["write_uncertain"] = True
+                    report["failure_category"] = "detector_write_uncertain"
+                    raise
                 self.applied[step] = [[code, payload.hex()] for code, payload in frames]
-            try:
-                pixels, stamps, (mean, noise) = self.bench().capture(settings["frames"], settings["discard"])
-            except RuntimeError as error:
-                prefix = "配置命令已收到 ACK，" if wire else ""
-                self.bench().close_camera()
-                raise RuntimeError(f"{prefix}FX3 取图失败：{error}") from error
+            if wire:
+                report["command_ok"] = True
+                self.write_uncertain = False
+
+            last_capture_err = None
+            for cap_attempt in range(max_capture_retries + 1):
+                try:
+                    pixels, stamps, (mean, noise), cap_mono_ns = self.bench().capture(
+                        settings["frames"], settings["discard"]
+                    )
+                    report["capture_started_mono_ns"] = cap_mono_ns
+                    break
+                except RuntimeError as error:
+                    last_capture_err = error
+                    try:
+                        self.bench().close_camera()
+                    except RuntimeError:
+                        pass
+                    if cap_attempt >= max_capture_retries:
+                        prefix = "配置命令已收到 ACK，" if wire else ""
+                        report["failure_category"] = "capture_failed"
+                        raise RuntimeError(f"{prefix}FX3 取图失败：{last_capture_err}") from last_capture_err
+                    event(f"采集失败，重试一次（第 {cap_attempt + 1} 次）：{error}")
+
             self.pending_discard = 0
             pixels.astype("<u2", copy=False).tofile(attempt / "frames.raw")
             with (attempt / "frames.csv").open("w", newline="", encoding="utf-8") as file:
@@ -130,16 +283,34 @@ class Station:
                     rows.writerow([index, pixels.shape[2], pixels.shape[1], pixels.shape[2] * 2,
                                    "RAW16_LE", self.sdk.camera.valid_bits or 16, "little",
                                    stamp.sequence, stamp.timestamp_ns, stamp.time_origin, stamp.lost_frames])
+            if read_dmm:
+                report["dmm_voltage_v"] = self.bench().read_dmm()
             uniform = np.flatnonzero(pixels.min(axis=(1, 2)) == pixels.max(axis=(1, 2))).tolist()
-            report.update(status="ok", uniform_frame_indices=uniform,
-                          shape=list(pixels.shape), mean_dn=mean, temporal_noise_dn=noise,
-                          min_dn=int(pixels.min()), max_dn=int(pixels.max()))
-            return pixels[-1], report, attempt
+            report.update(
+                status="ok",
+                valid_frames=int(pixels.shape[0]),
+                metrics_available=True,
+                uniform_frame_indices=uniform,
+                shape=list(pixels.shape),
+                mean_dn=mean,
+                temporal_noise_dn=noise,
+                min_dn=int(pixels.min()),
+                max_dn=int(pixels.max()),
+            )
+            return pixels[-1].copy(), report, attempt
         except Exception as error:
             report["error"] = str(error)
+            if report["failure_category"] is None:
+                report["failure_category"] = "unexpected_error"
             raise
         finally:
+            if self.state == "RUNNING":
+                self.state = "READY"
+            report["finished_utc"] = datetime.now(timezone.utc).isoformat()
+            report["station_state"] = self.state
             report["acknowledged_commands"] = self.applied
+            report["power_commands"] = self._power_command_snapshot()
+            report["power_observations"] = self._power_observation_snapshot()
             (attempt / "result.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
 
     def preview(self):
@@ -150,15 +321,12 @@ class Station:
         return self.bench().preview()
 
     def close(self):
-        errors = []
-        for device in [self.sdk, *self.supplies.values()]:
-            if device is not None:
-                try:
-                    device.close()
-                except Exception as error:
-                    errors.append(str(error))
-        if errors:
-            raise RuntimeError(" / ".join(errors))
+        self.state = "TEARDOWN"
+        try:
+            if self.sdk is not None:
+                self.sdk.close()
+        finally:
+            self.state = "CLOSED"
 
 
 class Window(W.QMainWindow):
@@ -183,7 +351,8 @@ class Window(W.QMainWindow):
         header = W.QLabel("红外探测器工位")
         header.setObjectName("header")
         outer.addWidget(header)
-        state = W.QLabel(f"{config['detector_port']}  ·  {config['camera']}  ·  黑体未安装")
+        bb_text = "黑体已配置" if config.get("blackbody") else "黑体未安装"
+        state = W.QLabel(f"{config['detector_port']}  ·  {config['camera']}  ·  {bb_text}")
         outer.addWidget(state)
         columns = W.QHBoxLayout()
         outer.addLayout(columns, 1)
@@ -192,8 +361,8 @@ class Window(W.QMainWindow):
         equipment = W.QGroupBox("设备状态")
         left = W.QVBoxLayout(equipment)
         self.power_labels = {}
-        for key, name in (("dp100", "DP100 · 探测器供电"), ("udp6730", "UDP6730 · 制冷机供电"),
-                          ("dmm", "DMM6500 · 二极管电压")):
+        role_items = [(role, cfg.get("label") or role) for role, cfg in config["power_roles"].items()]
+        for key, name in (*role_items, ("dmm", "DMM6500 · 二极管电压")):
             left.addWidget(W.QLabel(name))
             label = W.QLabel("待读取")
             label.setWordWrap(True)
@@ -313,16 +482,25 @@ class Window(W.QMainWindow):
             self.live.setChecked(False)
             C.QTimer.singleShot(40, lambda: self.run(steps) if not self.closing else None)
             return
+        ack = False
+        if steps and self.station.write_uncertain:
+            if set(steps) >= set(self.config.get("steps", [])):
+                if W.QMessageBox.question(
+                    self, "确认重新初始化", "上次寄存器写入状态未知，确认按配置重新完整初始化？"
+                ) != W.QMessageBox.StandardButton.Yes:
+                    return
+                ack = True
         settings = {key: field.value() for key, field in self.values.items()}
         profile = self.profile.text()
-        self.submit(lambda: self.station.run(steps, settings, profile), self.show_capture)
+        self.submit(lambda: self.station.run(steps, settings, profile, acknowledge_uncertain=ack), self.show_capture)
 
     def toggle(self, key, enabled):
         self.live.setChecked(False)
         if self.future and self.preview_job:
             C.QTimer.singleShot(40, lambda: self.toggle(key, enabled) if not self.closing else None)
             return
-        model = {"dp100": "DP100 探测器电源", "udp6730": "UDP6730 制冷机电源"}[key]
+        role_cfg = self.config["power_roles"][key]
+        model = role_cfg.get("label") or key
         action = "开启" if enabled else "关闭"
         if W.QMessageBox.question(self, "切换电源输出", f"{action} {model}输出？") == W.QMessageBox.StandardButton.Yes:
             self.submit(lambda: self.station.output(key, enabled), self.show_equipment)

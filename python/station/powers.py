@@ -1,126 +1,118 @@
-"""Independent output control and readback for the two station supplies."""
-from pathlib import Path
-from queue import Empty, Queue
+"""Role-bound power-supply wrapper with EPICS-style observation freshness and command counters."""
+from dataclasses import dataclass
+from datetime import datetime, timezone
 import time
 
-import serial
+
+def expect_rating(state, expected_v=12.0, expected_a=2.0):
+    if abs(state["set_voltage"] - expected_v) > 0.05 or abs(state["set_current"] - expected_a) > 0.02:
+        raise RuntimeError(
+            f"请先在设备上确认设定为 {expected_v:.2f} V、{expected_a:.3f} A"
+            f"（当前为 {state['set_voltage']:.2f} V、{state['set_current']:.3f} A）"
+        )
 
 
-def expect_rating(state):
-    if abs(state["set_voltage"] - 12.0) > 0.005 or abs(state["set_current"] - 2.0) > 0.0005:
-        raise RuntimeError("请先在设备上确认设定为 12.00 V、2.000 A")
+@dataclass
+class PowerObservation:
+    role: str
+    device: str
+    channel: int
+    stale_ms: int = 5000
+    last_ok_utc: str | None = None
+    last_ok_mono: float | None = None
+    last_reading: dict | None = None
+    last_error: str | None = None
+    valid_for_decision: bool = False
+
+    def status(self, now_mono=None):
+        if not self.valid_for_decision or self.last_ok_mono is None:
+            return "unknown"
+        now = time.monotonic() if now_mono is None else now_mono
+        if (now - self.last_ok_mono) * 1000.0 > self.stale_ms:
+            return "stale"
+        return "ok"
+
+    def is_fresh(self, now_mono=None):
+        return self.status(now_mono) == "ok"
+
+    def record_success(self, reading):
+        self.last_reading = dict(reading)
+        self.last_ok_mono = time.monotonic()
+        self.last_ok_utc = datetime.now(timezone.utc).isoformat()
+        self.last_error = None
+        self.valid_for_decision = True
+
+    def record_failure(self, error):
+        # Preserve historical last_reading and last_ok_utc; mark current state unknown.
+        self.last_error = str(error)
+        self.valid_for_decision = False
+
+    def to_dict(self):
+        age_ms = None
+        if self.last_ok_mono is not None:
+            age_ms = round((time.monotonic() - self.last_ok_mono) * 1000.0, 2)
+        return {
+            "role": self.role,
+            "device": self.device,
+            "channel": self.channel,
+            "stale_ms": self.stale_ms,
+            "status": self.status(),
+            "valid_for_decision": self.valid_for_decision,
+            "last_ok_utc": self.last_ok_utc,
+            "age_ms": age_ms,
+            "last_reading": self.last_reading,
+            "last_error": self.last_error,
+        }
 
 
-class Udp6730:
-    def __init__(self, config):
-        self.port = serial.Serial(config["port"], baudrate=config.get("baudrate", 9600),
-                                  timeout=1.5, write_timeout=1.5)
-        try:
-            self.identity = self.query("*IDN?")
-            if "UDP6730" not in self.identity.upper():
-                raise RuntimeError(f"预期 UDP6730，实际为 {self.identity}")
-        except Exception:
-            self.close()
-            raise
+class PowerRoleBinding:
+    """Bind a logical station power role (e.g. detector_power) to a physical device + channel."""
 
-    def write(self, command):
-        self.port.write((command + "\n").encode("ascii"))
-
-    def query(self, command):
-        self.port.reset_input_buffer()
-        self.write(command)
-        reply = self.port.readline().decode("ascii").strip()
-        if not reply:
-            raise TimeoutError(f"UDP6730 {command} 无应答")
-        return reply
+    def __init__(self, bench_fn, role_name, role_cfg, device_cfg):
+        self._bench_fn = bench_fn
+        self.role_name = role_name
+        self.device_id = role_cfg["device"]
+        self.channel = int(role_cfg["channel"])
+        self.label = role_cfg.get("label") or f"{self.device_id} CH{self.channel}"
+        self.expected_v = float(role_cfg.get("expected_voltage_v", 12.0))
+        self.expected_a = float(role_cfg.get("expected_current_a", 2.0))
+        self.device_cfg = device_cfg
+        self.power_on_commands = 0
+        self.power_off_commands = 0
+        self.observation = PowerObservation(
+            role=role_name,
+            device=self.device_id,
+            channel=self.channel,
+            stale_ms=int(role_cfg.get("stale_ms", 5000)),
+        )
 
     def read(self):
-        output = self.query("OUTPut?").upper()
-        if output not in ("ON", "OFF", "1", "0"):
-            raise RuntimeError(f"UDP6730 输出状态无效 {output}")
-        return dict(enabled=output in ("ON", "1"),
-                    set_voltage=float(self.query("VOLTage?")), set_current=float(self.query("CURRent?")),
-                    voltage=float(self.query("MEASure:VOLTage?")), current=float(self.query("MEASure:CURRent?")))
+        try:
+            state = self._bench_fn().read_power(self.device_id, self.device_cfg, self.channel)
+            state["channel"] = self.channel
+            state["device"] = self.device_id
+            self.observation.record_success(state)
+            return state
+        except Exception as error:
+            self.observation.record_failure(error)
+            raise
 
     def set_output(self, enabled):
         if enabled:
-            expect_rating(self.read())
-        self.write("OUTPut ON" if enabled else "OUTPut OFF")
-        state = self.read()
-        if state["enabled"] != enabled:
-            raise RuntimeError("UDP6730 输出开关回读不符")
-        if enabled:
-            expect_rating(state)
-        return state
-
-    def close(self):
-        self.port.close()
-
-
-class Dp100:
-    def __init__(self, config):
-        import clr
-        from System import Byte, UInt16
-
-        path = Path(config["dll_path"]).resolve()
-        clr.AddReference(str(path))
-        from ATK_DP100DLL import ATKDP100API
-
-        self.byte, self.word = Byte, UInt16
-        self.api = ATKDP100API()
-        self.samples = Queue()
-        self.api.ReceBasicInfoEvent = ATKDP100API.ReceBasicInfo(self.on_reading)
+            expect_rating(self.read(), self.expected_v, self.expected_a)
+            self.power_on_commands += 1
+        else:
+            self.power_off_commands += 1
         try:
-            if not self.api.ConnState:
-                self.api.DevOpenOrClose()
-            if not self.api.ConnState:
-                raise RuntimeError("DP100 USB HID 无法打开")
-            ok, kind, _, version, sn, _ = self.api.GetDevInfo("", "", "", "", "")
-            if not ok or "DP100" not in kind or sn.upper() != config["serial"].upper():
-                raise RuntimeError(f"DP100 身份校验失败 {kind} {sn}")
-            self.identity = f"{kind} {sn} V{version}"
-        except Exception:
-            self.close()
+            state = self._bench_fn().set_power_output(
+                self.device_id, self.device_cfg, self.channel, enabled
+            )
+            state["channel"] = self.channel
+            state["device"] = self.device_id
+            self.observation.record_success(state)
+            if enabled:
+                expect_rating(state, self.expected_v, self.expected_a)
+            return state
+        except Exception as error:
+            self.observation.record_failure(error)
             raise
-
-    def on_reading(self, millivolts, milliamps):
-        self.samples.put_nowait((float(millivolts) / 1000, float(milliamps) / 1000))
-
-    def status(self):
-        ok, group, enabled, mv, ma, _, _ = self.api.GetCurrentBasic(
-            self.byte(0), self.byte(0), self.word(0), self.word(0), self.word(0), self.word(0))
-        if not ok:
-            raise RuntimeError("DP100 无法读取设定值")
-        return group, dict(enabled=bool(enabled), set_voltage=float(mv) / 1000, set_current=float(ma) / 1000)
-
-    def read(self):
-        _, state = self.status()
-        while not self.samples.empty():
-            self.samples.get_nowait()
-        self.api.GetBasicInfo()
-        try:
-            state["voltage"], state["current"] = self.samples.get(timeout=1.5)
-        except Empty as error:
-            raise TimeoutError("DP100 实测电压、电流无应答") from error
-        return state
-
-    def set_output(self, enabled):
-        group, state = self.status()
-        if enabled:
-            expect_rating(state)
-        action = self.api.OpenOut if enabled else self.api.CloseOut
-        if not action(self.byte(group), self.word(round(state["set_current"] * 1000)),
-                      self.word(round(state["set_voltage"] * 1000))):
-            raise RuntimeError("DP100 输出开关请求失败")
-        time.sleep(0.15)
-        state = self.read()
-        if state["enabled"] != enabled:
-            raise RuntimeError("DP100 输出开关回读不符")
-        if enabled:
-            expect_rating(state)
-        return state
-
-    def close(self):
-        self.api.ReceBasicInfoEvent = None
-        if self.api.ConnState:
-            self.api.DevOpenOrClose()

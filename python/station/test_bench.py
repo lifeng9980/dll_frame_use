@@ -56,6 +56,24 @@ class WireFormat(unittest.TestCase):
             bench.close()
         self.assertEqual(closed, ["detector", "dmm"])
 
+    def test_capture_reuses_batch_buffers(self):
+        repo_root = Path(__file__).resolve().parents[3]
+        sdk_dir = repo_root / "dll_frame" / "实验" / "build-release" / "bin"
+        raw_dir = repo_root / "dll_frame" / "examples" / "data" / "tc002a_640"
+        bench = Bench({"sdk_dir": str(sdk_dir), "raw_source": str(raw_dir), "camera": "FX3"})
+        try:
+            p1, _, _, _ = bench.capture(2, 0)
+            cache1 = bench._batch_cache
+            p2, _, _, _ = bench.capture(2, 0)
+            cache2 = bench._batch_cache
+            self.assertEqual(p1.ctypes.data, p2.ctypes.data)
+            self.assertEqual(cache1[5].ctypes.data, cache2[5].ctypes.data)  # mean_map
+            self.assertEqual(cache1[6].ctypes.data, cache2[6].ctypes.data)  # noise
+            p3, _, _, _ = bench.capture(3, 0)
+            self.assertNotEqual(p1.ctypes.data, p3.ctypes.data)
+        finally:
+            bench.close()
+
 
 if __name__ == "__main__":
     unittest.main()

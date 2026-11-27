@@ -1,9 +1,11 @@
 """Detector wire encoding and the IR SDK C ABI used by the station app."""
 import ctypes as c
+from datetime import datetime, timezone
 import json
 import math
 import os
 from pathlib import Path
+import time
 
 import json5
 import numpy as np
@@ -107,18 +109,37 @@ class Array(c.Structure):
 
 
 class Batch(c.Structure):
-    _fields_ = [("array", Array), ("valid_bits", I), ("stamps", P(Stamp)), ("capacity", I)]
+    _fields_ = [("array", Array), ("valid_bits", I), ("stamps", P(Stamp)), ("stamp_capacity", I)]
 
 
 class Dmm(c.Structure):
     _fields_ = [("value", D), ("mode", I), ("valid", I)]
 
 
+class PowerReading(c.Structure):
+    _fields_ = [("setpoint_v", D), ("current_limit_a", D), ("measured_v", D),
+                ("measured_a", D), ("output_enabled", I), ("reserved", I)]
+
+
+class BlackbodyReading(c.Structure):
+    _fields_ = [("actual_c", D), ("setpoint_c", D), ("stable", I), ("reserved", I)]
+
+
+POWER_DRIVER_KINDS = {
+    "it6332a": 4,
+    "udp6730": 9,
+    "external-power": 10,
+}
+
+
 class Bench:
     def __init__(self, config):
         self.config = config
         self.handles = {}
+        self.power_handles = {}
         self.camera = None
+        self._batch_cache = None
+        self._preview_cache = None
         path = Path(config["sdk_dir"]).resolve()
         with os.add_dll_directory(str(path)):
             self.station = c.CDLL(str(path / "IR_station.dll"))
@@ -127,6 +148,12 @@ class Bench:
             "IR_OpenDevice": (I, c.c_char_p, P(HANDLE)), "IR_CloseDevice": (HANDLE,),
             "IR_SetDetectorRegister": (HANDLE, c.c_uint8, P(c.c_uint8), I),
             "IR_ReadDmm": (HANDLE, I, P(Dmm)),
+            "IR_ReadPower": (HANDLE, I, P(PowerReading)),
+            "IR_SetPowerOutput": (HANDLE, I, I, P(PowerReading)),
+            "IR_SetPowerChannel": (HANDLE, I, D, D, P(PowerReading)),
+            "IR_SetBlackbody": (HANDLE, D, P(D)),
+            "IR_ReadBlackbody": (HANDLE, P(BlackbodyReading)),
+            "IR_WaitBlackbodyStable": (HANDLE, D, D, I, I, I, P(BlackbodyReading)),
             "IR_OpenFrames": (I, c.c_char_p, I, P(Source)), "IR_StartFrames": (),
             "IR_CloseFrames": (), "IR_FlushFrames": (I, I, P(I)),
             "IR_ReadFrames": (I, P(Batch)), "IR_TryReadLatestFrame": (P(Batch),),
@@ -178,26 +205,46 @@ class Bench:
 
     def make_batch(self, count):
         geometry = self.camera
-        pixels = np.empty((count, geometry.height, geometry.width), dtype=np.uint16)
-        stamps = (Stamp * count)()
-        view = Array(pixels.ctypes.data, pixels.nbytes, 2, geometry.width, geometry.height, count)
-        return pixels, stamps, Batch(view, geometry.valid_bits, stamps, count)
+        key = (int(count), int(geometry.height), int(geometry.width))
+        if self._batch_cache is None or self._batch_cache[0] != key:
+            pixels = np.empty(key, dtype=np.uint16)
+            stamps = (Stamp * count)()
+            view = Array(pixels.ctypes.data, pixels.nbytes, 2, geometry.width, geometry.height, count)
+            batch = Batch(view, geometry.valid_bits, stamps, count)
+            mean_map = np.empty(key[1:], dtype=np.float64)
+            noise = np.empty_like(mean_map)
+            summary = (D * 2)()
+            self._batch_cache = (key, pixels, stamps, view, batch, mean_map, noise, summary)
+        _, pixels, stamps, _, batch, mean_map, noise, summary = self._batch_cache
+        batch.array.frames = count
+        batch.valid_bits = geometry.valid_bits
+        batch.stamp_capacity = count
+        return pixels, stamps, batch, mean_map, noise, summary
 
     def capture(self, count, discard):
         self.start_camera()
-        pixels, stamps, batch = self.make_batch(count)
+        pixels, stamps, batch, mean_map, noise, summary = self.make_batch(count)
         self.call("IR_FlushFrames", discard, 2000, None)
+        capture_started_mono_ns = time.monotonic_ns()
         self.call("IR_ReadFrames", 2000, c.byref(batch))
-        mean_map = np.empty(pixels.shape[1:], dtype=np.float64)
-        noise = np.empty_like(mean_map)
-        summary = (D * 2)()
         self.call("IR_FrameStatistics", c.byref(batch.array), 0, mean_map.ctypes.data_as(P(D)),
                   noise.ctypes.data_as(P(D)), mean_map.size, summary, 2, library=self.analysis)
-        return pixels, stamps, tuple(summary)
+        return pixels, stamps, tuple(summary), capture_started_mono_ns
 
     def preview(self):
         self.start_camera()
-        pixels, _, batch = self.make_batch(1)
+        geometry = self.camera
+        key = (1, int(geometry.height), int(geometry.width))
+        if self._preview_cache is None or self._preview_cache[0] != key:
+            pixels = np.empty(key, dtype=np.uint16)
+            stamps = (Stamp * 1)()
+            view = Array(pixels.ctypes.data, pixels.nbytes, 2, geometry.width, geometry.height, 1)
+            batch = Batch(view, geometry.valid_bits, stamps, 1)
+            self._preview_cache = (key, pixels, stamps, view, batch)
+        _, pixels, _, _, batch = self._preview_cache
+        batch.array.frames = 1
+        batch.valid_bits = geometry.valid_bits
+        batch.stamp_capacity = 1
         self.call("IR_TryReadLatestFrame", c.byref(batch))
         return pixels[0] if batch.array.frames else None
 
@@ -206,6 +253,64 @@ class Bench:
         reading = Dmm()
         self.call("IR_ReadDmm", handle, 4, c.byref(reading))
         return reading.value
+
+    def open_power_device(self, device_id, device_cfg):
+        if device_id not in self.power_handles:
+            driver = device_cfg["driver"]
+            if driver not in POWER_DRIVER_KINDS:
+                raise ValueError(f"未知电源驱动 {driver}")
+            conn = {k: v for k, v in device_cfg.items() if k != "driver"}
+            handle = HANDLE()
+            self.call("IR_OpenDevice", POWER_DRIVER_KINDS[driver],
+                      json.dumps(conn).encode("utf-8"), c.byref(handle))
+            self.power_handles[device_id] = handle
+        return self.power_handles[device_id]
+
+    @staticmethod
+    def _power_dict(reading):
+        return {
+            "enabled": bool(reading.output_enabled),
+            "set_voltage": float(reading.setpoint_v),
+            "set_current": float(reading.current_limit_a),
+            "voltage": float(reading.measured_v),
+            "current": float(reading.measured_a),
+        }
+
+    def read_power(self, device_id, device_cfg, channel):
+        handle = self.open_power_device(device_id, device_cfg)
+        reading = PowerReading()
+        self.call("IR_ReadPower", handle, int(channel), c.byref(reading))
+        return self._power_dict(reading)
+
+    def set_power_output(self, device_id, device_cfg, channel, enabled):
+        handle = self.open_power_device(device_id, device_cfg)
+        reading = PowerReading()
+        self.call("IR_SetPowerOutput", handle, int(channel), 1 if enabled else 0, c.byref(reading))
+        return self._power_dict(reading)
+
+    def stabilize_blackbody(self, bb_cfg, target_c, tolerance_c, stable_window_ms,
+                            timeout_ms, require_device_stable=True):
+        kind = 2 if "host" in bb_cfg else 3
+        conn = {k: v for k, v in bb_cfg.items() if k not in ("source", "kind")}
+        handle = self.device(kind, conn)
+        setpoint = D()
+        self.call("IR_SetBlackbody", handle, float(target_c), c.byref(setpoint))
+        reading = BlackbodyReading()
+        self.call("IR_WaitBlackbodyStable", handle, float(target_c), float(tolerance_c),
+                  int(stable_window_ms), int(timeout_ms), 1 if require_device_stable else 0,
+                  c.byref(reading))
+        return {
+            "source": bb_cfg.get("source", "simulated"),
+            "target_c": float(target_c),
+            "setpoint_readback_c": float(setpoint.value),
+            "actual_c": float(reading.actual_c),
+            "device_stable": bool(reading.stable),
+            "tolerance_c": float(tolerance_c),
+            "stable_window_ms": int(stable_window_ms),
+            "timeout_ms": int(timeout_ms),
+            "stabilized_mono_ns": time.monotonic_ns(),
+            "stabilized_utc": datetime.now(timezone.utc).isoformat(),
+        }
 
     def close_camera(self):
         if self.camera is not None:
@@ -228,6 +333,13 @@ class Bench:
             try:
                 self.call("IR_CloseDevice", handle)
                 del self.handles[kind]
+            except RuntimeError as error:
+                errors.append(str(error))
+        power_handles = getattr(self, "power_handles", {})
+        for device_id, handle in list(power_handles.items()):
+            try:
+                self.call("IR_CloseDevice", handle)
+                del power_handles[device_id]
             except RuntimeError as error:
                 errors.append(str(error))
         if errors:
