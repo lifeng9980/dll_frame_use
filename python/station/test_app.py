@@ -731,3 +731,25 @@ class Step3StateAndDiagnostics(unittest.TestCase):
                 ev.set()
                 srv.close()
                 t.join(2)
+
+    def test_write_steps_without_detector_role_fails_before_write_without_uncertain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._base_config(tmp)
+            del cfg["roles"]["detector"]
+            applied = []
+            station = Station(cfg, lambda _m: None)
+            station.sdk = SimpleNamespace(
+                apply=lambda *a: applied.append(a),
+                close_camera=lambda: None,
+                close_detector=lambda *_a: None,
+                close=lambda: None,
+            )
+            with self.assertRaisesRegex(RuntimeError, "detector"):
+                station.run(["sample"], cfg["settings"], cfg["profile"], point_id="no-det")
+            self.assertEqual(applied, [])
+            self.assertFalse(station.write_uncertain)
+            self.assertEqual(station.state, "READY")
+            runs = list((Path(tmp) / "runs").iterdir())
+            result = json.loads((runs[0] / "result.json").read_text(encoding="utf-8"))
+            self.assertEqual(result["failure_category"], "device_config")
+            self.assertFalse(result["write_uncertain"])

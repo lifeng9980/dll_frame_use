@@ -364,6 +364,9 @@ class Station:
             )
             wire = [(step, commands(step, settings, profile)) for step in steps]
             if wire:
+                if "detector" not in (self.config.get("roles") or {}):
+                    report["failure_category"] = "device_config"
+                    raise RuntimeError("roles 未配置 detector 设备，无法执行探测器寄存器写入步骤")
                 if self.write_uncertain:
                     if not acknowledge_uncertain:
                         report["failure_category"] = "write_uncertain"

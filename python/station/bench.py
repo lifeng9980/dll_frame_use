@@ -301,7 +301,7 @@ class Bench:
         self.call("IR_WaitBlackbodyStable", handle, float(target_c), float(tolerance_c),
                   int(stable_window_ms), int(timeout_ms), 1 if require_device_stable else 0,
                   c.byref(reading))
-        source = device_cfg.get("source") or (device_cfg.get("connection") or {}).get("source") or "real"
+        source = device_cfg.get("source") or "real"
         return {
             "source": source,
             "target_c": float(target_c),

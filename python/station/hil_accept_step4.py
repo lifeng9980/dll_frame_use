@@ -362,7 +362,8 @@ def main(argv=None):
         bb_srv = SimBlackbodyServer(temperature=20.0, stable=False).start()
         cfg["devices"]["blackbody_main"] = {
             "driver": "pcn7-lt",
-            "connection": {"type": "tcp", "host": "127.0.0.1", "tcp_port": bb_srv.port, "source": "simulated"},
+            "source": "simulated",
+            "connection": {"type": "tcp", "host": "127.0.0.1", "tcp_port": bb_srv.port},
         }
         cfg["roles"]["blackbody"] = {"device": "blackbody_main"}
 
