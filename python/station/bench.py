@@ -125,18 +125,30 @@ class BlackbodyReading(c.Structure):
     _fields_ = [("actual_c", D), ("setpoint_c", D), ("stable", I), ("reserved", I)]
 
 
-POWER_DRIVER_KINDS = {
+DRIVER_KINDS = {
+    "pcn7-lt": 2,
+    "dcn1000": 3,
     "it6332a": 4,
+    "dmm6500": 6,
+    "detector-serial": 7,
     "udp6730": 9,
     "external-power": 10,
 }
+
+POWER_DRIVERS = {"it6332a", "udp6730", "external-power"}
+
+
+def sdk_connection_payload(device_cfg):
+    conn = dict(device_cfg.get("connection") or {})
+    conn.pop("type", None)
+    conn.pop("source", None)
+    return conn
 
 
 class Bench:
     def __init__(self, config):
         self.config = config
         self.handles = {}
-        self.power_handles = {}
         self.camera = None
         self._batch_cache = None
         self._preview_cache = None
@@ -171,16 +183,38 @@ class Bench:
         if status:
             raise RuntimeError(f"{name} ({status}) {error.value.decode('utf-8', errors='replace')}")
 
-    def device(self, kind, config):
-        if kind not in self.handles:
+    def open_device(self, device_id, device_cfg):
+        if device_id not in self.handles:
+            driver = device_cfg["driver"]
+            if driver not in DRIVER_KINDS:
+                raise ValueError(f"未知设备驱动 {driver}")
+            conn = sdk_connection_payload(device_cfg)
             handle = HANDLE()
-            self.call("IR_OpenDevice", kind, json.dumps(config).encode("utf-8"), c.byref(handle))
-            self.handles[kind] = handle
-        return self.handles[kind]
+            self.call("IR_OpenDevice", DRIVER_KINDS[driver],
+                      json.dumps(conn).encode("utf-8"), c.byref(handle))
+            self.handles[device_id] = handle
+        return self.handles[device_id]
 
-    def apply(self, frames, progress):
-        handle = self.device(7, {"port": self.config["detector_port"],
-                                "baud_rate": self.config["detector_baud"]})
+    def _resolve_role_device(self, role_name, fallback_id, fallback_cfg):
+        roles = self.config.get("roles") or {}
+        devices = self.config.get("devices") or {}
+        if role_name in roles:
+            dev_id = roles[role_name]["device"]
+            return dev_id, devices[dev_id]
+        return fallback_id, fallback_cfg
+
+    def apply(self, frames, progress, device_id=None, device_cfg=None):
+        if device_id is None or device_cfg is None:
+            device_id, device_cfg = self._resolve_role_device(
+                "detector",
+                "detector_main",
+                {"driver": "detector-serial", "connection": {
+                    "type": "serial",
+                    "port": self.config["detector_port"],
+                    "baud_rate": self.config["detector_baud"],
+                }},
+            )
+        handle = self.open_device(device_id, device_cfg)
         for code, data in frames:
             progress(f"发送 {code:02X} {data.hex(' ').upper()}")
             self.call("IR_SetDetectorRegister", handle, code,
@@ -248,23 +282,20 @@ class Bench:
         self.call("IR_TryReadLatestFrame", c.byref(batch))
         return pixels[0] if batch.array.frames else None
 
-    def read_dmm(self):
-        handle = self.device(6, {"visa_resource": self.config["visa_resource"]})
+    def read_dmm(self, device_id=None, device_cfg=None):
+        if device_id is None or device_cfg is None:
+            device_id, device_cfg = self._resolve_role_device(
+                "dmm",
+                "dmm_main",
+                {"driver": "dmm6500", "connection": {
+                    "type": "visa",
+                    "visa_resource": self.config["visa_resource"],
+                }},
+            )
+        handle = self.open_device(device_id, device_cfg)
         reading = Dmm()
         self.call("IR_ReadDmm", handle, 4, c.byref(reading))
         return reading.value
-
-    def open_power_device(self, device_id, device_cfg):
-        if device_id not in self.power_handles:
-            driver = device_cfg["driver"]
-            if driver not in POWER_DRIVER_KINDS:
-                raise ValueError(f"未知电源驱动 {driver}")
-            conn = {k: v for k, v in device_cfg.items() if k != "driver"}
-            handle = HANDLE()
-            self.call("IR_OpenDevice", POWER_DRIVER_KINDS[driver],
-                      json.dumps(conn).encode("utf-8"), c.byref(handle))
-            self.power_handles[device_id] = handle
-        return self.power_handles[device_id]
 
     @staticmethod
     def _power_dict(reading):
@@ -277,30 +308,48 @@ class Bench:
         }
 
     def read_power(self, device_id, device_cfg, channel):
-        handle = self.open_power_device(device_id, device_cfg)
+        handle = self.open_device(device_id, device_cfg)
         reading = PowerReading()
         self.call("IR_ReadPower", handle, int(channel), c.byref(reading))
         return self._power_dict(reading)
 
     def set_power_output(self, device_id, device_cfg, channel, enabled):
-        handle = self.open_power_device(device_id, device_cfg)
+        handle = self.open_device(device_id, device_cfg)
         reading = PowerReading()
         self.call("IR_SetPowerOutput", handle, int(channel), 1 if enabled else 0, c.byref(reading))
         return self._power_dict(reading)
 
-    def stabilize_blackbody(self, bb_cfg, target_c, tolerance_c, stable_window_ms,
-                            timeout_ms, require_device_stable=True):
-        kind = 2 if "host" in bb_cfg else 3
-        conn = {k: v for k, v in bb_cfg.items() if k not in ("source", "kind")}
-        handle = self.device(kind, conn)
+    def stabilize_blackbody(self, device_id_or_cfg, device_cfg_or_target, target_or_tol,
+                            tol_or_window, window_or_timeout, timeout_or_req=True,
+                            require_device_stable=True):
+        if isinstance(device_id_or_cfg, dict):
+            bb_cfg = device_id_or_cfg
+            driver = bb_cfg.get("driver") or bb_cfg.get("kind") or ("pcn7-lt" if "host" in bb_cfg else "dcn1000")
+            conn = {k: v for k, v in bb_cfg.items() if k not in ("source", "kind", "driver")}
+            device_id = "blackbody_main"
+            device_cfg = {"driver": driver, "connection": conn}
+            target_c = device_cfg_or_target
+            tolerance_c = target_or_tol
+            stable_window_ms = tol_or_window
+            timeout_ms = window_or_timeout
+            require_device_stable = timeout_or_req
+        else:
+            device_id = device_id_or_cfg
+            device_cfg = device_cfg_or_target
+            target_c = target_or_tol
+            tolerance_c = tol_or_window
+            stable_window_ms = window_or_timeout
+            timeout_ms = timeout_or_req
+        handle = self.open_device(device_id, device_cfg)
         setpoint = D()
         self.call("IR_SetBlackbody", handle, float(target_c), c.byref(setpoint))
         reading = BlackbodyReading()
         self.call("IR_WaitBlackbodyStable", handle, float(target_c), float(tolerance_c),
                   int(stable_window_ms), int(timeout_ms), 1 if require_device_stable else 0,
                   c.byref(reading))
+        source = (device_cfg.get("connection") or {}).get("source", "simulated")
         return {
-            "source": bb_cfg.get("source", "simulated"),
+            "source": source,
             "target_c": float(target_c),
             "setpoint_readback_c": float(setpoint.value),
             "actual_c": float(reading.actual_c),
@@ -317,11 +366,20 @@ class Bench:
             self.call("IR_CloseFrames")
             self.camera = None
 
-    def close_detector(self):
-        handle = self.handles.get(7)
-        if handle is not None:
-            self.call("IR_CloseDevice", handle)
-            del self.handles[7]
+    def close_detector(self, device_id=None):
+        if device_id is None:
+            roles = self.config.get("roles") or {}
+            if "detector" in roles:
+                device_id = roles["detector"]["device"]
+        targets = [device_id] if device_id is not None else [
+            dev_id for dev_id in list(self.handles)
+            if dev_id == 7 or (self.config.get("devices") or {}).get(dev_id, {}).get("driver") == "detector-serial"
+        ]
+        for dev_id in targets:
+            handle = self.handles.get(dev_id)
+            if handle is not None:
+                self.call("IR_CloseDevice", handle)
+                del self.handles[dev_id]
 
     def close(self):
         errors = []
@@ -329,17 +387,10 @@ class Bench:
             self.close_camera()
         except RuntimeError as error:
             errors.append(str(error))
-        for kind, handle in list(self.handles.items()):
+        for dev_id, handle in list(self.handles.items()):
             try:
                 self.call("IR_CloseDevice", handle)
-                del self.handles[kind]
-            except RuntimeError as error:
-                errors.append(str(error))
-        power_handles = getattr(self, "power_handles", {})
-        for device_id, handle in list(power_handles.items()):
-            try:
-                self.call("IR_CloseDevice", handle)
-                del power_handles[device_id]
+                del self.handles[dev_id]
             except RuntimeError as error:
                 errors.append(str(error))
         if errors:

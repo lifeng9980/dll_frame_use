@@ -10,14 +10,18 @@ import tempfile
 import threading
 import time
 
+import os
+
 STATION_DIR = Path(__file__).resolve().parent
 USE_ROOT = STATION_DIR.parents[1]
-SDK_ROOT = USE_ROOT.parent / "dll_frame"
-SIM_DIR = SDK_ROOT / "simulators"
+SDK_ROOT = Path(os.environ.get("IR_SDK_ROOT") or (USE_ROOT.parent / "dll_frame"))
+SIM_DIR = Path(os.environ.get("IR_SIM_DIR") or (SDK_ROOT / "simulators"))
 sys.path.insert(0, str(STATION_DIR))
-sys.path.insert(0, str(SIM_DIR))
+if str(SIM_DIR) not in sys.path:
+    sys.path.insert(0, str(SIM_DIR))
 
 from app import DEFAULT_STATION, Station, load_station  # noqa: E402
+from bench import sdk_connection_payload  # noqa: E402
 from ir_sim_devices import Blackbody  # noqa: E402
 from powers import expect_rating  # noqa: E402
 
@@ -87,36 +91,33 @@ class SimBlackbodyServer:
         self.thread.join(2)
 
 
-def run_case_a_cli(cfg: dict, out_root: Path) -> dict:
-    cli_exe = Path(cfg["sdk_dir"]) / "ir_run_recipe.exe"
-    raw_replay = SDK_ROOT / "examples" / "data" / "tc002a_640"
-    dp_dev_id = cfg["power_roles"]["detector_power"]["device"]
-    udp_dev_id = cfg["power_roles"]["cooler_power"]["device"]
-    dp_dev = cfg["power_devices"][dp_dev_id]
-    udp_dev = cfg["power_devices"][udp_dev_id]
-
-    station_obj = {
+def build_native_cli_station(cfg: dict, raw_replay: Path, device_ids: tuple[str, ...]) -> dict:
+    """Build native SDK station.json with one alias per physical device instance."""
+    devices = {}
+    for dev_id in device_ids:
+        dev_cfg = cfg["devices"][dev_id]
+        devices[dev_id] = {
+            "kind": dev_cfg["driver"],
+            "connection": sdk_connection_payload(dev_cfg),
+        }
+    return {
         "schemav": 1,
         "acquisition": {"backend": "raw_replay", "source": str(raw_replay), "valid_bits": 16},
-        "devices": {
-            "detector_power": {
-                "kind": "external-power",
-                "connection": {
-                    "driver_path": dp_dev["driver_path"],
-                    "driver_id": dp_dev["driver_id"],
-                    "driver_config": dp_dev["driver_config"],
-                },
-            },
-            "cooler_power": {
-                "kind": "udp6730",
-                "connection": {k: v for k, v in udp_dev.items() if k != "driver"},
-            },
-            "dmm": {
-                "kind": "dmm6500",
-                "connection": {"visa_resource": cfg["visa_resource"], "timeout_ms": 2000},
-            },
-        },
+        "devices": devices,
     }
+
+
+def run_case_a_cli(cfg: dict, out_root: Path, raw_replay: Path | None = None) -> dict:
+    cli_exe = Path(cfg["sdk_dir"]) / "ir_run_recipe.exe"
+    raw_replay = raw_replay or Path(os.environ.get("IR_RAW_SOURCE_DIR") or (SDK_ROOT / "examples" / "data" / "tc002a_640"))
+    roles = cfg["roles"]
+    det_role = roles["detector_power"]
+    cool_role = roles["cooler_power"]
+    dmm_role = roles["dmm"]
+
+    station_obj = build_native_cli_station(
+        cfg, raw_replay, tuple(dict.fromkeys((det_role["device"], cool_role["device"], dmm_role["device"])))
+    )
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
@@ -124,23 +125,23 @@ def run_case_a_cli(cfg: dict, out_root: Path) -> dict:
         st_path.write_text(json.dumps(station_obj, indent=2), encoding="utf-8")
 
         checks = {}
-        for role in ("detector_power", "cooler_power"):
+        for role_name, role_cfg in (("detector_power", det_role), ("cooler_power", cool_role)):
             bad_rec = {
                 "schemav": 1,
-                "recipe_id": f"check-set-{role}",
+                "recipe_id": f"check-set-{role_name}",
                 "limits": [],
                 "steps": [
                     {
                         "id": "set_step",
                         "type": "power_set",
-                        "device": role,
-                        "channel": 1,
+                        "device": role_cfg["device"],
+                        "channel": role_cfg["channel"],
                         "voltage_v": 12.0,
                         "current_limit_a": 2.0,
                     }
                 ],
             }
-            rec_path = tmp_path / f"bad_{role}.json"
+            rec_path = tmp_path / f"bad_{role_name}.json"
             rec_path.write_text(json.dumps(bad_rec), encoding="utf-8")
             proc = subprocess.run(
                 [str(cli_exe), "--check", "--station", str(st_path), "--recipe", str(rec_path)],
@@ -149,26 +150,28 @@ def run_case_a_cli(cfg: dict, out_root: Path) -> dict:
                 encoding="utf-8",
                 errors="replace",
             )
-            assert proc.returncode == 10, f"--check {role} expected 10 (IR_UNSUPPORTED), got {proc.returncode}: {proc.stderr}"
-            checks[role] = {"returncode": proc.returncode, "stderr": proc.stderr.strip()}
+            assert proc.returncode == 10, (
+                f"--check {role_name} expected 10 (IR_UNSUPPORTED), got {proc.returncode}: {proc.stderr}"
+            )
+            checks[role_name] = {"returncode": proc.returncode, "stderr": proc.stderr.strip()}
 
         run_rec = {
             "schemav": 1,
             "recipe_id": "hil-case-a-cli",
             "limits": [],
             "steps": [
-                {"id": "dp_rd1", "type": "power_read", "device": "detector_power", "channel": 1},
+                {"id": "dp_rd1", "type": "power_read", "device": det_role["device"], "channel": det_role["channel"]},
                 {
                     "id": "dp_on",
                     "type": "power_output",
-                    "device": "detector_power",
-                    "channel": 1,
+                    "device": det_role["device"],
+                    "channel": det_role["channel"],
                     "enabled": True,
                     "off_after_run": True,
                 },
-                {"id": "dp_rd2", "type": "power_read", "device": "detector_power", "channel": 1},
-                {"id": "udp_rd", "type": "power_read", "device": "cooler_power", "channel": 1},
-                {"id": "dmm_rd", "type": "dmm_read", "device": "dmm", "mode": "diode", "set_mode": False},
+                {"id": "dp_rd2", "type": "power_read", "device": det_role["device"], "channel": det_role["channel"]},
+                {"id": "udp_rd", "type": "power_read", "device": cool_role["device"], "channel": cool_role["channel"]},
+                {"id": "dmm_rd", "type": "dmm_read", "device": dmm_role["device"], "mode": "diode", "set_mode": False},
                 {"id": "cap", "type": "capture", "frames": 2, "frame_timeout_ms": 2000, "output": "batch"},
             ],
         }
@@ -198,6 +201,66 @@ def run_case_a_cli(cfg: dict, out_root: Path) -> dict:
         "cli_result": cli_result,
         "post_cli_telemetry": after_tel,
     }
+
+
+def run_case_a_it6332a_cli(cfg: dict, out_root: Path, raw_replay: Path | None = None) -> dict:
+    """Run native CLI Case A for a shared multi-channel IT6332A (IR_POWER_CAP_SET supported)."""
+    cli_exe = Path(cfg["sdk_dir"]) / "ir_run_recipe.exe"
+    raw_replay = raw_replay or Path(os.environ.get("IR_RAW_SOURCE_DIR") or (SDK_ROOT / "examples" / "data" / "tc002a_640"))
+    roles = cfg["roles"]
+    det_role = roles["detector_power"]
+    cool_role = roles["cooler_power"]
+    dmm_role = roles.get("dmm")
+    ids = [det_role["device"], cool_role["device"]]
+    if dmm_role:
+        ids.append(dmm_role["device"])
+    station_obj = build_native_cli_station(cfg, raw_replay, tuple(dict.fromkeys(ids)))
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        st_path = tmp_path / "station_it6332a_cli.json"
+        st_path.write_text(json.dumps(station_obj, indent=2), encoding="utf-8")
+
+        steps = [
+            {"id": "det_set", "type": "power_set", "device": det_role["device"],
+             "channel": det_role["channel"], "voltage_v": 12.0, "current_limit_a": 2.0},
+            {"id": "cool_set", "type": "power_set", "device": cool_role["device"],
+             "channel": cool_role["channel"], "voltage_v": 12.0, "current_limit_a": 2.0},
+            {"id": "det_on", "type": "power_output", "device": det_role["device"],
+             "channel": det_role["channel"], "enabled": True, "off_after_run": True},
+            {"id": "cool_on", "type": "power_output", "device": cool_role["device"],
+             "channel": cool_role["channel"], "enabled": True, "off_after_run": True},
+            {"id": "det_rd", "type": "power_read", "device": det_role["device"],
+             "channel": det_role["channel"]},
+            {"id": "cool_rd", "type": "power_read", "device": cool_role["device"],
+             "channel": cool_role["channel"]},
+        ]
+        if dmm_role:
+            steps.append({"id": "dmm_rd", "type": "dmm_read", "device": dmm_role["device"],
+                          "mode": "diode", "set_mode": False})
+        steps.append({"id": "cap", "type": "capture", "frames": 2, "frame_timeout_ms": 2000, "output": "batch"})
+
+        rec_path = tmp_path / "run_it6332a_cli.json"
+        rec_path.write_text(json.dumps({"schemav": 1, "recipe_id": "hil-case-a-it6332a", "limits": [], "steps": steps}),
+                            encoding="utf-8")
+        check_proc = subprocess.run(
+            [str(cli_exe), "--check", "--station", str(st_path), "--recipe", str(rec_path)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        assert check_proc.returncode == 0, (
+            f"--check IT6332A expected 0 (IR_OK), got {check_proc.returncode}: {check_proc.stderr}"
+        )
+        cli_out = out_root / "case_a_it6332a_out"
+        run_proc = subprocess.run(
+            [str(cli_exe), "--run", "--station", str(st_path), "--recipe", str(rec_path), "--output", str(cli_out)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        assert run_proc.returncode == 0, (
+            f"IT6332A CLI --run failed ({run_proc.returncode}): {run_proc.stdout}\n{run_proc.stderr}"
+        )
+        cli_result = json.loads((cli_out / "result.json").read_text(encoding="utf-8"))
+        assert cli_result["run_status"] == "COMPLETED" and cli_result["cleanup_status"] == 0
+    return {"check_returncode": check_proc.returncode, "cli_result": cli_result}
 
 
 def main():
@@ -230,13 +293,13 @@ def main():
 
     bb_srv = None
     station = None
-    dp_dev_id = cfg["power_roles"]["detector_power"]["device"]
+    dp_dev_id = cfg["roles"]["detector_power"]["device"]
     summary = {
         "started_utc": started_utc,
         "versions": {
             "dll_frame_commit": git_head(SDK_ROOT),
             "dll_frame_use_commit": git_head(USE_ROOT),
-            "dp100_bridge": str(cfg["power_devices"][dp_dev_id].get("driver_path", "")),
+            "dp100_bridge": str(cfg["devices"][dp_dev_id]["connection"].get("driver_path", "")),
         },
         "blackbody_source_notice": "Blackbody is simulated via dll_frame/simulators/ir_sim_devices.py (DOC058 TCP); all other devices (FX3, COM5, DP100, UDP6730 COM6, DMM6500) are real hardware.",
         "initial_telemetry": initial_tel,
@@ -254,7 +317,11 @@ def main():
         # Case B: Python Station HIL
         print("=== Case B: Python Station HIL ===")
         bb_srv = SimBlackbodyServer(temperature=20.0, stable=False).start()
-        cfg["blackbody"] = {"host": "127.0.0.1", "tcp_port": bb_srv.port, "source": "simulated"}
+        cfg["devices"]["blackbody_main"] = {
+            "driver": "pcn7-lt",
+            "connection": {"type": "tcp", "host": "127.0.0.1", "tcp_port": bb_srv.port, "source": "simulated"},
+        }
+        cfg["roles"]["blackbody"] = {"device": "blackbody_main"}
 
         station = Station(cfg, lambda m: print(f"[HIL] {m}"))
         # B1: Dual-supply power-off & power-on recovery

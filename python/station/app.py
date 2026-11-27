@@ -1,6 +1,7 @@
 """PySide6 operator console for the TC002A bench."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import copy
 import csv
 from datetime import datetime, timezone
 import json
@@ -12,7 +13,7 @@ from uuid import uuid4
 import numpy as np
 from PySide6 import QtCore as C, QtGui as G, QtWidgets as W
 
-from bench import Bench, STEPS, commands, read_profile
+from bench import Bench, DRIVER_KINDS, POWER_DRIVERS, STEPS, commands, read_profile
 from powers import PowerRoleBinding, expect_rating
 
 
@@ -20,55 +21,180 @@ DEFAULT_STATION = Path(__file__).resolve().parents[2] / "station.json"
 
 
 def _resolve_if_set(base_dir, value):
-    return str((base_dir / value).resolve()) if value else value
+    return str((base_dir / value).resolve()) if (base_dir and value) else value
 
 
-def load_station(path):
-    path = Path(path).resolve()
-    base = path.parent
-    config = json.loads(path.read_text(encoding="utf-8-sig"))
+_ALLOWED_CONN_TYPES = {
+    "it6332a": {"serial", "tcp", "visa"},
+    "udp6730": {"serial", "tcp"},
+    "external-power": {"external"},
+    "dmm6500": {"serial", "tcp", "visa"},
+    "detector-serial": {"serial", "tcp"},
+    "pcn7-lt": {"tcp"},
+    "dcn1000": {"serial", "tcp"},
+}
+
+_ROLE_EXPECTED_DRIVERS = {
+    "dmm": {"dmm6500"},
+    "detector": {"detector-serial"},
+    "blackbody": {"pcn7-lt", "dcn1000"},
+}
+
+
+def _is_power_role(role_name):
+    return role_name in ("detector_power", "cooler_power") or role_name.endswith("_power")
+
+
+def _legacy_connection_from_dict(driver, raw_cfg):
+    cfg = {k: v for k, v in raw_cfg.items() if k not in ("driver", "kind")}
+    if driver == "external-power":
+        conn = {"type": "external"}
+        for key in ("driver_path", "driver_id", "driver_config"):
+            if key in cfg:
+                conn[key] = cfg[key]
+        return conn
+    if "visa_resource" in cfg:
+        return {"type": "visa", **{k: v for k, v in cfg.items() if k in ("visa_resource", "timeout_ms")}}
+    if "host" in cfg:
+        return {"type": "tcp", **cfg}
+    if "port" in cfg:
+        return {"type": "serial", **cfg}
+    raise ValueError(f"无法识别驱动 {driver} 的旧版连接配置")
+
+
+def normalize_station_config(raw_config, base_dir=None):
+    config = copy.deepcopy(raw_config)
     for key in ("sdk_dir", "profile", "output_dir", "raw_source"):
         if config.get(key):
-            config[key] = _resolve_if_set(base, config[key])
+            config[key] = _resolve_if_set(base_dir, config[key])
 
-    devices = config.get("power_devices")
-    roles = config.get("power_roles")
+    if "devices" not in config and "roles" not in config:
+        devices = {}
+        roles = {}
+        power_devices = config.pop("power_devices", None)
+        power_roles = config.pop("power_roles", None)
+        if isinstance(power_devices, dict):
+            for dev_id, dev_cfg in power_devices.items():
+                if not isinstance(dev_cfg, dict) or not dev_cfg.get("driver"):
+                    raise ValueError(f"power_devices.{dev_id} 缺少 driver")
+                driver = dev_cfg["driver"]
+                devices[dev_id] = {
+                    "driver": driver,
+                    "connection": _legacy_connection_from_dict(driver, dev_cfg),
+                }
+        if isinstance(power_roles, dict):
+            for role_name, role_cfg in power_roles.items():
+                roles[role_name] = copy.deepcopy(role_cfg)
+
+        visa_resource = config.pop("visa_resource", None)
+        if visa_resource:
+            devices["dmm_main"] = {
+                "driver": "dmm6500",
+                "connection": {"type": "visa", "visa_resource": visa_resource},
+            }
+            roles["dmm"] = {"device": "dmm_main"}
+
+        detector_port = config.pop("detector_port", None)
+        detector_baud = config.pop("detector_baud", 115200)
+        if detector_port:
+            devices["detector_main"] = {
+                "driver": "detector-serial",
+                "connection": {"type": "serial", "port": detector_port, "baud_rate": detector_baud},
+            }
+            roles["detector"] = {"device": "detector_main"}
+
+        bb_cfg = config.pop("blackbody", None)
+        if isinstance(bb_cfg, dict) and bb_cfg:
+            bb_driver = bb_cfg.get("driver") or bb_cfg.get("kind") or ("pcn7-lt" if "host" in bb_cfg else "dcn1000")
+            devices["blackbody_main"] = {
+                "driver": bb_driver,
+                "connection": _legacy_connection_from_dict(bb_driver, bb_cfg),
+            }
+            roles["blackbody"] = {"device": "blackbody_main"}
+
+        config["devices"] = devices
+        config["roles"] = roles
+
+    devices = config.get("devices")
+    roles = config.get("roles")
     if not isinstance(devices, dict) or not devices:
-        raise ValueError("station.json 必须包含非空的 power_devices")
+        raise ValueError("station.json 必须包含非空的 devices")
     if not isinstance(roles, dict) or "detector_power" not in roles or "cooler_power" not in roles:
-        raise ValueError("station.json 的 power_roles 必须包含 detector_power 与 cooler_power")
+        raise ValueError("station.json 的 roles 必须包含 detector_power 与 cooler_power")
 
     for dev_id, dev_cfg in devices.items():
         if not isinstance(dev_cfg, dict) or not dev_cfg.get("driver"):
-            raise ValueError(f"power_devices.{dev_id} 缺少 driver")
-        if dev_cfg.get("driver_path"):
-            dev_cfg["driver_path"] = _resolve_if_set(base, dev_cfg["driver_path"])
-        drv_cfg = dev_cfg.get("driver_config")
-        if isinstance(drv_cfg, dict) and drv_cfg.get("dll_path"):
-            drv_cfg["dll_path"] = _resolve_if_set(base, drv_cfg["dll_path"])
+            raise ValueError(f"devices.{dev_id} 缺少 driver")
+        driver = dev_cfg["driver"]
+        if driver not in DRIVER_KINDS:
+            raise ValueError(f"devices.{dev_id}.driver 不受支持: {driver!r}")
+        conn = dev_cfg.get("connection")
+        if not isinstance(conn, dict):
+            raise ValueError(f"devices.{dev_id}.connection 必须为对象")
+        conn_type = conn.get("type")
+        if conn_type not in _ALLOWED_CONN_TYPES[driver]:
+            raise ValueError(f"devices.{dev_id}.connection.type={conn_type!r} 不适用于驱动 {driver}")
+        if conn_type == "serial":
+            if not isinstance(conn.get("port"), str) or not conn["port"].strip():
+                raise ValueError(f"devices.{dev_id}.connection.port 必须为非空字符串")
+        elif conn_type == "tcp":
+            if not isinstance(conn.get("host"), str) or not conn["host"].strip():
+                raise ValueError(f"devices.{dev_id}.connection.host 必须为非空字符串")
+        elif conn_type == "visa":
+            if not isinstance(conn.get("visa_resource"), str) or not conn["visa_resource"].strip():
+                raise ValueError(f"devices.{dev_id}.connection.visa_resource 必须为非空字符串")
+        elif conn_type == "external":
+            if not isinstance(conn.get("driver_path"), str) or not conn["driver_path"].strip():
+                raise ValueError(f"devices.{dev_id}.connection.driver_path 必须为非空字符串")
+            conn["driver_path"] = _resolve_if_set(base_dir, conn["driver_path"])
+            drv_cfg = conn.get("driver_config")
+            if not isinstance(drv_cfg, dict):
+                raise ValueError(f"devices.{dev_id}.connection.driver_config 必须为对象")
+            if drv_cfg.get("dll_path"):
+                drv_cfg["dll_path"] = _resolve_if_set(base_dir, drv_cfg["dll_path"])
 
     seen_endpoints = set()
     for role_name, role_cfg in roles.items():
         if not isinstance(role_cfg, dict):
-            raise ValueError(f"power_roles.{role_name} 必须为对象")
+            raise ValueError(f"roles.{role_name} 必须为对象")
         dev_id = role_cfg.get("device")
         if dev_id not in devices:
-            raise ValueError(f"power_roles.{role_name} 引用了未定义的设备 {dev_id!r}")
-        channel = role_cfg.get("channel")
-        if isinstance(channel, bool) or not isinstance(channel, int) or channel < 1:
-            raise ValueError(f"power_roles.{role_name}.channel 必须为 >= 1 的整数")
-        endpoint = (dev_id, channel)
-        if endpoint in seen_endpoints:
-            raise ValueError(f"电源物理通道重复绑定: {dev_id} CH{channel}")
-        seen_endpoints.add(endpoint)
+            raise ValueError(f"roles.{role_name} 引用了未定义的设备 {dev_id!r}")
+        driver = devices[dev_id]["driver"]
+        if _is_power_role(role_name):
+            if driver not in POWER_DRIVERS:
+                raise ValueError(f"roles.{role_name} 引用了非电源设备 {dev_id!r} ({driver})")
+            channel = role_cfg.get("channel")
+            if isinstance(channel, bool) or not isinstance(channel, int) or channel < 1:
+                raise ValueError(f"roles.{role_name}.channel 必须为 >= 1 的整数")
+            endpoint = (dev_id, channel)
+            if endpoint in seen_endpoints:
+                raise ValueError(f"电源物理通道重复绑定: {dev_id} CH{channel}")
+            seen_endpoints.add(endpoint)
+        elif role_name in _ROLE_EXPECTED_DRIVERS:
+            if driver not in _ROLE_EXPECTED_DRIVERS[role_name]:
+                raise ValueError(f"roles.{role_name} 引用了不兼容设备 {dev_id!r} ({driver})")
+            if "channel" in role_cfg:
+                raise ValueError(f"roles.{role_name} 不应包含 channel")
+        else:
+            raise ValueError(f"roles.{role_name} 为未知角色")
 
-    if not config["steps"] or len(set(config["steps"])) != len(config["steps"]) or set(config["steps"]) - STEPS.keys():
-        raise ValueError("steps 必须为有效、无重复的步骤列表")
+    if "steps" in config:
+        if not config["steps"] or len(set(config["steps"])) != len(config["steps"]) or set(config["steps"]) - STEPS.keys():
+            raise ValueError("steps 必须为有效、无重复的步骤列表")
     return config
+
+
+def load_station(path):
+    path = Path(path).resolve()
+    raw = json.loads(path.read_text(encoding="utf-8-sig"))
+    return normalize_station_config(raw, base_dir=path.parent)
 
 
 class Station:
     def __init__(self, config, log):
+        if "devices" in config or "power_devices" in config:
+            config = normalize_station_config(config)
         self.config, self.log = config, log
         self.sdk = None
         self.supplies = {}
@@ -84,10 +210,14 @@ class Station:
             self.sdk = Bench(self.config)
         return self.sdk
 
+    def power_roles(self):
+        roles = self.config.get("roles") or {}
+        return {name: cfg for name, cfg in roles.items() if _is_power_role(name)}
+
     def supply(self, role_name):
         if role_name not in self.supplies:
-            role_cfg = self.config["power_roles"][role_name]
-            device_cfg = self.config["power_devices"][role_cfg["device"]]
+            role_cfg = self.config["roles"][role_name]
+            device_cfg = self.config["devices"][role_cfg["device"]]
             self.supplies[role_name] = PowerRoleBinding(
                 self.bench, role_name, role_cfg, device_cfg
             )
@@ -107,9 +237,15 @@ class Station:
 
     def telemetry(self):
         result = {}
-        for key in (*self.config["power_roles"].keys(), "dmm"):
+        roles = self.config.get("roles") or {}
+        keys = [*self.power_roles().keys(), *(("dmm",) if "dmm" in roles else ())]
+        for key in keys:
             try:
-                result[key] = self.bench().read_dmm() if key == "dmm" else self.supply(key).read()
+                if key == "dmm":
+                    dmm_id = roles["dmm"]["device"]
+                    result[key] = self.bench().read_dmm(dmm_id, self.config["devices"][dmm_id])
+                else:
+                    result[key] = self.supply(key).read()
                 if key == "detector_power" and not result[key]["enabled"]:
                     self.release_detector()
             except Exception as error:
@@ -132,10 +268,15 @@ class Station:
         if self.state == "AWAITING_RETEST_DECISION":
             self.state = "READY"
         if self.sdk:
+            det_role = (self.config.get("roles") or {}).get("detector")
+            det_id = det_role["device"] if det_role else None
             try:
                 self.sdk.close_camera()
             finally:
-                self.sdk.close_detector()
+                try:
+                    self.sdk.close_detector(det_id)
+                except TypeError:
+                    self.sdk.close_detector()
 
     def _power_command_snapshot(self):
         return {
@@ -203,7 +344,7 @@ class Station:
                 if self.config.get("raw_source") and not self.config.get("allow_simulated_capture"):
                     report["failure_category"] = "raw_replay_readonly"
                     raise RuntimeError("RAW 回放模式只提供采集和复算")
-                for role_name, role_cfg in self.config["power_roles"].items():
+                for role_name, role_cfg in self.power_roles().items():
                     try:
                         state = self.read_role_with_retry(role_name, max_retries=1)
                         expect_rating(state, role_cfg.get("expected_voltage_v", 12.0),
@@ -223,16 +364,30 @@ class Station:
                 self.pending_discard = settings["discard"]
 
             bb_spec = blackbody_target or self.config.get("blackbody_target")
-            if bb_spec and self.config.get("blackbody"):
+            bb_role = (self.config.get("roles") or {}).get("blackbody")
+            bb_legacy = self.config.get("blackbody")
+            if bb_spec and (bb_role or bb_legacy):
                 try:
-                    report["blackbody"] = self.bench().stabilize_blackbody(
-                        self.config["blackbody"],
-                        bb_spec["target_c"],
-                        bb_spec["tolerance_c"],
-                        bb_spec["stable_window_ms"],
-                        bb_spec["timeout_ms"],
-                        bb_spec.get("require_device_stable", True),
-                    )
+                    if bb_role:
+                        bb_id = bb_role["device"]
+                        report["blackbody"] = self.bench().stabilize_blackbody(
+                            bb_id,
+                            self.config["devices"][bb_id],
+                            bb_spec["target_c"],
+                            bb_spec["tolerance_c"],
+                            bb_spec["stable_window_ms"],
+                            bb_spec["timeout_ms"],
+                            bb_spec.get("require_device_stable", True),
+                        )
+                    else:
+                        report["blackbody"] = self.bench().stabilize_blackbody(
+                            bb_legacy,
+                            bb_spec["target_c"],
+                            bb_spec["tolerance_c"],
+                            bb_spec["stable_window_ms"],
+                            bb_spec["timeout_ms"],
+                            bb_spec.get("require_device_stable", True),
+                        )
                 except Exception:
                     report["failure_category"] = "blackbody_unstable"
                     raise
@@ -241,7 +396,12 @@ class Station:
                 self.applied.pop(step, None)
                 event(STEPS[step])
                 try:
-                    self.bench().apply(frames, event)
+                    det_role = (self.config.get("roles") or {}).get("detector")
+                    if det_role:
+                        det_id = det_role["device"]
+                        self.bench().apply(frames, event, det_id, self.config["devices"][det_id])
+                    else:
+                        self.bench().apply(frames, event)
                 except Exception:
                     self.write_uncertain = True
                     self.state = "AWAITING_RETEST_DECISION"
@@ -284,7 +444,12 @@ class Station:
                                    "RAW16_LE", self.sdk.camera.valid_bits or 16, "little",
                                    stamp.sequence, stamp.timestamp_ns, stamp.time_origin, stamp.lost_frames])
             if read_dmm:
-                report["dmm_voltage_v"] = self.bench().read_dmm()
+                dmm_role = (self.config.get("roles") or {}).get("dmm")
+                if dmm_role:
+                    dmm_id = dmm_role["device"]
+                    report["dmm_voltage_v"] = self.bench().read_dmm(dmm_id, self.config["devices"][dmm_id])
+                else:
+                    report["dmm_voltage_v"] = self.bench().read_dmm()
             uniform = np.flatnonzero(pixels.min(axis=(1, 2)) == pixels.max(axis=(1, 2))).tolist()
             report.update(
                 status="ok",
@@ -351,8 +516,12 @@ class Window(W.QMainWindow):
         header = W.QLabel("红外探测器工位")
         header.setObjectName("header")
         outer.addWidget(header)
-        bb_text = "黑体已配置" if config.get("blackbody") else "黑体未安装"
-        state = W.QLabel(f"{config['detector_port']}  ·  {config['camera']}  ·  {bb_text}")
+        roles = self.station.config.get("roles") or {}
+        devices = self.station.config.get("devices") or {}
+        bb_text = "黑体已配置" if ("blackbody" in roles or config.get("blackbody")) else "黑体未安装"
+        det_conn = devices[roles["detector"]["device"]]["connection"] if "detector" in roles else {}
+        det_label = det_conn.get("port") or det_conn.get("host") or config.get("detector_port", "")
+        state = W.QLabel(f"{det_label}  ·  {config['camera']}  ·  {bb_text}")
         outer.addWidget(state)
         columns = W.QHBoxLayout()
         outer.addLayout(columns, 1)
@@ -361,7 +530,7 @@ class Window(W.QMainWindow):
         equipment = W.QGroupBox("设备状态")
         left = W.QVBoxLayout(equipment)
         self.power_labels = {}
-        role_items = [(role, cfg.get("label") or role) for role, cfg in config["power_roles"].items()]
+        role_items = [(role, cfg.get("label") or role) for role, cfg in self.station.power_roles().items()]
         for key, name in (*role_items, ("dmm", "DMM6500 · 二极管电压")):
             left.addWidget(W.QLabel(name))
             label = W.QLabel("待读取")
@@ -499,7 +668,7 @@ class Window(W.QMainWindow):
         if self.future and self.preview_job:
             C.QTimer.singleShot(40, lambda: self.toggle(key, enabled) if not self.closing else None)
             return
-        role_cfg = self.config["power_roles"][key]
+        role_cfg = self.station.config["roles"][key]
         model = role_cfg.get("label") or key
         action = "开启" if enabled else "关闭"
         if W.QMessageBox.question(self, "切换电源输出", f"{action} {model}输出？") == W.QMessageBox.StandardButton.Yes:

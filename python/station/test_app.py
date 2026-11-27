@@ -14,13 +14,99 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from app import DEFAULT_STATION, Station, W, Window, load_station
+from app import DEFAULT_STATION, Station, W, Window, load_station, normalize_station_config
 from bench import Bench
+from hil_accept_step4 import build_native_cli_station, run_case_a_it6332a_cli
 from powers import PowerRoleBinding
 
-SIM_DIR = Path(__file__).resolve().parents[3] / "dll_frame" / "simulators"
-sys.path.insert(0, str(SIM_DIR))
-from ir_sim_devices import Blackbody  # noqa: E402
+SDK_ROOT = Path(os.environ.get("IR_SDK_ROOT") or (Path(__file__).resolve().parents[3] / "dll_frame"))
+SDK_BIN_DIR = Path(os.environ.get("IR_SDK_BIN_DIR") or (SDK_ROOT / "实验" / "build-release" / "bin"))
+RAW_SOURCE_DIR = Path(os.environ.get("IR_RAW_SOURCE_DIR") or (SDK_ROOT / "examples" / "data" / "tc002a_640"))
+SIM_DIR = Path(os.environ.get("IR_SIM_DIR") or (SDK_ROOT / "simulators"))
+if str(SIM_DIR) not in sys.path:
+    sys.path.insert(0, str(SIM_DIR))
+from ir_sim_devices import Blackbody, Dmm6500, It6332a, Udp6730  # noqa: E402
+
+
+def _ensure_raw_source(tmp_dir):
+    if RAW_SOURCE_DIR.is_dir():
+        return RAW_SOURCE_DIR
+    import csv
+    import numpy as np
+    raw_dir = Path(tmp_dir) / "raw_replay"
+    raw_dir.mkdir(exist_ok=True)
+    frames = np.arange(8 * 4 * 4, dtype="<u2").reshape(8, 4, 4)
+    frames.tofile(raw_dir / "frames.raw")
+    with (raw_dir / "frames.csv").open("w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["frame_index", "width", "height", "stride_bytes", "pixel_format", "bit_depth",
+                    "endianness", "sequence", "timestamp_ns", "time_origin", "lost_frames"])
+        for i in range(8):
+            w.writerow([i, 4, 4, 8, "RAW16_LE", 16, "little", i + 1, (i + 1) * 20_000_000, 1, 0])
+    return raw_dir
+
+
+def _ensure_profile(tmp_dir, default_profile):
+    env_profile = os.environ.get("IR_DETECTOR_PROFILE")
+    if env_profile and Path(env_profile).is_file():
+        return env_profile
+    if Path(default_profile).is_file():
+        return default_profile
+    profile_path = Path(tmp_dir) / "detector.jsonc"
+    profile_path.write_text(json.dumps({
+        "schema_version": 1,
+        "detector": "TC002A-TEST",
+        "voltage_config": {
+            "fine": [3.6, 3.3, 5.0, 3.3],
+            "normal": [1.5, 1.5, 1.5, 3.3],
+            "bias": [2.75, 1.0, 3.3, 3.6, 0, 0, 0, 0, 2.0, 1.92, 1.92],
+        },
+        "config_data": {
+            "command": "0x52", "byte_length": "0x20", "undefined_bit_value": 0,
+            "fields": [{"id": "size", "start_bit": 3, "bit_length": 2, "value": "11"}],
+        },
+    }), encoding="utf-8")
+    return str(profile_path)
+
+
+def _serve_lines(handler, delimiter=b"\n"):
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    port = srv.getsockname()[1]
+    stop = threading.Event()
+
+    def serve():
+        srv.settimeout(0.1)
+        while not stop.is_set():
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            with conn:
+                conn.settimeout(0.1)
+                buf = b""
+                while not stop.is_set():
+                    try:
+                        chunk = conn.recv(4096)
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    buf += chunk
+                    while delimiter in buf:
+                        req, buf = buf.split(delimiter, 1)
+                        reply = handler(req)
+                        if reply:
+                            conn.sendall(reply)
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    return srv, port, stop, thread
 
 
 class PowerButtons(unittest.TestCase):
@@ -39,8 +125,8 @@ class PowerButtons(unittest.TestCase):
                 ("detector_power", True), ("detector_power", False),
                 ("cooler_power", True), ("cooler_power", False),
             ])
-            det_label = config["power_roles"]["detector_power"]["label"]
-            cool_label = config["power_roles"]["cooler_power"]["label"]
+            det_label = config["roles"]["detector_power"]["label"]
+            cool_label = config["roles"]["cooler_power"]["label"]
             self.assertEqual([call.args[2] for call in confirm.call_args_list], [
                 f"开启 {det_label}输出？", f"关闭 {det_label}输出？",
                 f"开启 {cool_label}输出？", f"关闭 {cool_label}输出？",
@@ -129,18 +215,90 @@ class DetectorPowerSession(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "重复绑定"):
                 load_station(p)
 
+    def test_legacy_normalization_and_blackbody_recognition(self):
+        cfg = load_station(DEFAULT_STATION)
+        self.assertIn("devices", cfg)
+        self.assertIn("roles", cfg)
+        self.assertNotIn("power_devices", cfg)
+        self.assertNotIn("power_roles", cfg)
+        self.assertEqual(cfg["devices"]["dp100_main"]["connection"]["type"], "external")
+        self.assertEqual(cfg["devices"]["udp6730_main"]["connection"]["type"], "serial")
+        self.assertEqual(cfg["devices"]["dmm_main"]["driver"], "dmm6500")
+        self.assertEqual(cfg["devices"]["dmm_main"]["connection"]["type"], "visa")
+        self.assertEqual(cfg["devices"]["detector_main"]["driver"], "detector-serial")
+
+        raw = json.loads(Path(DEFAULT_STATION).read_text(encoding="utf-8-sig"))
+        raw_tcp_bb = copy.deepcopy(raw)
+        raw_tcp_bb["blackbody"] = {"host": "127.0.0.1", "tcp_port": 2101}
+        norm_tcp = normalize_station_config(raw_tcp_bb)
+        self.assertEqual(norm_tcp["devices"]["blackbody_main"]["driver"], "pcn7-lt")
+        self.assertEqual(norm_tcp["devices"]["blackbody_main"]["connection"]["type"], "tcp")
+
+        raw_ser_bb = copy.deepcopy(raw)
+        raw_ser_bb["blackbody"] = {"port": "COM7"}
+        norm_ser = normalize_station_config(raw_ser_bb)
+        self.assertEqual(norm_ser["devices"]["blackbody_main"]["driver"], "dcn1000")
+        self.assertEqual(norm_ser["devices"]["blackbody_main"]["connection"]["type"], "serial")
+
+    def test_unified_example_and_role_prechecks(self):
+        example_path = Path(DEFAULT_STATION).parent / "station.example.json"
+        cfg = load_station(example_path)
+        self.assertEqual(cfg["devices"]["it6332a_main"]["driver"], "it6332a")
+        self.assertEqual(cfg["devices"]["it6332a_main"]["connection"]["type"], "visa")
+        self.assertEqual(cfg["roles"]["detector_power"]["channel"], 1)
+        self.assertEqual(cfg["roles"]["cooler_power"]["channel"], 2)
+
+        raw = json.loads(example_path.read_text(encoding="utf-8-sig"))
+
+        bad_ref = copy.deepcopy(raw)
+        bad_ref["roles"]["dmm"]["device"] = "missing_dev"
+        with self.assertRaisesRegex(ValueError, "未定义的设备"):
+            normalize_station_config(bad_ref)
+
+        bad_power_type = copy.deepcopy(raw)
+        bad_power_type["roles"]["detector_power"]["device"] = "dmm_main"
+        with self.assertRaisesRegex(ValueError, "非电源设备"):
+            normalize_station_config(bad_power_type)
+
+        bad_dmm_type = copy.deepcopy(raw)
+        bad_dmm_type["roles"]["dmm"]["device"] = "it6332a_main"
+        with self.assertRaisesRegex(ValueError, "不兼容设备"):
+            normalize_station_config(bad_dmm_type)
+
+        bad_dmm_ch = copy.deepcopy(raw)
+        bad_dmm_ch["roles"]["dmm"]["channel"] = 1
+        with self.assertRaisesRegex(ValueError, "不应包含 channel"):
+            normalize_station_config(bad_dmm_ch)
+
+        bad_conn_type = copy.deepcopy(raw)
+        bad_conn_type["devices"]["udp_bad"] = {
+            "driver": "udp6730",
+            "connection": {"type": "visa", "visa_resource": "USB0::BAD::INSTR"},
+        }
+        with self.assertRaisesRegex(ValueError, "connection.type"):
+            normalize_station_config(bad_conn_type)
+
+        bad_dup_ch = copy.deepcopy(raw)
+        bad_dup_ch["roles"]["cooler_power"]["channel"] = 1
+        with self.assertRaisesRegex(ValueError, "重复绑定"):
+            normalize_station_config(bad_dup_ch)
+
 
 class Step3StateAndDiagnostics(unittest.TestCase):
     def _base_config(self, tmp_dir):
         base = load_station(DEFAULT_STATION)
+        base["sdk_dir"] = str(SDK_BIN_DIR)
         base["output_dir"] = str(Path(tmp_dir) / "runs")
-        base["raw_source"] = str(Path(__file__).resolve().parents[3] / "dll_frame" / "examples" / "data" / "tc002a_640")
+        base["raw_source"] = str(_ensure_raw_source(tmp_dir))
+        base["profile"] = _ensure_profile(tmp_dir, base["profile"])
         base["allow_simulated_capture"] = True
         base["detector_boot_wait_sec"] = 0
         return base
 
     def test_precheck_failure_still_creates_attempt_and_result_json(self):
         with tempfile.TemporaryDirectory() as tmp:
+            if not (SDK_BIN_DIR / "IR_station.dll").is_file():
+                self.skipTest("SDK bin not available; set IR_SDK_ROOT or IR_SDK_BIN_DIR")
             cfg = self._base_config(tmp)
             station = Station(cfg, lambda _m: None)
             station.sdk = SimpleNamespace(
@@ -192,6 +350,8 @@ class Step3StateAndDiagnostics(unittest.TestCase):
 
     def test_uncertain_register_write_enters_awaiting_decision_without_retry(self):
         with tempfile.TemporaryDirectory() as tmp:
+            if not (SDK_BIN_DIR / "IR_station.dll").is_file():
+                self.skipTest("SDK bin not available; set IR_SDK_ROOT or IR_SDK_BIN_DIR")
             cfg = self._base_config(tmp)
             apply_calls = [0]
 
@@ -263,6 +423,8 @@ class Step3StateAndDiagnostics(unittest.TestCase):
 
     def test_capture_retries_once_on_transient_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
+            if not (SDK_BIN_DIR / "IR_station.dll").is_file():
+                self.skipTest("SDK bin not available; set IR_SDK_ROOT or IR_SDK_BIN_DIR")
             cfg = self._base_config(tmp)
             cfg["settings"] = {**cfg["settings"], "frames": 2, "discard": 0}
             real_bench = Bench(cfg)
@@ -387,6 +549,8 @@ class Step3StateAndDiagnostics(unittest.TestCase):
 
     def test_power_preserving_retest_a_b_a_zero_power_off_commands(self):
         with tempfile.TemporaryDirectory() as tmp:
+            if not (SDK_BIN_DIR / "IR_station.dll").is_file():
+                self.skipTest("SDK bin not available; set IR_SDK_ROOT or IR_SDK_BIN_DIR")
             cfg = self._base_config(tmp)
             cfg["settings"] = {**cfg["settings"], "frames": 2, "discard": 0}
             real_bench = Bench(cfg)
@@ -395,7 +559,7 @@ class Step3StateAndDiagnostics(unittest.TestCase):
             real_bench.set_power_output = lambda *_a: {"enabled": True, "set_voltage": 12.0,
                                                       "set_current": 2.0, "voltage": 12.0, "current": 0.25}
             applied_timings = []
-            real_bench.apply = lambda frames, _ev: applied_timings.append(frames)
+            real_bench.apply = lambda frames, _ev, *_a: applied_timings.append(frames)
             station = Station(cfg, lambda _m: None)
             station.sdk = real_bench
             try:
@@ -412,3 +576,77 @@ class Step3StateAndDiagnostics(unittest.TestCase):
                 self.assertEqual(len(applied_timings), 3)
             finally:
                 station.close()
+
+    def test_real_bench_shared_it6332a_and_native_cli_capabilities(self):
+        if not (SDK_BIN_DIR / "IR_station.dll").is_file():
+            self.skipTest("SDK bin not available; set IR_SDK_ROOT or IR_SDK_BIN_DIR")
+        it_ctrl = It6332a()
+        dmm_ctrl = Dmm6500(mode="DIODE", value=0.6125)
+        udp_ctrl = Udp6730(voltage=12.0, current_limit=2.0, output=False)
+        it_srv, it_port, it_stop, it_t = _serve_lines(it_ctrl.handle)
+        dmm_srv, dmm_port, dmm_stop, dmm_t = _serve_lines(dmm_ctrl.handle)
+        udp_srv, udp_port, udp_stop, udp_t = _serve_lines(udp_ctrl.handle)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                cfg = self._base_config(tmp)
+                raw_dir = Path(cfg["raw_source"])
+                cfg["devices"] = {
+                    "it6332a_main": {
+                        "driver": "it6332a",
+                        "connection": {"type": "tcp", "host": "127.0.0.1", "tcp_port": it_port, "timeout_ms": 1000},
+                    },
+                    "dmm_main": {
+                        "driver": "dmm6500",
+                        "connection": {"type": "tcp", "host": "127.0.0.1", "tcp_port": dmm_port, "timeout_ms": 1000},
+                    },
+                    "udp6730_main": {
+                        "driver": "udp6730",
+                        "connection": {"type": "tcp", "host": "127.0.0.1", "tcp_port": udp_port, "timeout_ms": 1000},
+                    },
+                }
+                cfg["roles"] = {
+                    "detector_power": {"device": "it6332a_main", "channel": 1},
+                    "cooler_power": {"device": "it6332a_main", "channel": 2},
+                    "dmm": {"device": "dmm_main"},
+                }
+                station = Station(cfg, lambda _m: None)
+                try:
+                    tel = station.telemetry()
+                    self.assertIsInstance(tel["detector_power"], dict)
+                    self.assertIsInstance(tel["cooler_power"], dict)
+                    self.assertAlmostEqual(tel["dmm"], 0.6125, places=4)
+                    self.assertEqual(set(station.bench().handles.keys()), {"it6332a_main", "dmm_main"})
+                finally:
+                    station.close()
+
+                # Native CLI Case A for shared IT6332A (IR_POWER_CAP_SET supported -> --check=0, --run=0)
+                cli_res = run_case_a_it6332a_cli(cfg, Path(tmp), raw_replay=raw_dir)
+                self.assertEqual(cli_res["check_returncode"], 0)
+                self.assertEqual(cli_res["cli_result"]["run_status"], "COMPLETED")
+                self.assertEqual(cli_res["cli_result"]["cleanup_status"], 0)
+                self.assertEqual(it_ctrl.output, [False, False, False])
+
+                # Native CLI capability check for UDP6730 (no IR_POWER_CAP_SET -> --check=10 / IR_UNSUPPORTED)
+                udp_station = build_native_cli_station(cfg, raw_dir, ("udp6730_main",))
+                st_path = Path(tmp) / "udp_station.json"
+                rec_path = Path(tmp) / "udp_bad_set.json"
+                st_path.write_text(json.dumps(udp_station), encoding="utf-8")
+                rec_path.write_text(json.dumps({
+                    "schemav": 1,
+                    "recipe_id": "udp-set-unsupported",
+                    "limits": [],
+                    "steps": [{"id": "set", "type": "power_set", "device": "udp6730_main",
+                               "channel": 1, "voltage_v": 12.0, "current_limit_a": 2.0}],
+                }), encoding="utf-8")
+                import subprocess
+                proc = subprocess.run(
+                    [str(SDK_BIN_DIR / "ir_run_recipe.exe"), "--check",
+                     "--station", str(st_path), "--recipe", str(rec_path)],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                )
+                self.assertEqual(proc.returncode, 10, proc.stderr)
+        finally:
+            for ev, srv, t in ((it_stop, it_srv, it_t), (dmm_stop, dmm_srv, dmm_t), (udp_stop, udp_srv, udp_t)):
+                ev.set()
+                srv.close()
+                t.join(2)

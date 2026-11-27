@@ -1,9 +1,17 @@
+import os
 import unittest
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from bench import Bench, commands, read_profile
+
+
+def _resolve_sdk_and_raw():
+    sdk_root = Path(os.environ.get("IR_SDK_ROOT") or (Path(__file__).resolve().parents[3] / "dll_frame"))
+    sdk_dir = Path(os.environ.get("IR_SDK_BIN_DIR") or (sdk_root / "实验" / "build-release" / "bin"))
+    raw_dir = Path(os.environ.get("IR_RAW_SOURCE_DIR") or (sdk_root / "examples" / "data" / "tc002a_640"))
+    return sdk_dir, raw_dir
 
 
 class WireFormat(unittest.TestCase):
@@ -57,22 +65,35 @@ class WireFormat(unittest.TestCase):
         self.assertEqual(closed, ["detector", "dmm"])
 
     def test_capture_reuses_batch_buffers(self):
-        repo_root = Path(__file__).resolve().parents[3]
-        sdk_dir = repo_root / "dll_frame" / "实验" / "build-release" / "bin"
-        raw_dir = repo_root / "dll_frame" / "examples" / "data" / "tc002a_640"
-        bench = Bench({"sdk_dir": str(sdk_dir), "raw_source": str(raw_dir), "camera": "FX3"})
-        try:
-            p1, _, _, _ = bench.capture(2, 0)
-            cache1 = bench._batch_cache
-            p2, _, _, _ = bench.capture(2, 0)
-            cache2 = bench._batch_cache
-            self.assertEqual(p1.ctypes.data, p2.ctypes.data)
-            self.assertEqual(cache1[5].ctypes.data, cache2[5].ctypes.data)  # mean_map
-            self.assertEqual(cache1[6].ctypes.data, cache2[6].ctypes.data)  # noise
-            p3, _, _, _ = bench.capture(3, 0)
-            self.assertNotEqual(p1.ctypes.data, p3.ctypes.data)
-        finally:
-            bench.close()
+        sdk_dir, raw_dir = _resolve_sdk_and_raw()
+        if not (sdk_dir / "IR_station.dll").is_file():
+            self.skipTest("SDK bin not available; set IR_SDK_ROOT or IR_SDK_BIN_DIR")
+        with TemporaryDirectory() as tmp:
+            if not raw_dir.is_dir():
+                import csv
+                import numpy as np
+                raw_dir = Path(tmp) / "raw_replay"
+                raw_dir.mkdir()
+                np.arange(8 * 4 * 4, dtype="<u2").reshape(8, 4, 4).tofile(raw_dir / "frames.raw")
+                with (raw_dir / "frames.csv").open("w", newline="", encoding="utf-8") as f:
+                    w = csv.writer(f)
+                    w.writerow(["frame_index", "width", "height", "stride_bytes", "pixel_format", "bit_depth",
+                                "endianness", "sequence", "timestamp_ns", "time_origin", "lost_frames"])
+                    for i in range(8):
+                        w.writerow([i, 4, 4, 8, "RAW16_LE", 16, "little", i + 1, (i + 1) * 20_000_000, 1, 0])
+            bench = Bench({"sdk_dir": str(sdk_dir), "raw_source": str(raw_dir), "camera": "FX3"})
+            try:
+                p1, _, _, _ = bench.capture(2, 0)
+                cache1 = bench._batch_cache
+                p2, _, _, _ = bench.capture(2, 0)
+                cache2 = bench._batch_cache
+                self.assertEqual(p1.ctypes.data, p2.ctypes.data)
+                self.assertEqual(cache1[5].ctypes.data, cache2[5].ctypes.data)  # mean_map
+                self.assertEqual(cache1[6].ctypes.data, cache2[6].ctypes.data)  # noise
+                p3, _, _, _ = bench.capture(3, 0)
+                self.assertNotEqual(p1.ctypes.data, p3.ctypes.data)
+            finally:
+                bench.close()
 
 
 if __name__ == "__main__":
