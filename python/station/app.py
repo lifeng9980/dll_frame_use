@@ -48,8 +48,12 @@ _ROLE_EXPECTED_DRIVERS = {
 }
 
 
-def _is_power_role(role_name):
-    return role_name in ("detector_power", "cooler_power") or role_name.endswith("_power")
+def _is_power_role(role_name, driver=None):
+    if role_name in ("detector_power", "cooler_power"):
+        return True
+    if role_name in _ROLE_EXPECTED_DRIVERS:
+        return False
+    return driver in POWER_DRIVERS
 
 
 def _unique_device_id(devices, base_name):
@@ -187,7 +191,12 @@ def normalize_station_config(raw_config, base_dir=None):
         if dev_id not in devices:
             raise ValueError(f"roles.{role_name} 引用了未定义的设备 {dev_id!r}")
         driver = devices[dev_id]["driver"]
-        if _is_power_role(role_name):
+        if role_name in _ROLE_EXPECTED_DRIVERS:
+            if driver not in _ROLE_EXPECTED_DRIVERS[role_name]:
+                raise ValueError(f"roles.{role_name} 引用了不兼容设备 {dev_id!r} ({driver})")
+            if "channel" in role_cfg:
+                raise ValueError(f"roles.{role_name} 不应包含 channel")
+        elif _is_power_role(role_name, driver):
             if driver not in POWER_DRIVERS:
                 raise ValueError(f"roles.{role_name} 引用了非电源设备 {dev_id!r} ({driver})")
             channel = role_cfg.get("channel")
@@ -197,11 +206,6 @@ def normalize_station_config(raw_config, base_dir=None):
             if endpoint in seen_endpoints:
                 raise ValueError(f"电源物理通道重复绑定: {dev_id} CH{channel}")
             seen_endpoints.add(endpoint)
-        elif role_name in _ROLE_EXPECTED_DRIVERS:
-            if driver not in _ROLE_EXPECTED_DRIVERS[role_name]:
-                raise ValueError(f"roles.{role_name} 引用了不兼容设备 {dev_id!r} ({driver})")
-            if "channel" in role_cfg:
-                raise ValueError(f"roles.{role_name} 不应包含 channel")
         else:
             raise ValueError(f"roles.{role_name} 为未知角色")
 
@@ -236,7 +240,12 @@ class Station:
 
     def power_roles(self):
         roles = self.config.get("roles") or {}
-        return {name: cfg for name, cfg in roles.items() if _is_power_role(name)}
+        devices = self.config.get("devices") or {}
+        return {
+            name: cfg
+            for name, cfg in roles.items()
+            if _is_power_role(name, devices.get(cfg.get("device"), {}).get("driver"))
+        }
 
     def supply(self, role_name):
         if role_name not in self.supplies:

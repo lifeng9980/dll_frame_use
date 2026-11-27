@@ -261,6 +261,18 @@ class DetectorPowerSession(unittest.TestCase):
         self.assertNotEqual(dmm_dev_id, "dmm_main")
         self.assertEqual(norm_col["devices"][dmm_dev_id]["driver"], "dmm6500")
 
+        # Legacy custom power role names (e.g. aux_heater) without *_power suffix must remain valid
+        raw_aux = copy.deepcopy(raw)
+        raw_aux["power_devices"]["aux_it"] = {"driver": "it6332a", "port": "COM9"}
+        raw_aux["power_roles"]["aux_heater"] = {"device": "aux_it", "channel": 1}
+        norm_aux = normalize_station_config(raw_aux)
+        self.assertIn("aux_heater", Station(norm_aux, lambda _m: None).power_roles())
+
+        raw_aux_dup = copy.deepcopy(raw_aux)
+        raw_aux_dup["power_roles"]["aux_heater"] = {"device": "dp100_main", "channel": 1}
+        with self.assertRaisesRegex(ValueError, "重复绑定"):
+            normalize_station_config(raw_aux_dup)
+
     def test_unified_example_and_role_prechecks(self):
         example_path = Path(DEFAULT_STATION).parent / "station.example.json"
         cfg = load_station(example_path)
