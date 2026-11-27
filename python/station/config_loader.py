@@ -681,9 +681,17 @@ class FeatureSpec:
 
 @dataclass(frozen=True)
 class FeatureTable:
+    """GenICam-lite node table plus the optional ``detector_encoding`` formula block.
+
+    ``detector_encoding`` carries what GenICam has no vocabulary for (DAC conversion, phase code
+    scaling, clock divider base, timing frame widths, response polarity).  It stays an opaque dict
+    here so this loader remains the single descriptor reader; ``detector_adapter`` validates it.
+    """
+
     model: str
     features: tuple[FeatureSpec, ...]
     by_name: dict[str, FeatureSpec]
+    detector_encoding: dict = field(default_factory=dict)
 
 
 def load_feature_table(path):
@@ -751,4 +759,8 @@ def load_feature_table(path):
         for target in spec.invalidates:
             if target not in by_name:
                 raise ValueError(f"feature {spec.name}.invalidates 引用了不存在的节点 {target!r}")
-    return FeatureTable(model=str(raw.get("model") or ""), features=tuple(specs), by_name=by_name)
+    encoding = raw.get("detector_encoding") or {}
+    if not isinstance(encoding, dict):
+        raise ValueError("detector_encoding 必须为对象")
+    return FeatureTable(model=str(raw.get("model") or ""), features=tuple(specs), by_name=by_name,
+                        detector_encoding=dict(encoding))

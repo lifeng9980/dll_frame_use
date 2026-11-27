@@ -21,7 +21,7 @@ sys.path.insert(0, str(STATION_DIR))
 if str(SIM_DIR) not in sys.path:
     sys.path.insert(0, str(SIM_DIR))
 
-from app import DEFAULT_STATION, Station, load_station  # noqa: E402
+from station_core import DEFAULT_STATION, Station, load_station  # noqa: E402  (Qt-free core)
 from bench import sdk_connection_payload  # noqa: E402
 from ir_sim_devices import Blackbody  # noqa: E402
 from powers import expect_rating  # noqa: E402

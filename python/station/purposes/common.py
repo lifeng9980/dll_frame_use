@@ -30,6 +30,7 @@ import urllib.error
 import urllib.request
 from config_loader import load_analysis_config, load_station, validate_calc_integration_sync
 from sdk_binding import traceability_metadata
+from station_core import Station
 
 STATION_DIR = Path(__file__).resolve().parents[1]
 USE_ROOT = STATION_DIR.parents[1]
@@ -42,6 +43,11 @@ DETECTOR_STEPS = tuple(DETECTOR_STEPS)  # canonical order, re-exported from benc
 
 # σ convention used for every station capture (0 = population N, 1 = sample N-1).
 CAPTURE_SAMPLE_STD = 0
+
+# Operator manual-review verdicts accepted by :func:`record_manual_review`.
+REVIEW_DECISIONS = ("pass", "fail", "inconclusive")
+RESTART_HISTORY_LIMIT = 20
+MANUAL_REVIEW_HISTORY_LIMIT = 50
 
 POWER_ON_I_DETECTOR_A = 0.01
 POWER_ON_I_COOLER_A = 0.1
@@ -690,6 +696,36 @@ class PurposeContext:
     def initialize(self):
         self.provider.initialize(self)
 
+    def set_gpol(self, gpol_v):
+        """Re-apply the detector GPOL bias (provider override or the SDK C ABI)."""
+        provider_set = getattr(self.provider, "set_gpol", None)
+        if provider_set is not None:
+            return provider_set(self, float(gpol_v))
+        det_id, det_cfg = self.detector_device()
+        return self.station.bench().set_detector_gpol(det_id, det_cfg, float(gpol_v))
+
+    def apply_timing(self, integration_us, frame_hz, settings=None):
+        """Re-apply integration/frame timing.
+
+        ``settings`` carries extra timing overrides (``empty_us`` / clock …).  A provider timing hook
+        keeps ownership of the detector write path; when an override is declared the timing frame is
+        additionally written so the declared value is what the detector actually sees.
+        """
+        integration_us, frame_hz = int(integration_us), int(frame_hz)
+        overrides = dict(settings or {})
+        merged = dict(self.settings)
+        merged.update(overrides)
+        merged.update(integration_us=integration_us, frame_hz=frame_hz)
+        if "empty_us" not in overrides:
+            merged["empty_us"] = max(0, 1_000_000 // frame_hz - integration_us)
+        provider_apply = getattr(self.provider, "apply_timing", None)
+        result = provider_apply(self, integration_us, frame_hz) if provider_apply is not None else None
+        if (provider_apply is None or "empty_us" in overrides) and self.role("detector").get("device") is not None:
+            det_id, det_cfg = self.detector_device()
+            result = self.station.bench().apply(commands("timing", merged, self.profile_data),
+                                                self.log, det_id, det_cfg)
+        return result
+
     # ---- blackbody / dmm
     def _resolve_blackbody_setpoint(self, target_c):
         requested = float(target_c)
@@ -890,8 +926,13 @@ safe_power_on = _safe_on
 
 
 def run_with_power_cycle(ctx, body, *, skip_detector_on_initially=False, power_off_only=False,
-                         cooler_wait_s=None):
-    """Strict lifecycle: pre-off -> safe on -> init -> body -> finally safe off (detector before cooler)."""
+                         cooler_wait_s=None, reuse_power_state=False):
+    """Strict lifecycle: pre-off -> safe on -> init -> body -> finally safe off (detector before cooler).
+
+    ``reuse_power_state=True`` is used by :func:`retest_purpose` for a ``RestartPoint`` that declares
+    ``require_power_cycle=False``: the current power state is kept, but the detector link is closed
+    and the full initialisation sequence is replayed so no register write is assumed reversible.
+    """
     audit = ctx.audit
     cooler_wait_s = COOLER_ON_WAIT_S if cooler_wait_s is None else float(cooler_wait_s)
     prepare = getattr(ctx.provider, "prepare", None)
@@ -900,6 +941,11 @@ def run_with_power_cycle(ctx, body, *, skip_detector_on_initially=False, power_o
     try:
         ctx.close_detector()
         _record(audit, "close_detector", None, "释放探测器串口与 FX3", True)
+        if reuse_power_state:
+            _record(audit, "reuse_power_state", None, "保持当前供电，按 RestartPoint 重放前置条件", True)
+            if not power_off_only:
+                ctx.initialize()
+            return body()
         _safe_off(ctx, "detector_power", threshold=POWER_OFF_I_DETECTOR_A, wait_s=0.0,
                   retries=DETECTOR_OFF_RETRIES, audit=audit)
         _safe_off(ctx, "cooler_power", threshold=POWER_OFF_I_COOLER_A, wait_s=COOLER_OFF_WAIT_S,
@@ -933,40 +979,308 @@ def run_with_power_cycle(ctx, body, *, skip_detector_on_initially=False, power_o
                 _record(audit, "safe_off", "cooler_power", f"失败: {exc}", False)
 
 
+# --------------------------------------------------------------------------- restart points
+
+
+@dataclass
+class RestartPoint:
+    """Explicit description of where a purpose must be re-entered from after a failure.
+
+    A restart point never assumes that hardware state can be rolled back: it declares every
+    precondition (power state, blackbody target, GPOL bias, integration/frame timing) that must be
+    re-applied from scratch before the retest captures anything.
+    """
+
+    purpose_id: str
+    step_name: str
+    reason: str
+    blackbody_c: float | None = None
+    gpol_v: float | None = None
+    integration_us: int | None = None
+    frame_hz: int | None = None
+    require_power_cycle: bool = True
+    notes: str | None = None
+    settings: dict = field(default_factory=dict)
+    created_utc: str = field(default_factory=utc_now)
+
+    def __post_init__(self):
+        for name in ("purpose_id", "step_name", "reason"):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"RestartPoint.{name} 必须为非空字符串，当前为 {value!r}")
+        if not isinstance(self.require_power_cycle, bool):
+            raise ValueError(f"RestartPoint.require_power_cycle 必须为布尔值，当前为 {self.require_power_cycle!r}")
+        for name in ("blackbody_c", "gpol_v"):
+            value = getattr(self, name)
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+                raise ValueError(f"RestartPoint.{name} 必须为有限数值，当前为 {value!r}")
+            setattr(self, name, float(value))
+        for name in ("integration_us", "frame_hz"):
+            value = getattr(self, name)
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(f"RestartPoint.{name} 必须为正整数，当前为 {value!r}")
+        if (self.integration_us is None) != (self.frame_hz is None):
+            raise ValueError("RestartPoint 重放 timing 需要同时声明 integration_us 与 frame_hz")
+        if self.settings is None:
+            self.settings = {}
+        if not isinstance(self.settings, dict):
+            raise ValueError("RestartPoint.settings 必须为对象")
+        if self.notes is not None and not isinstance(self.notes, str):
+            raise ValueError("RestartPoint.notes 必须为字符串或 None")
+        if not isinstance(self.created_utc, str) or not self.created_utc.strip():
+            raise ValueError("RestartPoint.created_utc 必须为 ISO 时间字符串")
+
+    def to_dict(self):
+        return {
+            "purpose_id": self.purpose_id,
+            "step_name": self.step_name,
+            "reason": self.reason,
+            "blackbody_c": self.blackbody_c,
+            "gpol_v": self.gpol_v,
+            "integration_us": self.integration_us,
+            "frame_hz": self.frame_hz,
+            "require_power_cycle": self.require_power_cycle,
+            "notes": self.notes,
+            "settings": dict(self.settings),
+            "created_utc": self.created_utc,
+        }
+
+    @classmethod
+    def from_dict(cls, raw):
+        if not isinstance(raw, dict):
+            raise ValueError("RestartPoint 必须为对象")
+        known = {"purpose_id", "step_name", "reason", "blackbody_c", "gpol_v", "integration_us",
+                 "frame_hz", "require_power_cycle", "notes", "settings", "created_utc"}
+        unknown = sorted(set(raw) - known)
+        if unknown:
+            raise ValueError(f"RestartPoint 存在未知字段: {', '.join(unknown)}")
+        return cls(**raw)
+
+
+def _as_restart_point(value):
+    return value if isinstance(value, RestartPoint) else RestartPoint.from_dict(value)
+
+
+def apply_restart_point(ctx, restart_point, *, blackbody_timeout_s=None):
+    """Re-apply every precondition declared by ``restart_point`` (never assume reversibility)."""
+    rp = _as_restart_point(restart_point)
+    audit = ctx.audit
+    applied = []
+    if rp.blackbody_c is not None:
+        reading = ctx.set_blackbody(float(rp.blackbody_c))
+        _record(audit, "restart_blackbody_set", "blackbody",
+                json.dumps({"target_c": float(rp.blackbody_c), "reading": reading}, ensure_ascii=False,
+                           default=_json_default), True)
+        timeout_s = float(blackbody_timeout_s if blackbody_timeout_s is not None
+                          else ctx.config.get("blackbody_settle_timeout_s", 600.0))
+        stable = ctx.wait_blackbody(float(rp.blackbody_c), timeout_s=timeout_s)
+        passed = bool(stable.get("passed"))
+        _record(audit, "restart_blackbody_stable", "blackbody",
+                json.dumps(stable, ensure_ascii=False, default=_json_default), passed)
+        if not passed:
+            raise RuntimeError(f"重启点黑体 {rp.blackbody_c:.3f} °C 未达稳，拒绝重测采集")
+        applied.append({"action": "blackbody", "target_c": float(rp.blackbody_c),
+                        "actual_c": reading.get("actual_c") if isinstance(reading, dict) else None,
+                        "tolerance_c": stable.get("tolerance_c")})
+    if rp.gpol_v is not None:
+        ctx.set_gpol(float(rp.gpol_v))
+        _record(audit, "restart_gpol", "detector", f"GPOL -> {rp.gpol_v:.4f} V", True)
+        applied.append({"action": "gpol", "gpol_v": float(rp.gpol_v)})
+    if rp.integration_us is not None and rp.frame_hz is not None:
+        ctx.apply_timing(int(rp.integration_us), int(rp.frame_hz), settings=rp.settings)
+        detail = {"integration_us": int(rp.integration_us), "frame_hz": int(rp.frame_hz),
+                  "settings": dict(rp.settings)}
+        _record(audit, "restart_timing", "detector", json.dumps(detail, ensure_ascii=False), True)
+        applied.append({"action": "timing", **detail})
+    elif rp.integration_us is not None or rp.frame_hz is not None:
+        raise ValueError("RestartPoint 重放 timing 需要同时声明 integration_us 与 frame_hz")
+    return applied
+
+
+def retest_purpose(ctx, purpose_id, title, run_fn, restart_point, *, retest_of=None, notes=None,
+                   skip_detector_on_initially=False, power_off_only=False):
+    """Re-run a purpose from an explicit :class:`RestartPoint` and record the traceability."""
+    rp = _as_restart_point(restart_point)
+    if rp.purpose_id != purpose_id:
+        raise ValueError(f"RestartPoint.purpose_id {rp.purpose_id!r} 与重测目的 {purpose_id!r} 不一致")
+    retest_of = str(retest_of or purpose_id)
+    trace = {"restart_point": rp.to_dict(), "retest_of": retest_of, "restart_applied": []}
+    _record(ctx.audit, "retest_start", rp.step_name,
+            f"retest_of={retest_of}; purpose={purpose_id}; reason={rp.reason}", True)
+    ctx.state.set("restart_point", rp.to_dict())
+    ctx.state.set("retest_of", retest_of)
+    history = list(ctx.state.get("restart_history") or [])
+    history.append({"purpose_id": purpose_id, "retest_of": retest_of, "restart_point": rp.to_dict(),
+                    "requested_utc": utc_now()})
+    ctx.state.set("restart_history", history[-RESTART_HISTORY_LIMIT:])
+    ctx.state.save()
+
+    def body(_ctx=None):
+        trace["restart_applied"] = apply_restart_point(ctx, rp)
+        _record(ctx.audit, "restart_preconditions", rp.step_name,
+                json.dumps([item["action"] for item in trace["restart_applied"]]), True)
+        result = run_fn(ctx)
+        return result if isinstance(result, dict) else {}
+
+    summary = None
+    try:
+        summary = execute_purpose(purpose_id, title, body, ctx,
+                                  skip_detector_on_initially=skip_detector_on_initially,
+                                  power_off_only=power_off_only,
+                                  reuse_power_state=not rp.require_power_cycle,
+                                  trace_extra=trace)
+        return summary
+    finally:
+        ctx.state.set("last_restart", {
+            "purpose_id": purpose_id,
+            "retest_of": retest_of,
+            "restart_point": rp.to_dict(),
+            "applied": [item["action"] for item in trace["restart_applied"]],
+            "status": (summary or {}).get("status", "error"),
+            "finished_utc": utc_now(),
+        })
+        ctx.state.save()
+
+
+# --------------------------------------------------------------------------- manual review
+
+
+def _write_json_atomic(path, payload):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False, default=_json_default),
+                   encoding="utf-8")
+    os.replace(tmp, path)
+    return path
+
+
+def record_manual_review(summary_path, *, decision, operator, note=None):
+    """Persist an operator manual-review verdict into an existing ``summary.json``.
+
+    The verdict is written to ``manual_review`` (current decision) and appended to
+    ``manual_review_history`` so every p01/p02 visual & RMS judgement stays auditable.
+    """
+    if isinstance(decision, str):
+        decision = decision.strip().lower()
+    if decision not in REVIEW_DECISIONS:
+        raise ValueError(f"decision 必须为 {', '.join(REVIEW_DECISIONS)} 之一，当前为 {decision!r}")
+    operator = str(operator or "").strip()
+    if not operator:
+        raise ValueError("operator 不能为空")
+    if note is not None and not isinstance(note, str):
+        raise ValueError("note 必须为字符串或 None")
+    path = Path(summary_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"未找到 summary.json: {path}")
+    summary = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(summary, dict):
+        raise ValueError(f"summary.json 顶层必须为对象: {path}")
+    record = {
+        "purpose_id": (summary.get("meta") or {}).get("purpose_id"),
+        "decision": decision,
+        "operator": operator,
+        "note": note.strip() if isinstance(note, str) and note.strip() else None,
+        "reviewed_utc": utc_now(),
+    }
+    history = summary.get("manual_review_history")
+    history = list(history) if isinstance(history, list) else []
+    history.append(dict(record))
+    summary["manual_review"] = dict(record)
+    summary["manual_review_history"] = history[-MANUAL_REVIEW_HISTORY_LIMIT:]
+    _write_json_atomic(path, summary)
+    return {"summary_json": str(path), "manual_review": summary["manual_review"],
+            "manual_review_history": summary["manual_review_history"]}
+
+
 # --------------------------------------------------------------------------- scan helpers
 
 
-def find_integration_for_target(ctx, target_dn, tolerance_dn, *, gpol_v, frame_hz, lo_us, hi_us,
-                                frames=None, discard=None, max_iterations=14):
+def _capture_slope_probes(ctx, *, gpol_v, frame_hz, lo_us, hi_us, frames, discard, tolerance_dn):
+    """Probe the response polarity (``mean_dn`` vs ``integration_us``) with <=3 captures."""
     lo, hi = int(lo_us), int(hi_us)
+    points = [lo] if lo >= hi else [lo, (lo + hi) // 2, hi]
+    probes = []
+    for integration in points:
+        result = ctx.capture(integration_us=integration, frame_hz=frame_hz, gpol_v=gpol_v,
+                             frames=frames, discard=discard)
+        probes.append({"integration_us": integration, **result.to_summary()})
+    threshold = max(abs(float(tolerance_dn)), 1e-9)
     best = None
+    for earlier, later in zip(probes, probes[1:]):
+        delta = float(later["mean_dn"]) - float(earlier["mean_dn"])
+        if abs(delta) > threshold and (best is None or abs(delta) > abs(best)):
+            best = delta
+    if best is None:
+        return 1, "auto_fallback", probes
+    return (1 if best > 0 else -1), "auto", probes
+
+
+def find_integration_for_target(ctx, target_dn, tolerance_dn, *, gpol_v, frame_hz, lo_us, hi_us,
+                                frames=None, discard=None, max_iterations=14, slope_sign="auto"):
+    """Bisect ``integration_us`` for ``target_dn``, honouring the detector response polarity.
+
+    ``slope_sign`` is ``+1`` (mean DN rises with integration time), ``-1`` (TC002A real bench: mean
+    DN falls as integration grows) or ``"auto"`` (default: probe the endpoints first).  A fixed sign
+    keeps the historical call-sites free of extra captures while still searching in the right
+    direction; ``"auto"`` costs at most three probe captures.
+    """
+    lo, hi = int(lo_us), int(hi_us)
+    if lo > hi:
+        raise ValueError(f"lo_us ({lo}) 不能大于 hi_us ({hi})")
+    target = float(target_dn)
+    tolerance = abs(float(tolerance_dn))
     history = []
+    probes = []
+    if slope_sign == "auto" or slope_sign is None:
+        sign, source, probes = _capture_slope_probes(
+            ctx, gpol_v=gpol_v, frame_hz=frame_hz, lo_us=lo, hi_us=hi, frames=frames,
+            discard=discard, tolerance_dn=tolerance)
+        history.extend(probes)
+    else:
+        if isinstance(slope_sign, bool) or slope_sign not in (-1, 1):
+            raise ValueError(f"slope_sign 只能为 +1、-1 或 'auto'，当前为 {slope_sign!r}")
+        sign, source = int(slope_sign), "explicit"
+    best = None
     for _ in range(int(max_iterations)):
         mid = (lo + hi) // 2
         result = ctx.capture(integration_us=mid, frame_hz=frame_hz, gpol_v=gpol_v,
                              frames=frames, discard=discard)
         history.append({"integration_us": mid, **result.to_summary()})
-        delta = result.mean_dn - float(target_dn)
+        delta = result.mean_dn - target
         if best is None or abs(delta) < abs(best[1]):
             best = (mid, delta, result)
-        if abs(delta) <= float(tolerance_dn):
+        if abs(delta) <= tolerance:
             break
-        if delta > 0:
+        rising = delta > 0
+        if (sign > 0 and rising) or (sign < 0 and not rising):
             hi = mid - 1
         else:
             lo = mid + 1
         if lo > hi:
             break
-    integration, delta, result = best
+    if best is None:  # max_iterations <= 0 - still capture the midpoint once
+        result = ctx.capture(integration_us=(lo + hi) // 2, frame_hz=frame_hz, gpol_v=gpol_v,
+                             frames=frames, discard=discard)
+        history.append({"integration_us": (lo + hi) // 2, **result.to_summary()})
+        best = ((lo + hi) // 2, result.mean_dn - target, result)
+    integration, _delta, result = best
     return {
-        "target_dn": float(target_dn),
-        "tolerance_dn": float(tolerance_dn),
+        "target_dn": target,
+        "tolerance_dn": tolerance,
         "integration_us": int(integration),
         "mean_dn": float(result.mean_dn),
-        "delta_dn": float(result.mean_dn - float(target_dn)),
-        "reached": abs(result.mean_dn - float(target_dn)) <= float(tolerance_dn),
+        "delta_dn": float(result.mean_dn - target),
+        "reached": abs(result.mean_dn - target) <= tolerance,
         "gpol_v": float(gpol_v),
         "frame_hz": int(frame_hz),
+        "slope_sign": int(sign),
+        "slope_sign_source": source,
+        "slope_probes": probes,
         "history": history,
     }
 
@@ -1170,8 +1484,6 @@ def _make_station(options):
 
 def build_context(argv=None, *, station=None, provider=None, station_factory=None, provider_factory=None,
                   log=None):
-    from app import Station  # local import keeps purposes importable without PySide6 side effects
-
     args = build_parser().parse_args(argv)
     options = options_from_args(args)
     custom_station = station is not None or station_factory is not None
@@ -1194,7 +1506,7 @@ def build_context(argv=None, *, station=None, provider=None, station_factory=Non
 
 
 def execute_purpose(purpose_id, title, run_fn, ctx, *, skip_detector_on_initially=False,
-                    power_off_only=False, notes=None):
+                    power_off_only=False, notes=None, reuse_power_state=False, trace_extra=None):
     ctx.state.set("last_purpose", purpose_id)
     started = utc_now()
     body_result = {}
@@ -1202,7 +1514,8 @@ def execute_purpose(purpose_id, title, run_fn, ctx, *, skip_detector_on_initiall
     try:
         body_result = run_with_power_cycle(
             ctx, lambda: run_fn(ctx), skip_detector_on_initially=skip_detector_on_initially,
-            power_off_only=power_off_only, cooler_wait_s=ctx.options.power_wait_s)
+            power_off_only=power_off_only, cooler_wait_s=ctx.options.power_wait_s,
+            reuse_power_state=reuse_power_state)
         if body_result is None:
             body_result = {}
     except Exception as exc:  # keep artifacts for diagnosis
@@ -1236,6 +1549,8 @@ def execute_purpose(purpose_id, title, run_fn, ctx, *, skip_detector_on_initiall
         summary["power_cycle_audit"] = list(ctx.audit)
         summary["state"] = ctx.state.snapshot()
         summary.setdefault("status", "error" if error else "ok")
+        for key, value in (trace_extra or {}).items():
+            summary.setdefault(key, value)
         curves = summary.pop("curves_data", None)
         npz_payload = summary.pop("npz_payload", None)
         ctx.state.set(f"last_{purpose_id}_status", summary["status"])

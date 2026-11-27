@@ -30,4 +30,22 @@
     { name: "DetectorEnable", category: "RoicConfig256", type: "bool", access: "rw", visibility: "guru",   default: false, binding: { transport: "bitfield_blob", blob_id: "roic_cfg_256", bit_offset: 5, bit_length: 1 } },
     { name: "CommitConfigBits", category: "RoicConfig256", type: "command", access: "wo", visibility: "expert", binding: { transport: "detector_cmd", cmd: "0x52", byte_length: 32 } },
   ],
+
+  // 探测器编码公式（GenICam 无对应词汇的协议细节；由 detector_adapter 校验与解释）
+  // response_slope_sign = -1：实机桌面观测到 mean_dn 随 integration_us 增大而减小（减积分泄放极性）
+  detector_encoding: {
+    model: "TC002A",
+    response_slope_sign: -1,
+    valid_bits: 16,
+    config_blob: { command: "0x52", byte_length: 32, undefined_bit_value: 0, bit_order: "lsb0" },
+    clock:  { min_mhz: 2, max_mhz: 320, divider_base: 320, bytes: 1 },
+    sample: { min_index: 0, max_index: 255, bytes: 1 },
+    phase:  { ns_per_code: 35.84, code_bytes: 2, suffix: "0x01" },
+    timing: { frame_period_us: 1000000, max_frame_hz: 1000000, max_integration_us: 1000000, max_empty_us: 16777215, bytes: 3 },
+    voltage_groups: [
+      { group: "fine",   codes: ["0x11", "0x12", "0x13", "0x17"], dac: { offset_v: 1.41, gain: 204.8 } },
+      { group: "normal", codes: ["0x14", "0x15", "0x16", "0x18"], dac: { offset_v: 1.488, gain: 1000000.0, divisor: 3906.0 } },
+      { group: "bias",   codes: ["0x21", "0x22", "0x23", "0x24", "0x25", "0x26", "0x27", "0x28", "0x29", "0x31", "0x32"], dac: { gain: 65535.0, divisor: 5.0 } },
+    ],
+  },
 }

@@ -1,7 +1,7 @@
 # IR SDK 与红外探测器工位可交接开发文档
 
 > **文档基线**：`2026-11-27` · **适用对象**：接手本项目的 C++ SDK 研发、Python 工位开发与测试/HIL 联调工程师
-> **仓库基线**：`dll_frame`（`feat/plugin-arch` @ `1c5c7a3`） · `dll_frame_use`（`main` @ `a99d75f`） · `optmeas-usb`（`2967a4e` / `FPA测试上位机-v1.1.3`）
+> **仓库基线**：`dll_frame`（`feat/plugin-arch` @ `1c5c7a3`） · `dll_frame_use`（`main` @ `088d867`） · `optmeas-usb`（`2967a4e` / `FPA测试上位机-v1.1.3`）
 > **前置背景文档**：跨仓拓扑、开源框架参考（`fw_ref`）与项目演进历史见 [CROSS_REPO_CONTEXT.md](CROSS_REPO_CONTEXT.md)。
 >
 > **隔离红线**：本手册属于内部跨仓工程交接文档，仅存于 `dll_frame_use/docs/`。**严禁**将本文件或跨仓关联路径（`optmeas-usb`、`D:\`、`C:\Users\`、`feat/plugin-arch` 等）带入 `dll_frame` 仓库或其客户交付包。
@@ -63,16 +63,36 @@ examples/ir_recipe_cli.cpp
 
 ### 工位交互式调用链路（`dll_frame_use`）
 ```text
-python/station/app.py (PySide6 GUI + Station 工作线程状态机)
-  ├─ python/station/powers.py (PowerRoleBinding + PowerObservation)
-  └─ python/station/bench.py (ctypes 绑定 IR_station.dll & IR_analysis.dll)
-       ├─ IR_OpenDevice(IR_DETECTOR_SERIAL=7)  ──→ COM5 探测器 0xCC 协议
-       ├─ IR_OpenDevice(IR_DMM6500=6)          ──→ NI-VISA USBTMC 万用表
-       ├─ IR_OpenDevice(IR_UDP6730=9)          ──→ COM6 原生串口 SCPI 电源
-       ├─ IR_OpenDevice(IR_EXTERNAL_POWER=10)  ──→ ir_dp100_bridge.dll (C++/CLI) ──→ ATK-DP100DLL(x64).dll ──→ DP100 HID
-       ├─ IR_OpenFrames / IR_ReadFrames        ──→ FX3 DirectShow (640×512 U16 RAW16)
-       └─ IR_FrameStatistics                   ──→ IR_analysis.dll
+python/station/app.py（薄向后兼容壳：re-export station_core + gui）
+  └─ python/station/gui.py（L3.5 薄 PySide6 壳：预览/曲线/手动控制/目的入口/人工复核面板）
+       ├─ python/station/purposes/（L4 二类测试目的 + RestartPoint 重测契约 + 人工判定写回）
+       └─ python/station/station_core.py（L3 零 Qt 核心：安全状态机/采集归属/attempt 归档）
+            ├─ python/station/powers.py (PowerRoleBinding + PowerObservation)
+            ├─ python/station/detector_adapter.py（L2 特性描述符驱动的探测器编码器）
+            │    └─ config/features/{tc002a,s07_h1a}.jsonc（GenICam-lite 描述符 + detector_encoding）
+            └─ python/station/bench.py（L1 台架工作流；寄存器协议已委托 detector_adapter）
+                 └─ python/station/sdk_binding.py（ctypes 绑定 + ABI 布局断言 + 追溯字段）
+                      ├─ IR_OpenDevice(IR_DETECTOR_SERIAL=7)  ──→ COM5 探测器 0xCC 协议
+                      ├─ IR_OpenDevice(IR_DMM6500=6)          ──→ NI-VISA USBTMC 万用表
+                      ├─ IR_OpenDevice(IR_UDP6730=9)          ──→ COM6 原生串口 SCPI 电源
+                      ├─ IR_OpenDevice(IR_EXTERNAL_POWER=10)  ──→ ir_dp100_bridge.dll (C++/CLI) ──→ ATK-DP100DLL(x64).dll ──→ DP100 HID
+                      ├─ IR_OpenFrames / IR_ReadFrames        ──→ FX3 DirectShow (640×512 U16 RAW16)
+                      ├─ IR_GetCaptureStats                   ──→ FrameQueue 计数/丢帧/估算 fps
+                      └─ IR_FrameStatistics / IR_BuildTwoPointNucF64 / IR_ApplyAffineMapF64
+                         / IR_FlickerDetect / IR_Noise3DBuildCalibDn ──→ IR_analysis.dll
 ```
+
+**`dll_frame_use` 四层职责划分（严禁跨层回写）**：
+
+| 层 | 模块 | 职责 | 禁止事项 |
+|---|---|---|---|
+| L1 | `sdk_binding.py` + `bench.py` | 纯 C ABI 绑定、结构体布局断言、设备句柄/批次缓存、采集批次 | 不含业务判定、不含 GUI、不含寄存器换算公式 |
+| L2 | `detector_adapter.py` + `config/features/*.jsonc` | 面阵特性描述符（寄存器码/DAC/位域/时序帧宽/响应极性）驱动的线协议编码 | 不打开设备、不写 IO、不依赖 Qt |
+| L3 | `station_core.py` | 安全锁、单线程采集归属、上下电依赖链、`run()` 状态机、`write_uncertain` 恢复守卫、追溯字段落盘 | **严禁 import PySide6/Qt** |
+| L3.5 | `gui.py` | 预览/曲线/手动控制/目的入口/人工复核面板（仅挂接，不持状态机） | 不直接调用 IR_* C ABI |
+| L4 | `purposes/` | 13 条二类测试目的、`RestartPoint` 重测契约、`record_manual_review` 人工判定写回 | 不改写 `station_core` 状态机语义 |
+
+> `app.py` 仅做向后兼容 re-export（`app.Station is station_core.Station`、`app.Window is gui.Window`），因此旧脚本、`test_app.py`、`test_phase1.py` 无需修改；需要零 Qt 的 CLI/目的/测试请直接 import `station_core` 或 `purposes.common`。
 
 ## 1.3 `ir_dp100_bridge.dll` 如何将 .NET CLR 隔离在核心双库之外
 
@@ -320,9 +340,10 @@ python/station/app.py (PySide6 GUI + Station 工作线程状态机)
 
 - 默认 `profile` 指向 `../../FPA测试上位机-v1.1.3/config/detector_profiles/current_detector.jsonc`（当前为 TC002A；同目录另有 17 型号 `*_RECOMMEND.jsonc`）。
 - 工位**只读**该文件，绝不写回；每次 `Station.run()` 解析后会将快照落盘至尝试目录的 `detector.json` 供追溯。
-- `bench.py` 的 `commands()` 严格校验：
-  - `voltage_config`：`fine` 4 路、`normal` 4 路、`bias` 11 路，均为 `0–5 V` 有限数值；
-  - `config_data`：`command == 0x52`、`byte_length` 为 `1..255`、`fields[].value` 仅含 `'0'/'1'`、长度等于 `bit_length` 且位区间不重叠（位序约定：`value` 首字符对应 `start_bit`，不反转）。
+- `bench.py` 的 `commands()` 现为瘦兼容委托，真实编码由 `detector_adapter.DetectorAdapter` 根据 `config/features/<fpa>.jsonc` 执行，校验语义不变：
+  - `voltage_config`：分组数量与寄存器码由描述符 `detector_encoding.voltage_groups` 决定（TC002A：`fine` 4 路、`normal` 4 路、`bias` 11 路），均为 `0–5 V` 有限数值；
+  - `config_data`：`command` 必须等于描述符的 commit 命令（TC002A 为 `0x52`）、`byte_length` 为 `1..255`、`fields[].value` 仅含 `'0'/'1'`、长度等于 `bit_length` 且位区间不重叠（位序约定：`value` 首字符对应 `start_bit`，不反转）。
+- 描述符缺口/漂移会 fail-fast：`detector_encoding` 缺失 `response_slope_sign`、`config_blob.command` 与 feature 绑定不一致、缺少 `clock_mhz/sample/phase_ns/integration_us/empty_us` 任一寄存器绑定，均在构建 `DetectorAdapter` 时抛错。
 - 如需脱离原上位机目录独立部署，可复制所需 JSONC 到 `dll_frame_use` 内并在 `station.local.json` 修改 `profile` 路径。
 
 ---
@@ -331,7 +352,7 @@ python/station/app.py (PySide6 GUI + Station 工作线程状态机)
 
 ## 4.1 `Station` 状态机
 
-状态由 `app.py` 中 `Station.state` 维护，初值为 `READY`：
+状态由 `station_core.py` 中 `Station.state` 维护（GUI 只读展示，不持状态机），初值为 `READY`：
 
 | 状态 | 进入条件 | 退出条件 |
 |---|---|---|
@@ -418,6 +439,48 @@ apply() 写入失败
 | **5 小时温漂归档** | `autotest/` 与 `config/test_plan_fixed_condition_drift_*.json` | 首次稳定黑体后，按周期调用 `Station.run([])` 仅采图落盘，每次尝试独立目录；注意 `PowerObservation` 默认 5 s 陈旧，每次预检会自动重读 | 已有黑体与采集 |
 | **功耗监测** | `power_consumption_test/` | 周期调用 `PowerRoleBinding.read()` 或 `Station.telemetry()` 记录 CSV | 已有 `IR_ReadPower` |
 
+## 4.7 探测器特性描述符与多面阵支持（L2）
+
+寄存器协议不再是 Python 常量，而是台架/面阵数据：
+
+| 文件 | 说明 |
+|---|---|
+| `config/features/tc002a.jsonc` | TC002A：`valid_bits 16`、commit `0x52`/32 B、`response_slope_sign: -1`（实测 mean_dn 随积分时间增大而减小）、clock `0x65`、phase `35.84 ns/code`、timing 3 B 小端、DAC 换算 `(v-1.41)*204.8 / (v-1.488)*1e6/3906 / v*65535/5` |
+| `config/features/s07_h1a.jsonc` | S07-H1A：1280×1024、commit `0x53`/16 B（填充值 1）、`response_slope_sign: +1`、clock `0x60`（divider 240）、sample `0x63`（0..63）、phase `0x67`（`20 ns/code`，无尾字节）、timing `0x54/0x55` 4 B |
+
+- 描述符分两半：`features[]`（GenICam-lite 节点，`binding.transport=detector_cmd` 提供寄存器码与位域）与 `detector_encoding`（GenICam 无对应词汇的公式：DAC 换算、相位码刻度、时钟分频基、时序帧宽、响应极性）。两者由 `config_loader.load_feature_table()` 统一读取，`detector_adapter` 构建时做一致性校验。
+- 新增面阵：复制一份 `.jsonc`、修改寄存器码/DAC/帧宽/`response_slope_sign` 即可，无需修改 Python；`detector_adapter.load_adapter("<stem>")` 自动解析。
+- 扫描辅助函数 `purposes.common.find_integration_for_target(..., slope_sign="auto")`：`auto` 先探测端点（≤3 次采集）判定极性，再做正确方向的二分；显式传 `+1/-1` 时跳过探针。故正斜率模拟器与负斜率真实 TC002A 均能收敛。
+
+## 4.8 `RestartPoint` 显式重测契约（L4）
+
+失败后重测**不假定硬件可逆回退**：`purposes.common.RestartPoint` 声明重测入口的全部前置条件，`retest_purpose()` 在重新采集前逐项重放。
+
+```python
+point = common.RestartPoint(purpose_id="p01", step_name="capture", reason="RMS 超差重测",
+                            blackbody_c=20.0, gpol_v=1.5, integration_us=1200, frame_hz=50,
+                            require_power_cycle=True, notes="黑体+GPOL+timing 全部重写")
+summary = common.retest_purpose(ctx, "p01", "室温测试", run_fn, point, retest_of="p01#7")
+```
+
+| 声明 | 行为 |
+|---|---|
+| `require_power_cycle=True` | 走严格上下电包装（`detector_power`→`cooler_power` 顺序、`detector_boot_wait_sec`、完整 6 步初始化），然后重放黑体/GPOL/timing |
+| `require_power_cycle=False` | 保持当前供电（审计记 `reuse_power_state`），但仍释放探测器链路并重放完整初始化，不信任任何寄存器残留状态 |
+| `blackbody_c` | `set_blackbody` → `wait_blackbody` 达稳（不达稳则拒绝采集） |
+| `gpol_v` / `integration_us`+`frame_hz` | 重写 GPOL 与 timing（`integration_us` 与 `frame_hz` 必须成对声明） |
+
+追溯：`summary.json` 与 `state.json` 均写入 `restart_point`、`retest_of`、`restart_applied`（`state.json` 额外维护 `restart_history` 与 `last_restart`），审计链追加 `retest_start` / `restart_blackbody_set` / `restart_blackbody_stable` / `restart_gpol` / `restart_timing` / `restart_preconditions`；即使目的本身报错，这两份追溯字段仍会落盘。
+
+## 4.9 操作员人工判定写回
+
+p01（室温）/p02（关断）需要目视与 RMS 人工复核：
+
+- 函数：`purposes.common.record_manual_review(summary_path, decision=..., operator=..., note=None)`，`decision ∈ ("pass", "fail", "inconclusive")`。
+- 写回：`summary.json` 的 `manual_review`（当前判定，含 `reviewed_utc`）与 `manual_review_history`（最多 50 条），原子替换写入（`.tmp` → `os.replace`）。
+- 校验：非法 `decision`、空 `operator`、非字符串 `note` 一律在落盘前抛错；`summary.json` 不存在抛 `FileNotFoundError`。
+- GUI：`gui.py` 右侧「人工判定复核」面板可选 `summary.json`、选择判定、填写操作员与说明，提交后异步写回并回显时间戳；「二类测试目的」面板可勾选/运行单条目的或套件（实机目标需二次确认）。
+
 ---
 
 # 第 5 章：开发环境搭建与构建部署手册
@@ -485,18 +548,36 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\drivers\dp100_bridge\build
 
 ## 5.4 `dll_frame_use` 单测、冒烟与启动
 
+当前测试套件按域拆分（共 **141** 个离线单测，全部零硬件）：
+
+| 文件 | 覆盖域 |
+|---|---|
+| `test_sdk_binding.py` | L1 ctypes 结构体布局、导出函数约定、`IR_GetCaptureStats`、双点 NUC/仿射/闪元算子、追溯 5 字段哈希 |
+| `test_bench.py` | 台架工作流（寄存器写入字节、批缓存复用、句柄收尾） |
+| `test_detector_adapter.py` | L2 描述符驱动编码器：TC002A 与原版逐字节一致、S07-H1A 差异化编码、描述符校验、`slope_sign` 正/负/auto 收敛 |
+| `test_app.py` | 角色绑定、共享设备、Qt 按钮接线、`write_uncertain` 与采集重试、保电重测 A-B-A |
+| `test_phase1.py` | 配置/校验/三态模式、Hub 租约与依赖链、看门狗、隔离、黑体/DMM 人工确认 |
+| `test_purposes.py` | 13 条二类测试目的离线跑通（合成 RAW → 真实 `IR_analysis.dll`） |
+| `test_purposes_l4.py` | L4 `RestartPoint` 前置条件重放、`retest_purpose` 追溯落盘、`record_manual_review` 写回与校验 |
+| `test_station_layers.py` | L3 零 Qt 隔离（子进程阻断 PySide6）、`app` 向后兼容 re-export、headless `gui` 目的/复核冒烟 |
+
 ```powershell
 cd D:\ProjectFile\ProjectFile_QDL\sln\module\dll_frame_use
 
-# 1) 单元测试（15/15：test_app.py 12 + test_bench.py 3）
-& D:\CS\py\.venv_3_12\Scripts\python.exe -m unittest discover -s python/station -v
+# 1) 全量离线单测（141 个，当前基线全部通过）
+& D:\CS\py\.venv_3_12\Scripts\python.exe -m unittest discover -s python/station -p "test_*.py" -v
 
-# 2) 无界面 GUI 冒烟（不触碰硬件）
-& D:\CS\py\.venv_3_12\Scripts\python.exe python/station/app.py --smoke
+# 2) 无界面 GUI 冒烟（offscreen，不触碰硬件）
+$env:QT_QPA_PLATFORM="offscreen"
+& D:\CS\py\.venv_3_12\Scripts\python.exe python/station/gui.py --smoke     # L3.5 壳
+& D:\CS\py\.venv_3_12\Scripts\python.exe python/station/app.py --smoke     # 兼容壳
 
-# 3) 启动工位 GUI（推荐使用本地副本 station.local.json，已 .gitignore）
+# 3) 零 Qt 核心直跑（不加载 PySide6）
+& D:\CS\py\.venv_3_12\Scripts\python.exe -c "import sys; sys.path.insert(0, 'python/station'); import station_core, purposes.common"
+
+# 4) 启动工位 GUI（推荐使用本地副本 station.local.json，已 .gitignore）
 Copy-Item station.json station.local.json
-& D:\CS\py\.venv_3_12\Scripts\python.exe python/station/app.py --station station.local.json
+& D:\CS\py\.venv_3_12\Scripts\python.exe python/station/gui.py --station station.local.json
 ```
 
 ---
@@ -580,8 +661,8 @@ cd D:\ProjectFile\ProjectFile_QDL\sln\module\dll_frame_use
 - [ ] 4 项门禁全绿：`--check-no-clr --sdk-station (Resolve-Path -LiteralPath '..\dll_frame\实验\build-release\bin\IR_station.dll').Path`、`--test-gate`、`--test-validate …`、`--probe-live … --dll … --serial 1427A905`。
 
 ### C. `dll_frame_use`（工位应用）
-- [ ] `python -m unittest discover -s python/station -v` **15/15** 通过（`test_app.py` 12 + `test_bench.py` 3）。
-- [ ] `python/station/app.py --smoke` 退出码 `0`。
+- [ ] `python -m unittest discover -s python/station -p "test_*.py" -v` **141/141** 通过（见 5.4 表：L1/L2/L3/L3.5/L4 分域套件）。
+- [ ] `python/station/gui.py --smoke` 与 `python/station/app.py --smoke` 退出码均为 `0`（`QT_QPA_PLATFORM=offscreen`）。
 - [ ] GUI 实机启动后「刷新设备读数」正常显示双路 `12.00 V / 2.000 A` 与 DMM `~0.96 V`。
 - [ ] `runs/`、`station.local.json`、`drivers/*/build*/`、`.vscode/` 均被 `.gitignore` 排除。
 

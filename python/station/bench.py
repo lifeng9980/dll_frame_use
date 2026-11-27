@@ -1,8 +1,9 @@
 """Detector wire encoding and the IR SDK C ABI used by the station app.
 
-Every ctypes structure / DLL signature lives in :mod:`sdk_binding`; this module only keeps the
-bench-level workflows (wire encoding, device handles, capture batches).  The short structure
-names below are re-exported so existing callers (``app``, ``purposes``, tests) keep working.
+Every ctypes structure / DLL signature lives in :mod:`sdk_binding`; the detector register protocol
+itself lives in :mod:`detector_adapter` (driven by ``config/features/*.jsonc``); this module only
+keeps the bench-level workflows (device handles, capture batches).  The short structure names below
+are re-exported so existing callers (``app``, ``purposes``, tests) keep working.
 """
 from contextlib import nullcontext
 import ctypes as c
@@ -51,12 +52,18 @@ STEPS = {"voltage": "电压设置", "clock": "时钟频率", "config": "下发�
 # Canonical full-initialisation order required before a ``write_uncertain`` state may be cleared.
 DETECTOR_STEPS = ("voltage", "clock", "config", "timing", "sample", "phase")
 
-VOLTAGES = (
-    ("fine", (0x11, 0x12, 0x13, 0x17), lambda v: (v - 1.41) * 204.8),
-    ("normal", (0x14, 0x15, 0x16, 0x18), lambda v: (v - 1.488) * 1e6 / 3906),
-    ("bias", (0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x31, 0x32),
-     lambda v: v * 65535 / 5),
-)
+# ``VOLTAGES`` and :func:`commands` are thin compatibility delegates to
+# :mod:`detector_adapter` (feature-descriptor driven).  ``VOLTAGES`` stays lazy so importing
+# ``bench`` never forces the feature descriptor / config loader chain to load.
+_ADAPTER = None
+
+
+def _adapter():
+    global _ADAPTER
+    if _ADAPTER is None:
+        import detector_adapter
+        _ADAPTER = detector_adapter.load_adapter()
+    return _ADAPTER
 
 
 def read_profile(path):
@@ -71,53 +78,14 @@ def config_number(value):
 
 
 def commands(step, settings, profile):
-    if step == "voltage":
-        result = []
-        for group, codes, convert in VOLTAGES:
-            values = profile["voltage_config"][group]
-            if len(values) != len(codes) or any(
-                type(v) not in (int, float) or not math.isfinite(v) or not 0 <= v <= 5
-                for v in values
-            ):
-                raise ValueError(f"{group} 需要 {len(codes)} 路 0–5 V 有限电压")
-            result.extend((code, min(65535, max(0, math.floor(convert(v) + 0.5))).to_bytes(2, "little"))
-                          for code, v in zip(codes, values))
-        return result
-    if step == "config":
-        spec = profile["config_data"]
-        size = config_number(spec["byte_length"])
-        fill = spec["undefined_bit_value"]
-        if config_number(spec["command"]) != 0x52 or not 1 <= size <= 255 or fill not in (0, 1):
-            raise ValueError("配置位命令、字节长度或填充值无效")
-        payload = bytearray([255 * fill] * size)
-        used = set()
-        for field in spec["fields"]:
-            start, length, value = field["start_bit"], field["bit_length"], field["value"]
-            positions = range(start, start + length)
-            if (start < 0 or length < 1 or start + length > size * 8 or
-                    len(value) != length or set(value) - {"0", "1"} or used.intersection(positions)):
-                raise ValueError(f"配置位字段无效或重叠：{field['id']}")
-            used.update(positions)
-            for bit, digit in zip(positions, value):
-                mask = 1 << (bit % 8)
-                payload[bit // 8] = (payload[bit // 8] & ~mask) | (int(digit) * mask)
-        return [(0x52, bytes(payload))]
-    if step == "clock":
-        frequency = settings["clock_mhz"]
-        if not 2 <= frequency <= 320:
-            raise ValueError("时钟频率须介于 2–320 MHz")
-        return [(0x65, bytes([320 // frequency]))]
-    if step == "sample":
-        return [(0x62, bytes([settings["sample"]]))]
-    if step == "phase":
-        code = math.floor(settings["phase_ns"] * 35.84 + 0.5)
-        return [(0x66, code.to_bytes(2, "little") + b"\x01")]
-    if step == "timing":
-        integration, hz, empty = (settings[k] for k in ("integration_us", "frame_hz", "empty_us"))
-        if not 1 <= hz <= 1000000 or not 1 <= integration <= 1000000 // hz or not 0 <= empty <= 0xFFFFFF:
-            raise ValueError("积分时间、帧频或空白时间超出 SDK 范围")
-        return [(0x50, integration.to_bytes(3, "little")), (0x51, empty.to_bytes(3, "little"))]
-    raise ValueError(f"未知操作 {step}")
+    """Encode one detector step (byte-identical with the historical hard-coded encoder)."""
+    return _adapter().commands(step, settings, profile)
+
+
+def __getattr__(name):
+    if name == "VOLTAGES":
+        return _adapter().voltage_table()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 POWER_DRIVERS = {"it6332a", "udp6730", "external-power"}

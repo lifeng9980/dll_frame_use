@@ -1,0 +1,53 @@
+// L2.5 GenICam-lite 相机与探测器特性描述符（S07-H1A，第二套面阵）
+// 与 tc002a.jsonc 的差异全部落在描述符里：寄存器码、DAC 换算、相位码刻度、时序帧宽、
+// 配置位 blob 长度与填充值，以及 response_slope_sign: +1（正斜率模拟/常规积分极性）。
+// 参考 GenICam SFNC/GenApi 节点语义：Category / Type / Access / Visibility / Unit / Min-Max-Inc / LockedWhileStreaming / Invalidates
+{
+  schema_version: 1,
+  model: "S07-H1A",
+  features: [
+    // --- ImageFormat (1280×1024 面阵，流采期间锁定) ---
+    { name: "Width",       category: "ImageFormat", type: "int",  access: "rw", visibility: "beginner", unit: "px",  min: 8, max: 4096, inc: 8, default: 1280, locked_while_streaming: true, binding: { transport: "fx3_capture", key: "width" } },
+    { name: "Height",      category: "ImageFormat", type: "int",  access: "rw", visibility: "beginner", unit: "px",  min: 8, max: 4096, inc: 2, default: 1024, locked_while_streaming: true, binding: { transport: "fx3_capture", key: "height" } },
+    { name: "PixelFormat", category: "ImageFormat", type: "enum", access: "ro", visibility: "beginner", enum: ["Mono16"], default: "Mono16", locked_while_streaming: true, binding: { transport: "fx3_capture", key: "pixel_format" } },
+    { name: "ValidBits",   category: "ImageFormat", type: "int",  access: "ro", visibility: "expert",   unit: "bit", min: 8, max: 16, inc: 1, default: 16, locked_while_streaming: true, binding: { transport: "fx3_capture", key: "valid_bits" } },
+
+    // --- Timing (S07 专用寄存器码与量程) ---
+    { name: "ClockFrequencyMHz",      category: "Timing", type: "int", access: "rw", visibility: "expert",   unit: "MHz", min: 2, max: 240,       inc: 1, default: 10,   invalidates: ["AcquisitionFrameRateHz"], binding: { transport: "detector_cmd", cmd: "0x60", setting: "clock_mhz" } },
+    { name: "IntegrationTimeUs",      category: "Timing", type: "int", access: "rw", visibility: "beginner", unit: "us",  min: 1, max: 5000000,   inc: 1, default: 4000, invalidates: ["AcquisitionFrameRateHz"], binding: { transport: "detector_cmd", cmd: "0x54", setting: "integration_us" } },
+    { name: "AcquisitionFrameRateHz", category: "Timing", type: "int", access: "rw", visibility: "beginner", unit: "Hz",  min: 1, max: 1000000,   inc: 1, default: 50,   invalidates: ["IntegrationTimeUs"],      binding: { transport: "detector_cmd", cmd: "0x54", setting: "frame_hz" } },
+    { name: "EmptyTimeUs",            category: "Timing", type: "int", access: "rw", visibility: "expert",   unit: "us",  min: 0, max: 4294967295, inc: 1, default: 16000, binding: { transport: "detector_cmd", cmd: "0x55", setting: "empty_us" } },
+    { name: "SamplePoint",            category: "Timing", type: "int", access: "rw", visibility: "expert",   unit: "step", min: 0, max: 63,        inc: 1, default: 2,    binding: { transport: "detector_cmd", cmd: "0x63", setting: "sample" } },
+    { name: "PhaseNs",                category: "Timing", type: "int", access: "rw", visibility: "expert",   unit: "ns",  min: 0, max: 3200,      inc: 1, default: 60,   binding: { transport: "detector_cmd", cmd: "0x67", setting: "phase_ns" } },
+
+    // --- AnalogBias ---
+    { name: "GpolVoltageV", category: "AnalogBias", type: "float", access: "rw", visibility: "beginner", unit: "V", min: 0.0, max: 5.0, inc: 0.01, default: 2.10, binding: { transport: "detector_cmd", cmd: "0x21", scale: 13107.0 } },
+
+    // --- RoicConfig128 (0x53 16B/128-bit 影子配置字 + CommitConfigBits 提交命令) ---
+    { name: "RoicItrMode",    category: "RoicConfig128", type: "enum", access: "rw", visibility: "expert", enum: ["ITR", "IWR"], default: "ITR", binding: { transport: "bitfield_blob", blob_id: "roic_cfg_128", bit_offset: 0, bit_length: 1 } },
+    { name: "UpCol",          category: "RoicConfig128", type: "bool", access: "rw", visibility: "expert", default: false, binding: { transport: "bitfield_blob", blob_id: "roic_cfg_128", bit_offset: 4, bit_length: 1 } },
+    { name: "UpRow",          category: "RoicConfig128", type: "bool", access: "rw", visibility: "expert", default: false, binding: { transport: "bitfield_blob", blob_id: "roic_cfg_128", bit_offset: 5, bit_length: 1 } },
+    { name: "SizeA",          category: "RoicConfig128", type: "bool", access: "rw", visibility: "guru",   default: true,  binding: { transport: "bitfield_blob", blob_id: "roic_cfg_128", bit_offset: 8, bit_length: 1 } },
+    { name: "SizeB",          category: "RoicConfig128", type: "bool", access: "rw", visibility: "guru",   default: true,  binding: { transport: "bitfield_blob", blob_id: "roic_cfg_128", bit_offset: 9, bit_length: 1 } },
+    { name: "DetectorEnable", category: "RoicConfig128", type: "bool", access: "rw", visibility: "guru",   default: false, binding: { transport: "bitfield_blob", blob_id: "roic_cfg_128", bit_offset: 15, bit_length: 1 } },
+    { name: "CommitConfigBits", category: "RoicConfig128", type: "command", access: "wo", visibility: "expert", binding: { transport: "detector_cmd", cmd: "0x53", byte_length: 16 } },
+  ],
+
+  // 探测器编码公式（GenICam 无对应词汇的协议细节；由 detector_adapter 校验与解释）
+  // response_slope_sign = +1：mean_dn 随 integration_us 增大而增大（常规积分极性）
+  detector_encoding: {
+    model: "S07-H1A",
+    response_slope_sign: +1,
+    valid_bits: 16,
+    config_blob: { command: "0x53", byte_length: 16, undefined_bit_value: 1, bit_order: "lsb0" },
+    clock:  { min_mhz: 2, max_mhz: 240, divider_base: 240, bytes: 1 },
+    sample: { min_index: 0, max_index: 63, bytes: 1 },
+    phase:  { ns_per_code: 20.0, code_bytes: 2, suffix: "" },
+    timing: { frame_period_us: 1000000, max_frame_hz: 1000000, max_integration_us: 5000000, max_empty_us: 4294967295, bytes: 4 },
+    voltage_groups: [
+      { group: "fine",   codes: ["0x31", "0x32"], dac: { offset_v: 1.2, gain: 128.0 } },
+      { group: "normal", codes: ["0x33", "0x34", "0x35", "0x36"], dac: { offset_v: 1.0, gain: 1000000.0, divisor: 2400.0 } },
+      { group: "bias",   codes: ["0x41", "0x42", "0x43", "0x44", "0x45", "0x46", "0x47", "0x48"], dac: { gain: 65535.0, divisor: 4.096 } },
+    ],
+  },
+}
