@@ -26,3 +26,6 @@ Windows x64 下调用 `dll_frame` 的 PySide6 工位界面。SDK Release DLL 默
 ```powershell
 & D:\CS\py\.venv_3_12\Scripts\python.exe python/station/hil_accept_step4.py --station station.example.json --case-a-it6332a
 ```
+
+- 跨仓研发上下文、在环硬件（HIL）实测基线与未闭环事项见 [CROSS_REPO_CONTEXT.md](docs/CROSS_REPO_CONTEXT.md)。
+- 面向接手研发与测试工程师的可交接开发手册见 [HANDOFF_DEV_GUIDE.md](docs/HANDOFF_DEV_GUIDE.md)。
