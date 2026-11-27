@@ -858,24 +858,37 @@ class Station:
                 json.dumps(profile, indent=2, ensure_ascii=False), encoding="utf-8"
             )
             active_hub_leases = []
+            hub_port = None
             for role_name, role_cfg in self.power_roles().items():
-                if self._role_mode(role_name) == "managed":
-                    dev_id = role_cfg.get("device")
-                    dev_cfg = (self.config.get("devices") or {}).get(dev_id, {}) if dev_id is not None else {}
-                    if dev_cfg.get("shared"):
-                        ch = int(role_cfg["channel"])
-                        try:
-                            self.hub_port().ensure_lease(
-                                "power",
-                                dev_id,
-                                ch,
-                                shutdown_owner="software",
-                                depends_on=self._power_depends_on(role_name),
-                            )
-                        except Exception:
-                            report["failure_category"] = "power_precheck"
-                            raise
-                        active_hub_leases.append(("power", dev_id, ch))
+                mode = self._role_mode(role_name)
+                dev_id = role_cfg.get("device")
+                dev_cfg = (self.config.get("devices") or {}).get(dev_id, {}) if dev_id is not None else {}
+                if not dev_cfg.get("shared") or mode not in ("managed", "attach"):
+                    continue
+                hub_port = hub_port or self.hub_port()
+                ch = int(role_cfg["channel"])
+                if mode == "managed":
+                    try:
+                        hub_port.ensure_lease(
+                            "power",
+                            dev_id,
+                            ch,
+                            shutdown_owner="software",
+                            depends_on=self._power_depends_on(role_name),
+                        )
+                    except Exception:
+                        report["failure_category"] = "power_precheck"
+                        raise
+                    active_hub_leases.append(("power", dev_id, ch))
+                elif hub_port.has_lease("power", dev_id, ch):
+                    active_hub_leases.append(("power", dev_id, ch))
+            if read_dmm:
+                dmm_role_cfg = (self.config.get("roles") or {}).get("dmm") or {}
+                dmm_dev = dmm_role_cfg.get("device")
+                if dmm_dev is not None and (self.config.get("devices") or {}).get(dmm_dev, {}).get("shared"):
+                    hub_port = hub_port or self.hub_port()
+                    if hub_port.has_lease("dmm", dmm_dev, None):
+                        active_hub_leases.append(("dmm", dmm_dev, None))
 
             wire = [(step, commands(step, settings, profile)) for step in steps]
             if wire:

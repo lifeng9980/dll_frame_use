@@ -152,9 +152,9 @@ class HubInstrumentPort:
     def _start_heartbeat_locked(self):
         if self._hb_thread is not None and self._hb_thread.is_alive():
             return
-        interval = min(2.0, self.lease_ttl_s / 3.0)
+        interval = min(2.0, self.lease_ttl_s / 4.0)
 
-        hb_timeout = min(self.timeout_s, self.lease_ttl_s / 2.0)
+        hb_timeout = min(self.timeout_s, max(0.05, self.lease_ttl_s / 3.0))
 
         def renew(key, lease_id):
             if self._stop_hb.is_set():
@@ -178,7 +178,7 @@ class HubInstrumentPort:
                 self.last_heartbeat_error = next(iter(self._lease_errors.values()), None)
 
         def _beat():
-            pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="BenchHub-heartbeat")
+            pool = ThreadPoolExecutor(max_workers=16, thread_name_prefix="BenchHub-heartbeat")
             pending = {}
             try:
                 while not self._stop_hb.wait(interval):

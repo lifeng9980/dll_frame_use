@@ -1363,5 +1363,94 @@ threading.Event().wait()
                 unblock.set()
 
 
+    def test_round4_five_leases_survive_four_slow_heartbeats(self):
+        self._power()
+        self._sim("power2", "it6332a", It6332a())
+        hub = self._hub()
+        port = self._port(hub, "five-lease", ttl=1.0)
+        original = port._request
+        slow_ids = set()
+        counts = {}
+        counts_lock = threading.Lock()
+
+        def request(method, path, body=None, **kwargs):
+            if path == "/lease/heartbeat" and isinstance(body, dict):
+                lease_id = body.get("lease_id")
+                with counts_lock:
+                    counts[lease_id] = counts.get(lease_id, 0) + 1
+                if lease_id in slow_ids:
+                    time.sleep(1.2)
+            return original(method, path, body, **kwargs)
+
+        keys = [("power", "power", 1), ("power", "power", 2), ("power", "power", 3),
+                ("power", "power2", 1), ("power", "power2", 2)]
+        with patch.object(port, "_request", side_effect=request):
+            leases = [port.ensure_lease(*key) for key in keys]
+            fast_id = leases[-1]["lease_id"]
+            slow_ids.update(lease["lease_id"] for lease in leases[:-1])
+            started = time.monotonic()
+            self._eventually(lambda: counts.get(fast_id, 0) >= 3, timeout=3)
+            time.sleep(max(0.0, 1.2 - (time.monotonic() - started)))
+            with hub._lock:
+                alive = {entry["lease_id"] for entry in hub._leases.values()}
+            self.assertIn(fast_id, alive, "第 5 个租约在 4 个慢心跳下仍须续期存活")
+            self.assertNotIn(fast_id, port._lease_errors)
+
+    def test_round4_hub_rejects_client_dependency_override(self):
+        detector, cooler, dep, target, order = self._power_group(cross=True)
+        roles = {"detector_power": {"device": "power", "channel": 1},
+                 "cooler_power": {"device": "cooler", "channel": 1}}
+        hub = self._hub(topology={"roles": roles}, ledger=self.temp / "topo-override.json")
+        port = self._port(hub, "topo")
+        lease = port.ensure_lease("power", "cooler", 1, depends_on=dep)
+        self.assertEqual(lease["depends_on"], dep)
+        port.release_lease("power", "cooler", 1)
+        self._eventually(lambda: hub.snapshot()["pending_count"] == 0)
+        wrong = {"resource_type": "power", "device_id": "cooler", "channel": 2}
+        with self.assertRaisesRegex(PermissionError, "cannot override configured Hub power topology"):
+            self._port(hub, "topo-wrong").ensure_lease("power", "cooler", 1, depends_on=wrong)
+        dynamic_hub = self._hub(ledger=self.temp / "topo-dynamic.json")
+        declared = self._port(dynamic_hub, "dynamic").ensure_lease("power", "cooler", 1, depends_on=dep)
+        self.assertEqual(declared["depends_on"], dep)
+
+    def test_round4_attach_and_dmm_leases_are_verified(self):
+        raw = self._raw()
+        for case in ("attach_power", "dmm"):
+            with self.subTest(case=case):
+                self.dev = {}
+                self._power()
+                if case == "dmm":
+                    self._sim("dmm", "dmm6500", Dmm6500(mode="DIODE", value=0.6125))
+                hub = self._hub(ledger=self.temp / f"round4-{case}.json")
+                port = self._port(hub, f"round4-{case}", ttl=0.5)
+                if case == "attach_power":
+                    roles = {"detector_power": {"device": "power", "channel": 1, "mode": "attach"}}
+                    lease = port.ensure_lease("power", "power", 1, shutdown_owner="external")
+                else:
+                    roles = {"detector_power": {"device": "power", "channel": 1},
+                             "dmm": {"device": "dmm"}}
+                    lease = port.ensure_lease("dmm", "dmm")
+                station = self._station(port, roles=roles, run_dir=f"round4-{case}")
+                station.config.update(raw_source=raw, allow_simulated_capture=True)
+                original = port._request
+                failing = lease["lease_id"]
+
+                def request(method, path, body=None, lease_id=failing, **kwargs):
+                    if path == "/lease/heartbeat" and isinstance(body, dict) and body.get("lease_id") == lease_id:
+                        raise ConnectionError("simulated heartbeat loss")
+                    return original(method, path, body, **kwargs)
+
+                with patch.object(port, "_request", side_effect=request):
+                    self._eventually(lambda: bool(port._lease_errors), timeout=2)
+                    with self.assertRaisesRegex(RuntimeError, "心跳"):
+                        station.run([], {"frames": 2, "discard": 0}, self._profile(),
+                                    read_dmm=(case == "dmm"), archive_raw=False)
+                report = self._attempt_result(station)
+                self.assertNotEqual(report["status"], "ok")
+                self.assertEqual(report["failure_category"], "power_precheck")
+                station.close()
+                hub.close()
+
+
 if __name__ == "__main__":
     unittest.main()

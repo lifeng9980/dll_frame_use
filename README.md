@@ -29,3 +29,19 @@ Windows x64 下调用 `dll_frame` 的 PySide6 工位界面。SDK Release DLL 默
 
 - 跨仓研发上下文、在环硬件（HIL）实测基线与未闭环事项见 [CROSS_REPO_CONTEXT.md](docs/CROSS_REPO_CONTEXT.md)。
 - 面向接手研发与测试工程师的可交接开发手册见 [HANDOFF_DEV_GUIDE.md](docs/HANDOFF_DEV_GUIDE.md)。
+
+## 实机安全规程（Stage 1 补充）
+
+### 混合供电拓扑规则（共享制冷机 + 非共享/未绑定探测器电源）
+
+- `cooler_power.shared: true`，而 `detector_power` 为 `shared: false` 或未绑定设备时，BenchHub **拒绝**为该制冷机签发软件租约，返回 `409 Shared cooler cannot hold a software lease without a configured Hub detector supply`。
+- 原因：Hub 无法核验探测器通道是否已断电，软件自动收尾会违反"先断探测器、后断制冷机"的顺序铁律。
+- 处置：把该角色改为 `mode: manual`（或 `attach`），由现场负责人按 **detector_power → cooler_power** 顺序人工断电并回读确认；**不得**通过配置绕过此限制。
+- 已配置静态 `roles` 拓扑的 Hub 同时拒绝客户端自带的 `depends_on` 覆盖（`403 Client cannot override configured Hub power topology`）；仅当 Hub 未配置任何静态角色（纯动态测试组态）时才允许客户端声明依赖。
+
+### BenchHub 崩溃/重启后的隔离恢复 SOP
+
+1. 只读检查：`GET /pv`（带 `X-Hub-Token`）查看 `isolations`、`pending`、`ledger_ok`；`GET /health` 确认 `ok: true` 且 `storage_error: null`。
+2. 确认现场安全后，按 **先探测器（`detector_power`）、后制冷机（`cooler_power`）** 的顺序逐个解除隔离：`POST /admin/clear_isolation`（需 `IR_BENCH_HUB_ADMIN_TOKEN`），body 形如 `{"resource_type":"power","device_id":"<设备>","channel":<探测器通道>}`；返回 `{"cleared":true}` 后再处理制冷机通道。Hub 会对上游依赖通道做回读校验，未确认 OFF 时返回 `423`。
+3. 重新申请租约并执行有序关断（`detector_power` 先、`cooler_power` 后），或把角色切为 `manual` 交由人工收尾；黑体设回待机 **25 °C** 并确认实测温度进入容差。
+4. 全程保持 Hub 运行；若 Hub 无法恢复，先断电再重启 Hub（重启会把残留租约标记为隔离，不会自动上电）。

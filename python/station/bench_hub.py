@@ -170,6 +170,7 @@ class BenchHub:
         self._dependencies = {}
         self._unsafe_auto_shutdown = set()
         self._read_only_resources = set()
+        self._configured_topology = False
         self._off_guards = set()
         self._waiting_on = {}
         self._closed = threading.Event()
@@ -240,6 +241,7 @@ class BenchHub:
             else:
                 self._declare_dependency(key, dep)
         self._read_only_resources = configured - managed
+        self._configured_topology = bool(configured)
 
     def _lock_ledger(self):
         self._ledger.parent.mkdir(parents=True, exist_ok=True)
@@ -474,6 +476,8 @@ class BenchHub:
         if owner == "software" and key in self._unsafe_auto_shutdown:
             raise HubError(409, "Shared cooler cannot hold a software lease without a configured Hub detector supply")
         dep = self._dependency_key(body["depends_on"]) if body.get("depends_on") is not None else None
+        if dep is not None and self._configured_topology and dep != self._dependencies.get(key):
+            raise HubError(403, "Client cannot override configured Hub power topology")
 
         old = self._lease(body, key) if body.get("lease_id") is not None else None
         if dep is not None and key[0] != "power":
