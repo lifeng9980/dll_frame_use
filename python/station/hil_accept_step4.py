@@ -1,4 +1,5 @@
 """Step 4 live HIL acceptance: Case A (native CLI) + Case B (dual-supply power cycle, sim blackbody, 10x100 capture)."""
+import argparse
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -204,14 +205,25 @@ def run_case_a_cli(cfg: dict, out_root: Path, raw_replay: Path | None = None) ->
 
 
 def run_case_a_it6332a_cli(cfg: dict, out_root: Path, raw_replay: Path | None = None) -> dict:
-    """Run native CLI Case A for a shared multi-channel IT6332A (IR_POWER_CAP_SET supported)."""
+    """Run read-only native CLI Case A for a shared multi-channel IT6332A (check power_set capability, run read-only)."""
     cli_exe = Path(cfg["sdk_dir"]) / "ir_run_recipe.exe"
     raw_replay = raw_replay or Path(os.environ.get("IR_RAW_SOURCE_DIR") or (SDK_ROOT / "examples" / "data" / "tc002a_640"))
     roles = cfg["roles"]
     det_role = roles["detector_power"]
     cool_role = roles["cooler_power"]
+    if det_role["device"] != cool_role["device"]:
+        raise ValueError(
+            f"IT6332A Case A 要求 detector_power 与 cooler_power 共用同一物理实例，"
+            f"当前为 {det_role['device']!r} 与 {cool_role['device']!r}"
+        )
+    shared_dev_id = det_role["device"]
+    if cfg["devices"][shared_dev_id]["driver"] != "it6332a":
+        raise ValueError(f"IT6332A Case A 要求驱动为 'it6332a'，当前为 {cfg['devices'][shared_dev_id]['driver']!r}")
+    if det_role["channel"] == cool_role["channel"]:
+        raise ValueError(f"IT6332A Case A 要求两路角色使用不同通道，当前均为 CH{det_role['channel']}")
+
     dmm_role = roles.get("dmm")
-    ids = [det_role["device"], cool_role["device"]]
+    ids = [shared_dev_id]
     if dmm_role:
         ids.append(dmm_role["device"])
     station_obj = build_native_cli_station(cfg, raw_replay, tuple(dict.fromkeys(ids)))
@@ -221,38 +233,41 @@ def run_case_a_it6332a_cli(cfg: dict, out_root: Path, raw_replay: Path | None = 
         st_path = tmp_path / "station_it6332a_cli.json"
         st_path.write_text(json.dumps(station_obj, indent=2), encoding="utf-8")
 
-        steps = [
-            {"id": "det_set", "type": "power_set", "device": det_role["device"],
+        check_steps = [
+            {"id": "det_set", "type": "power_set", "device": shared_dev_id,
              "channel": det_role["channel"], "voltage_v": 12.0, "current_limit_a": 2.0},
-            {"id": "cool_set", "type": "power_set", "device": cool_role["device"],
+            {"id": "cool_set", "type": "power_set", "device": shared_dev_id,
              "channel": cool_role["channel"], "voltage_v": 12.0, "current_limit_a": 2.0},
-            {"id": "det_on", "type": "power_output", "device": det_role["device"],
-             "channel": det_role["channel"], "enabled": True, "off_after_run": True},
-            {"id": "cool_on", "type": "power_output", "device": cool_role["device"],
-             "channel": cool_role["channel"], "enabled": True, "off_after_run": True},
-            {"id": "det_rd", "type": "power_read", "device": det_role["device"],
-             "channel": det_role["channel"]},
-            {"id": "cool_rd", "type": "power_read", "device": cool_role["device"],
-             "channel": cool_role["channel"]},
+            {"id": "cap", "type": "capture", "frames": 1, "frame_timeout_ms": 2000, "output": "batch"},
         ]
-        if dmm_role:
-            steps.append({"id": "dmm_rd", "type": "dmm_read", "device": dmm_role["device"],
-                          "mode": "diode", "set_mode": False})
-        steps.append({"id": "cap", "type": "capture", "frames": 2, "frame_timeout_ms": 2000, "output": "batch"})
-
-        rec_path = tmp_path / "run_it6332a_cli.json"
-        rec_path.write_text(json.dumps({"schemav": 1, "recipe_id": "hil-case-a-it6332a", "limits": [], "steps": steps}),
-                            encoding="utf-8")
+        check_rec_path = tmp_path / "check_it6332a_set.json"
+        check_rec_path.write_text(
+            json.dumps({"schemav": 1, "recipe_id": "hil-case-a-it6332a-check", "limits": [], "steps": check_steps}),
+            encoding="utf-8",
+        )
         check_proc = subprocess.run(
-            [str(cli_exe), "--check", "--station", str(st_path), "--recipe", str(rec_path)],
+            [str(cli_exe), "--check", "--station", str(st_path), "--recipe", str(check_rec_path)],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
         )
         assert check_proc.returncode == 0, (
             f"--check IT6332A expected 0 (IR_OK), got {check_proc.returncode}: {check_proc.stderr}"
         )
+
+        run_steps = [
+            {"id": "det_rd", "type": "power_read", "device": shared_dev_id, "channel": det_role["channel"]},
+            {"id": "cool_rd", "type": "power_read", "device": shared_dev_id, "channel": cool_role["channel"]},
+        ]
+        if dmm_role:
+            run_steps.append({"id": "dmm_rd", "type": "dmm_read", "device": dmm_role["device"],
+                              "mode": "diode", "set_mode": False})
+        run_steps.append({"id": "cap", "type": "capture", "frames": 2, "frame_timeout_ms": 2000, "output": "batch"})
+
+        run_rec = {"schemav": 1, "recipe_id": "hil-case-a-it6332a-readonly", "limits": [], "steps": run_steps}
+        run_rec_path = tmp_path / "run_it6332a_cli.json"
+        run_rec_path.write_text(json.dumps(run_rec), encoding="utf-8")
         cli_out = out_root / "case_a_it6332a_out"
         run_proc = subprocess.run(
-            [str(cli_exe), "--run", "--station", str(st_path), "--recipe", str(rec_path), "--output", str(cli_out)],
+            [str(cli_exe), "--run", "--station", str(st_path), "--recipe", str(run_rec_path), "--output", str(cli_out)],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
         )
         assert run_proc.returncode == 0, (
@@ -260,21 +275,49 @@ def run_case_a_it6332a_cli(cfg: dict, out_root: Path, raw_replay: Path | None = 
         )
         cli_result = json.loads((cli_out / "result.json").read_text(encoding="utf-8"))
         assert cli_result["run_status"] == "COMPLETED" and cli_result["cleanup_status"] == 0
-    return {"check_returncode": check_proc.returncode, "cli_result": cli_result}
+    return {
+        "check_returncode": check_proc.returncode,
+        "station_schema": station_obj,
+        "run_recipe": run_rec,
+        "cli_result": cli_result,
+    }
 
 
-def main():
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--station", default=str(DEFAULT_STATION), help="Path to station config JSON")
+    parser.add_argument("--case-a-it6332a", action="store_true",
+                        help="Run read-only native CLI Case A acceptance for a shared multi-channel IT6332A")
+    parser.add_argument("--raw-source", default=None, help="Optional RAW16 replay directory override")
+    args = parser.parse_args(argv)
+
     t0_mono = time.monotonic()
     started_utc = datetime.now(timezone.utc).isoformat()
     free_bytes = shutil.disk_usage(USE_ROOT).free
     assert free_bytes > 1024**3, f"Insufficient disk space: {free_bytes}"
 
-    cfg = load_station(DEFAULT_STATION)
+    cfg = load_station(args.station)
     run_tag = datetime.now().strftime("%Y%m%d-%H%M%S")
     hil_root = USE_ROOT / "runs" / f"hil_step4_{run_tag}"
     hil_root.mkdir(parents=True)
     cfg["output_dir"] = str(hil_root / "attempts")
     (hil_root / "attempts").mkdir()
+
+    if args.case_a_it6332a:
+        raw_replay = Path(args.raw_source) if args.raw_source else None
+        res = run_case_a_it6332a_cli(cfg, hil_root, raw_replay=raw_replay)
+        summary = {
+            "started_utc": started_utc,
+            "mode": "case_a_it6332a_readonly",
+            "station": str(Path(args.station).resolve()),
+            "case_a_it6332a_cli": res,
+            "finished_utc": datetime.now(timezone.utc).isoformat(),
+            "total_duration_sec": round(time.monotonic() - t0_mono, 2),
+        }
+        summary_path = hil_root / "hil_summary.json"
+        summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+        print(f"[PASS] Case A IT6332A read-only completed -> {summary_path}")
+        return summary_path
 
     # 0. Initial read-only snapshot
     s0 = Station(cfg, lambda m: print(f"[SNAP] {m}"))
@@ -337,7 +380,8 @@ def main():
         # Power-on sequence: cooler first, wait + DMM read, then detector
         b1_log["cooler_on"] = station.output("cooler_power", True)
         time.sleep(2.0)
-        b1_log["cooler_on_dmm_v"] = station.bench().read_dmm()
+        dmm_id = cfg["roles"]["dmm"]["device"]
+        b1_log["cooler_on_dmm_v"] = station.bench().read_dmm(dmm_id, cfg["devices"][dmm_id])
         b1_log["detector_on"] = station.output("detector_power", True)
 
         _, b1_rep, b1_att = station.run(

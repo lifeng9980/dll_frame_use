@@ -195,25 +195,7 @@ class Bench:
             self.handles[device_id] = handle
         return self.handles[device_id]
 
-    def _resolve_role_device(self, role_name, fallback_id, fallback_cfg):
-        roles = self.config.get("roles") or {}
-        devices = self.config.get("devices") or {}
-        if role_name in roles:
-            dev_id = roles[role_name]["device"]
-            return dev_id, devices[dev_id]
-        return fallback_id, fallback_cfg
-
-    def apply(self, frames, progress, device_id=None, device_cfg=None):
-        if device_id is None or device_cfg is None:
-            device_id, device_cfg = self._resolve_role_device(
-                "detector",
-                "detector_main",
-                {"driver": "detector-serial", "connection": {
-                    "type": "serial",
-                    "port": self.config["detector_port"],
-                    "baud_rate": self.config["detector_baud"],
-                }},
-            )
+    def apply(self, frames, progress, device_id, device_cfg):
         handle = self.open_device(device_id, device_cfg)
         for code, data in frames:
             progress(f"发送 {code:02X} {data.hex(' ').upper()}")
@@ -282,16 +264,7 @@ class Bench:
         self.call("IR_TryReadLatestFrame", c.byref(batch))
         return pixels[0] if batch.array.frames else None
 
-    def read_dmm(self, device_id=None, device_cfg=None):
-        if device_id is None or device_cfg is None:
-            device_id, device_cfg = self._resolve_role_device(
-                "dmm",
-                "dmm_main",
-                {"driver": "dmm6500", "connection": {
-                    "type": "visa",
-                    "visa_resource": self.config["visa_resource"],
-                }},
-            )
+    def read_dmm(self, device_id, device_cfg):
         handle = self.open_device(device_id, device_cfg)
         reading = Dmm()
         self.call("IR_ReadDmm", handle, 4, c.byref(reading))
@@ -319,27 +292,8 @@ class Bench:
         self.call("IR_SetPowerOutput", handle, int(channel), 1 if enabled else 0, c.byref(reading))
         return self._power_dict(reading)
 
-    def stabilize_blackbody(self, device_id_or_cfg, device_cfg_or_target, target_or_tol,
-                            tol_or_window, window_or_timeout, timeout_or_req=True,
-                            require_device_stable=True):
-        if isinstance(device_id_or_cfg, dict):
-            bb_cfg = device_id_or_cfg
-            driver = bb_cfg.get("driver") or bb_cfg.get("kind") or ("pcn7-lt" if "host" in bb_cfg else "dcn1000")
-            conn = {k: v for k, v in bb_cfg.items() if k not in ("source", "kind", "driver")}
-            device_id = "blackbody_main"
-            device_cfg = {"driver": driver, "connection": conn}
-            target_c = device_cfg_or_target
-            tolerance_c = target_or_tol
-            stable_window_ms = tol_or_window
-            timeout_ms = window_or_timeout
-            require_device_stable = timeout_or_req
-        else:
-            device_id = device_id_or_cfg
-            device_cfg = device_cfg_or_target
-            target_c = target_or_tol
-            tolerance_c = tol_or_window
-            stable_window_ms = window_or_timeout
-            timeout_ms = timeout_or_req
+    def stabilize_blackbody(self, device_id, device_cfg, target_c, tolerance_c,
+                            stable_window_ms, timeout_ms, require_device_stable=True):
         handle = self.open_device(device_id, device_cfg)
         setpoint = D()
         self.call("IR_SetBlackbody", handle, float(target_c), c.byref(setpoint))
@@ -347,7 +301,7 @@ class Bench:
         self.call("IR_WaitBlackbodyStable", handle, float(target_c), float(tolerance_c),
                   int(stable_window_ms), int(timeout_ms), 1 if require_device_stable else 0,
                   c.byref(reading))
-        source = (device_cfg.get("connection") or {}).get("source", "simulated")
+        source = device_cfg.get("source") or (device_cfg.get("connection") or {}).get("source") or "real"
         return {
             "source": source,
             "target_c": float(target_c),

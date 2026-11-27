@@ -31,7 +31,14 @@ _ALLOWED_CONN_TYPES = {
     "dmm6500": {"serial", "tcp", "visa"},
     "detector-serial": {"serial", "tcp"},
     "pcn7-lt": {"tcp"},
-    "dcn1000": {"serial", "tcp"},
+    "dcn1000": {"serial"},
+}
+
+_CONN_ALLOWED_FIELDS = {
+    "serial": {"type", "port", "baud_rate", "data_bits", "parity", "stop_bits", "timeout_ms"},
+    "tcp": {"type", "host", "tcp_port", "timeout_ms"},
+    "visa": {"type", "visa_resource", "timeout_ms"},
+    "external": {"type", "driver_path", "driver_id", "driver_config"},
 }
 
 _ROLE_EXPECTED_DRIVERS = {
@@ -45,21 +52,29 @@ def _is_power_role(role_name):
     return role_name in ("detector_power", "cooler_power") or role_name.endswith("_power")
 
 
+def _unique_device_id(devices, base_name):
+    if base_name not in devices:
+        return base_name
+    index = 2
+    while f"{base_name}_{index}" in devices:
+        index += 1
+    return f"{base_name}_{index}"
+
+
 def _legacy_connection_from_dict(driver, raw_cfg):
-    cfg = {k: v for k, v in raw_cfg.items() if k not in ("driver", "kind")}
+    cfg = {k: v for k, v in raw_cfg.items() if k not in ("driver", "kind", "source")}
     if driver == "external-power":
+        if any(k in cfg for k in ("port", "host", "tcp_port", "visa_resource")):
+            raise ValueError("external-power 旧版配置不可混用串口/TCP/VISA 字段")
         conn = {"type": "external"}
         for key in ("driver_path", "driver_id", "driver_config"):
             if key in cfg:
                 conn[key] = cfg[key]
         return conn
-    if "visa_resource" in cfg:
-        return {"type": "visa", **{k: v for k, v in cfg.items() if k in ("visa_resource", "timeout_ms")}}
-    if "host" in cfg:
-        return {"type": "tcp", **cfg}
-    if "port" in cfg:
-        return {"type": "serial", **cfg}
-    raise ValueError(f"无法识别驱动 {driver} 的旧版连接配置")
+    present_modes = [mode for key, mode in (("visa_resource", "visa"), ("host", "tcp"), ("port", "serial")) if key in cfg]
+    if len(present_modes) != 1:
+        raise ValueError(f"驱动 {driver} 的旧版配置须在 port / host / visa_resource 中三选一")
+    return {"type": present_modes[0], **cfg}
 
 
 def normalize_station_config(raw_config, base_dir=None):
@@ -88,29 +103,35 @@ def normalize_station_config(raw_config, base_dir=None):
 
         visa_resource = config.pop("visa_resource", None)
         if visa_resource:
-            devices["dmm_main"] = {
+            dmm_id = _unique_device_id(devices, "dmm_main")
+            devices[dmm_id] = {
                 "driver": "dmm6500",
                 "connection": {"type": "visa", "visa_resource": visa_resource},
             }
-            roles["dmm"] = {"device": "dmm_main"}
+            roles["dmm"] = {"device": dmm_id}
 
         detector_port = config.pop("detector_port", None)
         detector_baud = config.pop("detector_baud", 115200)
         if detector_port:
-            devices["detector_main"] = {
+            det_id = _unique_device_id(devices, "detector_main")
+            devices[det_id] = {
                 "driver": "detector-serial",
                 "connection": {"type": "serial", "port": detector_port, "baud_rate": detector_baud},
             }
-            roles["detector"] = {"device": "detector_main"}
+            roles["detector"] = {"device": det_id}
 
         bb_cfg = config.pop("blackbody", None)
         if isinstance(bb_cfg, dict) and bb_cfg:
             bb_driver = bb_cfg.get("driver") or bb_cfg.get("kind") or ("pcn7-lt" if "host" in bb_cfg else "dcn1000")
-            devices["blackbody_main"] = {
+            bb_id = _unique_device_id(devices, "blackbody_main")
+            bb_entry = {
                 "driver": bb_driver,
                 "connection": _legacy_connection_from_dict(bb_driver, bb_cfg),
             }
-            roles["blackbody"] = {"device": "blackbody_main"}
+            if "source" in bb_cfg:
+                bb_entry["source"] = bb_cfg["source"]
+            devices[bb_id] = bb_entry
+            roles["blackbody"] = {"device": bb_id}
 
         config["devices"] = devices
         config["roles"] = roles
@@ -134,6 +155,11 @@ def normalize_station_config(raw_config, base_dir=None):
         conn_type = conn.get("type")
         if conn_type not in _ALLOWED_CONN_TYPES[driver]:
             raise ValueError(f"devices.{dev_id}.connection.type={conn_type!r} 不适用于驱动 {driver}")
+        unexpected = set(conn.keys()) - _CONN_ALLOWED_FIELDS[conn_type]
+        if unexpected:
+            raise ValueError(
+                f"devices.{dev_id}.connection (type={conn_type}) 包含不兼容字段: {', '.join(sorted(unexpected))}"
+            )
         if conn_type == "serial":
             if not isinstance(conn.get("port"), str) or not conn["port"].strip():
                 raise ValueError(f"devices.{dev_id}.connection.port 必须为非空字符串")
@@ -179,9 +205,9 @@ def normalize_station_config(raw_config, base_dir=None):
         else:
             raise ValueError(f"roles.{role_name} 为未知角色")
 
-    if "steps" in config:
-        if not config["steps"] or len(set(config["steps"])) != len(config["steps"]) or set(config["steps"]) - STEPS.keys():
-            raise ValueError("steps 必须为有效、无重复的步骤列表")
+    steps = config.get("steps")
+    if not isinstance(steps, list) or not steps or len(set(steps)) != len(steps) or set(steps) - STEPS.keys():
+        raise ValueError("steps 必须为有效、无重复的步骤列表")
     return config
 
 
@@ -193,8 +219,6 @@ def load_station(path):
 
 class Station:
     def __init__(self, config, log):
-        if "devices" in config or "power_devices" in config:
-            config = normalize_station_config(config)
         self.config, self.log = config, log
         self.sdk = None
         self.supplies = {}
@@ -273,10 +297,7 @@ class Station:
             try:
                 self.sdk.close_camera()
             finally:
-                try:
-                    self.sdk.close_detector(det_id)
-                except TypeError:
-                    self.sdk.close_detector()
+                self.sdk.close_detector(det_id)
 
     def _power_command_snapshot(self):
         return {
@@ -365,29 +386,18 @@ class Station:
 
             bb_spec = blackbody_target or self.config.get("blackbody_target")
             bb_role = (self.config.get("roles") or {}).get("blackbody")
-            bb_legacy = self.config.get("blackbody")
-            if bb_spec and (bb_role or bb_legacy):
+            if bb_spec and bb_role:
                 try:
-                    if bb_role:
-                        bb_id = bb_role["device"]
-                        report["blackbody"] = self.bench().stabilize_blackbody(
-                            bb_id,
-                            self.config["devices"][bb_id],
-                            bb_spec["target_c"],
-                            bb_spec["tolerance_c"],
-                            bb_spec["stable_window_ms"],
-                            bb_spec["timeout_ms"],
-                            bb_spec.get("require_device_stable", True),
-                        )
-                    else:
-                        report["blackbody"] = self.bench().stabilize_blackbody(
-                            bb_legacy,
-                            bb_spec["target_c"],
-                            bb_spec["tolerance_c"],
-                            bb_spec["stable_window_ms"],
-                            bb_spec["timeout_ms"],
-                            bb_spec.get("require_device_stable", True),
-                        )
+                    bb_id = bb_role["device"]
+                    report["blackbody"] = self.bench().stabilize_blackbody(
+                        bb_id,
+                        self.config["devices"][bb_id],
+                        bb_spec["target_c"],
+                        bb_spec["tolerance_c"],
+                        bb_spec["stable_window_ms"],
+                        bb_spec["timeout_ms"],
+                        bb_spec.get("require_device_stable", True),
+                    )
                 except Exception:
                     report["failure_category"] = "blackbody_unstable"
                     raise
@@ -396,12 +406,9 @@ class Station:
                 self.applied.pop(step, None)
                 event(STEPS[step])
                 try:
-                    det_role = (self.config.get("roles") or {}).get("detector")
-                    if det_role:
-                        det_id = det_role["device"]
-                        self.bench().apply(frames, event, det_id, self.config["devices"][det_id])
-                    else:
-                        self.bench().apply(frames, event)
+                    det_role = self.config["roles"]["detector"]
+                    det_id = det_role["device"]
+                    self.bench().apply(frames, event, det_id, self.config["devices"][det_id])
                 except Exception:
                     self.write_uncertain = True
                     self.state = "AWAITING_RETEST_DECISION"
@@ -444,12 +451,8 @@ class Station:
                                    "RAW16_LE", self.sdk.camera.valid_bits or 16, "little",
                                    stamp.sequence, stamp.timestamp_ns, stamp.time_origin, stamp.lost_frames])
             if read_dmm:
-                dmm_role = (self.config.get("roles") or {}).get("dmm")
-                if dmm_role:
-                    dmm_id = dmm_role["device"]
-                    report["dmm_voltage_v"] = self.bench().read_dmm(dmm_id, self.config["devices"][dmm_id])
-                else:
-                    report["dmm_voltage_v"] = self.bench().read_dmm()
+                dmm_id = self.config["roles"]["dmm"]["device"]
+                report["dmm_voltage_v"] = self.bench().read_dmm(dmm_id, self.config["devices"][dmm_id])
             uniform = np.flatnonzero(pixels.min(axis=(1, 2)) == pixels.max(axis=(1, 2))).tolist()
             report.update(
                 status="ok",
@@ -516,11 +519,11 @@ class Window(W.QMainWindow):
         header = W.QLabel("红外探测器工位")
         header.setObjectName("header")
         outer.addWidget(header)
-        roles = self.station.config.get("roles") or {}
-        devices = self.station.config.get("devices") or {}
-        bb_text = "黑体已配置" if ("blackbody" in roles or config.get("blackbody")) else "黑体未安装"
+        roles = self.station.config["roles"]
+        devices = self.station.config["devices"]
+        bb_text = "黑体已配置" if "blackbody" in roles else "黑体未安装"
         det_conn = devices[roles["detector"]["device"]]["connection"] if "detector" in roles else {}
-        det_label = det_conn.get("port") or det_conn.get("host") or config.get("detector_port", "")
+        det_label = det_conn.get("port") or det_conn.get("host") or ""
         state = W.QLabel(f"{det_label}  ·  {config['camera']}  ·  {bb_text}")
         outer.addWidget(state)
         columns = W.QHBoxLayout()

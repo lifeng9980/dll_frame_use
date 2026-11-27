@@ -15,7 +15,8 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from app import DEFAULT_STATION, Station, W, Window, load_station, normalize_station_config
-from bench import Bench
+from bench import Bench, sdk_connection_payload
+import hil_accept_step4
 from hil_accept_step4 import build_native_cli_station, run_case_a_it6332a_cli
 from powers import PowerRoleBinding
 
@@ -142,7 +143,7 @@ class DetectorPowerSession(unittest.TestCase):
         station = Station({}, lambda _message: None)
         station.sdk = SimpleNamespace(
             close_camera=lambda: actions.append("camera"),
-            close_detector=lambda: actions.append("detector"),
+            close_detector=lambda *_a: actions.append("detector"),
         )
         station.applied["voltage"] = "acknowledged"
         station.pending_discard = 12
@@ -187,13 +188,14 @@ class DetectorPowerSession(unittest.TestCase):
                     del self.power_handles[dev_id]
 
         fake_bench = FakeBench()
-        config = {
-            "power_devices": {"it_main": {"driver": "it6332a", "port": "COM9"}},
-            "power_roles": {
+        config = normalize_station_config({
+            "devices": {"it_main": {"driver": "it6332a", "connection": {"type": "serial", "port": "COM9"}}},
+            "roles": {
                 "detector_power": {"device": "it_main", "channel": 1},
                 "cooler_power": {"device": "it_main", "channel": 2},
             },
-        }
+            "steps": ["voltage"],
+        })
         station = Station(config, lambda _message: None)
         station.sdk = fake_bench
         tel = station.telemetry()
@@ -239,6 +241,25 @@ class DetectorPowerSession(unittest.TestCase):
         norm_ser = normalize_station_config(raw_ser_bb)
         self.assertEqual(norm_ser["devices"]["blackbody_main"]["driver"], "dcn1000")
         self.assertEqual(norm_ser["devices"]["blackbody_main"]["connection"]["type"], "serial")
+        self.assertNotIn("source", sdk_connection_payload(norm_ser["devices"]["blackbody_main"]))
+        self.assertNotIn("type", sdk_connection_payload(norm_ser["devices"]["blackbody_main"]))
+
+        # Legacy blackbody source metadata preserved as simulated/real without polluting connection payload
+        raw_sim_bb = copy.deepcopy(raw)
+        raw_sim_bb["blackbody"] = {"host": "127.0.0.1", "tcp_port": 2101, "source": "simulated"}
+        norm_sim = normalize_station_config(raw_sim_bb)
+        self.assertEqual(norm_sim["devices"]["blackbody_main"]["source"], "simulated")
+        self.assertNotIn("source", norm_sim["devices"]["blackbody_main"]["connection"])
+
+        # Auto-generated IDs must not overwrite legacy power_devices with the same name
+        raw_collision = copy.deepcopy(raw)
+        raw_collision["power_devices"]["dmm_main"] = raw_collision["power_devices"].pop("udp6730_main")
+        raw_collision["power_roles"]["cooler_power"]["device"] = "dmm_main"
+        norm_col = normalize_station_config(raw_collision)
+        self.assertEqual(norm_col["devices"]["dmm_main"]["driver"], "udp6730")
+        dmm_dev_id = norm_col["roles"]["dmm"]["device"]
+        self.assertNotEqual(dmm_dev_id, "dmm_main")
+        self.assertEqual(norm_col["devices"][dmm_dev_id]["driver"], "dmm6500")
 
     def test_unified_example_and_role_prechecks(self):
         example_path = Path(DEFAULT_STATION).parent / "station.example.json"
@@ -283,6 +304,29 @@ class DetectorPowerSession(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "重复绑定"):
             normalize_station_config(bad_dup_ch)
 
+        bad_missing_steps = copy.deepcopy(raw)
+        del bad_missing_steps["steps"]
+        with self.assertRaisesRegex(ValueError, "steps"):
+            normalize_station_config(bad_missing_steps)
+
+        bad_dcn_tcp = copy.deepcopy(raw)
+        bad_dcn_tcp["devices"]["blackbody_main"] = {
+            "driver": "dcn1000",
+            "connection": {"type": "tcp", "host": "127.0.0.1", "tcp_port": 2101},
+        }
+        with self.assertRaisesRegex(ValueError, "connection.type"):
+            normalize_station_config(bad_dcn_tcp)
+
+        bad_serial_with_visa = copy.deepcopy(raw)
+        bad_serial_with_visa["devices"]["detector_main"]["connection"]["visa_resource"] = "USB0::BAD::INSTR"
+        with self.assertRaisesRegex(ValueError, "不兼容字段"):
+            normalize_station_config(bad_serial_with_visa)
+
+        bad_visa_with_port = copy.deepcopy(raw)
+        bad_visa_with_port["devices"]["dmm_main"]["connection"]["port"] = "COM3"
+        with self.assertRaisesRegex(ValueError, "不兼容字段"):
+            normalize_station_config(bad_visa_with_port)
+
 
 class Step3StateAndDiagnostics(unittest.TestCase):
     def _base_config(self, tmp_dir):
@@ -305,7 +349,7 @@ class Step3StateAndDiagnostics(unittest.TestCase):
                 read_power=lambda *_a: {"enabled": False, "set_voltage": 12.0, "set_current": 2.0,
                                         "voltage": 0.0, "current": 0.0},
                 close_camera=lambda: None,
-                close_detector=lambda: None,
+                close_detector=lambda *_a: None,
                 close=lambda: None,
             )
             with self.assertRaisesRegex(RuntimeError, "detector_power 输出未开启"):
@@ -495,7 +539,12 @@ class Step3StateAndDiagnostics(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmp:
                 cfg = self._base_config(tmp)
                 cfg["settings"] = {**cfg["settings"], "frames": 2, "discard": 0}
-                cfg["blackbody"] = {"host": "127.0.0.1", "tcp_port": port, "source": "simulated"}
+                cfg["devices"]["blackbody_main"] = {
+                    "driver": "pcn7-lt",
+                    "source": "simulated",
+                    "connection": {"type": "tcp", "host": "127.0.0.1", "tcp_port": port},
+                }
+                cfg["roles"]["blackbody"] = {"device": "blackbody_main"}
                 real_bench = Bench(cfg)
                 real_bench.read_power = lambda *_a: {"enabled": True, "set_voltage": 12.0,
                                                     "set_current": 2.0, "voltage": 12.0, "current": 0.25}
@@ -619,12 +668,32 @@ class Step3StateAndDiagnostics(unittest.TestCase):
                 finally:
                     station.close()
 
-                # Native CLI Case A for shared IT6332A (IR_POWER_CAP_SET supported -> --check=0, --run=0)
-                cli_res = run_case_a_it6332a_cli(cfg, Path(tmp), raw_replay=raw_dir)
+                # Native CLI Case A for shared IT6332A via explicit CLI entry (--station ... --case-a-it6332a)
+                it_station_path = Path(tmp) / "station_it6332a.json"
+                it_station_path.write_text(json.dumps(cfg), encoding="utf-8")
+                with patch.object(hil_accept_step4, "USE_ROOT", Path(tmp)):
+                    summary_path = hil_accept_step4.main([
+                        "--station", str(it_station_path),
+                        "--case-a-it6332a",
+                        "--raw-source", str(raw_dir),
+                    ])
+                summary = json.loads(summary_path.read_text(encoding="utf-8"))
+                self.assertEqual(summary["mode"], "case_a_it6332a_readonly")
+                cli_res = summary["case_a_it6332a_cli"]
                 self.assertEqual(cli_res["check_returncode"], 0)
                 self.assertEqual(cli_res["cli_result"]["run_status"], "COMPLETED")
                 self.assertEqual(cli_res["cli_result"]["cleanup_status"], 0)
+                self.assertEqual(set(cli_res["station_schema"]["devices"].keys()), {"it6332a_main", "dmm_main"})
+                run_step_types = [s["type"] for s in cli_res["run_recipe"]["steps"]]
+                self.assertEqual(run_step_types, ["power_read", "power_read", "dmm_read", "capture"])
                 self.assertEqual(it_ctrl.output, [False, False, False])
+
+                # Reject mismatched devices in run_case_a_it6332a_cli
+                bad_it_cfg = copy.deepcopy(cfg)
+                bad_it_cfg["roles"]["cooler_power"]["device"] = "udp6730_main"
+                bad_it_cfg["roles"]["cooler_power"]["channel"] = 1
+                with self.assertRaisesRegex(ValueError, "同一物理实例"):
+                    run_case_a_it6332a_cli(bad_it_cfg, Path(tmp), raw_replay=raw_dir)
 
                 # Native CLI capability check for UDP6730 (no IR_POWER_CAP_SET -> --check=10 / IR_UNSUPPORTED)
                 udp_station = build_native_cli_station(cfg, raw_dir, ("udp6730_main",))
