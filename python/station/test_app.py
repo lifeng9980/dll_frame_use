@@ -434,6 +434,12 @@ class Step3StateAndDiagnostics(unittest.TestCase):
 
             station = Station(cfg, lambda _m: None)
             station.sdk = FakeSdk()
+
+            def report_for(index):
+                reports = [json.loads(path.read_text(encoding="utf-8"))
+                           for path in (Path(tmp) / "runs").glob("*/result.json")]
+                return next(item for item in reports if item["attempt_index"] == index)
+
             with self.assertRaises(TimeoutError):
                 station.run(["sample"], cfg["settings"], cfg["profile"], point_id="A")
             self.assertEqual(apply_calls[0], 1)
@@ -445,7 +451,23 @@ class Step3StateAndDiagnostics(unittest.TestCase):
                 station.run(["sample"], cfg["settings"], cfg["profile"], point_id="A")
             self.assertEqual(apply_calls[0], 1)
 
-            # Explicit acknowledge_uncertain=True allows full re-initialization without power cycle.
+            # Partial initialisation cannot acknowledge the uncertain state: fail-closed keeps the flag,
+            # records the category and never touches the detector.
+            with self.assertRaisesRegex(RuntimeError, "完整初始化步骤恢复"):
+                station.run(["sample"], {**cfg["settings"], "frames": 2, "discard": 0},
+                            cfg["profile"], point_id="A", acknowledge_uncertain=True)
+            self.assertTrue(station.write_uncertain)
+            self.assertEqual(station.state, "AWAITING_RETEST_DECISION")
+            self.assertEqual(apply_calls[0], 1)
+            partial_report = report_for(3)
+            self.assertEqual(partial_report["failure_category"],
+                             "write_uncertain_incomplete_recovery")
+            self.assertTrue(partial_report["write_uncertain"])
+            self.assertEqual(partial_report["recovery_steps"]["provided"], ["sample"])
+            self.assertIn("voltage", partial_report["recovery_steps"]["missing"])
+
+            # Explicit acknowledge_uncertain=True with the complete step set re-initialises
+            # every register without a power cycle and only then clears write_uncertain.
             station.sdk.apply = lambda *_a: None
             station.sdk.capture = lambda count, discard: (
                 __import__("numpy").zeros((count, 2, 2), dtype=__import__("numpy").uint16),
@@ -453,12 +475,18 @@ class Step3StateAndDiagnostics(unittest.TestCase):
             )
             station.sdk.camera = SimpleNamespace(valid_bits=16)
             _, ok_rep, _ = station.run(
-                ["sample"], {**cfg["settings"], "frames": 2, "discard": 0},
+                list(cfg["steps"]), {**cfg["settings"], "frames": 2, "discard": 0},
                 cfg["profile"], point_id="A", acknowledge_uncertain=True,
             )
             self.assertEqual(ok_rep["status"], "ok")
             self.assertFalse(station.write_uncertain)
             self.assertEqual(station.state, "READY")
+            ok_result = report_for(4)
+            self.assertEqual(ok_result["failure_category"], None)
+            self.assertEqual(ok_result["recovery_steps"]["missing"], [])
+            for field in ("sdk_station_version", "sdk_analysis_version", "station_config_hash",
+                          "detector_profile_hash", "statistics_mode"):
+                self.assertTrue(ok_result.get(field), f"result.json 缺少可追溯字段 {field}")
 
     def test_power_on_commands_not_incremented_on_precheck_failure(self):
         class FakeSdk:

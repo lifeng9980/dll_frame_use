@@ -1,4 +1,11 @@
-"""Thin pure-C ABI ctypes bindings for IR_analysis.dll (GB, GJB, Noise3D, FrameStatistics)."""
+"""Typed wrappers around ``IR_analysis.dll`` (FrameStatistics, GB/GJB, 3D noise, 2-point NUC, flicker).
+
+All ctypes structures and DLL loading live in :mod:`sdk_binding`; this module only adds the
+array shaping, keyword-only argument discipline and the result normalisation used by the
+station purposes.  ``sample_std`` stays an explicit keyword everywhere because the published
+metric definitions distinguish the population (``N``, GB/GJB) and sample (``N-1``,
+``temporal_noise``) conventions.
+"""
 from __future__ import annotations
 
 import ctypes as c
@@ -6,290 +13,71 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from sdk_binding import (  # noqa: F401 - re-exported for existing callers/tests
+    D,
+    I,
+    IR_NOISE3D_MODE_NUC,
+    IR_NOISE3D_MODE_ORG,
+    IR_SPATIAL_FILTER_BOX_MEAN,
+    IR_SPATIAL_FILTER_GAUSSIAN,
+    IR_TYPE_U16,
+    IR_TYPE_U32,
+    IRArrayView,
+    IRCalcParameters,
+    IRFlickerSummary,
+    IRGbBadPixelMasks,
+    IRGbBadPixelSummary,
+    IRGbCriteria,
+    IRGbSummary,
+    IRGjbBadPixelMasks,
+    IRGjbBadPixelSummary,
+    IRGjbClusterStats,
+    IRGjbCriteria,
+    IRGjbSummary,
+    IRMapSummary,
+    IRNoise3DCalibOutputs,
+    IRNoise3DCalibParams,
+    IRNoise3DComputeOutputs,
+    IRNoise3DComputeParams,
+    P,
+    U8,
+    bind_analysis_dll,
+    call_sdk,
+)
+
 if TYPE_CHECKING:
-    from config_loader import GbCriteria, GjbCalcParams, GjbCriteria
+    from config_loader import GbCriteria, GjbCalcParams, GjbCriteria, Noise3dCriteria
 
 
-D = c.c_double
-I = c.c_int32
-I64 = c.c_int64
-U8 = c.c_uint8
-U64 = c.c_uint64
-P = c.POINTER
+IR_NOISE3D_STAT_COUNT = 32
+IR_NOISE3D_SCALAR_COUNT = 16
 
-IR_TYPE_U16 = 2
-IR_TYPE_U32 = 3
-IR_NOISE3D_MODE_ORG = 0
-IR_NOISE3D_MODE_NUC = 1
+# ``IRNoise3DComputeOutputs.scalars`` / ``IRNoise3DCalibOutputs.stats`` indices (IR_analysis.h).
+NOISE3D_SCALARS = {
+    "delta_t": 0, "delta_i": 1, "delta_j": 2, "delta_ij": 3,
+    "delta_ti": 4, "delta_tj": 5, "delta_tij": 6, "delta_total": 7,
+    "delta_sys": 8, "global_mean": 9, "valid_pixel_count": 10,
+    "valid_sample_count": 11, "frame_count": 12, "rows": 13, "cols": 14,
+}
 
+NOISE3D_CALIB_STATS = {
+    "response_mean": 0, "response_low": 1, "response_high": 2,
+    "response_blind_count": 3, "response_blind_ratio": 4,
+    "rms_mean": 5, "rms_low": 6, "rms_high": 7,
+    "rms_blind_count": 8, "rms_blind_ratio": 9,
+    "total_blind_count": 10, "total_blind_ratio": 11,
+    "valid_count": 12, "valid_ratio": 13, "b_avg": 14, "k_mean_valid": 15,
+}
 
-class IRArrayView(c.Structure):
-    _fields_ = [
-        ("data", c.c_void_p),
-        ("byte_size", U64),
-        ("data_type", I),
-        ("width", I),
-        ("height", I),
-        ("frames", I),
-    ]
-
-
-class IRCalcParameters(c.Structure):
-    _fields_ = [
-        ("t0_c", D),
-        ("t1_c", D),
-        ("pixel_pitch_um", D),
-        ("emissivity", D),
-        ("system_gain", D),
-        ("adc_swing_v", D),
-        ("f_number", D),
-        ("vmax_per_count", D),
-        ("integration_time_us", I),
-        ("invalid_integration_us", I),
-        ("digital_full", I),
-        ("reserved", I),
-    ]
-
-
-class IRGbCriteria(c.Structure):
-    _fields_ = [
-        ("response_upper", D),
-        ("response_lower", D),
-        ("noise_upper", D),
-        ("netd_upper", D),
-        ("short_bad_threshold", D),
-        ("open_bad_threshold", D),
-        ("cycle_upper", I),
-        ("reserved", I),
-    ]
-
-
-class IRGbBadPixelSummary(c.Structure):
-    _fields_ = [
-        ("total_bad_rate_pct", D),
-        ("response_bad_count", I),
-        ("response_upper_bad_count", I),
-        ("response_lower_bad_count", I),
-        ("noise_bad_count", I),
-        ("netd_bad_count", I),
-        ("total_bad_count", I),
-        ("iteration_count", I),
-        ("chip_grade", I),
-        ("cluster_counts", (I * 5) * 3),
-        ("reserved", I),
-    ]
-
-
-class IRGbBadPixelMasks(c.Structure):
-    _fields_ = [
-        ("valid_mask", P(U8)),
-        ("total_bad_mask", P(U8)),
-        ("response_bad_mask", P(U8)),
-        ("noise_bad_mask", P(U8)),
-        ("netd_bad_mask", P(U8)),
-        ("short_bad_mask", P(U8)),
-        ("open_bad_mask", P(U8)),
-        ("pixel_capacity", I64),
-    ]
-
-
-class IRGbSummary(c.Structure):
-    _fields_ = [
-        ("before_avg_pixel_response_count", D),
-        ("before_avg_pixel_response_voltage", D),
-        ("volts_per_count", D),
-        ("before_avg_snr", D),
-        ("irradiance_power_diff", D),
-        ("before_avg_blackbody_response", D),
-        ("before_avg_noise_voltage_v", D),
-        ("before_avg_netd_mk", D),
-        ("before_avg_detectivity", D),
-        ("before_avg_responsivity", D),
-        ("before_sitf", D),
-        ("after_response_mv_per_ms_k", D),
-        ("after_avg_response_voltage_v", D),
-        ("after_avg_responsivity", D),
-        ("after_avg_nep_w", D),
-        ("after_response_nonuniformity_pct", D),
-        ("after_avg_noise_voltage_mv", D),
-        ("after_avg_netd_mk", D),
-        ("after_avg_detectivity", D),
-        ("short_bad_pixel_count", I),
-        ("open_bad_pixel_count", I),
-        ("bad_pixels", IRGbBadPixelSummary),
-    ]
-
-
-class IRGjbCriteria(c.Structure):
-    _fields_ = [
-        ("k1", D),
-        ("k2", D),
-        ("k3", D),
-        ("k4", D),
-        ("cycle_upper", I),
-        ("reserved", I),
-    ]
-
-
-class IRGjbClusterStats(c.Structure):
-    _fields_ = [
-        ("count_1_to_6", I),
-        ("count_7_to_12", I),
-        ("count_13_to_19", I),
-        ("count_20_to_35", I),
-        ("count_gt_35", I),
-    ]
-
-
-class IRGjbBadPixelSummary(c.Structure):
-    _fields_ = [
-        ("total_bad_rate_pct", D),
-        ("total_bad_count", I),
-        ("iteration_count", I),
-        ("center_3x3_block_count", I),
-        ("filtered_4x4_block_count", I),
-        ("total_clusters", IRGjbClusterStats),
-        ("center_clusters", IRGjbClusterStats),
-        ("edge_clusters", IRGjbClusterStats),
-        ("reserved", I),
-    ]
-
-
-class IRGjbBadPixelMasks(c.Structure):
-    _fields_ = [
-        ("valid_mask", P(U8)),
-        ("total_bad_mask", P(U8)),
-        ("k1_bad_mask", P(U8)),
-        ("k2_bad_mask", P(U8)),
-        ("k3_bad_mask", P(U8)),
-        ("k4_bad_mask", P(U8)),
-        ("block_filtered_bad_mask", P(U8)),
-        ("pixel_capacity", I64),
-    ]
-
-
-class IRGjbSummary(c.Structure):
-    _fields_ = [
-        ("before_avg_pixel_response_count", D),
-        ("before_avg_pixel_response_voltage", D),
-        ("volts_per_count", D),
-        ("before_avg_snr", D),
-        ("fov", D),
-        ("irradiance_power_diff", D),
-        ("before_avg_noise_voltage_v", D),
-        ("before_avg_netd_mk", D),
-        ("before_avg_detectivity", D),
-        ("before_avg_responsivity", D),
-        ("after_avg_response_voltage_v", D),
-        ("after_avg_responsivity", D),
-        ("after_avg_nep_w", D),
-        ("after_response_nonuniformity_pct", D),
-        ("after_avg_noise_voltage_mv", D),
-        ("after_avg_netd_mk", D),
-        ("after_avg_detectivity", D),
-        ("after_spatial_noise", D),
-        ("after_max_dynamic_range_db", D),
-        ("after_rfpn_v", D),
-        ("bad_pixels", IRGjbBadPixelSummary),
-    ]
-
-
-class IRNoise3DCalibParams(c.Structure):
-    _fields_ = [
-        ("response_lower_mul", D),
-        ("response_upper_mul", D),
-        ("rms_lower_mul", D),
-        ("rms_upper_mul", D),
-        ("k_epsilon", D),
-    ]
-
-
-class IRNoise3DCalibOutputs(c.Structure):
-    _fields_ = [
-        ("response_blind_mask", P(U8)),
-        ("rms_blind_mask", P(U8)),
-        ("total_blind_mask", P(U8)),
-        ("valid_mask", P(U8)),
-        ("k_map", P(D)),
-        ("stats", P(D)),
-        ("pixel_capacity", I64),
-        ("stats_capacity", I),
-        ("reserved", I),
-    ]
-
-
-class IRNoise3DComputeParams(c.Structure):
-    _fields_ = [
-        ("compute_mode", I),
-        ("thread_count", I),
-        ("hist_interval", I),
-        ("reserved", I),
-        ("b_avg", D),
-        ("invalid_fill", D),
-    ]
-
-
-class IRNoise3DComputeOutputs(c.Structure):
-    _fields_ = [
-        ("scalars", P(D)),
-        ("hist", P(D)),
-        ("hist_meta", P(D)),
-        ("map_ij", P(D)),
-        ("map_ti", P(D)),
-        ("map_tj", P(D)),
-        ("meta", P(D)),
-        ("hist_capacity", I64),
-        ("map_ij_capacity", I64),
-        ("map_ti_capacity", I64),
-        ("map_tj_capacity", I64),
-        ("scalars_capacity", I),
-        ("hist_meta_capacity", I),
-        ("meta_capacity", I),
-        ("reserved", I),
-    ]
-
-
-# Windows x64 ABI layout invariants verified against include/IR_analysis.h.
-assert c.sizeof(IRCalcParameters) == 80
-assert c.sizeof(IRGbCriteria) == 56
-assert c.sizeof(IRGbBadPixelSummary) == 104
-assert c.sizeof(IRGbBadPixelMasks) == 64
-assert c.sizeof(IRGbSummary) == 264
-assert c.sizeof(IRGjbCriteria) == 40
-assert c.sizeof(IRGjbClusterStats) == 20
-assert c.sizeof(IRGjbBadPixelSummary) == 88
-assert c.sizeof(IRGjbBadPixelMasks) == 64
-assert c.sizeof(IRGjbSummary) == 248
-assert c.sizeof(IRNoise3DCalibParams) == 40
-assert c.sizeof(IRNoise3DCalibOutputs) == 64
-assert c.sizeof(IRNoise3DComputeParams) == 32
-assert c.sizeof(IRNoise3DComputeOutputs) == 104
 
 def _bind_analysis_dll(analysis_dll):
-    if getattr(analysis_dll, "_ir_analysis_bound", False):
-        return
-    err_args = (c.c_char_p, I)
-    specs = (
-        ("IR_FrameStatistics", (P(IRArrayView), I, P(D), P(D), I64, P(D), I, *err_args)),
-        ("IR_GbProcessBadPixels", (P(D), P(D), P(D), I, I, I64, P(IRGbCriteria), P(IRGbBadPixelSummary), P(IRGbBadPixelMasks), *err_args)),
-        ("IR_GbEvaluateMaps", (P(D), P(D), P(D), I, I, I64, P(IRCalcParameters), P(IRGbCriteria), P(IRGbSummary), P(IRGbBadPixelMasks), *err_args)),
-        ("IR_GjbEvaluateMaps", (P(D), P(D), P(D), P(D), I, I, I64, P(IRCalcParameters), P(IRGjbCriteria), P(IRGjbSummary), P(IRGjbBadPixelMasks), *err_args)),
-        ("IR_Noise3DBuildCalibDn", (P(D), P(D), P(D), P(D), I, I, I64, P(IRNoise3DCalibParams), P(IRNoise3DCalibOutputs), *err_args)),
-        ("IR_Noise3DComputeFramesDn", (P(IRArrayView), P(U8), I64, P(D), P(D), I64, P(IRNoise3DComputeParams), P(IRNoise3DComputeOutputs), *err_args)),
-    )
-    for name, argtypes in specs:
-        fn = getattr(analysis_dll, name)
-        fn.argtypes = argtypes
-        fn.restype = I
-    setattr(analysis_dll, "_ir_analysis_bound", True)
+    """Backwards-compatible alias for :func:`sdk_binding.bind_analysis_dll`."""
+    return bind_analysis_dll(analysis_dll)
 
 
 def _call_analysis(analysis_dll, name, *args):
-    _bind_analysis_dll(analysis_dll)
-    err = c.create_string_buffer(1024)
-    status = getattr(analysis_dll, name)(*args, err, len(err))
-    if status != 0:
-        raise RuntimeError(f"{name} ({status}) {err.value.decode('utf-8', errors='replace')}")
+    """Backwards-compatible alias for :func:`sdk_binding.call_sdk`."""
+    return call_sdk(analysis_dll, name, *args)
 
 
 def _to_c_calc_params(calc: GjbCalcParams) -> IRCalcParameters:
@@ -320,26 +108,45 @@ def _contig_f64(arr, rows=None, cols=None):
     return out
 
 
-def compute_frame_stats(analysis_dll, frames_u16, *, sample_std: int):
-    """Explicit keyword-only sample_std enforces N (0, GB/GJB) vs N-1 (1, temporal_noise) separation."""
-    if sample_std not in (0, 1):
-        raise ValueError("sample_std 必须为 0 (总体 N) 或 1 (样本 N-1)")
+def _contig_mask(mask, rows, cols):
+    out = np.ascontiguousarray(mask, dtype=np.uint8)
+    if out.shape != (rows, cols):
+        raise ValueError(f"掩码维度不一致: {out.shape} != {(rows, cols)}")
+    return out
+
+
+def _ptr(array, ctype=D):
+    return None if array is None else array.ctypes.data_as(P(ctype))
+
+
+def _frame_view(frames_u16):
+    """Validate a ``[F,H,W]`` uint16/uint32 stack and build its ``IRArrayView``."""
     arr = np.asarray(frames_u16)
     if arr.dtype == np.uint16:
         dtype_code = IR_TYPE_U16
     elif arr.dtype == np.uint32:
         dtype_code = IR_TYPE_U32
     else:
-        raise TypeError(f"frames_u16 仅支持 uint16 或 uint32，当前 dtype={arr.dtype}")
+        raise TypeError(f"帧栈仅支持 uint16 或 uint32，当前 dtype={arr.dtype}")
     arr = np.ascontiguousarray(arr)
     if arr.ndim != 3:
-        raise ValueError(f"frames_u16 必须为 3D [F,H,W]，实际 shape={arr.shape}")
-
+        raise ValueError(f"帧栈必须为 3D [F,H,W]，实际 shape={arr.shape}")
     frames, rows, cols = arr.shape
+    view = IRArrayView(arr.ctypes.data, arr.nbytes, dtype_code, cols, rows, frames)
+    return arr, view, frames, rows, cols
+
+
+# --------------------------------------------------------------------------- frame statistics
+def compute_frame_stats(analysis_dll, frames_u16, *, sample_std: int):
+    """Explicit keyword-only sample_std enforces N (0, GB/GJB) vs N-1 (1, temporal_noise) separation."""
+    if sample_std not in (0, 1):
+        raise ValueError("sample_std 必须为 0 (总体 N) 或 1 (样本 N-1)")
+    arr, view, frames, rows, cols = _frame_view(frames_u16)
+    del frames
+
     mean_map = np.empty((rows, cols), dtype=np.float64)
     std_map = np.empty((rows, cols), dtype=np.float64)
     summary = (D * 2)()
-    view = IRArrayView(arr.ctypes.data, arr.nbytes, dtype_code, cols, rows, frames)
     _call_analysis(
         analysis_dll,
         "IR_FrameStatistics",
@@ -354,7 +161,123 @@ def compute_frame_stats(analysis_dll, frames_u16, *, sample_std: int):
     return mean_map, std_map, (float(summary[0]), float(summary[1]))
 
 
-def evaluate_gb_maps(analysis_dll, v1_map, v2_map, vn_map, calc_params: GjbCalcParams, criteria: GbCriteria, with_masks=True):
+def frame_statistics_nuc(analysis_dll, frames_u16, *, sample_std, k_map=None, b_map=None,
+                         dark_map=None, valid_mask=None, with_maps=True):
+    """``IR_FrameStatisticsNuc``: single-pass Welford statistics on ``k*raw + b - dark``.
+
+    ``k_map``/``b_map`` must both be given or both omitted (SDK rule).  Only works for lossless
+    U16/U32 raw frames.
+    """
+    if sample_std not in (0, 1):
+        raise ValueError("sample_std 必须为 0 (总体 N) 或 1 (样本 N-1)")
+    if (k_map is None) != (b_map is None):
+        raise ValueError("k_map 与 b_map 必须同时提供或同时省略")
+    arr, view, frames, rows, cols = _frame_view(frames_u16)
+
+    k_arr = None if k_map is None else _contig_f64(k_map, rows, cols)
+    b_arr = None if b_map is None else _contig_f64(b_map, rows, cols)
+    dark_arr = None if dark_map is None else _contig_f64(dark_map, rows, cols)
+    mask_arr = None if valid_mask is None else _contig_mask(valid_mask, rows, cols)
+
+    mean_map = np.empty((rows, cols), dtype=np.float64)
+    std_map = np.empty((rows, cols), dtype=np.float64)
+    summary = (D * 2)()
+    _call_analysis(
+        analysis_dll,
+        "IR_FrameStatisticsNuc",
+        c.byref(view),
+        int(sample_std),
+        _ptr(k_arr),
+        _ptr(b_arr),
+        _ptr(dark_arr),
+        _ptr(mask_arr, U8),
+        mean_map.ctypes.data_as(P(D)),
+        std_map.ctypes.data_as(P(D)),
+        mean_map.size,
+        summary,
+        2,
+    )
+    result = {
+        "frames": int(frames),
+        "shape": [int(rows), int(cols)],
+        "mean_dn": float(summary[0]),
+        "temporal_noise_dn": float(summary[1]),
+        "nuc_applied": k_arr is not None,
+        "dark_subtracted": dark_arr is not None,
+    }
+    if with_maps:
+        result["mean_map"] = mean_map
+        result["std_map"] = std_map
+    return result
+
+
+# --------------------------------------------------------------------------- two-point NUC
+def build_two_point_nuc(analysis_dll, v1_map, v2_map, *, valid_mask=None,
+                        single_point_ref_map=None):
+    """``IR_BuildTwoPointNucF64``: K = (mean1-mean2)/(v1-v2), B = mean1 - K*v1 (DN domain).
+
+    Zero-difference pixels (``v1 == v2``) are handled inside the SDK by ``safeDivide`` which
+    yields ``K = 0``, ``B = mean1`` — the published library behaviour is never altered here;
+    callers detect those pixels from their own inputs.
+    """
+    v1 = _contig_f64(v1_map)
+    rows, cols = v1.shape
+    v2 = _contig_f64(v2_map, rows, cols)
+    mask = None if valid_mask is None else _contig_mask(valid_mask, rows, cols)
+    ref = None if single_point_ref_map is None else _contig_f64(single_point_ref_map, rows, cols)
+
+    k_map = np.empty((rows, cols), dtype=np.float64)
+    b_map = np.empty((rows, cols), dtype=np.float64)
+    summary = (D * 4)()
+    _call_analysis(
+        analysis_dll,
+        "IR_BuildTwoPointNucF64",
+        v1.ctypes.data_as(P(D)),
+        v2.ctypes.data_as(P(D)),
+        _ptr(mask, U8),
+        _ptr(ref),
+        rows,
+        cols,
+        v1.size,
+        k_map.ctypes.data_as(P(D)),
+        b_map.ctypes.data_as(P(D)),
+        summary,
+        4,
+    )
+    return {
+        "k_map": k_map,
+        "b_map": b_map,
+        "mean_v1": float(summary[0]),
+        "mean_v2": float(summary[1]),
+        "mean_ref": float(summary[2]),
+        "valid_count": int(summary[3]),
+    }
+
+
+def apply_affine_map(analysis_dll, in_map, k_map, b_map):
+    """``IR_ApplyAffineMapF64``: ``out = k * in + b`` elementwise."""
+    source = _contig_f64(in_map)
+    rows, cols = source.shape
+    k_arr = _contig_f64(k_map, rows, cols)
+    b_arr = _contig_f64(b_map, rows, cols)
+    out = np.empty((rows, cols), dtype=np.float64)
+    _call_analysis(
+        analysis_dll,
+        "IR_ApplyAffineMapF64",
+        source.ctypes.data_as(P(D)),
+        k_arr.ctypes.data_as(P(D)),
+        b_arr.ctypes.data_as(P(D)),
+        rows,
+        cols,
+        source.size,
+        out.ctypes.data_as(P(D)),
+    )
+    return out
+
+
+# --------------------------------------------------------------------------- GB / GJB
+def evaluate_gb_maps(analysis_dll, v1_map, v2_map, vn_map, calc_params: GjbCalcParams,
+                     criteria: GbCriteria, with_masks=True):
     v1 = _contig_f64(v1_map)
     rows, cols = v1.shape
     v2 = _contig_f64(v2_map, rows, cols)
@@ -374,7 +297,8 @@ def evaluate_gb_maps(analysis_dll, v1_map, v2_map, vn_map, calc_params: GjbCalcP
     masks_ptr = None
     mask_arrays = {}
     if with_masks:
-        for key in ("valid_mask", "total_bad_mask", "response_bad_mask", "noise_bad_mask", "netd_bad_mask", "short_bad_mask", "open_bad_mask"):
+        for key in ("valid_mask", "total_bad_mask", "response_bad_mask", "noise_bad_mask",
+                    "netd_bad_mask", "short_bad_mask", "open_bad_mask"):
             mask_arrays[key] = np.empty((rows, cols), dtype=np.uint8)
         masks_struct = IRGbBadPixelMasks(
             mask_arrays["valid_mask"].ctypes.data_as(P(U8)),
@@ -418,7 +342,8 @@ def evaluate_gb_maps(analysis_dll, v1_map, v2_map, vn_map, calc_params: GjbCalcP
     }
 
 
-def evaluate_gjb_maps(analysis_dll, v1_map, v2_map, vn_map, vm_map, calc_params: GjbCalcParams, criteria: GjbCriteria, with_masks=True):
+def evaluate_gjb_maps(analysis_dll, v1_map, v2_map, vn_map, vm_map, calc_params: GjbCalcParams,
+                      criteria: GjbCriteria, with_masks=True):
     v1 = _contig_f64(v1_map)
     rows, cols = v1.shape
     v2 = _contig_f64(v2_map, rows, cols)
@@ -438,7 +363,8 @@ def evaluate_gjb_maps(analysis_dll, v1_map, v2_map, vn_map, vm_map, calc_params:
     masks_ptr = None
     mask_arrays = {}
     if with_masks:
-        for key in ("valid_mask", "total_bad_mask", "k1_bad_mask", "k2_bad_mask", "k3_bad_mask", "k4_bad_mask", "block_filtered_bad_mask"):
+        for key in ("valid_mask", "total_bad_mask", "k1_bad_mask", "k2_bad_mask",
+                    "k3_bad_mask", "k4_bad_mask", "block_filtered_bad_mask"):
             mask_arrays[key] = np.empty((rows, cols), dtype=np.uint8)
         masks_struct = IRGjbBadPixelMasks(
             mask_arrays["valid_mask"].ctypes.data_as(P(U8)),
@@ -501,6 +427,7 @@ def evaluate_gjb_maps(analysis_dll, v1_map, v2_map, vn_map, vm_map, calc_params:
     }
 
 
+# --------------------------------------------------------------------------- 3D noise
 def compute_noise3d_org(analysis_dll, frames_u16, total_blind_mask=None, hist_interval=100):
     arr = np.asarray(frames_u16)
     if arr.dtype != np.uint16:
@@ -517,7 +444,7 @@ def compute_noise3d_org(analysis_dll, frames_u16, total_blind_mask=None, hist_in
             raise ValueError(f"total_blind_mask shape {mask.shape} != {(rows, cols)}")
 
     params = IRNoise3DComputeParams(IR_NOISE3D_MODE_ORG, 1, int(hist_interval), 0, 0.0, -999.0)
-    scalars = (D * 16)()
+    scalars = (D * IR_NOISE3D_SCALAR_COUNT)()
     hist = (D * (4 * int(hist_interval)))()
     hist_meta = (D * 12)()
     map_ij = np.empty((rows, cols), dtype=np.float64)
@@ -535,7 +462,7 @@ def compute_noise3d_org(analysis_dll, frames_u16, total_blind_mask=None, hist_in
         rows * cols,
         frames * rows,
         frames * cols,
-        16,
+        IR_NOISE3D_SCALAR_COUNT,
         12,
         0,
         0,
@@ -553,17 +480,162 @@ def compute_noise3d_org(analysis_dll, frames_u16, total_blind_mask=None, hist_in
         c.byref(params),
         c.byref(outputs),
     )
+    result = {name: float(scalars[index]) for name, index in NOISE3D_SCALARS.items()}
+    for name in ("valid_pixel_count", "valid_sample_count", "frame_count", "rows", "cols"):
+        result[name] = int(scalars[NOISE3D_SCALARS[name]])
+    return result
+
+
+def calib_params_from_criteria(criteria: Noise3dCriteria) -> IRNoise3DCalibParams:
+    """Map ``analysis.noise3d_criteria`` onto the SDK first-stage calibration parameters."""
+    return IRNoise3DCalibParams(
+        float(criteria.response_lower_mul),
+        float(criteria.response_upper_mul),
+        float(criteria.rms_lower_mul),
+        float(criteria.rms_upper_mul),
+        float(criteria.k_epsilon),
+    )
+
+
+def build_noise3d_calib(analysis_dll, mean_high_map, mean_low_map, rms_map, b_map,
+                        *, params=None, with_masks=True):
+    """``IR_Noise3DBuildCalibDn``: first-stage blind-pixel masks plus the K map."""
+    high = _contig_f64(mean_high_map)
+    rows, cols = high.shape
+    low = _contig_f64(mean_low_map, rows, cols)
+    rms = _contig_f64(rms_map, rows, cols)
+    bias = _contig_f64(b_map, rows, cols)
+    c_params = params if params is not None else IRNoise3DCalibParams(0.6, 1.6, 0.0, 2.0, 1.0e-5)
+
+    stats = (D * IR_NOISE3D_STAT_COUNT)()
+    mask_arrays = {}
+    if with_masks:
+        for key in ("response_blind_mask", "rms_blind_mask", "total_blind_mask", "valid_mask"):
+            mask_arrays[key] = np.empty((rows, cols), dtype=np.uint8)
+    k_map = np.empty((rows, cols), dtype=np.float64)
+    outputs = IRNoise3DCalibOutputs(
+        _ptr(mask_arrays.get("response_blind_mask"), U8),
+        _ptr(mask_arrays.get("rms_blind_mask"), U8),
+        _ptr(mask_arrays.get("total_blind_mask"), U8),
+        _ptr(mask_arrays.get("valid_mask"), U8),
+        k_map.ctypes.data_as(P(D)),
+        stats,
+        k_map.size,
+        IR_NOISE3D_STAT_COUNT,
+        0,
+    )
+    _call_analysis(
+        analysis_dll,
+        "IR_Noise3DBuildCalibDn",
+        high.ctypes.data_as(P(D)),
+        low.ctypes.data_as(P(D)),
+        rms.ctypes.data_as(P(D)),
+        bias.ctypes.data_as(P(D)),
+        rows,
+        cols,
+        high.size,
+        c.byref(c_params),
+        c.byref(outputs),
+    )
+    result = {"k_map": k_map, "masks": mask_arrays}
+    for name, index in NOISE3D_CALIB_STATS.items():
+        result[name] = (int(stats[index]) if name.endswith("_count")
+                        else float(stats[index]))
+    return result
+
+
+# --------------------------------------------------------------------------- flicker (RTS)
+def flicker_detect(analysis_dll, frames_u16, *, std_dev_multiplier=5.0,
+                   exceed_count_threshold=5, k_map=None, b_map=None, valid_mask=None,
+                   with_maps=True):
+    """``IR_FlickerDetect``: per-frame population-sigma exceedance counting.
+
+    The SDK skips pixels whose raw value is 0 (or whose NUC value is 0/non-finite), so the
+    caller must treat ``valid_pixel_count`` as the denominator of the flicker ratio.
+    """
+    if (k_map is None) != (b_map is None):
+        raise ValueError("k_map 与 b_map 必须同时提供或同时省略")
+    arr, view, frames, rows, cols = _frame_view(frames_u16)
+    k_arr = None if k_map is None else _contig_f64(k_map, rows, cols)
+    b_arr = None if b_map is None else _contig_f64(b_map, rows, cols)
+    mask_arr = None if valid_mask is None else _contig_mask(valid_mask, rows, cols)
+
+    summary = IRFlickerSummary()
+    exceed = np.zeros((rows, cols), dtype=np.int32) if with_maps else None
+    flicker_mask = np.zeros((rows, cols), dtype=np.uint8) if with_maps else None
+    frame_means = np.zeros((frames,), dtype=np.float64) if with_maps else None
+    frame_sigmas = np.zeros((frames,), dtype=np.float64) if with_maps else None
+    _call_analysis(
+        analysis_dll,
+        "IR_FlickerDetect",
+        c.byref(view),
+        _ptr(k_arr),
+        _ptr(b_arr),
+        _ptr(mask_arr, U8),
+        float(std_dev_multiplier),
+        int(exceed_count_threshold),
+        c.byref(summary),
+        None if exceed is None else exceed.ctypes.data_as(P(I)),
+        None if flicker_mask is None else flicker_mask.ctypes.data_as(P(U8)),
+        rows * cols,
+        None if frame_means is None else frame_means.ctypes.data_as(P(D)),
+        None if frame_sigmas is None else frame_sigmas.ctypes.data_as(P(D)),
+        int(frames),
+    )
+    result = {
+        "std_dev_multiplier": float(summary.std_dev_multiplier),
+        "flicker_ratio_pct": float(summary.flicker_ratio_pct),
+        "mean_frame_mean_dn": float(summary.mean_frame_mean_dn),
+        "mean_frame_sigma_dn": float(summary.mean_frame_sigma_dn),
+        "exceed_count_threshold": int(summary.exceed_count_threshold),
+        "frame_count": int(summary.frame_count),
+        "valid_pixel_count": int(summary.valid_pixel_count),
+        "flicker_count": int(summary.flicker_count),
+        "nuc_applied": k_arr is not None,
+    }
+    if with_maps:
+        result["exceed_count_map"] = exceed
+        result["flicker_mask"] = flicker_mask
+        result["frame_means"] = frame_means
+        result["frame_sigmas"] = frame_sigmas
+        result["max_exceed_frames"] = int(exceed.max()) if exceed.size else 0
+    return result
+
+
+# --------------------------------------------------------------------------- map summary
+def map_summary(analysis_dll, map_f64, *, valid_mask=None, roi=None, percentile_low=0.0,
+                percentile_high=100.0):
+    """``IR_MapSummaryF64``: mean/pop-std/sample-std/min/max/span and percentile span."""
+    source = _contig_f64(map_f64)
+    rows, cols = source.shape
+    mask = None if valid_mask is None else _contig_mask(valid_mask, rows, cols)
+    roi_x, roi_y, roi_w, roi_h = (0, 0, 0, 0) if roi is None else tuple(int(v) for v in roi)
+    summary = IRMapSummary()
+    _call_analysis(
+        analysis_dll,
+        "IR_MapSummaryF64",
+        source.ctypes.data_as(P(D)),
+        _ptr(mask, U8),
+        rows,
+        cols,
+        source.size,
+        roi_x,
+        roi_y,
+        roi_w,
+        roi_h,
+        float(percentile_low),
+        float(percentile_high),
+        c.byref(summary),
+    )
     return {
-        "delta_t": float(scalars[0]),
-        "delta_i": float(scalars[1]),
-        "delta_j": float(scalars[2]),
-        "delta_ij": float(scalars[3]),
-        "delta_ti": float(scalars[4]),
-        "delta_tj": float(scalars[5]),
-        "delta_tij": float(scalars[6]),
-        "delta_total": float(scalars[7]),
-        "delta_sys": float(scalars[8]),
-        "global_mean": float(scalars[9]),
-        "valid_pixel_count": int(scalars[10]),
-        "frame_count": int(scalars[12]),
+        "mean": float(summary.mean),
+        "pop_std": float(summary.pop_std),
+        "sample_std": float(summary.sample_std),
+        "min_val": float(summary.min_val),
+        "max_val": float(summary.max_val),
+        "span": float(summary.span),
+        "percentile_low": float(summary.percentile_low),
+        "percentile_high": float(summary.percentile_high),
+        "percentile_span": float(summary.percentile_span),
+        "valid_count": int(summary.valid_count),
     }

@@ -15,7 +15,8 @@ from uuid import uuid4
 import numpy as np
 from PySide6 import QtCore as C, QtGui as G, QtWidgets as W
 
-from bench import Bench, DRIVER_KINDS, POWER_DRIVERS, STEPS, commands, read_profile
+from bench import Bench, DETECTOR_STEPS, DRIVER_KINDS, POWER_DRIVERS, STEPS, commands, read_profile
+from sdk_binding import canonical_sha256, traceability_metadata
 from config_loader import (  # noqa: F401
     VALID_ROLE_MODES,
     _is_power_role,
@@ -822,6 +823,8 @@ class Station:
             attempt = Path(self.config["output_dir"]) / (
                 datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid4().hex[:8])
             attempt.mkdir(parents=True)
+            trace = traceability_metadata(
+                self.config, sample_std=int(self.config.get("sample_std", 0) or 0))
             report = {
                 "run_id": run_id or attempt.name,
                 "point_id": point_id,
@@ -831,6 +834,13 @@ class Station:
                 "settings": dict(settings),
                 "profile": str(profile_path),
                 "raw_archived": bool(archive_raw),
+                "sdk_station_version": trace["sdk_station_version"],
+                "sdk_analysis_version": trace["sdk_analysis_version"],
+                "sdk_version_error": trace["sdk_version_error"],
+                "sdk_dir": trace["sdk_dir"],
+                "station_config_hash": trace["station_config_hash"],
+                "detector_profile_hash": None,
+                "statistics_mode": trace["statistics_mode"],
                 "events": [],
                 "status": "error",
                 "command_ok": False,
@@ -854,6 +864,7 @@ class Station:
 
             profile = read_profile(profile_path)
             report["detector"] = profile["detector"]
+            report["detector_profile_hash"] = canonical_sha256(profile)
             (attempt / "detector.json").write_text(
                 json.dumps(profile, indent=2, ensure_ascii=False), encoding="utf-8"
             )
@@ -902,6 +913,23 @@ class Station:
                     if not acknowledge_uncertain:
                         report["failure_category"] = "write_uncertain"
                         raise RuntimeError("上一次寄存器写入状态未知，请先重新确认或完整初始化后再继续")
+                    required_steps = tuple(self.config.get("steps") or DETECTOR_STEPS)
+                    provided_steps = tuple(steps or ())
+                    missing_steps = sorted(set(required_steps) - set(provided_steps))
+                    report["recovery_steps"] = {
+                        "required": sorted(required_steps),
+                        "provided": list(provided_steps),
+                        "missing": missing_steps,
+                    }
+                    if not provided_steps or missing_steps:
+                        # fail-closed: 部分初始化不能让寄存器回到已知状态，write_uncertain 必须保留
+                        self.write_uncertain = True
+                        report["write_uncertain"] = True
+                        report["failure_category"] = "write_uncertain_incomplete_recovery"
+                        raise RuntimeError(
+                            "acknowledge_uncertain=True 只接受完整初始化步骤恢复；缺失 "
+                            f"{', '.join(missing_steps) or '全部步骤'}，write_uncertain 保持为 True"
+                        )
                     self.applied.clear()
                     self.write_uncertain = False
                     report["write_uncertain"] = False

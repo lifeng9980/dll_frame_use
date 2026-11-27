@@ -24,11 +24,12 @@ from pathlib import Path
 
 import numpy as np
 
-from bench import Bench, PowerReading, commands, read_profile
+from bench import Bench, DETECTOR_STEPS, PowerReading, commands, read_profile
 from ctypes import byref
 import urllib.error
 import urllib.request
 from config_loader import load_analysis_config, load_station, validate_calc_integration_sync
+from sdk_binding import traceability_metadata
 
 STATION_DIR = Path(__file__).resolve().parents[1]
 USE_ROOT = STATION_DIR.parents[1]
@@ -37,7 +38,10 @@ DEFAULT_SIM_BENCH = USE_ROOT / "config" / "bench.example.jsonc"
 DEFAULT_ANALYSIS = USE_ROOT / "config" / "analysis" / "gjb_tc002a.jsonc"
 SDK_RELEASE_BIN = USE_ROOT.parent / "dll_frame" / "实验" / "build-release" / "bin"
 
-DETECTOR_STEPS = ("voltage", "clock", "config", "timing", "sample", "phase")
+DETECTOR_STEPS = tuple(DETECTOR_STEPS)  # canonical order, re-exported from bench
+
+# σ convention used for every station capture (0 = population N, 1 = sample N-1).
+CAPTURE_SAMPLE_STD = 0
 
 POWER_ON_I_DETECTOR_A = 0.01
 POWER_ON_I_COOLER_A = 0.1
@@ -548,7 +552,7 @@ class SimProvider:
             else:
                 self._bench.config["raw_source"] = str(tmp)
             pixels, _stamps, mean_map, noise_map, summary, mono = self._bench.capture_with_maps(
-                int(frames), int(discard), sample_std=0)
+                int(frames), int(discard), sample_std=CAPTURE_SAMPLE_STD)
         finally:
             if self._bench is not None:
                 try:
@@ -590,7 +594,7 @@ class LiveProvider:
         self.set_gpol(ctx, gpol_v)
         self.apply_timing(ctx, integration_us, frame_hz)
         pixels, _stamps, mean_map, noise_map, summary, mono = ctx.station.bench().capture_with_maps(
-            int(frames), int(discard), sample_std=0)
+            int(frames), int(discard), sample_std=CAPTURE_SAMPLE_STD)
         return _result_from_maps(integration_us, frame_hz, gpol_v, frames, mean_map, noise_map, summary,
                                  pixels if keep else None, mono)
 
@@ -1207,6 +1211,8 @@ def execute_purpose(purpose_id, title, run_fn, ctx, *, skip_detector_on_initiall
         raise
     finally:
         summary = dict(body_result or {})
+        trace = traceability_metadata(ctx.config, sample_std=CAPTURE_SAMPLE_STD,
+                                      profile=ctx.profile_data, sdk_dir=ctx.sdk_dir)
         summary["meta"] = {
             "purpose_id": purpose_id,
             "title": title,
@@ -1219,6 +1225,13 @@ def execute_purpose(purpose_id, title, run_fn, ctx, *, skip_detector_on_initiall
             "sdk_dir": str(ctx.sdk_dir),
             "state_file": str(ctx.state.path) if ctx.state.path else None,
             "python": sys.version.split()[0],
+            "sdk_station_version": trace["sdk_station_version"],
+            "sdk_analysis_version": trace["sdk_analysis_version"],
+            "sdk_version_error": trace["sdk_version_error"],
+            "sdk_library_dir": trace["sdk_dir"],
+            "station_config_hash": trace["station_config_hash"],
+            "detector_profile_hash": trace["detector_profile_hash"],
+            "statistics_mode": trace["statistics_mode"],
         }
         summary["power_cycle_audit"] = list(ctx.audit)
         summary["state"] = ctx.state.snapshot()

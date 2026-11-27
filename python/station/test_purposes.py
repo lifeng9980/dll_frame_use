@@ -22,6 +22,7 @@ if str(STATION_DIR) not in sys.path:
 
 from bench import Bench  # noqa: E402
 from purposes import PURPOSES, common, purpose_module  # noqa: E402
+import analysis_api  # noqa: E402
 
 SDK_BIN_DIR = Path(os.environ.get("IR_SDK_BIN_DIR")
                    or (STATION_DIR.parents[2] / "dll_frame" / "实验" / "build-release" / "bin"))
@@ -393,6 +394,135 @@ class PurposeTests(unittest.TestCase):
         self.assertTrue((out / "suite_report.md").is_file())
         for pid in ("p12", "p13"):
             self.assertTrue((out / pid / "summary.json").is_file())
+
+    def test_p08_kb_nuc2_runs_through_the_sdk_two_point_nuc(self):
+        op_npz = self.temp / "op_p08.npz"
+        v1 = np.full((8, 8), 1000.0)
+        v2 = np.full((8, 8), 1100.0)
+        v2[0, 0] = 1000.0  # zero-difference pixel (V2 == V1)
+        np.savez_compressed(op_npz, v1_mean=v1, v2_mean=v2)
+        ctx, _station, out, _state = self.make_ctx(seed_state={"op_npz": str(op_npz),
+                                                              "Gpol0": 1.0, "Tint0": 1000})
+        module = purpose_module("p08")
+        summary = common.execute_purpose("p08", module.TITLE, module.run, ctx)
+        self.assertEqual(summary["status"], "ok")
+        self.assertIn("IR_BuildTwoPointNucF64", summary["formula"])
+        self.assertIn("IR_ApplyAffineMapF64", summary["formula"])
+        self.assertIn("IR_analysis.dll", summary["detector_path"])
+        self.assertEqual(summary["zero_delta_pixels"], 1)
+        self.assertEqual(summary["total_pixels"], 64)
+        self.assertTrue(summary["zero_delta_alarm"])
+        self.assertEqual(summary["zero_delta_policy"], "sdk_safe_divide_k0_b_mean1")
+        self.assertIsNone(summary["sdk_fallback"])
+
+        mean1, mean2 = float(v1.mean()), float(v2.mean())
+        with np.load(summary["cache"]["kb_npz"]) as data:
+            k_map, b_map, nuc_v1 = data["k_map"], data["b_map"], data["nuc_v1"]
+        normal = v2 != v1
+        self.assertEqual(k_map[0, 0], 0.0)
+        np.testing.assert_allclose(b_map[0, 0], mean1, rtol=1e-12)
+        expected_k = np.zeros_like(v1)
+        expected_k[normal] = (mean1 - mean2) / (v1[normal] - v2[normal])
+        np.testing.assert_allclose(k_map[normal], expected_k[normal], rtol=1e-12)
+        np.testing.assert_allclose(b_map[normal], mean1 - expected_k[normal] * v1[normal],
+                                   rtol=1e-12)
+        # Two-point NUC maps V1 onto MeanV1 everywhere (including the safe-divide pixels).
+        np.testing.assert_allclose(nuc_v1, mean1, rtol=1e-9)
+        self.assertTrue((Path(out) / "p08" / "summary.json").is_file())
+
+    def test_p08_zero_delta_fallback_is_explicit_and_bounded(self):
+        op_npz = self.temp / "op_p08_fallback.npz"
+        v1 = np.full((6, 6), 1000.0)
+        v2 = np.full((6, 6), 1100.0)
+        v2[2, 3] = 1000.0
+        np.savez_compressed(op_npz, v1_mean=v1, v2_mean=v2)
+        ctx, _station, _out, _state = self.make_ctx(seed_state={"op_npz": str(op_npz)})
+        module = purpose_module("p08")
+        real = analysis_api.build_two_point_nuc
+        masks = []
+
+        def flaky(dll, first, second, *, valid_mask=None):
+            masks.append(valid_mask)
+            if len(masks) == 1:
+                raise RuntimeError("IR_BuildTwoPointNucF64 (4) zero delta pixels rejected")
+            return real(dll, first, second, valid_mask=valid_mask)
+
+        with patch.object(analysis_api, "build_two_point_nuc", side_effect=flaky):
+            summary = module.run(ctx)
+        self.assertEqual(len(masks), 2, "必须先尝试无掩码调用，再受控补做安全掩码重算")
+        self.assertIsNone(masks[0])
+        self.assertEqual(int(masks[1][2, 3]), 0)
+        self.assertEqual(summary["zero_delta_pixels"], 1)
+        self.assertEqual(summary["sdk_fallback"]["masked_pixels"], 1)
+        self.assertIn("zero delta", summary["sdk_fallback"]["sdk_error"])
+        with np.load(summary["cache"]["kb_npz"]) as data:
+            self.assertEqual(data["k_map"][2, 3], 0.0)
+            self.assertAlmostEqual(float(data["b_map"][2, 3]), 1000.0, places=9)
+            self.assertAlmostEqual(float(data["nuc_v1"][0, 0]), 1000.0, places=6)
+
+    def test_p08_sdk_error_without_zero_delta_is_not_swallowed(self):
+        op_npz = self.temp / "op_p08_error.npz"
+        v1 = np.full((5, 5), 1000.0)
+        v2 = np.full((5, 5), 1100.0)
+        np.savez_compressed(op_npz, v1_mean=v1, v2_mean=v2)
+        ctx, _station, _out, _state = self.make_ctx(seed_state={"op_npz": str(op_npz)})
+        module = purpose_module("p08")
+        with patch.object(analysis_api, "build_two_point_nuc",
+                          side_effect=RuntimeError("IR_BuildTwoPointNucF64 (4) boom")):
+            with self.assertRaisesRegex(RuntimeError, "IR_BuildTwoPointNucF64"):
+                module.run(ctx)
+
+    def test_p12_flicker_uses_ir_flicker_detect(self):
+        ctx, _station, out, _state = self.make_ctx(seed_state={"Gpol0": 1.0, "Tint0": 1000})
+        dll = common.analysis_dll(ctx)
+        module = purpose_module("p12")
+        rng = np.random.default_rng(3)
+        frames = (1000 + 3 * rng.standard_normal((12, 8, 8))).astype(np.uint16)
+        frames[4:, 2, 5] = np.uint16(9000)
+        stats = module._flicker(dll, frames, sigma_multiplier=5.0, exceed_frames=5)
+        for key in ("flicker_count", "flicker_coords", "sigma_multiplier", "exceed_frames",
+                    "max_exceed_frames"):
+            self.assertIn(key, stats)
+        self.assertIn("IR_FlickerDetect", stats["detector_path"])
+        self.assertEqual(stats["flicker_count"], 1)
+        self.assertEqual(stats["flicker_coords"], [[2, 5]])
+        self.assertEqual(stats["exceed_frames"], 5)
+        self.assertEqual(stats["max_exceed_frames"], frames.shape[0] - 4)
+        self.assertEqual(stats["frame_count"], frames.shape[0])
+        direct = analysis_api.flicker_detect(dll, frames, std_dev_multiplier=5.0,
+                                            exceed_count_threshold=5)
+        self.assertEqual(stats["flicker_count"], direct["flicker_count"])
+        self.assertEqual(int(direct["flicker_mask"][2, 5]), 1)
+        with self.assertRaisesRegex(ValueError, "阈值"):
+            module._flicker(dll, frames[:4], exceed_frames=5)
+
+    def test_p12_summary_keeps_published_keys_and_traceability(self):
+        ctx, _station, out, _state = self.make_ctx(seed_state={"Gpol0": 1.0, "Gpol1": 0.85,
+                                                              "Tint0": 18000, "Tint1": 17000})
+        module = purpose_module("p12")
+        summary = common.execute_purpose("p12", module.TITLE, module.run, ctx)
+        self.assertEqual(summary["status"], "ok")
+        self.assertEqual(summary["sigma_multiplier"], 5.0)
+        self.assertEqual(summary["exceed_frames"], 5)
+        self.assertIn("flicker_count", summary)
+        for key, item in summary["results"].items():
+            for field in ("flicker_count", "flicker_coords", "sigma_multiplier",
+                          "exceed_frames", "max_exceed_frames", "capture"):
+                self.assertIn(field, item, f"{key} 缺少 {field}")
+            self.assertIn("IR_FlickerDetect", item["detector_path"])
+        self.assert_traceability_meta(summary["meta"])
+        written = json.loads((Path(out) / "p12" / "summary.json").read_text(encoding="utf-8"))
+        self.assert_traceability_meta(written["meta"])
+
+    def assert_traceability_meta(self, meta):
+        self.assertTrue(meta["sdk_station_version"])
+        self.assertTrue(meta["sdk_analysis_version"])
+        self.assertEqual(len(meta["station_config_hash"]), 64)
+        self.assertEqual(len(meta["detector_profile_hash"]), 64)
+        int(meta["station_config_hash"], 16)
+        int(meta["detector_profile_hash"], 16)
+        self.assertEqual(meta["statistics_mode"], "population")
+        self.assertIsNone(meta["sdk_version_error"])
 
     def test_doc058_blackbody_range_clamp_and_strict_reject(self):
         ctx, station, _out, _state = self.make_ctx()

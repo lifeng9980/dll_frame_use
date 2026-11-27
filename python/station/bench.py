@@ -1,10 +1,14 @@
-"""Detector wire encoding and the IR SDK C ABI used by the station app."""
+"""Detector wire encoding and the IR SDK C ABI used by the station app.
+
+Every ctypes structure / DLL signature lives in :mod:`sdk_binding`; this module only keeps the
+bench-level workflows (wire encoding, device handles, capture batches).  The short structure
+names below are re-exported so existing callers (``app``, ``purposes``, tests) keep working.
+"""
 from contextlib import nullcontext
 import ctypes as c
 from datetime import datetime, timezone
 import json
 import math
-import os
 from pathlib import Path
 import threading
 import time
@@ -12,9 +16,40 @@ import time
 import json5
 import numpy as np
 
+from sdk_binding import (  # noqa: F401 - re-exported for backwards compatibility
+    DRIVER_KINDS,
+    D,
+    I,
+    P,
+    Array,
+    Batch,
+    BlackbodyReading,
+    CaptureStats,
+    Dmm,
+    Geometry,
+    HANDLE,
+    IRArrayView,
+    IRCaptureStats,
+    IRDetectorCurrentReading,
+    IRFrameBatchView,
+    IRFrameSourceInfo,
+    IRFrameStamp,
+    IRGeometry,
+    IRPowerCurrentStableSpec,
+    IRPowerReading,
+    Source,
+    Stamp,
+    PowerReading,
+    call_sdk,
+    load_sdk,
+)
+
 
 STEPS = {"voltage": "电压设置", "clock": "时钟频率", "config": "下发配置位",
          "sample": "采样点移动", "phase": "相位移动", "timing": "积分时间设置"}
+
+# Canonical full-initialisation order required before a ``write_uncertain`` state may be cleared.
+DETECTOR_STEPS = ("voltage", "clock", "config", "timing", "sample", "phase")
 
 VOLTAGES = (
     ("fine", (0x11, 0x12, 0x13, 0x17), lambda v: (v - 1.41) * 204.8),
@@ -85,58 +120,6 @@ def commands(step, settings, profile):
     raise ValueError(f"未知操作 {step}")
 
 
-I = c.c_int32
-HANDLE = c.c_uint64
-D = c.c_double
-P = c.POINTER
-
-
-class Geometry(c.Structure):
-    _fields_ = [("width", I), ("height", I), ("valid_bits", I)]
-
-
-class Source(c.Structure):
-    _fields_ = [("geometry", Geometry), ("type", I)]
-
-
-class Stamp(c.Structure):
-    _fields_ = [("sequence", c.c_uint64), ("driver_sequence", c.c_uint64),
-                ("timestamp_ns", c.c_int64), ("lost_frames", c.c_uint32), ("fields", c.c_uint32),
-                ("time_origin", I), ("reserved", I)]
-
-
-class Array(c.Structure):
-    _fields_ = [("data", c.c_void_p), ("byte_size", c.c_uint64), ("type", I),
-                ("width", I), ("height", I), ("frames", I)]
-
-
-class Batch(c.Structure):
-    _fields_ = [("array", Array), ("valid_bits", I), ("stamps", P(Stamp)), ("stamp_capacity", I)]
-
-
-class Dmm(c.Structure):
-    _fields_ = [("value", D), ("mode", I), ("valid", I)]
-
-
-class PowerReading(c.Structure):
-    _fields_ = [("setpoint_v", D), ("current_limit_a", D), ("measured_v", D),
-                ("measured_a", D), ("output_enabled", I), ("reserved", I)]
-
-
-class BlackbodyReading(c.Structure):
-    _fields_ = [("actual_c", D), ("setpoint_c", D), ("stable", I), ("reserved", I)]
-
-
-DRIVER_KINDS = {
-    "pcn7-lt": 2,
-    "dcn1000": 3,
-    "it6332a": 4,
-    "dmm6500": 6,
-    "detector-serial": 7,
-    "udp6730": 9,
-    "external-power": 10,
-}
-
 POWER_DRIVERS = {"it6332a", "udp6730", "external-power"}
 
 
@@ -172,37 +155,19 @@ class Bench:
         self._batch_cache = None
         self._preview_cache = None
         path = Path(config["sdk_dir"]).resolve()
-        with os.add_dll_directory(str(path)):
-            self.station = c.CDLL(str(path / "IR_station.dll"))
-            self.analysis = c.CDLL(str(path / "IR_analysis.dll"))
-        for name, args in {
-            "IR_OpenDevice": (I, c.c_char_p, P(HANDLE)), "IR_CloseDevice": (HANDLE,),
-            "IR_SetDetectorRegister": (HANDLE, c.c_uint8, P(c.c_uint8), I),
-            "IR_ReadDmm": (HANDLE, I, P(Dmm)),
-            "IR_ReadPower": (HANDLE, I, P(PowerReading)),
-            "IR_SetPowerOutput": (HANDLE, I, I, P(PowerReading)),
-            "IR_SetPowerChannel": (HANDLE, I, D, D, P(PowerReading)),
-            "IR_SetBlackbody": (HANDLE, D, P(D)),
-            "IR_ReadBlackbody": (HANDLE, P(BlackbodyReading)),
-            "IR_WaitBlackbodyStable": (HANDLE, D, D, I, I, I, P(BlackbodyReading)),
-            "IR_SetDetectorGpol": (HANDLE, D),
-            "IR_ListCaptureDevices": (I, c.c_char_p, I, P(I)),
-            "IR_OpenFrames": (I, c.c_char_p, I, P(Source)), "IR_StartFrames": (),
-            "IR_CloseFrames": (), "IR_FlushFrames": (I, I, P(I)),
-            "IR_ReadFrames": (I, P(Batch)), "IR_TryReadLatestFrame": (P(Batch),),
-        }.items():
-            function = getattr(self.station, name)
-            function.argtypes = (*args, c.c_char_p, I)
-            function.restype = I
-        self.analysis.IR_FrameStatistics.argtypes = (P(Array), I, P(D), P(D), c.c_int64,
-                                                     P(D), I, c.c_char_p, I)
-        self.analysis.IR_FrameStatistics.restype = I
+        self.libraries = load_sdk(path)
+        self.station = self.libraries.station
+        self.analysis = self.libraries.analysis
+        self.station_version = self.libraries.station_version
+        self.analysis_version = self.libraries.analysis_version
+
+    @property
+    def statistics_sample_std(self):
+        """0 = population sigma (N), 1 = sample sigma (N-1); reported as ``statistics_mode``."""
+        return int(self.config.get("sample_std", 0) or 0)
 
     def call(self, name, *args, library=None):
-        error = c.create_string_buffer(1024)
-        status = getattr(library or self.station, name)(*args, error, len(error))
-        if status:
-            raise RuntimeError(f"{name} ({status}) {error.value.decode('utf-8', errors='replace')}")
+        return call_sdk(library or self.station, name, *args)
 
     def _lock(self):
         lock = getattr(self, "_handle_lock", None)
@@ -265,6 +230,72 @@ class Bench:
             handle = self.open_device(device_id, device_cfg)
             self.call("IR_SetDetectorGpol", handle, float(gpol_v))
 
+    def measure_detector_current(self, device_id, device_cfg, gain_code, channel_code):
+        """``IR_MeasureDetectorCurrent``: 24-bit detector supply current (R = 1 Ohm)."""
+        with self._device_lock(device_id):
+            handle = self.open_device(device_id, device_cfg)
+            reading = IRDetectorCurrentReading()
+            self.call("IR_MeasureDetectorCurrent", handle, int(gain_code), int(channel_code),
+                      c.byref(reading))
+            return {
+                "raw_code": int(reading.raw_code),
+                "sense_voltage_v": float(reading.sense_voltage_v),
+                "current_ma": float(reading.current_ma),
+            }
+
+    def wait_power_current_stable(self, device_id, device_cfg, channel, spec):
+        """``IR_WaitPowerCurrentStable``: wait for startup confirmation then a stable window."""
+        c_spec = IRPowerCurrentStableSpec(
+            float(spec.get("expected_voltage_v", 0.0)),
+            float(spec.get("voltage_tolerance_v", 0.0)),
+            float(spec.get("max_current_a", 0.0)),
+            float(spec.get("startup_threshold_a", 0.0)),
+            float(spec["stable_threshold_a"]),
+            float(spec.get("max_variation_a", 0.0)),
+            int(spec.get("startup_required_samples", 0)),
+            int(spec.get("startup_timeout_ms", 0)),
+            int(spec.get("stable_required_samples", 1)),
+            int(spec.get("sample_interval_ms", 0)),
+            int(spec["timeout_ms"]),
+            0,
+        )
+        with self._device_lock(device_id):
+            handle = self.open_device(device_id, device_cfg)
+            reading = PowerReading()
+            self.call("IR_WaitPowerCurrentStable", handle, int(channel), c.byref(c_spec),
+                      c.byref(reading))
+            return self._power_dict(reading)
+
+    def request_stop(self):
+        """``IR_RequestStop``: cross-thread cancellation for capture and instrument waits."""
+        self.station.IR_RequestStop()
+
+    def stop_frames(self):
+        """``IR_StopFrames``: stop the stream but keep the source open for a restart."""
+        with self._cam_lock():
+            self.call("IR_StopFrames")
+
+    def set_frame_queue_capacity(self, capacity):
+        """``IR_SetFrameQueueCapacity``: measurement queue capacity (2..4096, default 64)."""
+        self.call("IR_SetFrameQueueCapacity", int(capacity))
+
+    def capture_stats(self):
+        """``IR_GetCaptureStats``: capture session counters and FrameQueue diagnostics."""
+        stats = CaptureStats()
+        self.call("IR_GetCaptureStats", c.byref(stats))
+        return {
+            "frames_received": int(stats.frames_received),
+            "frames_delivered": int(stats.frames_delivered),
+            "frames_dropped": int(stats.frames_dropped),
+            "preview_frames": int(stats.preview_frames),
+            "queue_capacity": int(stats.queue_capacity),
+            "queue_depth": int(stats.queue_depth),
+            "width": int(stats.width),
+            "height": int(stats.height),
+            "running": bool(stats.running),
+            "estimated_fps": float(stats.estimated_fps),
+        }
+
     def start_camera(self):
         with self._cam_lock():
             if self.camera is not None:
@@ -318,8 +349,9 @@ class Bench:
             self.call("IR_FlushFrames", discard, 2000, None)
             capture_started_mono_ns = time.monotonic_ns()
             self.call("IR_ReadFrames", 2000, c.byref(batch))
-            self.call("IR_FrameStatistics", c.byref(batch.array), 0, mean_map.ctypes.data_as(P(D)),
-                      noise.ctypes.data_as(P(D)), mean_map.size, summary, 2, library=self.analysis)
+            self.call("IR_FrameStatistics", c.byref(batch.array), self.statistics_sample_std,
+                      mean_map.ctypes.data_as(P(D)), noise.ctypes.data_as(P(D)),
+                      mean_map.size, summary, 2, library=self.analysis)
             return pixels, stamps, tuple(summary), capture_started_mono_ns
 
     def capture_with_maps(self, count, discard, sample_std=0):

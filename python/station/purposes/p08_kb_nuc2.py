@@ -1,4 +1,12 @@
-"""p08 KB 校正 2：由 V1/V2 计算两点 NUC 增益 K 与偏置 B，并对比 ORG/NUC 残余非均匀性。"""
+"""p08 KB 校正 2：由 V1/V2 经 SDK C ABI 计算两点 NUC 增益 K/偏置 B，并对比 ORG/NUC 残余非均匀性。
+
+计算路径（不再用 NumPy 手算公式）：
+  IR_BuildTwoPointNucF64  -> K = (MeanV1-MeanV2)/(V1-V2)，B = MeanV1 - K*V1
+  IR_ApplyAffineMapF64    -> NUC = K*V + B
+零差像元（V1 == V2）由 SDK 内 ``safeDivide`` 定义为 K = 0、B = MeanV1；本 purpose 如实统计
+``zero_delta_pixels`` 并记录策略，绝不篡改已发布的 IR_analysis.dll 口径。若 SDK 因零差像元
+报错，则先做安全掩码后再受控兜底，且把兜底方式写进 summary。
+"""
 try:
     from purposes import common
 except ImportError:  # direct script execution
@@ -10,8 +18,15 @@ except ImportError:  # direct script execution
 import numpy as np
 from pathlib import Path
 
+import analysis_api
+from sdk_binding import statistics_mode
+
 PURPOSE_ID = "p08"
 TITLE = "KB 校正 2"
+
+SDK_FORMULA = ("IR_BuildTwoPointNucF64: K=(MeanV1-MeanV2)/(V1-V2), B=MeanV1-K*V1; "
+               "IR_ApplyAffineMapF64: NUC=K*V+B")
+ZERO_DELTA_POLICY = "sdk_safe_divide_k0_b_mean1"
 
 
 def _rfpn_pct(image):
@@ -39,26 +54,67 @@ def _load_or_capture(ctx):
     return captured["v1"], captured["v2"], "live_capture"
 
 
+def _two_point_nuc(dll, v1, v2, valid_mask=None):
+    return analysis_api.build_two_point_nuc(dll, v1, v2, valid_mask=valid_mask)
+
+
 def run(ctx):
     v1, v2, source = _load_or_capture(ctx)
     if v1.shape != v2.shape:
         raise ValueError(f"V1/V2 尺寸不一致: {v1.shape} vs {v2.shape}")
-    diff = v2.astype(np.float64) - v1.astype(np.float64)
-    safe = np.where(np.abs(diff) < 1e-9, np.nan, diff)
-    mean_v1, mean_v2 = float(np.mean(v1)), float(np.mean(v2))
-    k_map = (mean_v2 - mean_v1) / safe
-    k_map = np.nan_to_num(k_map, nan=1.0, posinf=1.0, neginf=1.0)
-    b_map = mean_v1 - k_map * v1.astype(np.float64)
-    nuc_v1 = k_map * v1.astype(np.float64) + b_map
-    nuc_v2 = k_map * v2.astype(np.float64) + b_map
+    dll = common.analysis_dll(ctx)
+    v1 = np.ascontiguousarray(v1, dtype=np.float64)
+    v2 = np.ascontiguousarray(v2, dtype=np.float64)
+
+    zero_delta = v2 == v1
+    zero_delta_pixels = int(np.count_nonzero(zero_delta))
+    finite_mask = np.isfinite(v1) & np.isfinite(v2)
+
+    fallback = None
+    try:
+        built = _two_point_nuc(dll, v1, v2)
+    except RuntimeError as exc:
+        if zero_delta_pixels == 0:
+            raise
+        # 受控兜底：显式安全掩码后重算，零差像元按 SDK 的 safeDivide 口径补齐，并完整留痕。
+        mask = (finite_mask & ~zero_delta).astype(np.uint8)
+        try:
+            built = _two_point_nuc(dll, v1, v2, valid_mask=mask)
+        except RuntimeError as retry_exc:
+            ctx.log(f"[warn] IR_BuildTwoPointNucF64 安全掩码后仍失败: {retry_exc}")
+            raise retry_exc from exc
+        fallback = {
+            "reason": "zero_delta_pixels_rejected_by_sdk",
+            "masked_pixels": zero_delta_pixels,
+            "sdk_error": str(exc),
+        }
+        built["k_map"][zero_delta] = 0.0
+        built["b_map"][zero_delta] = built["mean_v1"]
+
+    k_map = built["k_map"]
+    b_map = built["b_map"]
+    mean_v1 = float(built["mean_v1"])
+    mean_v2 = float(built["mean_v2"])
+    nuc_v1 = analysis_api.apply_affine_map(dll, v1, k_map, b_map)
+    nuc_v2 = analysis_api.apply_affine_map(dll, v2, k_map, b_map)
+
     summary = {
         "status": "ok",
         "source": source,
-        "formula": "K=(MeanV2-MeanV1)/(V2-V1); B=MeanV1-K*V1; NUC=K*V+B",
+        "formula": SDK_FORMULA,
+        "detector_path": "IR_analysis.dll (IR_BuildTwoPointNucF64 + IR_ApplyAffineMapF64)",
+        "statistics_mode": statistics_mode(0),
         "mean_v1_dn": round(mean_v1, 4),
         "mean_v2_dn": round(mean_v2, 4),
+        "sdk_valid_count": int(built["valid_count"]),
+        "sdk_mean_ref_dn": round(float(built["mean_ref"]), 4),
         "k_mean": round(float(np.mean(k_map)), 6),
         "b_mean_dn": round(float(np.mean(b_map)), 4),
+        "zero_delta_pixels": zero_delta_pixels,
+        "total_pixels": int(v1.size),
+        "zero_delta_policy": ZERO_DELTA_POLICY,
+        "zero_delta_ratio": (round(zero_delta_pixels / v1.size, 8) if v1.size else 0.0),
+        "sdk_fallback": fallback,
         "rfpn_pct": {
             "org_v1": _rfpn_pct(v1),
             "nuc_v1": _rfpn_pct(nuc_v1),
@@ -74,6 +130,14 @@ def run(ctx):
             "nuc_v2": round(float(np.mean(nuc_v2) - mean_v2), 6),
         },
     }
+    if zero_delta_pixels:
+        summary["zero_delta_alarm"] = True
+        summary["zero_delta_warning"] = (
+            f"{zero_delta_pixels}/{int(v1.size)} 个像元 V1==V2，SDK 按 safeDivide 输出 K=0、B=MeanV1，"
+            "这些像元的 NUC 结果为该像元平均响应（不参与温差定标）"
+        )
+    else:
+        summary["zero_delta_alarm"] = False
     nuc_path = common.write_state_npz(ctx, "kb_nuc2", {"k_map": k_map, "b_map": b_map, "nuc_v1": nuc_v1})
     summary["cache"] = {"kb_npz": str(nuc_path)}
     ctx.state.update({"kb_npz": str(nuc_path), "kb_k_mean": summary["k_mean"]})
