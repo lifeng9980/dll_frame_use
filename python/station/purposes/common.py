@@ -20,6 +20,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -32,7 +33,8 @@ import urllib.error
 import urllib.request
 from config_loader import load_analysis_config, load_station, validate_calc_integration_sync
 from powers import check_power_off_reading
-from sdk_binding import default_sdk_dir, traceability_metadata
+from sdk_binding import (canonical_sha256, default_sdk_dir, station_config_fingerprint,
+                        traceability_metadata)
 from station_core import PurposeCancelledError, Station
 
 STATION_DIR = Path(__file__).resolve().parents[1]
@@ -252,18 +254,36 @@ def evaluate_power_off(reading, threshold_a):
 
 
 class StateFile:
-    """Cross-purpose parameter relay (Gpol0/1/3, Tint0/1/3, half_well_dn, npz paths)."""
+    """Cross-purpose parameter relay (Gpol0/1/3, Tint0/1/3, half_well_dn, npz paths).
+
+    An *existing* state file is authoritative input: corrupt JSON, a non-object top level or an
+    unreadable file is a hard failure.  Silently ignoring it would let a run continue with lost
+    calibration parameters (Gpol0/Tint0/half_well_dn), i.e. with silently wrong measurements.
+    A *missing* file is the normal first-run case and simply starts from ``initial``.
+    """
 
     def __init__(self, path=None, initial=None):
         self.path = Path(path) if path else None
         self.values = dict(initial or {})
-        if self.path is not None and self.path.is_file():
+        if self.path is not None:
             try:
-                loaded = json.loads(self.path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    self.values.update(loaded)
-            except (OSError, json.JSONDecodeError):
-                pass
+                # Only a *missing* file is the normal first-run case.  Any other failure (EACCES,
+                # EISDIR, decoding, JSON) must fail loudly instead of silently dropping the
+                # calibration parameters the run depends on.
+                text = self.path.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                text = None
+            if text is not None:
+                try:
+                    loaded = json.loads(text)
+                except ValueError as exc:  # json.JSONDecodeError / UnicodeDecodeError
+                    raise ValueError(
+                        f"StateFile 损坏或格式无效 ({self.path}): {exc}") from exc
+                if not isinstance(loaded, dict):
+                    raise ValueError(
+                        f"StateFile 损坏或格式无效 ({self.path}): "
+                        f"顶层必须为 JSON 对象，实际为 {type(loaded).__name__}")
+                self.values.update(loaded)
 
     def get(self, key, default=None):
         return self.values.get(key, default)
@@ -278,10 +298,9 @@ class StateFile:
         if self.path is None:
             return None
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_name(self.path.name + ".tmp")
-        tmp.write_text(json.dumps(self.values, indent=2, ensure_ascii=False, default=_json_default),
-                       encoding="utf-8")
-        os.replace(tmp, self.path)
+        _atomic_write_text(
+            self.path,
+            json.dumps(self.values, indent=2, ensure_ascii=False, default=_json_default))
         return self.path
 
     def snapshot(self):
@@ -321,38 +340,168 @@ def render_report(title, summary, curves=None, notes=None):
     return "\n".join(lines) + "\n"
 
 
+def _atomic_write_text(path, text):
+    """Write ``text`` atomically (temp sibling + ``os.replace``): never a torn summary.json.
+
+    The temp sibling is removed on *any* failure, so a failed write can never leave a ``*.tmp``
+    file that the packaging/verification hygiene checks would flag.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        _discard_tmp(tmp)
+    return path
+
+
+def _discard_tmp(path):
+    try:
+        Path(path).unlink()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass
+
+
+def _atomic_copy(src, dst):
+    """Copy ``src`` over ``dst`` atomically (temp sibling + ``os.replace``)."""
+    src, dst = Path(src), Path(dst)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(dst.name + ".tmp")
+    try:
+        shutil.copyfile(src, tmp)
+        os.replace(tmp, dst)
+    finally:
+        _discard_tmp(tmp)
+    return dst
+
+
+def _next_attempt_dir(purpose_dir):
+    """Create and return the next immutable ``attempts/attempt_NNN`` directory."""
+    attempts_root = Path(purpose_dir) / "attempts"
+    attempts_root.mkdir(parents=True, exist_ok=True)
+    index = 1
+    while True:
+        candidate = attempts_root / f"attempt_{index:03d}"
+        try:
+            candidate.mkdir()
+        except FileExistsError:
+            index += 1
+            continue
+        return candidate
+
+
+def _write_curves_csv(out_dir, curves):
+    fieldnames = []
+    for row in curves:
+        for key in row:
+            if key not in fieldnames:
+                fieldnames.append(key)
+    fieldnames = fieldnames or ["index"]
+    normalized = [{key: row.get(key, "") for key in fieldnames} for row in curves]
+    path = Path(out_dir) / "curves.csv"
+    with path.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(normalized)
+    return path
+
+
 def write_artifacts(out_dir, stem, summary, *, curves=None, notes=None, npz_payload=None):
+    """Write one immutable ``attempts/attempt_NNN`` dir plus the atomic "latest" view.
+
+    Re-runs and retests must never destroy earlier evidence, so every call allocates a fresh
+    attempt directory that keeps ``summary.json`` / ``report.md`` / ``curves.csv`` /
+    ``<stem>.npz`` verbatim.  ``<out_dir>/{summary.json,report.md,curves.csv,<stem>.npz}`` is the
+    operator/GUI "latest" view: stale payload files of a previous attempt are removed so a newer
+    ``summary.json`` can never sit next to an older ``curves.csv``/``<stem>.npz``, and
+    ``<out_dir>/latest.json`` records which attempt the view currently represents.
+    """
     out_dir = Path(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    written = {}
+    attempt_dir = _next_attempt_dir(out_dir)
+    summary["attempt_id"] = attempt_dir.name
+    summary["attempt_dir"] = str(attempt_dir)
+    if notes:
+        # Persisted so a later ``record_manual_review`` can re-render an identical report.md.
+        summary["notes"] = list(notes)
+
+    npz_name = (stem + ".npz") if stem else "cache.npz"
+    payload_names = []
     if curves is not None:
-        fieldnames = []
-        for row in curves:
-            for key in row:
-                if key not in fieldnames:
-                    fieldnames.append(key)
-        fieldnames = fieldnames or ["index"]
-        normalized = [{key: row.get(key, "") for key in fieldnames} for row in curves]
-        path = out_dir / "curves.csv"
-        with path.open("w", newline="", encoding="utf-8") as fh:
-            writer = csv.DictWriter(fh, fieldnames=fieldnames)
-            writer.writeheader()
-            writer.writerows(normalized)
-        written["curves_csv"] = str(path)
-        summary["curves"] = list(curves)
+        payload_names.append(("curves_csv", "curves.csv"))
     if npz_payload is not None:
-        path = out_dir / (stem + ".npz") if stem else out_dir / "cache.npz"
-        np.savez_compressed(path, **npz_payload)
-        written["npz"] = str(path)
+        payload_names.append(("npz", npz_name))
+    latest_json = out_dir / "latest.json"
+    latest = {key: str(out_dir / name) for key, name in payload_names}
+    latest["summary_json"] = str(out_dir / "summary.json")
+    latest["report_md"] = str(out_dir / "report.md")
+    latest["latest_json"] = str(latest_json)
+    written = {key: str(attempt_dir / name) for key, name in payload_names}
+    written["summary_json"] = str(attempt_dir / "summary.json")
+    written["report_md"] = str(attempt_dir / "report.md")
+    written["attempt_dir"] = str(attempt_dir)
+    written["latest"] = latest
     summary.setdefault("artifacts", {}).update(written)
-    path = out_dir / "summary.json"
-    path.write_text(json.dumps(summary, indent=2, ensure_ascii=False, default=_json_default), encoding="utf-8")
-    written["summary_json"] = str(path)
-    report = out_dir / "report.md"
-    report.write_text(render_report(summary.get("meta", {}).get("title", stem or "purpose"), summary,
-                                    curves=curves, notes=notes), encoding="utf-8")
-    written["report_md"] = str(report)
+
+    if curves is not None:
+        summary["curves"] = list(curves)
+        _write_curves_csv(attempt_dir, curves)
+    if npz_payload is not None:
+        save_npz_atomic(attempt_dir / npz_name, npz_payload)
+
+    summary_text = json.dumps(summary, indent=2, ensure_ascii=False, default=_json_default)
+    report_text = render_summary_report(summary, stem=stem)
+    _atomic_write_text(attempt_dir / "summary.json", summary_text)
+    _atomic_write_text(attempt_dir / "report.md", report_text)
+
+    # Latest view consistency: drop payload files this attempt did not produce.
+    _drop_stale_latest_payloads(out_dir, stem=stem, curves=curves, npz_payload=npz_payload)
+    for key, _name in payload_names:
+        _atomic_copy(written[key], latest[key])
+    _atomic_write_text(latest["summary_json"], summary_text)
+    _atomic_write_text(latest["report_md"], report_text)
+    # Manifest last: it only ever names an attempt whose files are all on disk.
+    _write_json_atomic(latest_json, {
+        "purpose_id": (summary.get("meta") or {}).get("purpose_id"),
+        "attempt_id": attempt_dir.name,
+        "attempt_dir": str(attempt_dir),
+        "summary_json": written["summary_json"],
+        "report_md": written["report_md"],
+        "curves_csv": written.get("curves_csv"),
+        "npz": written.get("npz"),
+        "latest": dict(latest),
+        "updated_utc": utc_now(),
+    })
     return written
+
+
+def _drop_stale_latest_payloads(out_dir, *, stem, curves, npz_payload):
+    """Remove latest-view payload files the current attempt did not produce."""
+    stale = []
+    if curves is None:
+        stale.append(Path(out_dir) / "curves.csv")
+    if npz_payload is None:
+        stale.append(Path(out_dir) / ((stem + ".npz") if stem else "cache.npz"))
+    for path in stale:
+        _discard_tmp(path)
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def render_summary_report(summary, *, stem=None, curves=None, notes=None):
+    """Render ``report.md`` from a summary (the single source for both write paths)."""
+    meta = summary.get("meta") or {}
+    title = meta.get("title") or stem or meta.get("purpose_id") or "purpose"
+    if curves is None:
+        curves = summary.get("curves")
+    if notes is None and isinstance(summary.get("notes"), list):
+        notes = summary["notes"]
+    return render_report(title, summary, curves=curves, notes=notes)
 
 
 # --------------------------------------------------------------------------- capture results
@@ -1574,17 +1723,157 @@ def _write_json_atomic(path, payload):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False, default=_json_default),
-                   encoding="utf-8")
-    os.replace(tmp, path)
+    try:
+        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False, default=_json_default),
+                       encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        _discard_tmp(tmp)
     return path
 
 
-def record_manual_review(summary_path, *, decision, operator, note=None):
-    """Persist an operator manual-review verdict into an existing ``summary.json``.
+def _is_attempt_dir(path):
+    path = Path(path)
+    return path.name.startswith("attempt_") and path.parent.name == "attempts"
 
-    The verdict is written to ``manual_review`` (current decision) and appended to
-    ``manual_review_history`` so every p01/p02 visual & RMS judgement stays auditable.
+
+def latest_manifest(purpose_dir):
+    """Parsed ``latest.json`` of a purpose dir (``{}`` when absent or unreadable)."""
+    manifest_path = Path(purpose_dir) / "latest.json"
+    if not manifest_path.is_file():
+        return {}
+    try:
+        payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def latest_summary_path(purpose_dir):
+    """``summary.json`` the ``latest.json`` manifest points at (fallback: ``root/summary.json``)."""
+    purpose_dir = Path(purpose_dir)
+    manifest = latest_manifest(purpose_dir)
+    summary_json = manifest.get("summary_json")
+    if isinstance(summary_json, str) and summary_json.strip():
+        return Path(summary_json)
+    return purpose_dir / "summary.json"
+
+
+def _current_latest_attempt(purpose_dir):
+    """``attempt_id`` the latest view currently represents (``latest.json`` first, then summary)."""
+    purpose_dir = Path(purpose_dir)
+    manifest = latest_manifest(purpose_dir)
+    if manifest.get("attempt_id"):
+        return str(manifest["attempt_id"])
+    summary_path = purpose_dir / "summary.json"
+    if summary_path.is_file():
+        try:
+            payload = json.loads(summary_path.read_text(encoding="utf-8"))
+        except ValueError:
+            return None
+        if isinstance(payload, dict) and payload.get("attempt_id"):
+            return str(payload["attempt_id"])
+    return None
+
+
+def _read_summary_review(path, *, attempt_id, allow_unidentified=False):
+    """``manual_review_history`` of a summary, but only when it provably belongs to ``attempt_id``.
+
+    Seeding from a summary that records a *different* attempt would copy that attempt's verdicts
+    into this one (e.g. the root ``summary.json`` of ``attempt_002`` leaking ``pass`` into
+    ``attempt_001``'s history).  A summary without any ``attempt_id`` may only be used when it is
+    the very file the caller reviewed (``allow_unidentified``).
+    """
+    if path is None:
+        return []
+    path = Path(path)
+    if not path.is_file():
+        return []
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(payload, dict):
+        return []
+    recorded_id = payload.get("attempt_id")
+    if recorded_id is None:
+        if not allow_unidentified:
+            return []
+    elif str(recorded_id) != str(attempt_id):
+        return []
+    history = payload.get("manual_review_history")
+    return [item for item in history if isinstance(item, dict)] if isinstance(history, list) else []
+
+
+def _manual_review_layout(summary_path, summary):
+    """Canonical identity of a reviewed summary, whichever view the caller pointed at.
+
+    Works for both ``<out>/<pid>/summary.json`` (latest view) and
+    ``<out>/<pid>/attempts/attempt_NNN/summary.json`` (archived attempt).
+    """
+    path = Path(summary_path)
+    attempt_dir = path.parent if _is_attempt_dir(path) else None
+    if attempt_dir is None and summary.get("attempt_dir"):
+        candidate = Path(str(summary["attempt_dir"]))
+        if candidate.name.startswith("attempt_"):
+            attempt_dir = candidate
+    if attempt_dir is not None:
+        purpose_dir = attempt_dir.parent.parent if attempt_dir.parent.name == "attempts" else path.parent
+    else:
+        purpose_dir = path.parent
+    attempt_id = str(summary.get("attempt_id") or (attempt_dir.name if attempt_dir else "latest"))
+    attempt_summary = None
+    if attempt_dir is not None:
+        candidate = Path(attempt_dir) / "summary.json"
+        attempt_summary = candidate if candidate.is_file() else None
+    return {
+        "purpose_dir": Path(purpose_dir),
+        "attempt_id": attempt_id,
+        "attempt_dir": Path(attempt_dir) if attempt_dir is not None else None,
+        "attempt_summary": attempt_summary,
+        "root_summary": Path(purpose_dir) / "summary.json",
+    }
+
+
+def _load_manual_reviews(purpose_dir):
+    """Load (or initialize) the authoritative ``manual_reviews.json`` sidecar."""
+    sidecar_path = Path(purpose_dir) / "manual_reviews.json"
+    payload = {}
+    if sidecar_path.is_file():
+        try:
+            loaded = json.loads(sidecar_path.read_text(encoding="utf-8"))
+        except ValueError as exc:
+            raise ValueError(
+                f"manual_reviews.json 损坏或格式无效 ({sidecar_path}): {exc}") from exc
+        if not isinstance(loaded, dict):
+            raise ValueError(
+                f"manual_reviews.json 损坏或格式无效 ({sidecar_path}): 顶层必须为 JSON 对象")
+        payload = loaded
+    attempts = payload.get("attempts")
+    payload["attempts"] = attempts if isinstance(attempts, dict) else {}
+    return sidecar_path, payload
+
+
+def _write_summary_and_report(summary_path, summary_text, report_text):
+    """Atomically write a summary and re-render its ``report.md`` when one already exists."""
+    summary_path = Path(summary_path)
+    _atomic_write_text(summary_path, summary_text)
+    report_path = summary_path.with_name("report.md")
+    if report_path.is_file():
+        _atomic_write_text(report_path, report_text)
+        return str(report_path)
+    return None
+
+
+def record_manual_review(summary_path, *, decision, operator, note=None):
+    """Append an operator manual-review verdict and propagate it to every view of the attempt.
+
+    ``manual_reviews.json`` (per attempt id) is the single authoritative, append-only history:
+    reviewing ``<out>/<pid>/summary.json`` and then ``<out>/<pid>/attempts/attempt_NNN/summary.json``
+    (or the other way round) accumulates a shared ``[#1, #2, ...]`` history instead of each view
+    keeping its own baseline.  The resolved attempt summary (+ its report) always receives the
+    verdict, and the purpose-level latest view is rewritten too when that attempt is the current
+    ``latest.json`` target.
     """
     if isinstance(decision, str):
         decision = decision.strip().lower()
@@ -1608,14 +1897,79 @@ def record_manual_review(summary_path, *, decision, operator, note=None):
         "note": note.strip() if isinstance(note, str) and note.strip() else None,
         "reviewed_utc": utc_now(),
     }
-    history = summary.get("manual_review_history")
-    history = list(history) if isinstance(history, list) else []
+
+    layout = _manual_review_layout(path, summary)
+    purpose_dir = layout["purpose_dir"]
+    attempt_id = layout["attempt_id"]
+    sidecar_path, sidecar = _load_manual_reviews(purpose_dir)
+    attempts = sidecar["attempts"]
+    entry = attempts.get(attempt_id)
+    if isinstance(entry, dict) and isinstance(entry.get("manual_review_history"), list):
+        # Authoritative: never re-seed from a summary that may lag behind the sidecar.
+        history = [item for item in entry["manual_review_history"] if isinstance(item, dict)]
+    else:
+        # Seed only from a summary that belongs to *this* attempt: a root summary that mirrors a
+        # different attempt must never leak its verdicts into this attempt's history.
+        history = (_read_summary_review(layout["attempt_summary"], attempt_id=attempt_id)
+                   or _read_summary_review(layout["root_summary"], attempt_id=attempt_id)
+                   or _read_summary_review(path, attempt_id=attempt_id,
+                                           allow_unidentified=True))
     history.append(dict(record))
+    history = history[-MANUAL_REVIEW_HISTORY_LIMIT:]
+    attempts[attempt_id] = {
+        "purpose_id": (summary.get("meta") or {}).get("purpose_id"),
+        "attempt_dir": str(layout["attempt_dir"]) if layout["attempt_dir"] else summary.get("attempt_dir"),
+        "manual_review": dict(record),
+        "manual_review_history": [dict(item) for item in history],
+        "updated_utc": utc_now(),
+    }
+    sidecar["attempts"] = attempts
+    sidecar["updated_utc"] = utc_now()
+    _write_json_atomic(sidecar_path, sidecar)
+
+    summary["attempt_id"] = summary.get("attempt_id") or attempt_id
+    if layout["attempt_dir"] is not None:
+        summary.setdefault("attempt_dir", str(layout["attempt_dir"]))
     summary["manual_review"] = dict(record)
-    summary["manual_review_history"] = history[-MANUAL_REVIEW_HISTORY_LIMIT:]
-    _write_json_atomic(path, summary)
-    return {"summary_json": str(path), "manual_review": summary["manual_review"],
-            "manual_review_history": summary["manual_review_history"]}
+    summary["manual_review_history"] = [dict(item) for item in history]
+    summary_text = json.dumps(summary, indent=2, ensure_ascii=False, default=_json_default)
+    report_text = render_summary_report(summary)
+
+    written = {"summary_json": str(path), "report_md": None}
+    written["report_md"] = _write_summary_and_report(path, summary_text, report_text)
+
+    attempt_summary = layout["attempt_summary"]
+    if attempt_summary is not None and attempt_summary.resolve() != path.resolve():
+        written["attempt_summary_json"] = str(attempt_summary)
+        written["attempt_report_md"] = _write_summary_and_report(
+            attempt_summary, summary_text, report_text)
+    elif attempt_summary is not None:
+        written["attempt_summary_json"] = str(attempt_summary)
+
+    root_summary = layout["root_summary"]
+    latest_synced = False
+    if _current_latest_attempt(purpose_dir) == attempt_id:
+        written["latest_summary_json"] = str(root_summary)
+        if root_summary.resolve() != path.resolve():
+            written["latest_report_md"] = _write_summary_and_report(
+                root_summary, summary_text, report_text)
+        else:
+            written["latest_report_md"] = written["report_md"]
+        latest_synced = True
+
+    return {
+        "summary_json": written["summary_json"],
+        "attempt_id": attempt_id,
+        "attempt_dir": str(layout["attempt_dir"]) if layout["attempt_dir"] else summary.get("attempt_dir"),
+        "purpose_dir": str(purpose_dir),
+        "attempt_summary_json": written.get("attempt_summary_json"),
+        "latest_summary_json": written.get("latest_summary_json"),
+        "manual_review": summary["manual_review"],
+        "manual_review_history": summary["manual_review_history"],
+        "manual_reviews_json": str(sidecar_path),
+        "report_md": written.get("report_md") or written.get("attempt_report_md"),
+        "latest_synced": latest_synced,
+    }
 
 
 # --------------------------------------------------------------------------- scan helpers
@@ -2034,8 +2388,12 @@ def execute_purpose(purpose_id, title, run_fn, ctx, *, skip_detector_on_initiall
         npz_payload = summary.pop("npz_payload", None)
         ctx.state.set(f"last_{purpose_id}_status", summary["status"])
         ctx.state.save()
-        ctx.write(purpose_id, title, summary, curves=curves, notes=notes, npz_payload=npz_payload)
-        summary["_artifacts_dir"] = str(ctx.out_dir(purpose_id))
+        written = ctx.write(purpose_id, title, summary, curves=curves, notes=notes,
+                            npz_payload=npz_payload)
+        # ``_artifacts_dir`` is the immutable attempt (evidence); ``_latest_dir`` is the
+        # operator/GUI view that every re-run refreshes atomically.
+        summary["_artifacts_dir"] = written.get("attempt_dir") or str(ctx.out_dir(purpose_id))
+        summary["_latest_dir"] = str(ctx.out_dir(purpose_id))
         ctx.last_summary = summary
     return ctx.last_summary
 
@@ -2085,8 +2443,289 @@ def frame_statistics_maps(frames_u16, ctx, sample_std=0):
     return analysis_api.compute_frame_stats(analysis_dll(ctx), frames_u16, sample_std=sample_std)
 
 
-def write_state_npz(ctx, name, payload):
-    path = Path(ctx.options.out_dir) / "state" / f"{name}.npz"
+def finite_number(value):
+    """Finite ``float`` for a real (non-bool) number, else ``None``.
+
+    ``None``/``bool``/strings/NaN/inf are rejected instead of being coerced to ``0.0``, so a
+    missing instrument reading can never masquerade as a valid measurement.
+    """
+    if value is None or isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def save_npz_atomic(path, payload):
+    """Write a compressed ``.npz`` atomically (temp sibling + ``os.replace``).
+
+    ``np.savez_compressed`` appends ``.npz`` to bare stems, so the archive is always written
+    through an explicit file handle and renamed into place.
+    """
+    path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(path, **payload)
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        with tmp.open("wb") as handle:
+            np.savez_compressed(handle, **payload)
+        os.replace(tmp, path)
+    finally:
+        _discard_tmp(tmp)
     return path
+
+
+def write_state_npz(ctx, name, payload, *, suffix=None):
+    """Write ``state/<name>[_<suffix>].npz`` atomically and return its path."""
+    filename = f"{name}_{suffix}.npz" if suffix else f"{name}.npz"
+    return save_npz_atomic(Path(ctx.options.out_dir) / "state" / filename, payload)
+
+
+# ------------------------------------------------------------------ operating point cache binding
+
+OPERATING_POINT_NPZ = "operating_point"
+FRAMES_NPZ = "v1_frames_u16"
+#: Conditions that bind a cached ``operating_point.npz`` to the run that produced it.  A cache
+#: whose metadata does not match the *current* ctx conditions must never feed NUC/GJB math.
+OPERATING_POINT_CONDITION_KEYS = ("integration_us", "frame_hz", "gpol_v", "detector_profile_hash")
+OPERATING_POINT_TEMPERATURES_C = {"v2": 35.0, "vm": 27.5, "v1": 20.0}
+#: Metadata keys every cache must carry (string identity + provenance).
+OPERATING_POINT_IDENTITY_KEYS = ("measurement_id", "created_utc")
+TEMPERATURE_TOL_C = 1e-6
+GPOL_ABS_TOL_V = 1e-9
+
+
+def detector_profile_hash(profile_data):
+    """Canonical SHA-256 of ``ctx.profile_data`` (``None`` when no profile is bound)."""
+    return canonical_sha256(profile_data) if profile_data is not None else None
+
+
+def operating_point_conditions(ctx, *, integration_us, frame_hz, gpol_v):
+    """The current run conditions a cached operating point has to match to be reusable.
+
+    ``gpol_v`` is stored verbatim (no rounding): the validator compares it with ``math.isclose``
+    so a rounded cache can never be mistaken for an exact match.
+    """
+    return {
+        "integration_us": int(integration_us),
+        "frame_hz": int(frame_hz),
+        "gpol_v": float(gpol_v),
+        "detector_profile_hash": detector_profile_hash(ctx.profile_data),
+        "station_config_hash": station_config_fingerprint(ctx.config),
+    }
+
+
+def build_operating_point_meta(ctx, *, integration_us, frame_hz, gpol_v, temperatures_c=None,
+                               measurement_id=None):
+    """Metadata scalar embedded in ``operating_point.npz`` / ``v1_frames_u16.npz`` meta_json."""
+    meta = operating_point_conditions(ctx, integration_us=integration_us, frame_hz=frame_hz,
+                                      gpol_v=gpol_v)
+    meta.update({
+        "measurement_id": str(measurement_id or uuid.uuid4().hex),
+        "created_utc": utc_now(),
+        "temperatures_c": dict(temperatures_c or OPERATING_POINT_TEMPERATURES_C),
+    })
+    return meta
+
+
+def _parse_operating_point_meta(data):
+    """Decode the ``meta_json`` scalar of an open npz; returns ``(meta, error_reason)``."""
+    if "meta_json" not in getattr(data, "files", ()):
+        return None, "meta_json 缺失"
+    try:
+        scalar = data["meta_json"]
+        text = scalar.item() if hasattr(scalar, "item") else scalar
+    except (TypeError, ValueError) as exc:
+        return None, f"meta_json 读取失败: {exc}"
+    if isinstance(text, bytes):
+        try:
+            text = text.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            return None, f"meta_json 非 UTF-8: {exc}"
+    if not isinstance(text, str):
+        return None, f"meta_json 必须为字符串，实际为 {type(text).__name__}"
+    try:
+        meta = json.loads(text)
+    except ValueError as exc:
+        return None, f"meta_json 非法 JSON: {exc}"
+    if not isinstance(meta, dict):
+        return None, f"meta_json 顶层必须为 JSON 对象，实际为 {type(meta).__name__}"
+    return meta, None
+
+
+def _meta_condition_problem(key, meta, current):
+    """Return a mismatch description for one condition key, or ``""`` when it matches."""
+    if not isinstance(meta, dict) or key not in meta:
+        return f"{key} 缺失"
+    value = meta.get(key)
+    if key in ("integration_us", "frame_hz"):
+        # Strict ints: ``True`` and ``1000.9`` must never pass as 1000.
+        if type(value) is not int or type(current) is not int:
+            return f"{key} 必须为整数类型，缓存={value!r}"
+        if value != current:
+            return f"{key} 缓存={value!r} 当前={current!r}"
+        return ""
+    if key == "gpol_v":
+        number = finite_number(value)
+        if number is None:
+            return f"gpol_v 必须为有限数值，缓存={value!r}"
+        if current is None or not math.isclose(number, float(current), rel_tol=0.0,
+                                               abs_tol=GPOL_ABS_TOL_V):
+            return f"gpol_v 缓存={value!r} 当前={current!r}"
+        return ""
+    if str(value or "") != str(current or ""):
+        return f"{key} 缓存={value!r} 当前={current!r}"
+    return ""
+
+
+def _validate_meta(meta, expected, *, expected_temperatures=None, expected_measurement_id=None):
+    """Full strict-metadata check; returns a mismatch description (``""`` when valid)."""
+    problems = []
+    for key in OPERATING_POINT_CONDITION_KEYS:
+        problem = _meta_condition_problem(key, meta, expected.get(key))
+        if problem:
+            problems.append(problem)
+    station_hash = expected.get("station_config_hash")
+    if str(meta.get("station_config_hash") or "") != str(station_hash or ""):
+        problems.append(f"station_config_hash 缓存={meta.get('station_config_hash')!r} "
+                        f"当前={station_hash!r}")
+    for key in OPERATING_POINT_IDENTITY_KEYS:
+        value = meta.get(key)
+        if not isinstance(value, str) or not value.strip():
+            problems.append(f"{key} 必须为非空字符串，缓存={value!r}")
+    if expected_measurement_id is not None:
+        if str(meta.get("measurement_id") or "") != str(expected_measurement_id):
+            problems.append(f"measurement_id 缓存={meta.get('measurement_id')!r} "
+                            f"当前={expected_measurement_id!r}")
+    temperatures = meta.get("temperatures_c")
+    if not isinstance(temperatures, dict):
+        problems.append(f"temperatures_c 必须为对象，缓存={temperatures!r}")
+    else:
+        parsed = {}
+        for key in ("v1", "v2", "vm"):
+            number = finite_number(temperatures.get(key))
+            if number is None:
+                problems.append(f"temperatures_c.{key} 必须为有限数值，"
+                                f"缓存={temperatures.get(key)!r}")
+            else:
+                parsed[key] = number
+        if expected_temperatures is not None and len(parsed) == 3:
+            for key in ("v1", "v2", "vm"):
+                try:
+                    target = float(expected_temperatures[key])
+                except (KeyError, TypeError, ValueError):
+                    problems.append(f"expected_temperatures.{key} 缺失或非数值")
+                    continue
+                if not math.isclose(parsed[key], target, rel_tol=0.0, abs_tol=TEMPERATURE_TOL_C):
+                    problems.append(f"temperatures_c.{key} 缓存={parsed[key]!r} 当前={target!r}")
+    return "; ".join(problems)
+
+
+def _validate_arrays(data, keys, ndim, expected_dtypes=None):
+    """Validate every required array: ndim, non-empty, numeric dtype, shared shape, all finite.
+
+    ``expected_dtypes`` can pin the exact dtype of specific arrays (e.g. ``frames`` must be
+    ``uint16``); a mismatch is reported as ``<key>_dtype_mismatch`` so callers never hand a wrong
+    dtype to the SDK (which would raise a ``TypeError`` mid-computation instead of falling back).
+    """
+    arrays = {}
+    problems = []
+    available = getattr(data, "files", ())
+    pinned = {key: np.dtype(value) for key, value in (expected_dtypes or {}).items()}
+    for key in keys:
+        if key not in available:
+            problems.append(f"{key} 缺失")
+            break
+        array = np.asarray(data[key])
+        if array.ndim != int(ndim):
+            problems.append(f"{key} 必须为 {int(ndim)} 维，实际 {array.ndim} 维")
+            continue
+        if array.size <= 0:
+            problems.append(f"{key} 不得为空")
+            continue
+        if array.dtype.kind not in ("f", "i", "u"):
+            problems.append(f"{key} 必须为数值 dtype，实际 {array.dtype}")
+            continue
+        if key in pinned and array.dtype != pinned[key]:
+            problems.append(f"{key}_dtype_mismatch")
+            continue
+        if not np.all(np.isfinite(array)):
+            problems.append(f"{key} 含非有限值（NaN/inf）")
+            continue
+        arrays[key] = array
+    if problems:
+        return None, "; ".join(problems)
+    shapes = {key: array.shape for key, array in arrays.items()}
+    if len(set(shapes.values())) > 1:
+        return None, f"数组形状不一致: {shapes}"
+    return arrays, ""
+
+
+def load_operating_point(ctx, *, integration_us, frame_hz, gpol_v, keys=("v1_mean", "v2_mean"),
+                         ndim=2, expected_temperatures=None, expected_measurement_id=None,
+                         cache_path=None, expected_dtypes=None):
+    """Load a ``state/*.npz`` cache only when its metadata *and* payload are fully valid.
+
+    Returns ``(maps, status)``; ``maps`` is ``None`` whenever the cache is absent, unreadable, has
+    a malformed/stale ``meta_json`` or a payload that fails the strict array checks.  ``status``
+    records the evidence (``accepted``/``reason``/``meta``/``conditions``) for the summary.
+    ``cache_path`` overrides the ``ctx.state['op_npz']`` lookup (used for the archived frames).
+    """
+    status = {"op_npz": None, "accepted": False, "reason": None, "meta": None,
+              "conditions": None, "cache_rejected_reason": None,
+              "source": "live_capture"}
+    op_npz = cache_path if cache_path is not None else ctx.state.get("op_npz")
+    if not op_npz:
+        status["reason"] = "no_cache_path"
+        return None, status
+    path = Path(op_npz)
+    status["op_npz"] = str(path)
+    if not path.is_file():
+        status["reason"] = "cache_file_missing"
+        return None, status
+    expected = operating_point_conditions(ctx, integration_us=integration_us,
+                                         frame_hz=frame_hz, gpol_v=gpol_v)
+    status["conditions"] = expected
+    try:
+        with np.load(path) as data:
+            meta, meta_error = _parse_operating_point_meta(data)
+            status["meta"] = meta
+            if meta_error:
+                status["reason"] = f"meta_json_invalid:{meta_error}"
+                return None, status
+            problem = _validate_meta(meta, expected,
+                                     expected_temperatures=expected_temperatures,
+                                     expected_measurement_id=expected_measurement_id)
+            if problem:
+                status["reason"] = f"metadata_mismatch:{problem}"
+                return None, status
+            arrays, array_problem = _validate_arrays(data, tuple(keys), ndim,
+                                                     expected_dtypes=expected_dtypes)
+            if array_problem:
+                status["reason"] = f"cache_payload_invalid:{array_problem}"
+                return None, status
+            maps = {key: np.array(array, copy=True) for key, array in arrays.items()}
+    except Exception as exc:  # a damaged cache degrades to live capture, never crashes the run
+        status["reason"] = f"cache_unreadable:{type(exc).__name__}: {exc}"
+        return None, status
+    status["accepted"] = True
+    status["source"] = "state_npz"
+    return maps, status
+
+
+def validate_operating_point_cache(ctx, *, purpose_id, integration_us, frame_hz, gpol_v,
+                                  keys=("v1_mean", "v2_mean"), ndim=2,
+                                  expected_temperatures=None, expected_measurement_id=None,
+                                  cache_path=None, expected_dtypes=None):
+    """Load + validate a cached npz, logging a clear warning and falling back on rejection."""
+    maps, status = load_operating_point(ctx, integration_us=integration_us, frame_hz=frame_hz,
+                                       gpol_v=gpol_v, keys=keys, ndim=ndim,
+                                       expected_temperatures=expected_temperatures,
+                                       expected_measurement_id=expected_measurement_id,
+                                       cache_path=cache_path,
+                                       expected_dtypes=expected_dtypes)
+    if maps is None:
+        reason = status.get("reason") or "unknown"
+        status["cache_rejected_reason"] = reason
+        status["accepted"] = False
+        status["source"] = "live_capture"
+        ctx.log(f"[warn] {purpose_id} 拒绝缓存（{reason}），改为现场重新采集")
+    return maps, status

@@ -16,25 +16,33 @@ import analysis_api
 PURPOSE_ID = "p10"
 TITLE = "国军标计算"
 
-
-def _load_state_maps(ctx):
-    op_npz = ctx.state.get("op_npz")
-    if not op_npz or not common.Path(op_npz).is_file():
-        return None
-    with np.load(op_npz) as data:
-        return {"v1": data["v1_mean"].copy(), "v2": data["v2_mean"].copy(),
-                "vm": data["vm_mean"].copy(), "vn": data["v1_noise"].copy()}
+DEFAULT_FRAME_HZ = 25
 
 
-def _capture_maps(ctx):
-    frame_hz = 25
-    gpol = float(ctx.state.get("Gpol0", 1.0))
-    tint = int(ctx.state.get("Tint0", 1000))
+def _expected_temperatures(calc):
+    """The three blackbody temperatures the GB/GJB math actually assumes."""
+    return {"v1": float(calc.t0_c), "v2": float(calc.t1_c), "vm": float(calc.tm_c)}
+
+
+def _load_state_maps(ctx, *, frame_hz, gpol_v, integration_us, expected_temperatures):
+    maps, cache_status = common.validate_operating_point_cache(
+        ctx, purpose_id=PURPOSE_ID, integration_us=integration_us, frame_hz=frame_hz,
+        gpol_v=gpol_v, keys=("v1_mean", "v2_mean", "vm_mean", "v1_noise"),
+        expected_temperatures=expected_temperatures)
+    if maps is None:
+        return None, cache_status
+    return {"v1": maps["v1_mean"], "v2": maps["v2_mean"],
+            "vm": maps["vm_mean"], "vn": maps["v1_noise"]}, cache_status
+
+
+def _capture_maps(ctx, *, frame_hz, gpol_v, integration_us, temperatures):
+    """Fresh capture at exactly the blackbody temperatures the criteria expect."""
     maps = {}
-    for key, temperature in (("v1", 20.0), ("v2", 35.0), ("vm", 27.5)):
+    for key in ("v1", "v2", "vm"):
+        temperature = float(temperatures[key])
         ctx.set_blackbody(temperature)
         ctx.wait_blackbody(temperature, timeout_s=600.0 if not ctx.fast else 5.0)
-        result = ctx.capture(integration_us=tint, frame_hz=frame_hz, gpol_v=gpol,
+        result = ctx.capture(integration_us=integration_us, frame_hz=frame_hz, gpol_v=gpol_v,
                              frames=20 if ctx.fast else 100)
         maps[key] = result.mean_map
         if key == "v1":
@@ -43,16 +51,34 @@ def _capture_maps(ctx):
 
 
 def run(ctx):
+    # The analysis criteria are loaded FIRST: the expected blackbody temperatures come from the
+    # same calc_params that the GB/GJB math uses, for cache validation *and* the live fallback.
     analysis = common.load_analysis_config(ctx.options.analysis_config)
-    maps = _load_state_maps(ctx)
-    source = "state_npz"
-    if maps is None:
-        maps = _capture_maps(ctx)
-        source = "live_capture"
     calc = analysis.calc_params
+    temperatures = _expected_temperatures(calc)
+
+    frame_hz = DEFAULT_FRAME_HZ
+    gpol = float(ctx.state.get("Gpol0", 1.0))
+    tint = int(ctx.state.get("Tint0", 1000))
+
+    maps, cache_status = _load_state_maps(ctx, frame_hz=frame_hz, gpol_v=gpol,
+                                         integration_us=tint,
+                                         expected_temperatures=temperatures)
+    source = cache_status["source"]
+    if maps is None:
+        maps = _capture_maps(ctx, frame_hz=frame_hz, gpol_v=gpol, integration_us=tint,
+                             temperatures=temperatures)
+        source = "live_capture"
+
+    if source == "state_npz":
+        # Never trust a stale ``Tint_op``: the accepted cache carries the integration it was
+        # measured with, and that is what the criteria must be synchronized against.
+        actual_integration = int(cache_status["meta"]["integration_us"])
+    else:
+        # Fresh capture: the parameters above are the ones just used on the hardware.
+        actual_integration = int(tint)
+
     settings = dict(ctx.settings)
-    actual_integration = int(ctx.state.get("Tint_op") or ctx.state.get("Tint0")
-                             or settings.get("integration_us") or calc.integration_time_us)
     integration_overridden = actual_integration != int(calc.integration_time_us)
     if integration_overridden:
         calc = dataclasses.replace(calc, integration_time_us=actual_integration)
@@ -88,7 +114,11 @@ def run(ctx):
     return {
         "status": "ok",
         "source": source,
+        "operating_point_cache": cache_status,
+        "cache_rejected_reason": cache_status.get("cache_rejected_reason"),
         "analysis_config": str(ctx.options.analysis_config),
+        "conditions": {"integration_us": actual_integration, "frame_hz": frame_hz,
+                       "gpol_v": round(gpol, 6), "temperatures_c": temperatures},
         "calc_params": {
             "t0_c": calc.t0_c, "t1_c": calc.t1_c, "tm_c": calc.tm_c,
             "vmax_per_count": calc.vmax_per_count, "digital_full": calc.digital_full,

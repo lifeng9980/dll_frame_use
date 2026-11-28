@@ -37,6 +37,25 @@ def _accepts(handler, name):
         parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values())
 
 
+def latest_summary_path(artifacts):
+    """``summary.json`` to open for a completed attempt dir or a purpose root dir.
+
+    * attempt dir -> the exact ``attempt_dir/summary.json`` this run produced;
+    * purpose dir -> ``latest.json``'s ``summary_json`` pointer (so a review that re-syncs the
+      latest view is seen), falling back to ``root/summary.json`` only when no manifest exists.
+    """
+    if not artifacts:
+        return None
+    path = Path(str(artifacts))
+    if path.name.startswith("attempt_") and path.parent.name == "attempts":
+        return path / "summary.json"
+    manifest = purpose_common.latest_manifest(path)
+    summary_json = manifest.get("summary_json")
+    if isinstance(summary_json, str) and summary_json.strip():
+        return Path(summary_json)
+    return path / "summary.json"
+
+
 def build_purpose_argv(purpose_ids, *, target="sim-fpa", out_dir="runs/purposes", state_file=None,
                        frames=0, fast=False, skip=False, profile="FPA"):
     """Return ``(kind, argv)``: ``kind`` is ``"purpose"`` for one id and ``"suite"`` for many."""
@@ -608,8 +627,10 @@ class Window(W.QMainWindow):
             f"{(suite or {}).get('status', 'unknown')}：{len(purposes)} 条，失败 {len(failed)} 条"
         )
         if purposes and purposes[-1].get("artifacts"):
-            candidate = Path(purposes[-1]["artifacts"]) / "summary.json"
-            if candidate.is_file():
+            # Resolve through ``latest.json`` (purpose dir) or the exact completed attempt dir, so the
+            # operator always inspects the attempt the manifest points at — never a stale root view.
+            candidate = latest_summary_path(purposes[-1]["artifacts"])
+            if candidate is not None and candidate.is_file():
                 self.focus_purpose_summary(candidate)
         self._refresh_control_states()
 

@@ -16,7 +16,6 @@ except ImportError:  # direct script execution
     from purposes import common
 
 import numpy as np
-from pathlib import Path
 
 import analysis_api
 from sdk_binding import statistics_mode
@@ -37,21 +36,22 @@ def _rfpn_pct(image):
     return float(np.std(image) / abs(mean) * 100.0)
 
 
-def _load_or_capture(ctx):
-    op_npz = ctx.state.get("op_npz")
-    if op_npz and Path(op_npz).is_file():
-        with np.load(op_npz) as data:
-            return data["v1_mean"].copy(), data["v2_mean"].copy(), "state_npz"
-    frame_hz = 25
+def _load_or_capture(ctx, *, frame_hz=25):
     gpol = float(ctx.state.get("Gpol0", 1.0))
     tint = int(ctx.state.get("Tint0", 1000))
+    # A cache is only reusable when its embedded conditions match this run exactly; otherwise
+    # NUC would be computed from stale integration/gpol/detector-profile data.
+    cached, cache_status = common.validate_operating_point_cache(
+        ctx, purpose_id=PURPOSE_ID, integration_us=tint, frame_hz=frame_hz, gpol_v=gpol)
+    if cached is not None:
+        return cached["v1_mean"], cached["v2_mean"], "state_npz", cache_status
     captured = {}
     for key, temperature in (("v1", 20.0), ("v2", 35.0)):
         ctx.set_blackbody(temperature)
         ctx.wait_blackbody(temperature, timeout_s=600.0 if not ctx.fast else 5.0)
         result = ctx.capture(integration_us=tint, frame_hz=frame_hz, gpol_v=gpol)
         captured[key] = result.mean_map
-    return captured["v1"], captured["v2"], "live_capture"
+    return captured["v1"], captured["v2"], "live_capture", cache_status
 
 
 def _two_point_nuc(dll, v1, v2, valid_mask=None):
@@ -59,7 +59,7 @@ def _two_point_nuc(dll, v1, v2, valid_mask=None):
 
 
 def run(ctx):
-    v1, v2, source = _load_or_capture(ctx)
+    v1, v2, source, cache_status = _load_or_capture(ctx)
     if v1.shape != v2.shape:
         raise ValueError(f"V1/V2 尺寸不一致: {v1.shape} vs {v2.shape}")
     dll = common.analysis_dll(ctx)
@@ -101,6 +101,8 @@ def run(ctx):
     summary = {
         "status": "ok",
         "source": source,
+        "operating_point_cache": cache_status,
+        "cache_rejected_reason": cache_status.get("cache_rejected_reason"),
         "formula": SDK_FORMULA,
         "detector_path": "IR_analysis.dll (IR_BuildTwoPointNucF64 + IR_ApplyAffineMapF64)",
         "statistics_mode": statistics_mode(0),

@@ -7,7 +7,8 @@ except ImportError:  # direct script execution
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
     from purposes import common
 
-import time
+import json
+import uuid
 
 PURPOSE_ID = "p07"
 TITLE = "工作点测试"
@@ -32,7 +33,8 @@ def run(ctx):
         )
         if settle_s > 0:
             ctx.log(f"[p07] {temperature} °C 达稳后再等 {settle_s}s")
-            time.sleep(settle_s)
+            # Cancellable settle: a bare time.sleep() would ignore an operator cancel for 10 s.
+            ctx.wait_interval(settle_s)
         keep = key == "v1"
         result = ctx.capture(integration_us=tint, frame_hz=frame_hz, gpol_v=gpol,
                              frames=frames, keep=keep)
@@ -41,14 +43,27 @@ def run(ctx):
         results[key] = {"temperature_c": temperature, "blackbody": bb, "dmm": dmm,
                         "capture": result.to_summary()}
         if keep and result.pixels is not None:
-            frames_payload = {"frames": result.pixels, "integration_us": tint, "frame_hz": frame_hz,
-                              "gpol_v": gpol, "blackbody_c": temperature}
-    op_path = common.write_state_npz(ctx, "operating_point", maps)
+            frames_payload = {"frames": result.pixels}
+    # The measurement id is generated *before* anything is written so both caches carry the same
+    # provenance and a re-run can never overwrite this attempt's evidence.
+    measurement_id = uuid.uuid4().hex
+    op_meta = common.build_operating_point_meta(ctx, integration_us=tint, frame_hz=frame_hz,
+                                                gpol_v=gpol, temperatures_c=points,
+                                                measurement_id=measurement_id)
+    meta_json = json.dumps(op_meta, ensure_ascii=False, sort_keys=True)
+    maps["meta_json"] = meta_json
+    frames_payload["meta_json"] = meta_json
+    # Immutable, measurement-scoped paths: a second p07 run writes new files instead of
+    # destroying attempt 1's operating point / 100-frame evidence.
+    op_path = common.write_state_npz(ctx, common.OPERATING_POINT_NPZ, maps, suffix=measurement_id)
     frames_path = None
-    if frames_payload:
-        frames_path = common.write_state_npz(ctx, "v1_frames_u16", frames_payload)
+    if "frames" in frames_payload:
+        frames_path = common.write_state_npz(ctx, common.FRAMES_NPZ, frames_payload,
+                                             suffix=measurement_id)
+    # Single atomic publish: no consumer can ever observe a half-updated state file.
     ctx.state.update({
         "op_npz": str(op_path),
+        "op_measurement_id": measurement_id,
         "v1_frames_npz": str(frames_path) if frames_path else None,
         "Tint_op": tint,
         "Gpol_op": gpol,
@@ -68,7 +83,9 @@ def run(ctx):
         "dmm_alarm": any(bool(item["dmm"].get("alarm")) for item in results.values()),
         "points": results,
         "cache": {"operating_point_npz": str(op_path),
-                  "v1_frames_npz": str(frames_path) if frames_path else None},
+                  "v1_frames_npz": str(frames_path) if frames_path else None,
+                  "measurement_id": measurement_id,
+                  "meta": op_meta},
     }
 
 

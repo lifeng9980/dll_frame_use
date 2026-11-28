@@ -35,6 +35,19 @@ void writeBufferParts(char *buf, int32_t bufBytes, std::string_view a, std::stri
     buf[written] = '\0';
 }
 
+// A DP100 serial is compared against the vendor's `GetDevInfo` string and used as the intra-process
+// registry key.  Restricting it to printable ASCII without surrounding whitespace makes both
+// comparisons provably identical (no Unicode case/whitespace folding to disagree about).
+bool isPlainAsciiSerial(const std::string &serial)
+{
+    if (serial.empty()) return false;
+    for (const char raw : serial) {
+        const unsigned char ch = static_cast<unsigned char>(raw);
+        if (ch <= 0x20 || ch >= 0x7F) return false;
+    }
+    return true;
+}
+
 // Validates the DP100 driver_config object and fills ``outCfg``.  Deliberately *not* noexcept:
 // an allocation failure must unwind out of here so the extern "C" noexcept entry points below
 // can turn it into a fixed-literal IR_COMPUTATION_FAILED instead of terminating the host
@@ -81,6 +94,13 @@ int32_t parseConfig(const char *configJsonUtf8, ir_dp100::Dp100Config &outCfg,
 
     if (const int32_t rc = readReqString("dll_path", outCfg.dllPath); rc != IR_OK) return rc;
     if (const int32_t rc = readReqString("serial", outCfg.serial); rc != IR_OK) return rc;
+    if (!isPlainAsciiSerial(outCfg.serial)) {
+        writeBuffer(err, errBytes,
+                    "DP100 config.serial must be printable ASCII without whitespace or control "
+                    "characters (it is matched against the vendor serial and used as the "
+                    "intra-process lock key)");
+        return IR_BAD_ARGUMENT;
+    }
 
     if (const dp100_json::Value *timeout = config.find("timeout_ms")) {
         if (!timeout->isNumber()) {

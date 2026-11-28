@@ -31,13 +31,27 @@ _CONN_ALLOWED_FIELDS = {
 }
 
 _DRIVER_CONN_FIELDS = {
-    "pcn7-lt": {"head", "expected_head_serial"},
-    "dcn1000": {"expected_head_serial"},
+    # Mirrors dll_frame/station/instruments/device_api.cpp parseBlackbodyConfig().
+    "pcn7-lt": {"head", "expected_head_serial", "min_setpoint_c", "max_setpoint_c"},
+    "dcn1000": {"expected_head_serial", "min_setpoint_c", "max_setpoint_c"},
 }
 
 _DRIVER_CONN_OVERRIDE_FIELDS = {
     # Matches device_api.cpp:197 parseBlackbodyConfig(IR_DCN1000)
-    "dcn1000": {"type", "port", "expected_head_serial", "timeout_ms"},
+    "dcn1000": {"type", "port", "expected_head_serial", "timeout_ms",
+                "min_setpoint_c", "max_setpoint_c"},
+}
+
+# Drivers whose connection may declare an inclusive setpoint range (device_api.cpp).
+_SETPOINT_RANGE_DRIVERS = {"pcn7-lt", "dcn1000"}
+
+# Effective SDK defaults (dll_frame/station/instruments/drivers.h BlackbodyConfig, with
+# device_api.cpp parseBlackbodyConfig overriding DCN1000's minimum to -5 °C).  A one-sided bound
+# is validated against these, so ``min_setpoint_c=101`` alone (or ``max_setpoint_c=-61`` alone) is
+# rejected exactly like the SDK would reject it at run time.
+_SETPOINT_RANGE_DEFAULTS = {
+    "pcn7-lt": (-60.0, 100.0),
+    "dcn1000": (-5.0, 100.0),
 }
 
 _POWER_CHANNEL_MAX = {
@@ -48,7 +62,7 @@ _POWER_CHANNEL_MAX = {
 _FLAT_TRANSPORT_KEYS = {
     "port", "baud_rate", "data_bits", "parity", "stop_bits", "timeout_ms",
     "host", "tcp_port", "visa_resource", "driver_path", "driver_id",
-    "driver_config", "head", "expected_head_serial",
+    "driver_config", "head", "expected_head_serial", "min_setpoint_c", "max_setpoint_c",
 }
 
 _DEFAULT_TCP_PORTS = {
@@ -128,6 +142,26 @@ def _strict_int(value, name, low=None, high=None):
     if (low is not None and value < low) or (high is not None and value > high):
         raise ValueError(f"{name} 超出允许范围 [{low}, {high}]，当前为 {value!r}")
     return value
+
+
+def _validate_setpoint_range(conn, name, driver):
+    """Validate optional ``min_setpoint_c`` / ``max_setpoint_c`` like ``device_api.cpp``.
+
+    Omitted sides fall back to the driver's effective SDK defaults, so a one-sided bound that
+    contradicts the implicit other side is rejected before it reaches the hardware layer.
+    """
+    default_min, default_max = _SETPOINT_RANGE_DEFAULTS[driver]
+    bounds = {}
+    for key in ("min_setpoint_c", "max_setpoint_c"):
+        if key in conn:
+            bounds[key] = _real_number(conn[key], f"{name}.{key}")
+    low = bounds.get("min_setpoint_c", default_min)
+    high = bounds.get("max_setpoint_c", default_max)
+    if low > high:
+        raise ValueError(
+            f"{name}.min_setpoint_c ({low}) 不得大于 max_setpoint_c ({high})"
+            f"（未声明的一侧取 SDK 默认值 [{default_min}, {default_max}]）")
+    return bounds
 
 
 def _strip_win32_device_prefix(port_text):
@@ -374,6 +408,8 @@ def normalize_station_config(raw_config, base_dir=None, system_id=None):
             )
         if "timeout_ms" in conn:
             _strict_int(conn["timeout_ms"], f"devices.{dev_id}.connection.timeout_ms", 1, 60000)
+        if driver in _SETPOINT_RANGE_DRIVERS:
+            _validate_setpoint_range(conn, f"devices.{dev_id}.connection", driver)
         if conn_type == "serial":
             if not isinstance(conn.get("port"), str) or not conn["port"].strip():
                 raise ValueError(f"devices.{dev_id}.connection.port 必须为非空字符串")

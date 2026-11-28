@@ -688,13 +688,23 @@ threading.Event().wait()
                 "client_id": "therm", "device_id": "bb", "lease_id": lease["lease_id"],
                 "epoch": lease["epoch"], "target_c": 35, "tolerance_c": 0,
             })
-        for _ in range(64):
-            self.assertTrue(hub._http_slots.acquire(blocking=False))
+        # A handler releases its slot right after the client already saw the reply, so a bounded
+        # wait is required: an instant acquire can race against that single in-flight release.
+        # The acquisition lives inside ``try`` so a timeout can never leak the permits it took.
+        acquired = 0
         try:
+            deadline = time.monotonic() + 5.0
+            while acquired < 64:
+                if hub._http_slots.acquire(blocking=False):
+                    acquired += 1
+                    continue
+                self.assertLess(time.monotonic(), deadline,
+                                "HTTP 并发槽未在超时内全部释放（泄漏或残留请求）")
+                time.sleep(0.005)
             with self.assertRaisesRegex(RuntimeError, "503"):
                 client._request("GET", "/health")
         finally:
-            for _ in range(64):
+            for _ in range(acquired):
                 hub._http_slots.release()
 
 

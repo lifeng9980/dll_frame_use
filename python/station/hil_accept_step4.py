@@ -1,5 +1,6 @@
 """Step 4 live HIL acceptance: Case A (native CLI) + Case B (dual-supply power cycle, sim blackbody, 10x100 capture)."""
 import argparse
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -39,6 +40,62 @@ def git_head(repo_dir: Path) -> str:
         return f"{out}{'-dirty' if dirty else ''}"
     except Exception:
         return "unknown"
+
+
+def _require(condition, message):
+    """Explicit acceptance check that ``python -O`` can never strip (unlike ``assert``)."""
+    if not condition:
+        raise RuntimeError(message)
+
+
+#: Synthetic RAW replay geometry when no real replay directory is available.  The repository
+#: sample ``dll_frame/examples/data/tc002a_640`` is untracked, so it must never be a default.
+SYNTHETIC_RAW_FRAMES = 8
+SYNTHETIC_RAW_WIDTH = 64
+SYNTHETIC_RAW_HEIGHT = 64
+
+
+def write_synthetic_raw_replay(directory, *, frames=SYNTHETIC_RAW_FRAMES,
+                               width=SYNTHETIC_RAW_WIDTH, height=SYNTHETIC_RAW_HEIGHT):
+    """Write a self-contained RAW16_LE replay set (``frames.raw`` + ``frames.csv``)."""
+    import csv
+
+    import numpy as np
+
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    pixels = np.arange(frames * height * width, dtype="<u2").reshape(frames, height, width)
+    pixels.tofile(directory / "frames.raw")
+    with (directory / "frames.csv").open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["frame_index", "width", "height", "stride_bytes", "pixel_format",
+                         "bit_depth", "endianness", "sequence", "timestamp_ns", "time_origin",
+                         "lost_frames"])
+        for index in range(frames):
+            writer.writerow([index, width, height, width * 2, "RAW16_LE", 16, "little",
+                             index + 1, (index + 1) * 20_000_000, 1, 0])
+    return directory
+
+
+@contextmanager
+def raw_replay_source(explicit=None):
+    """Yield a usable RAW replay directory.
+
+    An explicitly provided source (``--raw-source`` / ``IR_RAW_SOURCE_DIR``) is authoritative: when
+    it does not exist or is not a directory this raises ``FileNotFoundError`` instead of silently
+    measuring something else.  Only when nothing was specified is a temporary synthetic RAW16
+    replay set generated (and removed again), so a checkout without the untracked
+    ``examples/data/tc002a_640`` sample still runs the acceptance.
+    """
+    candidate = explicit if explicit is not None else os.environ.get("IR_RAW_SOURCE_DIR")
+    if candidate:
+        path = Path(candidate).resolve()
+        if not path.is_dir():
+            raise FileNotFoundError(f"RAW replay source 不存在或不是目录: {path}")
+        yield path
+        return
+    with tempfile.TemporaryDirectory(prefix="hil_raw_replay_") as tmp:
+        yield write_synthetic_raw_replay(Path(tmp).resolve() / "raw_replay")
 
 
 class SimBlackbodyServer:
@@ -109,8 +166,13 @@ def build_native_cli_station(cfg: dict, raw_replay: Path, device_ids: tuple[str,
 
 
 def run_case_a_cli(cfg: dict, out_root: Path, raw_replay: Path | None = None) -> dict:
+    """Case A (native CLI) against a guaranteed-usable RAW replay source."""
+    with raw_replay_source(raw_replay) as replay:
+        return _run_case_a_cli(cfg, out_root, replay)
+
+
+def _run_case_a_cli(cfg: dict, out_root: Path, raw_replay: Path) -> dict:
     cli_exe = Path(cfg["sdk_dir"]) / "ir_run_recipe.exe"
-    raw_replay = raw_replay or Path(os.environ.get("IR_RAW_SOURCE_DIR") or (SDK_ROOT / "examples" / "data" / "tc002a_640"))
     roles = cfg["roles"]
     det_role = roles["detector_power"]
     cool_role = roles["cooler_power"]
@@ -151,8 +213,9 @@ def run_case_a_cli(cfg: dict, out_root: Path, raw_replay: Path | None = None) ->
                 encoding="utf-8",
                 errors="replace",
             )
-            assert proc.returncode == 10, (
-                f"--check {role_name} expected 10 (IR_UNSUPPORTED), got {proc.returncode}: {proc.stderr}"
+            _require(
+                proc.returncode == 10,
+                f"--check {role_name} expected 10 (IR_UNSUPPORTED), got {proc.returncode}: {proc.stderr}",
             )
             checks[role_name] = {"returncode": proc.returncode, "stderr": proc.stderr.strip()}
 
@@ -186,9 +249,12 @@ def run_case_a_cli(cfg: dict, out_root: Path, raw_replay: Path | None = None) ->
             encoding="utf-8",
             errors="replace",
         )
-        assert proc.returncode == 0, f"Case A CLI --run failed ({proc.returncode}): {proc.stdout}\n{proc.stderr}"
+        _require(proc.returncode == 0,
+                 f"Case A CLI --run failed ({proc.returncode}): {proc.stdout}\n{proc.stderr}")
         cli_result = json.loads((cli_out / "result.json").read_text(encoding="utf-8"))
-        assert cli_result["run_status"] == "COMPLETED" and cli_result["cleanup_status"] == 0
+        _require(cli_result["run_status"] == "COMPLETED" and cli_result["cleanup_status"] == 0,
+                 f"Case A CLI result is not COMPLETED/0: {cli_result.get('run_status')}/"
+                 f"{cli_result.get('cleanup_status')}")
 
     # Verify DP100 was switched off by SDK recipe cleanup
     s_verify = Station(cfg, lambda _m: None)
@@ -196,7 +262,8 @@ def run_case_a_cli(cfg: dict, out_root: Path, raw_replay: Path | None = None) ->
         after_tel = s_verify.telemetry()
     finally:
         s_verify.close()
-    assert after_tel["detector_power"]["enabled"] is False, f"Expected DP100 off after CLI cleanup: {after_tel}"
+    _require(after_tel["detector_power"]["enabled"] is False,
+             f"Expected DP100 off after CLI cleanup: {after_tel}")
     return {
         "checks_power_set_unsupported": checks,
         "cli_result": cli_result,
@@ -206,8 +273,12 @@ def run_case_a_cli(cfg: dict, out_root: Path, raw_replay: Path | None = None) ->
 
 def run_case_a_it6332a_cli(cfg: dict, out_root: Path, raw_replay: Path | None = None) -> dict:
     """Run read-only native CLI Case A for a shared multi-channel IT6332A (check power_set capability, run read-only)."""
+    with raw_replay_source(raw_replay) as replay:
+        return _run_case_a_it6332a_cli(cfg, out_root, replay)
+
+
+def _run_case_a_it6332a_cli(cfg: dict, out_root: Path, raw_replay: Path) -> dict:
     cli_exe = Path(cfg["sdk_dir"]) / "ir_run_recipe.exe"
-    raw_replay = raw_replay or Path(os.environ.get("IR_RAW_SOURCE_DIR") or (SDK_ROOT / "examples" / "data" / "tc002a_640"))
     roles = cfg["roles"]
     det_role = roles["detector_power"]
     cool_role = roles["cooler_power"]
@@ -249,9 +320,8 @@ def run_case_a_it6332a_cli(cfg: dict, out_root: Path, raw_replay: Path | None = 
             [str(cli_exe), "--check", "--station", str(st_path), "--recipe", str(check_rec_path)],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
         )
-        assert check_proc.returncode == 0, (
-            f"--check IT6332A expected 0 (IR_OK), got {check_proc.returncode}: {check_proc.stderr}"
-        )
+        _require(check_proc.returncode == 0,
+                 f"--check IT6332A expected 0 (IR_OK), got {check_proc.returncode}: {check_proc.stderr}")
 
         run_steps = [
             {"id": "det_rd", "type": "power_read", "device": shared_dev_id, "channel": det_role["channel"]},
@@ -270,11 +340,12 @@ def run_case_a_it6332a_cli(cfg: dict, out_root: Path, raw_replay: Path | None = 
             [str(cli_exe), "--run", "--station", str(st_path), "--recipe", str(run_rec_path), "--output", str(cli_out)],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
         )
-        assert run_proc.returncode == 0, (
-            f"IT6332A CLI --run failed ({run_proc.returncode}): {run_proc.stdout}\n{run_proc.stderr}"
-        )
+        _require(run_proc.returncode == 0,
+                 f"IT6332A CLI --run failed ({run_proc.returncode}): {run_proc.stdout}\n{run_proc.stderr}")
         cli_result = json.loads((cli_out / "result.json").read_text(encoding="utf-8"))
-        assert cli_result["run_status"] == "COMPLETED" and cli_result["cleanup_status"] == 0
+        _require(cli_result["run_status"] == "COMPLETED" and cli_result["cleanup_status"] == 0,
+                 f"IT6332A CLI result is not COMPLETED/0: {cli_result.get('run_status')}/"
+                 f"{cli_result.get('cleanup_status')}")
     return {
         "check_returncode": check_proc.returncode,
         "station_schema": station_obj,
@@ -294,7 +365,7 @@ def main(argv=None):
     t0_mono = time.monotonic()
     started_utc = datetime.now(timezone.utc).isoformat()
     free_bytes = shutil.disk_usage(USE_ROOT).free
-    assert free_bytes > 1024**3, f"Insufficient disk space: {free_bytes}"
+    _require(free_bytes > 1024**3, f"Insufficient disk space: {free_bytes}")
 
     cfg = load_station(args.station)
     run_tag = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -326,7 +397,7 @@ def main(argv=None):
     finally:
         s0.close()
     for role in ("detector_power", "cooler_power"):
-        assert isinstance(initial_tel[role], dict), f"Initial {role} read failed: {initial_tel[role]}"
+        _require(isinstance(initial_tel[role], dict), f"Initial {role} read failed: {initial_tel[role]}")
         expect_rating(initial_tel[role])
     initial_enabled = {
         "detector_power": bool(initial_tel["detector_power"]["enabled"]),
@@ -354,7 +425,8 @@ def main(argv=None):
     try:
         # Case A: Native CLI
         print("=== Case A: Native ir_run_recipe.exe ===")
-        summary["case_a_cli"] = run_case_a_cli(cfg, hil_root)
+        raw_override = Path(args.raw_source) if args.raw_source else None
+        summary["case_a_cli"] = run_case_a_cli(cfg, hil_root, raw_replay=raw_override)
         print("[PASS] Case A completed")
 
         # Case B: Python Station HIL
@@ -393,8 +465,10 @@ def main(argv=None):
             run_id=f"hil_{run_tag}",
             read_dmm=True,
         )
-        assert b1_rep["status"] == "ok" and b1_rep["valid_frames"] == 8
-        assert b1_rep["uniform_frame_indices"] == [], f"Uniform frames in B1: {b1_rep['uniform_frame_indices']}"
+        _require(b1_rep["status"] == "ok" and b1_rep["valid_frames"] == 8,
+                 f"B1 init failed: status={b1_rep.get('status')} valid_frames={b1_rep.get('valid_frames')}")
+        _require(b1_rep["uniform_frame_indices"] == [],
+                 f"Uniform frames in B1: {b1_rep['uniform_frame_indices']}")
         b1_log["init_attempt"] = str(b1_att)
         b1_log["init_report"] = b1_rep
         summary["case_b"]["b1_power_cycle_recovery"] = b1_log
@@ -421,7 +495,7 @@ def main(argv=None):
             )
         except Exception as err:
             b2_unstable_err = str(err)
-        assert b2_unstable_err is not None, "Expected unstable blackbody to fail"
+        _require(b2_unstable_err is not None, "Expected unstable blackbody to fail")
 
         bb_srv.bb.stable = True
         bb_srv.bb.actual = 22.0
@@ -448,8 +522,10 @@ def main(argv=None):
             read_dmm=True,
         )
         rt.join(2)
-        assert b2_rep["status"] == "ok" and b2_rep["blackbody"]["source"] == "simulated"
-        assert b2_rep["capture_started_mono_ns"] >= b2_rep["blackbody"]["stabilized_mono_ns"]
+        _require(b2_rep["status"] == "ok" and b2_rep["blackbody"]["source"] == "simulated",
+                 f"B2 restabilized run failed: {b2_rep.get('status')} / {b2_rep.get('blackbody')}")
+        _require(b2_rep["capture_started_mono_ns"] >= b2_rep["blackbody"]["stabilized_mono_ns"],
+                 "B2 capture started before the blackbody stability window closed")
         summary["case_b"]["b2_blackbody_sim"] = {
             "unstable_error": b2_unstable_err,
             "restabilized_attempt": str(b2_att),
@@ -489,7 +565,9 @@ def main(argv=None):
                 },
                 read_dmm=True,
             )
-            assert rep["status"] == "ok" and rep["valid_frames"] == 100
+            _require(rep["status"] == "ok" and rep["valid_frames"] == 100,
+                     f"{pt_id} capture failed: status={rep.get('status')} "
+                     f"valid_frames={rep.get('valid_frames')}")
             raw_size = (att / "frames.raw").stat().st_size
             raw_bytes_total += raw_size
             pixel_ptrs.add(station.bench()._batch_cache[1].ctypes.data)
@@ -517,9 +595,12 @@ def main(argv=None):
             r: station.supply(r).power_off_commands for r in ("detector_power", "cooler_power")
         }
         off_delta = {r: off_after[r] - off_baseline[r] for r in off_baseline}
-        assert off_delta == {"detector_power": 0, "cooler_power": 0}, f"Unexpected power-off during B3: {off_delta}"
-        assert raw_bytes_total == 10 * 100 * 512 * 640 * 2, f"Unexpected RAW total bytes: {raw_bytes_total}"
-        assert len(pixel_ptrs) == 1, f"Expected single reused pixel buffer across 10 batches, got {len(pixel_ptrs)}"
+        _require(off_delta == {"detector_power": 0, "cooler_power": 0},
+                 f"Unexpected power-off during B3: {off_delta}")
+        _require(raw_bytes_total == 10 * 100 * 512 * 640 * 2,
+                 f"Unexpected RAW total bytes: {raw_bytes_total}")
+        _require(len(pixel_ptrs) == 1,
+                 f"Expected single reused pixel buffer across 10 batches, got {len(pixel_ptrs)}")
 
         summary["case_b"]["b3_10x100_capture"] = {
             "total_batches": len(batches_summary),

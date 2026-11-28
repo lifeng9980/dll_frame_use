@@ -115,7 +115,133 @@ int testGate()
         return fail("Subsequent gate wait after late callback failed");
     }
 
-    std::cout << "[PASS] test-gate: normal, orphan, timeout, and late-callback isolation verified\n";
+    // 4. Post-timeout resync must FAIL CLOSED: the timeout from step 3 armed one outstanding
+    //    late reply, so an empty drain cannot prove the stream is synchronized.
+    if (!gate.needsResync()) return fail("Timeout did not arm the post-timeout resync latch");
+    if (gate.pendingLateReplies() != 1) return fail("Timeout did not count exactly one late reply");
+    if (gate.deliver(8888, 8888)) return fail("Late callback after timeout was accepted");
+    if (!gate.needsResync()) return fail("Orphan late callback cleared the resync latch");
+    if (gate.resync(50)) return fail("Empty drain reported success without receiving the reply");
+    if (!gate.needsResync()) return fail("Empty drain cleared the latch (must stay desynchronized)");
+    if (gate.pendingLateReplies() != 1) return fail("Empty drain dropped the outstanding reply debt");
+    // A confirmed drain (the missing reply actually arrives and is discarded) clears the latch.
+    std::thread tLate([&]() {
+        Sleep(5);
+        gate.deliver(8888, 8888);
+    });
+    const bool lateDrained = gate.resync(500);
+    tLate.join();
+    if (!lateDrained) return fail("Confirmed late-reply drain did not report success");
+    if (gate.needsResync()) return fail("Confirmed late-reply drain did not clear the latch");
+    if (gate.pendingLateReplies() != 0) return fail("Confirmed drain left reply debt behind");
+    gate.beginWait();
+    std::thread tFresh([&]() {
+        Sleep(10);
+        gate.deliver(12005, 510);
+    });
+    const bool okFresh = gate.wait(500, mv, ma);
+    tFresh.join();
+    if (!okFresh || mv != 12005 || ma != 510) {
+        return fail("Fresh sample after a confirmed resync was rejected");
+    }
+    if (gate.needsResync()) return fail("resync latch still set after a successful cycle");
+
+    // 5. Several consecutive timeouts each owe one reply: every one of them must be drained before
+    //    the gate may accept a measurement again.
+    gate.beginWait();
+    if (gate.wait(10, mv, ma)) return fail("Expected timeout #1 in the multi-debt scenario");
+    gate.beginWait();
+    if (gate.wait(10, mv, ma)) return fail("Expected timeout #2 in the multi-debt scenario");
+    if (gate.pendingLateReplies() != 2) return fail("Two timeouts did not accumulate two replies");
+    // Only one late reply arrives: the drain is still unconfirmed, so the latch must stay armed.
+    std::thread tOne([&]() {
+        Sleep(5);
+        gate.deliver(7777, 7777);
+    });
+    const bool partial = gate.resync(120);
+    tOne.join();
+    if (partial) return fail("Partial drain reported success with one reply still outstanding");
+    if (!gate.needsResync()) return fail("Partial drain cleared the latch");
+    if (gate.pendingLateReplies() != 1) return fail("Partial drain miscounted the remaining replies");
+    // The second reply arrives: now every debt is settled in a single confirmed drain.
+    std::thread tTwo([&]() {
+        Sleep(5);
+        gate.deliver(7778, 7778);
+    });
+    const bool complete = gate.resync(500);
+    tTwo.join();
+    if (!complete) return fail("Full drain of two replies did not report success");
+    if (gate.needsResync()) return fail("Full drain left the latch armed");
+    gate.beginWait();
+    if (gate.wait(20, mv, ma)) return fail("A drained stale reply leaked into the next wait");
+    gate.beginWait();
+    std::thread tFresh2([&]() {
+        Sleep(10);
+        gate.deliver(12010, 511);
+    });
+    const bool okFresh2 = gate.wait(500, mv, ma);
+    tFresh2.join();
+    if (!okFresh2 || mv != 12010 || ma != 511) {
+        return fail("Fresh sample after the multi-debt drain was rejected");
+    }
+
+    // 6. ``poison()`` latches permanently (until the session is reopened) and never reports success.
+    gate.poison();
+    if (!gate.poisoned()) return fail("poison() did not latch the gate");
+    if (!gate.needsResync()) return fail("poisoned gate does not report needsResync()");
+    if (gate.resync(0)) return fail("poisoned gate reported a successful resync");
+    gate.beginWait();
+    if (gate.wait(10, mv, ma)) return fail("poisoned gate delivered a sample");
+
+    // 7. ``cancelWait()`` (and teardown) must close the gate WITHOUT erasing reply debt or poison:
+    //    a reply still on the wire can never become a "fresh" sample after a close.
+    gate.cancelWait();
+    if (!gate.needsResync()) return fail("cancelWait erased the resync latch/poison");
+    if (!gate.poisoned()) return fail("cancelWait cleared the poisoned state");
+    if (gate.deliver(1, 1)) return fail("Callback after cancelWait was accepted");
+
+    // 8. Ambiguous submission failure (``GetBasicInfo`` returned false / threw after ``beginWait``):
+    //    the session is poisoned while its reply is still on the wire.  The delayed callback must be
+    //    discarded and the gate must stay fail-closed for both resync() and wait().
+    {
+        ir_dp100::Dp100SampleGate ambiguous;
+        uint16_t amv = 0, ama = 0;
+        ambiguous.beginWait();
+        std::thread tDelayed([&]() {
+            Sleep(20);
+            ambiguous.deliver(4242, 4242);
+        });
+        ambiguous.poison();  // what poisonSession() does on an ambiguous submit failure
+        tDelayed.join();
+        if (!ambiguous.poisoned()) return fail("ambiguous-failure gate is not poisoned");
+        if (!ambiguous.needsResync()) return fail("ambiguous-failure gate reports no resync need");
+        if (ambiguous.resync(200)) return fail("poisoned gate reported a successful resync");
+        ambiguous.beginWait();
+        if (ambiguous.wait(50, amv, ama)) {
+            return fail("Delayed callback satisfied a poisoned gate after an ambiguous failure");
+        }
+        if (ambiguous.deliver(1, 1)) return fail("poisoned gate accepted a new callback");
+        if (ambiguous.wait(10, amv, ama)) {
+            return fail("poisoned gate produced a sample from a late callback");
+        }
+    }
+
+    // 9. Reply debt survives a close (``cancelWait``): the next session must drain it, not accept it.
+    {
+        ir_dp100::Dp100SampleGate debt;
+        uint16_t dmv = 0, dma = 0;
+        debt.beginWait();
+        if (debt.wait(10, dmv, dma)) return fail("Expected a timeout while arming the debt probe");
+        debt.cancelWait();
+        if (debt.pendingLateReplies() != 1) return fail("cancelWait erased the outstanding reply debt");
+        if (!debt.needsResync()) return fail("cancelWait cleared the resync latch");
+        if (debt.resync(30)) return fail("Empty drain after close reported success");
+        if (!debt.needsResync()) return fail("Empty drain after close cleared the debt");
+    }
+
+    std::cout << "[PASS] test-gate: normal, orphan, timeout, late-callback isolation, fail-closed "
+                 "post-timeout resync (empty drain latches, confirmed drain clears, multi-timeout "
+                 "debt, ambiguous-submit poison, debt survives teardown) verified\n";
     return 0;
 }
 
@@ -195,7 +321,7 @@ int testValidate(const std::string &bridgePath)
     // a UTF-16 surrogate pair, and arbitrary whitespace / key order.
     const std::vector<std::string> escapedCfgs{
         R"({"dll_path":"C:\\dummy\\ATK-DP100DLL(x64).dll","serial":"1427A905","timeout_ms":1500})",
-        "{\"dll_path\":\"\\u0041\\u00e9\\\"quoted\\\".dll\",\"serial\":\"\\ud83d\\ude00-1427A905\"}",
+        "{\"dll_path\":\"\\u0041\\u00e9\\\"quoted\\\".dll\",\"serial\":\"1427A905\"}",
         "{\n\t \"timeout_ms\" : 50 ,\r\n \"serial\":\"1427A905\",\t\"dll_path\":\"x.dll\"\n}",
         // Valid raw multi-byte UTF-8 (2-, 3- and 4-byte sequences) must be accepted verbatim;
         // only *malformed* sequences are rejected (see the invalidUtf8 negatives below).
@@ -312,6 +438,13 @@ int testValidate(const std::string &bridgePath)
         R"({"serial":"1427A905"})",                                        // missing dll_path
         R"({"dll_path":"x.dll"})",                                         // missing serial
         R"({"dll_path":"x.dll","serial":"   "})",                        // blank serial
+        // Non-ASCII / whitespace-padded / control-char serials: the registry key and the vendor
+        // identity match must never disagree on equivalent serials, so they are rejected upfront.
+        R"({"dll_path":"x.dll","serial":"\u4e2d\u65871427A905"})",           // non-ASCII serial
+        "{\"dll_path\":\"x.dll\",\"serial\":\"1427A905\u00a0\"}",            // NBSP padding
+        R"({"dll_path":"x.dll","serial":"1427A905\u0000"})",              // embedded NUL
+        "{\"dll_path\":\"x.dll\",\"serial\":\"1427\tA905\"}",                // inner control char
+        R"({"dll_path":"x.dll","serial":"1427 A905"})",                     // inner space
         R"({"dll_path":"x.dll","serial":"1427A905","extra":1})",        // unsupported key
         R"({"dll_path":"x.dll","serial":"1427A905","extra":{"a":[1,2,{"b":null}]}})",
     };

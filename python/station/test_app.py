@@ -1,4 +1,5 @@
 """Verify role-based power binding, shared physical devices, and Qt button wiring."""
+import ast
 import copy
 import json
 import os
@@ -802,6 +803,84 @@ class Step3StateAndDiagnostics(unittest.TestCase):
             path = Path(tmp) / "station.json"
             path.write_text(json.dumps(cfg), encoding="utf-8")
             self.assertEqual(load_station(path)["devices"]["blackbody"]["connection"], conn)
+
+    def test_blackbody_setpoint_bounds_match_device_api(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._base_config(tmp)
+            pcn = {"type": "tcp", "host": "127.0.0.1", "tcp_port": 2101,
+                   "min_setpoint_c": -5.0, "max_setpoint_c": 120.0}
+            dcn = {"type": "serial", "port": "COM21",
+                   "min_setpoint_c": -10.5, "max_setpoint_c": 100.0}
+            cfg["devices"]["blackbody"] = {"driver": "pcn7-lt", "connection": pcn}
+            cfg["devices"]["blackbody_low"] = {"driver": "dcn1000", "connection": dcn}
+            # Flat (legacy) transport fields must accept the same bounds.
+            cfg["devices"]["blackbody_flat"] = {
+                "driver": "pcn7-lt", "host": "127.0.0.1", "tcp_port": 2105,
+                "min_setpoint_c": 0.0, "max_setpoint_c": 50.0,
+            }
+            cfg["roles"]["blackbody"] = {"device": "blackbody"}
+            path = Path(tmp) / "station.json"
+            path.write_text(json.dumps(cfg), encoding="utf-8")
+            loaded = load_station(path)
+            self.assertEqual(loaded["devices"]["blackbody"]["connection"], pcn)
+            self.assertEqual(loaded["devices"]["blackbody_low"]["connection"], dcn)
+            flat = loaded["devices"]["blackbody_flat"]["connection"]
+            self.assertEqual(flat["min_setpoint_c"], 0.0)
+            self.assertEqual(flat["max_setpoint_c"], 50.0)
+
+            bad_bounds = (
+                ({"min_setpoint_c": 20.0, "max_setpoint_c": 10.0}, "不得大于"),
+                ({"min_setpoint_c": float("inf")}, "有限数值"),
+                ({"max_setpoint_c": float("nan")}, "有限数值"),
+                ({"min_setpoint_c": True}, "有限数值"),
+                ({"max_setpoint_c": "20"}, "有限数值"),
+            )
+            for device_id in ("blackbody", "blackbody_low"):
+                for bad, message in bad_bounds:
+                    with self.subTest(device=device_id, bad=bad):
+                        broken = copy.deepcopy(cfg)
+                        broken["devices"][device_id]["connection"].update(bad)
+                        path.write_text(json.dumps(broken), encoding="utf-8")
+                        with self.assertRaisesRegex(ValueError, message):
+                            load_station(path)
+
+    def test_one_sided_setpoint_bounds_use_the_effective_sdk_defaults(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._base_config(tmp)
+            cfg["devices"]["blackbody"] = {
+                "driver": "pcn7-lt",
+                "connection": {"type": "tcp", "host": "127.0.0.1", "tcp_port": 2101},
+            }
+            cfg["devices"]["blackbody_low"] = {
+                "driver": "dcn1000",
+                "connection": {"type": "serial", "port": "COM21"},
+            }
+            cfg["roles"]["blackbody"] = {"device": "blackbody"}
+            path = Path(tmp) / "station.json"
+
+            # pcn7-lt defaults are [-60, 100]; dcn1000's effective minimum is -5.
+            valid = {
+                "blackbody": ({"min_setpoint_c": 101.0}, {"max_setpoint_c": -61.0}),
+                "blackbody_low": ({"min_setpoint_c": 101.0}, {"max_setpoint_c": -6.0}),
+            }
+            for device_id, cases in valid.items():
+                for bad in cases:
+                    with self.subTest(device=device_id, bad=bad):
+                        broken = copy.deepcopy(cfg)
+                        broken["devices"][device_id]["connection"].update(bad)
+                        path.write_text(json.dumps(broken), encoding="utf-8")
+                        with self.assertRaisesRegex(ValueError, "不得大于"):
+                            load_station(path)
+
+            accepted = copy.deepcopy(cfg)
+            accepted["devices"]["blackbody"]["connection"].update(
+                {"min_setpoint_c": -60.0, "max_setpoint_c": 100.0})
+            accepted["devices"]["blackbody_low"]["connection"].update(
+                {"min_setpoint_c": -5.0, "max_setpoint_c": 100.0})
+            path.write_text(json.dumps(accepted), encoding="utf-8")
+            loaded = load_station(path)
+            self.assertEqual(loaded["devices"]["blackbody"]["connection"]["min_setpoint_c"], -60.0)
+            self.assertEqual(loaded["devices"]["blackbody_low"]["connection"]["min_setpoint_c"], -5.0)
 
     def test_write_steps_without_detector_role_fails_before_write_without_uncertain(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2250,3 +2329,121 @@ class LiveGuiPreflight(unittest.TestCase):
                     window.run_selected_purpose()
                 self.assertEqual(calls, [])
                 window.station.write_uncertain = False
+
+
+class HilAcceptStep4Hygiene(unittest.TestCase):
+    """``python -O`` must never strip acceptance checks, and no repo sample RAW is required."""
+
+    def test_no_bare_assert_statement_survives_optimisation(self):
+        source = Path(hil_accept_step4.__file__).read_text(encoding="utf-8")
+        bare = [node.lineno for node in ast.walk(ast.parse(source))
+                if isinstance(node, ast.Assert)]
+        self.assertEqual(bare, [], f"hil_accept_step4.py 仍存在 assert（行号 {bare}）")
+        self.assertTrue(callable(hil_accept_step4._require))
+        with self.assertRaises(RuntimeError):
+            hil_accept_step4._require(False, "boom")
+        self.assertIsNone(hil_accept_step4._require(True, "boom"))
+        # No repository sample RAW path may remain as a default.
+        self.assertFalse([line for line in source.splitlines()
+                          if "tc002a_640" in line and "Path(" in line])
+
+    def test_raw_replay_source_synthesises_only_when_unspecified(self):
+        with patch.dict(os.environ, {"IR_RAW_SOURCE_DIR": ""}):
+            with hil_accept_step4.raw_replay_source(None) as replay:
+                self.assertTrue((replay / "frames.raw").is_file())
+                self.assertTrue((replay / "frames.csv").is_file())
+                self.assertGreater((replay / "frames.raw").stat().st_size, 0)
+                self.assertTrue(Path(replay).is_absolute(), "station JSON 只写入绝对路径")
+                generated = Path(replay)
+            self.assertFalse(generated.exists(), "临时合成 RAW 目录必须被清理")
+
+            # An explicitly provided but missing source is a hard error, never a silent substitution.
+            missing = Path(tempfile.gettempdir()) / "ir_hil_missing_tc002a_640"
+            self.assertFalse(missing.exists())
+            with self.assertRaises(FileNotFoundError):
+                with hil_accept_step4.raw_replay_source(missing):
+                    self.fail("缺失的显式 RAW 源不得生成替代数据")
+            with patch.dict(os.environ, {"IR_RAW_SOURCE_DIR": str(missing)}):
+                with self.assertRaises(FileNotFoundError):
+                    with hil_accept_step4.raw_replay_source(None):
+                        self.fail("IR_RAW_SOURCE_DIR 指向缺失目录时必须报错")
+            with patch.dict(os.environ, {"IR_RAW_SOURCE_DIR": "relative_missing_dir"}):
+                with self.assertRaises(FileNotFoundError):
+                    with hil_accept_step4.raw_replay_source(None):
+                        self.fail("相对路径也必须 resolve 后校验")
+
+            # A real directory is used verbatim (resolved) and never deleted.
+            with tempfile.TemporaryDirectory() as tmp:
+                real = Path(tmp) / "raw_replay"
+                real.mkdir()
+                with hil_accept_step4.raw_replay_source(real) as replay:
+                    self.assertEqual(Path(replay), real.resolve())
+                    self.assertTrue(Path(replay).is_absolute())
+                self.assertTrue(real.is_dir(), "显式提供的真实 RAW 目录不得被删除")
+
+    def test_gui_resolves_the_summary_via_latest_manifest(self):
+        from gui import latest_summary_path
+
+        self.assertIsNone(latest_summary_path(None))
+        self.assertIsNone(latest_summary_path(""))
+        with tempfile.TemporaryDirectory() as tmp:
+            purpose_dir = Path(tmp) / "p01"
+            attempt_dir = purpose_dir / "attempts" / "attempt_002"
+            attempt_dir.mkdir(parents=True)
+            attempt_summary = attempt_dir / "summary.json"
+            attempt_summary.write_text("{}", encoding="utf-8")
+
+            # No manifest yet -> legacy fallback to the root summary.
+            self.assertEqual(latest_summary_path(str(purpose_dir)), purpose_dir / "summary.json")
+            # An attempt dir always resolves to its own exact summary (what the run returned).
+            self.assertEqual(latest_summary_path(str(attempt_dir)), attempt_summary)
+
+            # A manifest pointer wins for a purpose root dir, even when the root summary is
+            # missing or stale (the root view is only a convenience mirror).
+            (purpose_dir / "latest.json").write_text(json.dumps({
+                "attempt_id": "attempt_002",
+                "attempt_dir": str(attempt_dir),
+                "summary_json": str(attempt_summary),
+            }), encoding="utf-8")
+            self.assertEqual(latest_summary_path(str(purpose_dir)), attempt_summary)
+            self.assertFalse((purpose_dir / "summary.json").exists())
+
+            (purpose_dir / "summary.json").write_text(
+                json.dumps({"attempt_id": "attempt_001"}), encoding="utf-8")
+            self.assertEqual(latest_summary_path(str(purpose_dir)), attempt_summary)
+
+            # A corrupt/empty manifest degrades to the root summary instead of raising.
+            (purpose_dir / "latest.json").write_text("{not json", encoding="utf-8")
+            self.assertEqual(latest_summary_path(str(purpose_dir)), purpose_dir / "summary.json")
+
+    def test_gui_review_of_the_resolved_summary_syncs_every_view(self):
+        ctx_out = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        purpose_dir = ctx_out / "p01"
+        attempt_dir = purpose_dir / "attempts" / "attempt_001"
+        attempt_dir.mkdir(parents=True)
+        attempt_summary = attempt_dir / "summary.json"
+        payload = {"meta": {"purpose_id": "p01"}, "status": "ok", "attempt_id": "attempt_001",
+                   "attempt_dir": str(attempt_dir)}
+        text = json.dumps(payload, ensure_ascii=False)
+        attempt_summary.write_text(text, encoding="utf-8")
+        (attempt_dir / "report.md").write_text("# p01\n", encoding="utf-8")
+        (purpose_dir / "summary.json").write_text(text, encoding="utf-8")
+        (purpose_dir / "report.md").write_text("# p01\n", encoding="utf-8")
+        (purpose_dir / "latest.json").write_text(json.dumps({
+            "attempt_id": "attempt_001", "attempt_dir": str(attempt_dir),
+            "summary_json": str(attempt_summary),
+        }), encoding="utf-8")
+
+        from gui import latest_summary_path
+        from purposes import common as purpose_common
+
+        target = latest_summary_path(str(purpose_dir))
+        self.assertEqual(target, attempt_summary)
+        result = purpose_common.record_manual_review(target, decision="pass", operator="操作员 A")
+        self.assertTrue(result["latest_synced"])
+        for view in (attempt_summary, purpose_dir / "summary.json"):
+            saved = json.loads(view.read_text(encoding="utf-8"))
+            self.assertEqual(saved["manual_review"]["operator"], "操作员 A")
+        sidecar = json.loads((purpose_dir / "manual_reviews.json").read_text(encoding="utf-8"))
+        self.assertEqual(sidecar["attempts"]["attempt_001"]["manual_review"]["operator"],
+                         "操作员 A")
