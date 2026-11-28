@@ -10,9 +10,11 @@ Head-less smoke test: ``QT_QPA_PLATFORM=offscreen python gui.py --smoke``.
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+import inspect
 import json
 from pathlib import Path
 import sys
+import threading
 
 import numpy as np
 from PySide6 import QtCore as C, QtGui as G, QtWidgets as W
@@ -23,6 +25,16 @@ from purposes import PURPOSE_IDS, PURPOSES
 from station_core import DEFAULT_STATION, Station
 from purposes import common as purpose_common
 from purposes import purpose_module, run_all_purposes
+
+
+def _accepts(handler, name):
+    """True when ``handler`` accepts the keyword ``name`` (explicitly or via ``**kwargs``)."""
+    try:
+        parameters = inspect.signature(handler).parameters
+    except (TypeError, ValueError):  # pragma: no cover - signatures are static for our runners
+        return False
+    return name in parameters or any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values())
 
 
 def build_purpose_argv(purpose_ids, *, target="sim-fpa", out_dir="runs/purposes", state_file=None,
@@ -46,13 +58,22 @@ def build_purpose_argv(purpose_ids, *, target="sim-fpa", out_dir="runs/purposes"
 
 
 def purpose_runner(purpose_ids, *, target="sim-fpa", out_dir="runs/purposes", state_file=None,
-                   frames=0, fast=False, skip=False, profile="FPA", log=None):
-    """Execute purposes against their own purpose-scoped ``Station`` (never the GUI session)."""
+                   frames=0, fast=False, skip=False, profile="FPA", log=None, cancel_event=None,
+                   station=None):
+    """Execute purposes against a purpose-scoped ``Station``.
+
+    ``station`` (the GUI's authoritative session for ``--station``/``--system``) is published via
+    ``station_scope`` so every ``p01..p13`` module reuses it — including its handoff ledger,
+    ownership epochs, isolation state, ``write_uncertain`` flag and Hub leases — and never closes
+    it.  ``cancel_event`` is honoured between purposes and inside the cancellable waits: a cancelled
+    suite still runs every strict safe power-off.
+    """
     kind, argv = build_purpose_argv(purpose_ids, target=target, out_dir=out_dir, state_file=state_file,
                                     frames=frames, fast=fast, skip=skip, profile=profile)
-    if kind == "suite":
-        return run_all_purposes.main(argv)
-    summary = purpose_module(str(purpose_ids[0])).main(argv)
+    with purpose_common.cancel_scope(cancel_event), purpose_common.station_scope(station):
+        if kind == "suite":
+            return run_all_purposes.main(argv, cancel_event=cancel_event, station=station)
+        summary = purpose_module(str(purpose_ids[0])).main(argv)
     if log is not None:
         log(f"[{purpose_ids[0]}] {summary.get('status')} -> {summary.get('_artifacts_dir')}")
     return {"purposes": [{"purpose_id": purpose_ids[0], "status": summary.get("status"),
@@ -119,6 +140,13 @@ class Window(W.QMainWindow):
         self.future = None
         self.preview_job = False
         self.closing = False
+        # Bound strictly to the currently submitted purpose job (never to a queued/deferred one):
+        # the operator cancel button and closeEvent signal it and every purpose stops at the next
+        # cancellable wait.
+        self._purpose_cancel_event = None
+        # Reserved submission while an in-flight preview drains: tick() starts it synchronously the
+        # instant the preview finishes, so no other job can jump the queue in a timer gap.
+        self._queued_action = None
         self.poll = C.QTimer(self, interval=30)
         self.poll.timeout.connect(self.tick)
         self.poll.start()
@@ -245,6 +273,11 @@ class Window(W.QMainWindow):
         self.purpose_runner = purpose_runner
         self.button(purpose_layout, "运行所选目的", self.run_selected_purpose)
         self.button(purpose_layout, "运行全部 13 项套件", self.run_purpose_suite)
+        # Its own widget (not in ``self.controls``): enabled ONLY while a purpose job is active.
+        self.purpose_cancel = W.QPushButton("取消当前目的")
+        self.purpose_cancel.setEnabled(False)
+        self.purpose_cancel.clicked.connect(lambda _checked: self.cancel_running_purpose())
+        purpose_layout.addWidget(self.purpose_cancel)
         self.purpose_status = W.QLabel("未运行")
         self.purpose_status.setWordWrap(True)
         purpose_layout.addWidget(self.purpose_status)
@@ -283,11 +316,13 @@ class Window(W.QMainWindow):
 
     def _refresh_control_states(self):
         busy = bool(self.future is not None and not self.preview_job)
-        enabled = (not self.closing) and (not busy)
+        enabled = (not self.closing) and (not busy) and (self._queued_action is None)
         power_btn_set = {btn for pair in self.power_buttons.values() for btn in pair}
         for button in self.controls:
             if button not in power_btn_set:
                 button.setEnabled(enabled)
+        if getattr(self, "purpose_cancel", None) is not None:
+            self.purpose_cancel.setEnabled(self._purpose_cancel_event is not None)
         for key, (on_btn, off_btn) in self.power_buttons.items():
             own = self.station.ownership.get(key)
             role_cfg = (self.station.config.get("roles") or {}).get(key) or {}
@@ -315,31 +350,64 @@ class Window(W.QMainWindow):
     def log(self, message):
         self.history.appendPlainText(f"{datetime.now():%H:%M:%S}  {message}")
 
-    def submit(self, work, result, preview=False):
+    def submit(self, work, result, preview=False, cancel_event=None):
         if self.future:
             if self.preview_job and not preview:
+                # Reserve the single-worker queue: tick() starts this the instant the preview ends.
                 self.live.setChecked(False)
-                C.QTimer.singleShot(40, lambda: self.submit(work, result) if not self.closing else None)
+                if self._queued_action is None:
+                    self._queued_action = lambda: self.submit(
+                        work, result, cancel_event=cancel_event)
+                    self._refresh_control_states()
             return
         self.future = self.executor.submit(work)
         self.result = result
         self.preview_job = preview
+        # Bind the cancel handle to THIS future; tick() clears it when that future completes.
+        self._purpose_cancel_event = cancel_event
         self._refresh_control_states()
 
     def tick(self):
         if self.future and self.future.done():
             future, self.future = self.future, None
             was_preview = self.preview_job
+            was_purpose = self._purpose_cancel_event is not None
             self.preview_job = False
+            # Pop the reservation before any result callback can submit: zero displacement window.
+            queued, self._queued_action = self._queued_action, None
             try:
                 self.result(future.result())
             except Exception as error:
                 self.log(str(error))
+                cleanup_error = getattr(error, "cleanup_error", None)
+                # Only a clean cancel (no failed safe-off) may be reported quietly.
+                quiet_cancel = (isinstance(error, purpose_common.PurposeCancelledError)
+                                and not cleanup_error)
+                if was_purpose:
+                    self.purpose_status.setText(
+                        "已取消" if quiet_cancel else
+                        (f"错误（安全断电失败）：{error}" if cleanup_error else f"错误：{error}"))
                 if was_preview:
                     self.live.setChecked(False)
-                elif not self.closing:
-                    W.QMessageBox.warning(self, "操作失败", str(error))
+                elif cleanup_error:
+                    # A failed safe-off must alert EVEN while the operator closes the window.
+                    W.QMessageBox.critical(self, "安全断电失败", str(error))
+                elif not self.closing and not quiet_cancel:
+                    W.QMessageBox.critical(self, "目的执行失败", str(error))
+            finally:
+                # The handle belongs to the future that just finished; a drain preview never has one.
+                self._purpose_cancel_event = None
             self._refresh_control_states()
+            if queued is not None:
+                if self.closing:
+                    queued = None  # closing: drop the reservation without running it
+                elif self.future is None:
+                    queued()  # start the reserved job synchronously (no timer gap)
+                    self._refresh_control_states()
+                    return
+                else:  # a result callback already submitted work: retry after it finishes
+                    self._queued_action = queued
+                    self._refresh_control_states()
         if self.closing:
             if self.future is None:
                 self.close()
@@ -457,7 +525,51 @@ class Window(W.QMainWindow):
             f"将按顺序执行 {len(PURPOSE_IDS)} 条二类测试目的（每条独立上下电循环）。确认继续？"
         ) != W.QMessageBox.StandardButton.Yes:
             return
-        self.run_purposes(list(PURPOSE_IDS), confirm_live=False)
+        # Never bypass the live confirmation: the suite also needs operator sign-off.
+        self.run_purposes(list(PURPOSE_IDS), confirm_live=True)
+
+    def cancel_running_purpose(self):
+        event = self._purpose_cancel_event
+        if event is None:
+            return
+        event.set()
+        self.purpose_status.setText("取消中：等待当前步骤与安全断电收尾…")
+        self.log("已请求取消当前测试目的，等待安全断电收尾")
+
+    def _require_safe_gui_handoff(self):
+        """Refuse to hand the bench to an independent Station while this session is unsafe."""
+        isolated = [own.role for own in self.station.ownership.values() if own.isolated]
+        if isolated:
+            raise RuntimeError(
+                f"工位存在故障隔离角色 ({', '.join(isolated)})，禁止切换到独立实机目的会话")
+        if self.station.write_uncertain:
+            raise RuntimeError("工位寄存器写入状态未知 (write_uncertain)，禁止切换到独立实机目的会话")
+        # ``release_all_handles`` also refuses when active Hub leases would be orphaned.
+        self.station.release_all_handles()
+
+    def _purpose_job(self, purpose_ids, cancel_event, request):
+        """Worker-thread body: route live runs onto the authoritative ``Station``."""
+        runner = self.purpose_runner
+        target = request.get("target")
+        accepts_station = _accepts(runner, "station")
+        station = self.station if (target == "live" and accepts_station) else None
+        if target == "live":
+            # Station-wide preflight BEFORE any provider/hardware call: a paused, busy, isolated or
+            # write_uncertain session must never power-cycle the bench (also for the reused Station).
+            assert_operable = getattr(self.station, "assert_operable", None)
+            if callable(assert_operable):
+                assert_operable("live purpose")
+        if target == "live" and not accepts_station:
+            # A custom runner opens its own Station: drop this session's handles/leases first.
+            self._require_safe_gui_handoff()
+            self.logged.emit("已释放本工位硬件句柄，交其实机目的会话")
+        kwargs = {}
+        if accepts_station:
+            kwargs["station"] = station
+        if _accepts(runner, "cancel_event"):
+            kwargs["cancel_event"] = cancel_event
+        with purpose_common.cancel_scope(cancel_event), purpose_common.station_scope(station):
+            return runner(purpose_ids, **request, **kwargs)
 
     def focus_purpose_summary(self, summary_path):
         """Pre-fill the manual-review panel with an archive produced by the purpose run."""
@@ -475,11 +587,17 @@ class Window(W.QMainWindow):
             "实机目的将独立打开探测器串口/电源/采图卡，并与本工位分时互斥。\n确认本工位已停止取图且现场安全？"
         ) != W.QMessageBox.StandardButton.Yes:
             return
-        request = dict(purpose_ids=list(purpose_ids), target=target, out_dir=out_dir,
-                       state_file=state_file)
-        self.purpose_status.setText(f"运行中：{', '.join(request['purpose_ids'])}")
-        self.submit(lambda: self.purpose_runner(request.pop("purpose_ids"), **request),
-                    self.show_purpose_result)
+        if self.future is not None and not self.preview_job:
+            W.QMessageBox.warning(self, "工位忙", "当前仍有操作在运行，请稍后再启动测试目的")
+            return
+        request = dict(target=target, out_dir=out_dir, state_file=state_file)
+        cancel_event = threading.Event()
+        self.live.setChecked(False)
+        self.purpose_status.setText(f"运行中：{', '.join(str(pid) for pid in purpose_ids)}（可取消）")
+        purpose_ids = list(purpose_ids)
+        self.submit(lambda: self._purpose_job(purpose_ids, cancel_event, request),
+                    self.show_purpose_result, cancel_event=cancel_event)
+        self._refresh_control_states()
 
     def show_purpose_result(self, suite):
         purposes = (suite or {}).get("purposes") or []
@@ -530,6 +648,9 @@ class Window(W.QMainWindow):
 
     def closeEvent(self, event):
         """Close direct handles, request shared software shutdown, and isolate frozen handoffs."""
+        if self._purpose_cancel_event is not None:
+            # Cancelling first lets the purpose finish its strict safe power-off and exit promptly.
+            self._purpose_cancel_event.set()
         if self.future:
             self.closing = True
             event.ignore()

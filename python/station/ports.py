@@ -230,6 +230,11 @@ class HubInstrumentPort:
         with self._lock:
             return (resource_type, device_id, channel) in self._leases
 
+    def has_active_leases(self) -> bool:
+        """True when this client still holds Hub leases (an isolated local release would orphan)."""
+        with self._lock:
+            return bool(self._leases)
+
     def ensure_lease(self, resource_type: str, device_id: str, channel: int | None = None, *,
                      shutdown_owner: str = "software", target_c: float | None = None,
                      tolerance_c: float | None = None, depends_on: dict | None = None) -> dict:

@@ -22,13 +22,15 @@ def run(ctx):
     else:
         dmm_timeout = 600.0 if ctx.options.profile == "FPA" else 300.0
     dmm = ctx.wait_dmm_stable(timeout_s=dmm_timeout, alarm_on_timeout=ctx.fast)
+    ctx.check_cancelled()
     common.safe_power_on(ctx, "detector_power", threshold=common.POWER_ON_I_DETECTOR_A,
                          wait_s=0.0, retries=common.POWER_ON_RETRIES, audit=ctx.audit)
     boot_wait = float(ctx.config.get("detector_boot_wait_sec", 0) or 0)
     if boot_wait > 0:
         ctx.log(f"[p02] 探测器上电启动等待 {boot_wait}s")
-        import time
-        time.sleep(boot_wait)
+        # Cancellable boot wait: a cancel must not be stuck behind time.sleep().
+        ctx.wait_interval(boot_wait)
+    ctx.check_cancelled()
     ctx.initialize()
     result = ctx.capture(integration_us=integration_us, frame_hz=frame_hz, gpol_v=gpol_v)
     cutoff = result.to_summary()

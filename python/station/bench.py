@@ -117,6 +117,9 @@ class Bench:
     def __init__(self, config):
         self.config = config
         self.handles = {}
+        # Serialized connection payload per cached handle: a changed endpoint (e.g. a restarted
+        # simulator on a new TCP port) must evict the stale handle instead of reusing a dead port.
+        self.handle_payloads = {}
         self._handle_lock = threading.Lock()
         self._op_locks = {}
         self._camera_lock = threading.RLock()
@@ -145,6 +148,13 @@ class Bench:
         lock = getattr(self, "_handle_lock", None)
         return lock if lock is not None else nullcontext()
 
+    def _payloads(self):
+        """Serialized connection payloads (created on demand for ``Bench.__new__`` test doubles)."""
+        payloads = getattr(self, "handle_payloads", None)
+        if payloads is None:
+            payloads = self.handle_payloads = {}
+        return payloads
+
     def _cam_lock(self):
         lock = getattr(self, "_camera_lock", None)
         return lock if lock is not None else nullcontext()
@@ -160,18 +170,36 @@ class Bench:
             return lock
 
     def open_device(self, device_id, device_cfg):
+        driver = device_cfg["driver"]
+        if driver not in DRIVER_KINDS:
+            raise ValueError(f"未知设备驱动 {driver}")
+        payload = json.dumps(sdk_connection_payload(device_cfg))
         with self._device_lock(device_id):
             with self._lock():
-                if device_id not in self.handles:
-                    driver = device_cfg["driver"]
-                    if driver not in DRIVER_KINDS:
-                        raise ValueError(f"未知设备驱动 {driver}")
-                    conn = sdk_connection_payload(device_cfg)
+                handle = self.handles.get(device_id)
+                cached_payload = self._payloads().get(device_id)
+            if handle is not None and cached_payload != payload:
+                # Endpoint changed (dead simulator port / other physical port): reopen from scratch.
+                self.close_device(device_id)
+                handle = None
+            if handle is None:
+                with self._lock():
                     handle = HANDLE()
                     self.call("IR_OpenDevice", DRIVER_KINDS[driver],
-                              json.dumps(conn).encode("utf-8"), c.byref(handle))
+                              payload.encode("utf-8"), c.byref(handle))
                     self.handles[device_id] = handle
-                return self.handles[device_id]
+                    self._payloads()[device_id] = payload
+            return handle
+
+    def close_device(self, device_id):
+        """Close and evict one cached device handle (idempotent; returns whether one existed)."""
+        with self._device_lock(device_id):
+            with self._lock():
+                handle = self.handles.pop(device_id, None)
+                self._payloads().pop(device_id, None)
+            if handle is not None:
+                self.call("IR_CloseDevice", handle)
+            return handle is not None
 
     def apply(self, frames, progress, device_id, device_cfg):
         with self._device_lock(device_id):
@@ -326,7 +354,12 @@ class Bench:
                       mean_map.size, summary, 2, library=self.analysis)
             return pixels, stamps, tuple(summary), capture_started_mono_ns
 
-    def capture_with_maps(self, count, discard, sample_std=0):
+    def capture_with_maps(self, count, discard, sample_std=0, keep=True):
+        """Capture one batch and return ``(pixels, stamps, mean, noise, summary, mono_ns)``.
+
+        ``keep=False`` returns ``None`` for the full frame batch: callers that only need the
+        aggregate maps/statistics must not pay for a second full-batch allocation + copy.
+        """
         with self._cam_lock():
             self.start_camera()
             pixels, stamps, batch, mean_map, noise, summary = self.make_batch(count)
@@ -336,7 +369,8 @@ class Bench:
             self.call("IR_FrameStatistics", c.byref(batch.array), int(sample_std), mean_map.ctypes.data_as(P(D)),
                       noise.ctypes.data_as(P(D)), mean_map.size, summary, 2, library=self.analysis)
             stamps_copy = [Stamp(s.sequence, s.driver_sequence, s.timestamp_ns, s.lost_frames, s.fields, s.time_origin, s.reserved) for s in stamps]
-            return pixels.copy(), stamps_copy, mean_map.copy(), noise.copy(), tuple(summary), capture_started_mono_ns
+            return ((pixels.copy() if keep else None), stamps_copy, mean_map.copy(), noise.copy(),
+                    tuple(summary), capture_started_mono_ns)
 
     def preview(self):
         with self._cam_lock():
@@ -449,11 +483,7 @@ class Bench:
                 if dev_id == 7 or (self.config.get("devices") or {}).get(dev_id, {}).get("driver") == "detector-serial"
             ]
         for dev_id in targets:
-            with self._device_lock(dev_id):
-                with self._lock():
-                    handle = self.handles.pop(dev_id, None)
-                if handle is not None:
-                    self.call("IR_CloseDevice", handle)
+            self.close_device(dev_id)
 
     def close(self):
         errors = []
@@ -472,6 +502,7 @@ class Bench:
                         self.call("IR_CloseDevice", handle)
                         with self._lock():
                             self.handles.pop(dev_id, None)
+                            self._payloads().pop(dev_id, None)
             except RuntimeError as error:
                 errors.append(str(error))
         if errors:

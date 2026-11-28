@@ -21,11 +21,12 @@ if str(STATION_DIR) not in sys.path:
     sys.path.insert(0, str(STATION_DIR))
 
 from bench import Bench  # noqa: E402
+from sdk_binding import default_sdk_dir  # noqa: E402
 from purposes import PURPOSES, common, purpose_module  # noqa: E402
 import analysis_api  # noqa: E402
 
-SDK_BIN_DIR = Path(os.environ.get("IR_SDK_BIN_DIR")
-                   or (STATION_DIR.parents[2] / "dll_frame" / "实验" / "build-release" / "bin"))
+# Unified discovery so ``$env:IRSDK_DIR`` alone never loads a different SDK directory.
+SDK_BIN_DIR = Path(default_sdk_dir())
 SDK_READY = (SDK_BIN_DIR / "IR_analysis.dll").is_file() and (SDK_BIN_DIR / "IR_station.dll").is_file()
 
 

@@ -13,6 +13,7 @@ The PySide6 shell lives in :mod:`gui` (L3.5) and :mod:`app` is a thin backwards-
 re-export of both.
 """
 import csv
+import copy
 from datetime import datetime, timezone
 import json
 import math
@@ -67,6 +68,7 @@ __all__ = [
     "RoleOwnership",
     "SHUTDOWN_OWNER_FOR_MODE",
     "STEPS",
+    "PurposeCancelledError",
     "Station",
     "VALID_ROLE_MODES",
     "_finite_number",
@@ -83,6 +85,41 @@ __all__ = [
     "validate_degradation_transition",
     "validate_symmetric_power_handoff",
 ]
+
+
+class PurposeCancelledError(RuntimeError):
+    """Operator cancellation signal shared by the guarded ``Station`` waits and the purposes.
+
+    Defined at L3 so a cancelled start-up wait inside :class:`Station` raises the same error the
+    purpose engine classifies as ``cancelled`` (and never as a hardware failure).  The optional
+    ``cleanup_error``/``summary`` attributes are attached by
+    :func:`purposes.common.execute_purpose` when a cancellation leaves diagnostic artifacts.
+    """
+
+    def __init__(self, message="操作员已取消当前目的", *, cleanup_error=None, summary=None):
+        super().__init__(message)
+        self.cleanup_error = cleanup_error
+        self.summary = summary
+
+
+def _check_cancel(cancel_event):
+    """Raise :class:`PurposeCancelledError` when the operator cancelled the running purpose."""
+    if cancel_event is not None and cancel_event.is_set():
+        raise PurposeCancelledError("操作员已取消当前目的")
+
+
+def _wait_or_cancel(seconds, cancel_event=None):
+    """Cancellable wait used by the guarded hardware entry points."""
+    seconds = float(seconds or 0.0)
+    if seconds <= 0:
+        if cancel_event is not None and cancel_event.is_set():
+            raise PurposeCancelledError("操作员已取消当前目的")
+        return
+    if cancel_event is None:
+        time.sleep(seconds)
+        return
+    if cancel_event.wait(seconds):
+        raise PurposeCancelledError("操作员已取消当前目的")
 
 
 def _finite_number(value, name, *, min_val=None, exclusive_min=False):
@@ -466,6 +503,273 @@ class Station:
         if not state["enabled"]:
             self.release_detector(clear_uncertain=False)
             raise RuntimeError("detector_power 输出未开启，无法采集")
+
+    # ------------------------------------------------------------------ unified hardware ops
+    # Every GUI / purpose hardware action goes through exactly one of the methods below so the
+    # write-uncertain guard, the isolation rule, the role mode and the power interlock can never be
+    # bypassed by a caller that talks to ``bench()`` directly.
+
+    _HW_BLOCKED_STATES = ("HANDOFF_PENDING", "TEARDOWN", "CLOSED", "PAUSED", "RUNNING")
+
+    def _require_operable(self, action):
+        """Reject a hardware action while the station is busy, paused or holds an isolated role."""
+        if self.state in self._HW_BLOCKED_STATES or self._in_native_recipe:
+            raise RuntimeError(f"当前状态 {self.state} 禁止{action}")
+        isolated = [own.role for own in self.ownership.values() if own.isolated]
+        if isolated:
+            raise RuntimeError(
+                f"以下角色处于未提交/未知隔离状态，禁止{action}: {', '.join(isolated)}")
+
+    def assert_operable(self, action="purpose", *, check_write_uncertain=True):
+        """Station-wide preflight: prove a hardware session may start before anything is issued.
+
+        Rejects a busy/paused/closed station, a native recipe in flight, any isolated role and
+        (optionally) an unresolved ``write_uncertain`` register state.  Callers must run this
+        BEFORE any power-off/on command so an inoperable session never touches the bench.
+        """
+        with self._op_lock:
+            self._require_operable(action)
+            if check_write_uncertain and self.write_uncertain:
+                raise RuntimeError(
+                    "上一次寄存器写入状态未知 (write_uncertain)，禁止启动新的硬件会话，"
+                    "请先重新确认或完整初始化")
+            return True
+
+    def _require_role_managed(self, role_name, action):
+        own = self.ownership.get(role_name)
+        if own is None:
+            if self._role_mode(role_name) != "managed":
+                raise PermissionError(f"角色 {role_name} 当前不处于 managed 模式，禁止{action}")
+            return None
+        if own.isolated:
+            raise RuntimeError(f"角色 {role_name} 处于故障隔离态 ({own.isolated_reason})，禁止{action}")
+        if own.mode != "managed" or not own.write_authority:
+            raise PermissionError(f"角色 {role_name} 当前处于 {own.mode} 模式，禁止{action}")
+        return own
+
+    def _role_device_target(self, role_name, action):
+        role_cfg = (self.config.get("roles") or {}).get(role_name) or {}
+        dev_id = role_cfg.get("device")
+        if dev_id is None:
+            raise RuntimeError(f"工位配置缺少 {role_name} 设备，无法{action}")
+        dev_cfg = (self.config.get("devices") or {}).get(dev_id)
+        if not isinstance(dev_cfg, dict):
+            raise RuntimeError(f"工位配置缺少设备详情 {dev_id!r}，无法{action}")
+        return dev_id, dev_cfg
+
+    def _require_detector_writable(self, action):
+        if self.config.get("raw_source") and not self.config.get("allow_simulated_capture"):
+            raise RuntimeError(f"RAW 回放模式只提供采集和复算，禁止{action}")
+        self._require_role_managed("detector", action)
+        return self._role_device_target("detector", action)
+
+    def _require_detector_write_ready(self, cancel_event=None, action="写入探测器寄存器"):
+        """Prove ``detector_power`` is ON and wait out the boot window before any register write.
+
+        ``set_gpol`` / ``apply_timing`` / ``initialize_detector`` all share this interlock so a
+        serial register can never be written while the detector rail is OFF or still booting.  The
+        boot wait is cancellable so an operator cancel is honoured before the write happens.
+        """
+        _check_cancel(cancel_event)
+        roles = self.config.get("roles") or {}
+        if "detector_power" in roles:
+            role_cfg = roles["detector_power"] or {}
+            mode = self._role_mode("detector_power")
+            if mode == "manual" and role_cfg.get("device") is None:
+                observation = self.supply("detector_power").observation
+                reading = observation.last_reading
+                if (observation.source != "manual" or not observation.is_fresh()
+                        or (reading or {}).get("enabled") is not True):
+                    raise RuntimeError(f"detector_power 需要新鲜的人工上电确认，禁止{action}")
+            else:
+                try:
+                    state = self.read_role_with_retry(
+                        "detector_power", max_retries=1,
+                        source="attach" if mode == "attach" else None,
+                    )
+                except Exception:
+                    if self.sdk is not None:
+                        try:
+                            self.sdk.close_camera()
+                        except Exception:  # pragma: no cover
+                            pass
+                    raise
+                if not state.get("enabled"):
+                    self.release_detector(clear_uncertain=False)
+                    raise RuntimeError(f"detector_power 输出未开启，禁止{action}")
+        # Check again after the readback, even when the boot deadline has already elapsed.
+        _check_cancel(cancel_event)
+        remaining = self.detector_ready_after - time.monotonic()
+        if remaining > 0:
+            self.log(f"等待探测器上电启动 {remaining:.1f} 秒")
+            _wait_or_cancel(remaining, cancel_event)
+        # ... and after the boot wait, immediately before the caller writes a register.
+        _check_cancel(cancel_event)
+
+    def _mark_write_uncertain(self):
+        """Fail closed: an ambiguous detector write needs an operator retest decision."""
+        self.write_uncertain = True
+        self.state = "AWAITING_RETEST_DECISION"
+
+    def _require_power_on(self, role_name):
+        """Verify a bound power role is really enabled (``None`` when the role is unbound)."""
+        roles = self.config.get("roles") or {}
+        if role_name not in roles or role_name not in self.power_roles():
+            return None
+        role_cfg = roles[role_name] or {}
+        mode = self._role_mode(role_name)
+        if mode == "manual" and role_cfg.get("device") is None:
+            observation = self.supply(role_name).observation
+            reading = observation.last_reading
+            if observation.source != "manual" or not observation.is_fresh() or not (reading or {}).get("enabled"):
+                raise RuntimeError(f"{role_name} 需要新鲜的人工供电确认")
+            return dict(reading)
+        state = self.read_role_with_retry(
+            role_name, max_retries=1, source="attach" if mode == "attach" else None)
+        if not state.get("enabled"):
+            raise RuntimeError(f"{role_name} 输出未开启")
+        return state
+
+    def initialize_detector(self, steps, settings, profile_data, *, acknowledge_uncertain=False,
+                            log_fn=None, cancel_event=None):
+        """Write the full detector step list atomically and fail closed on any write error."""
+        log = log_fn or self.log
+        with self._op_lock:
+            self._require_operable("执行探测器初始化")
+            det_id, det_cfg = self._require_detector_writable("执行探测器初始化")
+            provided_steps = tuple(steps or ())
+            required_steps = tuple(self.config.get("steps") or DETECTOR_STEPS)
+            if self.write_uncertain:
+                if not acknowledge_uncertain:
+                    raise RuntimeError(
+                        "上一次寄存器写入状态未知，请先重新确认或完整初始化后再继续")
+                missing_steps = sorted(set(required_steps) - set(provided_steps))
+                if not provided_steps or missing_steps:
+                    # A partial initialisation cannot restore a known register state.
+                    self.write_uncertain = True
+                    self.state = "AWAITING_RETEST_DECISION"
+                    raise RuntimeError(
+                        "acknowledge_uncertain=True 只接受完整初始化步骤恢复；缺失 "
+                        f"{', '.join(missing_steps) or '全部步骤'}，write_uncertain 保持为 True")
+                self.applied.clear()
+            self._require_detector_write_ready(cancel_event, "执行探测器初始化")
+            self._require_power_on("cooler_power")
+            written = []
+            for index, step in enumerate(provided_steps):
+                if cancel_event is not None and cancel_event.is_set():
+                    if index > 0 or written:
+                        # A partially written step list leaves the register state unknown.
+                        self._mark_write_uncertain()
+                    raise PurposeCancelledError("操作员已取消当前目的")
+                wire = commands(step, dict(settings or {}), profile_data)
+                try:
+                    self.bench().apply(wire, log, det_id, det_cfg)
+                except Exception:
+                    self.applied.pop(step, None)
+                    self._mark_write_uncertain()
+                    raise
+                self.applied[step] = [[code, payload.hex()] for code, payload in wire]
+                written.append(step)
+            self.write_uncertain = False
+            if self.state == "AWAITING_RETEST_DECISION":
+                self.state = "READY"
+            return written
+
+    def set_gpol(self, gpol_v, *, cancel_event=None):
+        """Apply the detector GPOL bias through the single guarded write path."""
+        value = _finite_number(gpol_v, "gpol_v")
+        with self._op_lock:
+            self._require_operable("写入 GPOL")
+            if self.write_uncertain:
+                raise RuntimeError("上一次寄存器写入状态未知，禁止写入 GPOL")
+            det_id, det_cfg = self._require_detector_writable("写入 GPOL")
+            self._require_detector_write_ready(cancel_event, "写入 GPOL")
+            try:
+                result = self.bench().set_detector_gpol(det_id, det_cfg, float(value))
+            except Exception:
+                self._mark_write_uncertain()
+                raise
+            return result
+
+    def apply_timing(self, settings, profile_data, *, log_fn=None, cancel_event=None):
+        """Write the integration/frame timing frame once through the guarded write path."""
+        log = log_fn or self.log
+        with self._op_lock:
+            self._require_operable("写入 timing")
+            if self.write_uncertain:
+                raise RuntimeError("上一次寄存器写入状态未知，禁止写入 timing")
+            det_id, det_cfg = self._require_detector_writable("写入 timing")
+            self._require_detector_write_ready(cancel_event, "写入 timing")
+            wire = commands("timing", dict(settings or {}), profile_data)
+            try:
+                self.bench().apply(wire, log, det_id, det_cfg)
+            except Exception:
+                self.applied.pop("timing", None)
+                self._mark_write_uncertain()
+                raise
+            self.applied["timing"] = [[code, payload.hex()] for code, payload in wire]
+            return self.applied["timing"]
+
+    def capture_measurement(self, frames, discard, *, sample_std=0, keep_pixels=True):
+        """Capture one batch with the power interlock (``keep_pixels=False`` is zero-copy)."""
+        with self._op_lock:
+            self._require_operable("执行采集")
+            if self.write_uncertain:
+                raise RuntimeError("上一次寄存器写入状态未知，禁止执行采集")
+            self.require_capture_power()
+            return self.bench().capture_with_maps(
+                int(frames), int(discard), sample_std=int(sample_std), keep=bool(keep_pixels))
+
+    def set_blackbody(self, target_c):
+        value = _finite_number(target_c, "blackbody.target_c")
+        with self._op_lock:
+            self._require_operable("设置黑体温度")
+            self._require_role_managed("blackbody", "设置黑体温度")
+            bb_id, bb_cfg = self._role_device_target("blackbody", "设置黑体温度")
+            return self._port_for_cfg(bb_cfg).set_blackbody(bb_id, bb_cfg, float(value))
+
+    def read_blackbody(self):
+        with self._op_lock:
+            self._require_operable("读取黑体温度")
+            self._require_readable("blackbody", "读取黑体温度")
+            bb_id, bb_cfg = self._role_device_target("blackbody", "读取黑体温度")
+            return self._port_for_cfg(bb_cfg).read_blackbody(bb_id, bb_cfg)
+
+    def read_dmm(self):
+        with self._op_lock:
+            self._require_operable("读取 DMM")
+            self._require_readable("dmm", "读取 DMM")
+            dmm_id, dmm_cfg = self._role_device_target("dmm", "读取 DMM")
+            return self._port_for_cfg(dmm_cfg).read_dmm(dmm_id, dmm_cfg)
+
+    def _require_readable(self, role_name, action):
+        own = self.ownership.get(role_name)
+        if own is not None:
+            if own.isolated:
+                raise RuntimeError(f"角色 {role_name} 处于故障隔离态 ({own.isolated_reason})，禁止{action}")
+            if own.device_id is None:
+                raise RuntimeError(f"角色 {role_name} 未绑定物理设备，禁止{action}")
+            return own
+        if (self.config.get("roles") or {}).get(role_name, {}).get("device") is None:
+            raise RuntimeError(f"工位配置缺少 {role_name} 设备，无法{action}")
+        return None
+
+    def release_all_handles(self):
+        """Close every cached SDK handle while keeping the station READY and power untouched."""
+        with self._op_lock:
+            if self.state in ("RUNNING", "HANDOFF_PENDING", "TEARDOWN", "CLOSED") or self._in_native_recipe:
+                raise RuntimeError(f"当前状态 {self.state} 禁止释放硬件句柄")
+            if self._hub_port is not None and self._hub_port.has_active_leases():
+                raise RuntimeError(
+                    "存在活跃 Hub 租约，拒绝仅释放本地句柄；请先交接/释放租约或共享同一 Station")
+            try:
+                if self.sdk is not None:
+                    self.sdk.close()
+            finally:
+                self.sdk = None
+                self.applied.clear()
+                self.pending_discard = 0
+            return True
 
     def _power_command_snapshot(self):
         return {
@@ -918,6 +1222,7 @@ class Station:
 
         attempt = None
         report = None
+        run_error = None
         try:
             self.attempt_counter += 1
             attempt = Path(self.config["output_dir"]) / (
@@ -1154,8 +1459,9 @@ class Station:
                     det_id = det_role["device"]
                     self.bench().apply(frames, event, det_id, self.config["devices"][det_id])
                 except Exception:
+                    # Fail closed on write_uncertain ONLY: the state machine stays RUNNING until
+                    # result.json is archived (the finally block owns the transition).
                     self.write_uncertain = True
-                    self.state = "AWAITING_RETEST_DECISION"
                     report["write_uncertain"] = True
                     report["failure_category"] = "detector_write_uncertain"
                     raise
@@ -1284,26 +1590,62 @@ class Station:
             )
             return pixels[-1].copy(), report, attempt
         except Exception as error:
+            run_error = error
             if report is not None:
                 report["error"] = str(error)
                 if report["failure_category"] is None:
                     report["failure_category"] = "unexpected_error"
             raise
         finally:
-            with self._op_lock:
-                if self.state == "RUNNING":
-                    self.state = "AWAITING_RETEST_DECISION" if self.write_uncertain else "READY"
-            if report is not None and attempt is not None:
-                report["finished_utc"] = datetime.now(timezone.utc).isoformat()
-                report["station_state"] = self.state
-                report["acknowledged_commands"] = self.applied
-                report["power_commands"] = self._power_command_snapshot()
-                report["epoch_power_commands"] = self._epoch_power_command_snapshot()
-                report["ownership_epoch"] = {role: own.ownership_epoch for role, own in self.ownership.items()}
-                report["role_ownership"] = {role: own.to_dict() for role, own in self.ownership.items()}
-                report["handoff_events"] = list(self.handoff_events)
-                report["power_observations"] = self._power_observation_snapshot()
-                (attempt / "result.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+            try:
+                if report is not None and attempt is not None:
+                    # Snapshot every report field while the station is still RUNNING, then persist
+                    # result.json atomically BEFORE the state machine leaves RUNNING: the archive
+                    # records the transition target, so it can never lag the hardware state.
+                    with self._op_lock:
+                        report["finished_utc"] = datetime.now(timezone.utc).isoformat()
+                        report["station_state"] = self._run_exit_state()
+                        report["acknowledged_commands"] = copy.deepcopy(self.applied)
+                        report["power_commands"] = self._power_command_snapshot()
+                        report["epoch_power_commands"] = self._epoch_power_command_snapshot()
+                        report["ownership_epoch"] = {role: own.ownership_epoch for role, own in self.ownership.items()}
+                        report["role_ownership"] = {role: own.to_dict() for role, own in self.ownership.items()}
+                        report["handoff_events"] = list(self.handoff_events)
+                        report["power_observations"] = self._power_observation_snapshot()
+                        try:
+                            self._archive_result(attempt, report)
+                        except Exception as archive_error:
+                            if run_error is not None:
+                                # Never mask the original failure with an archive error.
+                                self.log(f"result.json 归档失败（保留原始异常）: {archive_error}")
+                            else:
+                                raise
+            finally:
+                with self._op_lock:
+                    if self.state == "RUNNING":
+                        self.state = self._run_exit_state()
+
+    def _run_exit_state(self):
+        """Target state once :meth:`run` leaves ``RUNNING`` (``write_uncertain`` gates the restest)."""
+        if self.state != "RUNNING":
+            return self.state
+        return "AWAITING_RETEST_DECISION" if self.write_uncertain else "READY"
+
+    @staticmethod
+    def _archive_result(attempt, report):
+        """Atomically write ``result.json`` (temp file + ``os.replace``), cleaning stale temps."""
+        target = Path(attempt) / "result.json"
+        tmp = target.with_name(target.name + ".tmp")
+        try:
+            tmp.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, target)
+        except Exception:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
+        return target
 
     def preview(self):
         with self._op_lock:

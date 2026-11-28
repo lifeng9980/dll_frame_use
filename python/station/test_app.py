@@ -12,16 +12,23 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import numpy as np
+
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from app import DEFAULT_STATION, Station, W, Window, load_station, normalize_station_config
-from bench import Bench, sdk_connection_payload
+from app import (C, DEFAULT_STATION, PurposeCancelledError, RoleOwnership, Station, W, Window,
+                 load_station, normalize_station_config)
+from bench import Bench, read_profile, sdk_connection_payload
+from sdk_binding import default_sdk_dir
 import hil_accept_step4
 from hil_accept_step4 import build_native_cli_station, run_case_a_it6332a_cli
 from powers import PowerRoleBinding
 
 SDK_ROOT = Path(os.environ.get("IR_SDK_ROOT") or (Path(__file__).resolve().parents[3] / "dll_frame"))
-SDK_BIN_DIR = Path(os.environ.get("IR_SDK_BIN_DIR") or (SDK_ROOT / "实验" / "build-release" / "bin"))
+# Unified discovery (IR_SDK_BIN_DIR -> IR_SDK_LIB_DIR -> IRSDK_DIR -> IR_SDK_ROOT -> dev
+# checkout): setting only ``$env:IRSDK_DIR`` must never load a second, different SDK directory
+# inside the same ``unittest discover`` process.
+SDK_BIN_DIR = Path(default_sdk_dir())
 RAW_SOURCE_DIR = Path(os.environ.get("IR_RAW_SOURCE_DIR") or (SDK_ROOT / "examples" / "data" / "tc002a_640"))
 SIM_DIR = Path(os.environ.get("IR_SIM_DIR") or (SDK_ROOT / "simulators"))
 if str(SIM_DIR) not in sys.path:
@@ -1107,7 +1114,7 @@ class Step3StateAndDiagnostics(unittest.TestCase):
                 self.assertEqual(off_btn.text(), "确认已断电")
                 self.assertFalse(on_btn.isEnabled())
                 self.assertTrue(off_btn.isEnabled())
-                window.submit = lambda command, result: result(command())
+                window.submit = lambda command, result, cancel_event=None: result(command())
                 with patch.object(W.QInputDialog, "getText", return_value=("Alice", True)):
                     off_btn.click()
                 observation = window.station.supply("detector_power").observation
@@ -1133,3 +1140,1113 @@ class Step3StateAndDiagnostics(unittest.TestCase):
             finally:
                 window.close()
                 app.processEvents()
+class FakeHardware:
+    """Minimal ``Bench`` stand-in recording the unified Station hardware ops."""
+
+    def __init__(self, *, power_on=True, fail_apply=False, fail_gpol=False):
+        self.power_on = power_on
+        self.fail_apply = fail_apply
+        self.fail_gpol = fail_gpol
+        self.applied = []
+        self.gpol = []
+        self.captures = []
+        self.closed = 0
+        self.blackbody_c = 20.0
+        self.dmm_v = 1.08
+
+    def read_power(self, _device_id, _device_cfg, _channel):
+        return {"enabled": self.power_on, "set_voltage": 12.0, "set_current": 2.0,
+                "voltage": 12.0 if self.power_on else 0.0,
+                "current": 0.25 if self.power_on else 0.0}
+
+    def apply(self, frames, progress, device_id, _device_cfg):
+        if self.fail_apply:
+            raise TimeoutError("COM5 write timeout")
+        self.applied.append((device_id, list(frames)))
+
+    def set_detector_gpol(self, device_id, _device_cfg, gpol_v):
+        if self.fail_gpol:
+            raise TimeoutError("COM5 write timeout")
+        self.gpol.append((device_id, float(gpol_v)))
+
+    def capture_with_maps(self, count, discard, sample_std=0, keep=True):
+        self.captures.append({"count": int(count), "discard": int(discard),
+                              "sample_std": int(sample_std), "keep": bool(keep)})
+        pixels = np.zeros((int(count), 2, 2), dtype=np.uint16) if keep else None
+        return pixels, [], np.zeros((2, 2)), np.zeros((2, 2)), (0.0, 0.0), 1
+
+    def set_blackbody(self, _device_id, _device_cfg, target_c):
+        self.blackbody_c = float(target_c)
+        return self.blackbody_c
+
+    def read_blackbody(self, _device_id, _device_cfg):
+        return {"actual_c": self.blackbody_c, "setpoint_c": self.blackbody_c, "stable": True}
+
+    def read_dmm(self, _device_id, _device_cfg):
+        return self.dmm_v
+
+    def close_camera(self):
+        pass
+
+    def close_detector(self, *_args):
+        pass
+
+    def close(self):
+        self.closed += 1
+
+
+class StationHardwareOps(unittest.TestCase):
+    """Phase D2: one guarded ``Station`` entry per hardware action."""
+
+    def _station(self, tmp, hardware):
+        cfg = load_station(DEFAULT_STATION)
+        cfg["sdk_dir"] = str(SDK_BIN_DIR)
+        cfg["output_dir"] = str(Path(tmp) / "runs")
+        cfg["detector_boot_wait_sec"] = 0
+        cfg["allow_simulated_capture"] = True
+        cfg["profile"] = _ensure_profile(tmp, cfg["profile"])
+        station = Station(cfg, lambda _m: None)
+        station.sdk = hardware
+        self.addCleanup(self._close_station, station)
+        return cfg, station
+
+    @staticmethod
+    def _profile_data(cfg):
+        return read_profile(cfg["profile"])
+
+    @staticmethod
+    def _close_station(station):
+        try:
+            station.close()
+        except Exception:
+            pass
+
+    def test_initialize_detector_acknowledges_uncertain_only_with_the_complete_step_set(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hardware = FakeHardware()
+            cfg, station = self._station(tmp, hardware)
+            steps = list(cfg["steps"])
+            station.write_uncertain = True
+            station.state = "AWAITING_RETEST_DECISION"
+            with self.assertRaisesRegex(RuntimeError, "状态未知"):
+                station.initialize_detector(steps, cfg["settings"], self._profile_data(cfg))
+            self.assertEqual(hardware.applied, [])
+            with self.assertRaisesRegex(RuntimeError, "完整初始化步骤恢复"):
+                station.initialize_detector(["sample"], cfg["settings"], self._profile_data(cfg),
+                                            acknowledge_uncertain=True)
+            self.assertTrue(station.write_uncertain)
+            self.assertEqual(station.state, "AWAITING_RETEST_DECISION")
+            self.assertEqual(hardware.applied, [])
+
+            station.initialize_detector(steps, cfg["settings"], self._profile_data(cfg),
+                                        acknowledge_uncertain=True)
+            det_id = cfg["roles"]["detector"]["device"]
+            self.assertEqual([device for device, _wire in hardware.applied], [det_id] * len(steps))
+            self.assertFalse(station.write_uncertain)
+            self.assertEqual(station.state, "READY")
+            self.assertEqual(sorted(station.applied), sorted(steps))
+
+    def test_initialize_detector_write_failure_is_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hardware = FakeHardware(fail_apply=True)
+            cfg, station = self._station(tmp, hardware)
+            with self.assertRaises(TimeoutError):
+                station.initialize_detector(list(cfg["steps"]), cfg["settings"], self._profile_data(cfg))
+            self.assertTrue(station.write_uncertain)
+            self.assertEqual(station.state, "AWAITING_RETEST_DECISION")
+            self.assertEqual(station.applied, {})
+
+    def test_initialize_detector_requires_verified_detector_power(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hardware = FakeHardware(power_on=False)
+            cfg, station = self._station(tmp, hardware)
+            with self.assertRaisesRegex(RuntimeError, "输出未开启"):
+                station.initialize_detector(list(cfg["steps"]), cfg["settings"], self._profile_data(cfg))
+            self.assertEqual(hardware.applied, [])
+            self.assertFalse(station.write_uncertain)
+
+    def test_set_gpol_and_apply_timing_enter_retest_on_write_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hardware = FakeHardware()
+            cfg, station = self._station(tmp, hardware)
+            station.set_gpol(1.25)
+            self.assertEqual(hardware.gpol, [(cfg["roles"]["detector"]["device"], 1.25)])
+            station.apply_timing(cfg["settings"], self._profile_data(cfg))
+            self.assertIn("timing", station.applied)
+            self.assertEqual([code for code, _payload in station.applied["timing"]], [0x50, 0x51])
+
+            hardware.fail_gpol = True
+            with self.assertRaises(TimeoutError):
+                station.set_gpol(1.4)
+            self.assertTrue(station.write_uncertain)
+            self.assertEqual(station.state, "AWAITING_RETEST_DECISION")
+            with self.assertRaisesRegex(RuntimeError, "状态未知"):
+                station.apply_timing(cfg["settings"], self._profile_data(cfg))
+
+    def test_non_finite_gpol_is_rejected_before_any_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hardware = FakeHardware()
+            _cfg, station = self._station(tmp, hardware)
+            for bad in (float("nan"), float("inf"), True, "1.2"):
+                with self.subTest(bad=bad):
+                    with self.assertRaises(ValueError):
+                        station.set_gpol(bad)
+            self.assertEqual(hardware.gpol, [])
+
+    def test_degraded_or_isolated_roles_block_every_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hardware = FakeHardware()
+            cfg, station = self._station(tmp, hardware)
+            station.ownership["detector"].mode = "attach"
+            station.ownership["detector"].write_authority = False
+            with self.assertRaises(PermissionError):
+                station.set_gpol(1.1)
+            with self.assertRaises(PermissionError):
+                station.initialize_detector(list(cfg["steps"]), cfg["settings"], self._profile_data(cfg))
+            self.assertEqual(hardware.applied, [])
+            self.assertEqual(hardware.gpol, [])
+
+            station.ownership["detector"].mode = "managed"
+            station.ownership["detector"].write_authority = True
+            station.ownership["cooler_power"].isolated = True
+            station.ownership["cooler_power"].isolated_reason = "交接未提交即中断"
+            with self.assertRaisesRegex(RuntimeError, "隔离"):
+                station.set_gpol(1.1)
+            with self.assertRaisesRegex(RuntimeError, "隔离"):
+                station.capture_measurement(2, 0)
+            self.assertEqual(hardware.gpol, [])
+            self.assertEqual(hardware.captures, [])
+
+    def test_raw_replay_mode_rejects_detector_writes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hardware = FakeHardware()
+            cfg, station = self._station(tmp, hardware)
+            station.config["raw_source"] = str(Path(tmp) / "replay")
+            station.config["allow_simulated_capture"] = False
+            with self.assertRaisesRegex(RuntimeError, "RAW 回放"):
+                station.set_gpol(1.1)
+            with self.assertRaisesRegex(RuntimeError, "RAW 回放"):
+                station.apply_timing(cfg["settings"], self._profile_data(cfg))
+            self.assertEqual(hardware.gpol, [])
+            self.assertEqual(hardware.applied, [])
+
+    def test_capture_measurement_enforces_uncertain_and_zero_copy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hardware = FakeHardware()
+            _cfg, station = self._station(tmp, hardware)
+            station.write_uncertain = True
+            with self.assertRaisesRegex(RuntimeError, "状态未知"):
+                station.capture_measurement(2, 0)
+            self.assertEqual(hardware.captures, [])
+            station.write_uncertain = False
+            station.capture_measurement(2, 3, sample_std=1, keep_pixels=False)
+            self.assertEqual(hardware.captures,
+                             [{"count": 2, "discard": 3, "sample_std": 1, "keep": False}])
+
+    def test_paused_or_running_state_blocks_hardware_ops(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hardware = FakeHardware()
+            cfg, station = self._station(tmp, hardware)
+            for state in ("PAUSED", "RUNNING", "HANDOFF_PENDING", "TEARDOWN", "CLOSED"):
+                with self.subTest(state=state):
+                    station.state = state
+                    with self.assertRaisesRegex(RuntimeError, state):
+                        station.capture_measurement(1, 0)
+                    with self.assertRaisesRegex(RuntimeError, state):
+                        station.initialize_detector(list(cfg["steps"]), cfg["settings"], self._profile_data(cfg))
+            station.state = "READY"
+            station._in_native_recipe = True
+            with self.assertRaisesRegex(RuntimeError, "READY"):
+                station.set_gpol(1.1)
+            self.assertEqual(hardware.applied, [])
+
+    def test_blackbody_and_dmm_go_through_the_configured_port(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hardware = FakeHardware()
+            cfg, station = self._station(tmp, hardware)
+            cfg["roles"]["blackbody"] = {"device": "independent_blackbody", "mode": "managed"}
+            cfg["devices"]["independent_blackbody"] = {
+                "driver": "pcn7-lt", "connection": {"type": "tcp", "host": "127.0.0.1", "tcp_port": 2101}}
+            cfg["roles"]["dmm"] = {"device": "independent_dmm", "mode": "managed"}
+            cfg["devices"]["independent_dmm"] = {
+                "driver": "dmm6500", "connection": {"type": "serial", "port": "COM14"}}
+            station.ownership["blackbody"] = RoleOwnership.from_role(
+                "blackbody", cfg["roles"]["blackbody"])
+            station.ownership["dmm"] = RoleOwnership.from_role("dmm", cfg["roles"]["dmm"])
+            self.assertAlmostEqual(station.set_blackbody(35.5), 35.5)
+            self.assertAlmostEqual(station.read_blackbody()["actual_c"], 35.5)
+            self.assertAlmostEqual(station.read_dmm(), 1.08)
+
+            station.ownership["blackbody"].mode = "attach"
+            station.ownership["blackbody"].write_authority = False
+            with self.assertRaises(PermissionError):
+                station.set_blackbody(40.0)
+            station.ownership["dmm"].isolated = True
+            with self.assertRaisesRegex(RuntimeError, "隔离"):
+                station.read_dmm()
+
+    def test_release_all_handles_keeps_the_station_ready_and_reopens_lazily(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hardware = FakeHardware()
+            _cfg, station = self._station(tmp, hardware)
+            station.applied["voltage"] = [[1, "00"]]
+            station.pending_discard = 7
+            station.state = "READY"
+            station.release_all_handles()
+            self.assertEqual(hardware.closed, 1)
+            self.assertIsNone(station.sdk)
+            self.assertEqual(station.applied, {})
+            self.assertEqual(station.pending_discard, 0)
+            self.assertEqual(station.state, "READY", "release_all_handles 不得进入 CLOSED")
+
+            if not (SDK_BIN_DIR / "IR_station.dll").is_file():
+                self.skipTest("SDK bin not available; set IR_SDK_ROOT or IR_SDK_BIN_DIR")
+            self.assertIsNotNone(station.bench())
+            station.sdk = hardware
+
+    def test_release_all_handles_is_refused_while_running_or_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hardware = FakeHardware()
+            _cfg, station = self._station(tmp, hardware)
+            for state in ("RUNNING", "HANDOFF_PENDING", "TEARDOWN", "CLOSED"):
+                with self.subTest(state=state):
+                    station.state = state
+                    with self.assertRaisesRegex(RuntimeError, "释放硬件句柄"):
+                        station.release_all_handles()
+            self.assertEqual(hardware.closed, 0)
+            self.assertIs(station.sdk, hardware)
+
+
+class ZeroCopyCapture(unittest.TestCase):
+    """Phase D2: ``keep=False`` must not allocate/copy the full frame batch."""
+
+    def test_capture_with_maps_returns_no_pixels_without_copying(self):
+        if not (SDK_BIN_DIR / "IR_station.dll").is_file():
+            self.skipTest("SDK bin not available; set IR_SDK_ROOT or IR_SDK_BIN_DIR")
+        with tempfile.TemporaryDirectory() as tmp:
+            bench = Bench({"sdk_dir": str(SDK_BIN_DIR),
+                           "raw_source": str(_ensure_raw_source(tmp)), "camera": "FX3"})
+            try:
+                pixels, stamps, mean_map, noise, summary, mono = bench.capture_with_maps(
+                    2, 0, keep=False)
+                self.assertIsNone(pixels)
+                self.assertEqual(len(stamps), 2)
+                self.assertEqual(noise.shape, mean_map.shape)
+                self.assertEqual(len(summary), 2)
+                self.assertGreater(mono, 0)
+
+                kept, _stamps, _mean, _noise, _summary, _mono = bench.capture_with_maps(2, 0)
+                self.assertIsNotNone(kept)
+                self.assertEqual(kept.shape[0], 2)
+                self.assertEqual(kept.shape[1:], mean_map.shape)
+                self.assertEqual(kept.dtype, np.uint16)
+            finally:
+                bench.close()
+
+    def test_station_capture_measurement_passes_keep_to_the_bench(self):
+        class FakeBench:
+            def __init__(self):
+                self.calls = []
+
+            def read_power(self, *_args):
+                return {"enabled": True, "set_voltage": 12.0, "set_current": 2.0,
+                        "voltage": 12.0, "current": 0.25}
+
+            def capture_with_maps(self, count, discard, sample_std=0, keep=True):
+                self.calls.append((int(count), int(discard), int(sample_std), bool(keep)))
+                return (None if not keep else np.zeros((count, 2, 2), np.uint16),
+                        [], np.zeros((2, 2)), np.zeros((2, 2)), (0.0, 0.0), 1)
+
+            def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = load_station(DEFAULT_STATION)
+            cfg["sdk_dir"] = str(SDK_BIN_DIR)
+            cfg["output_dir"] = str(Path(tmp) / "runs")
+            station = Station(cfg, lambda _m: None)
+            fake = FakeBench()
+            station.sdk = fake
+            try:
+                pixels, *_rest = station.capture_measurement(3, 1, keep_pixels=False)
+                self.assertIsNone(pixels)
+                self.assertEqual(fake.calls, [(3, 1, 0, False)])
+            finally:
+                station.close()
+
+
+class RunStateTransition(unittest.TestCase):
+    """Phase D2: ``Station.run()`` archives result.json while the state is still RUNNING."""
+
+    def _station(self, tmp):
+        if not (SDK_BIN_DIR / "IR_station.dll").is_file():
+            self.skipTest("SDK bin not available; set IR_SDK_ROOT or IR_SDK_BIN_DIR")
+        cfg = load_station(DEFAULT_STATION)
+        cfg["sdk_dir"] = str(SDK_BIN_DIR)
+        cfg["output_dir"] = str(Path(tmp) / "runs")
+        cfg["raw_source"] = str(_ensure_raw_source(tmp))
+        cfg["profile"] = _ensure_profile(tmp, cfg["profile"])
+        cfg["allow_simulated_capture"] = True
+        cfg["detector_boot_wait_sec"] = 0
+        cfg["settings"] = {**cfg["settings"], "frames": 2, "discard": 0}
+        bench = Bench(cfg)
+        bench.read_power = lambda *_a: {"enabled": True, "set_voltage": 12.0, "set_current": 2.0,
+                                        "voltage": 12.0, "current": 0.25}
+        bench.apply = lambda *_a: None
+        station = Station(cfg, lambda _m: None)
+        station.sdk = bench
+        return cfg, bench, station
+
+    def test_result_json_is_written_before_the_state_leaves_running(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg, bench, station = self._station(tmp)
+            seen = []
+            original = station._archive_result
+
+            def spy(attempt, report):
+                seen.append((station.state, report["station_state"]))
+                return original(attempt, report)
+
+            station._archive_result = spy
+            try:
+                _frame, report, attempt = station.run(["sample"], cfg["settings"], cfg["profile"])
+                state_after_run = station.state
+            finally:
+                station.close()
+            self.assertEqual(seen, [("RUNNING", "READY")])
+            self.assertEqual(report["station_state"], "READY")
+            self.assertEqual(state_after_run, "READY")
+            saved = json.loads((attempt / "result.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["station_state"], "READY")
+            self.assertEqual(saved["status"], "ok")
+            self.assertFalse((attempt / "result.json.tmp").exists(),
+                             "result.json 必须原子写入且不残留临时文件")
+
+    def test_state_transition_survives_a_failed_archive_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg, _bench, station = self._station(tmp)
+
+            def boom(_attempt, _report):
+                raise OSError("disk full")
+
+            station._archive_result = boom
+            try:
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    station.run(["sample"], cfg["settings"], cfg["profile"])
+                self.assertEqual(station.state, "READY",
+                                 "归档失败也必须离开 RUNNING（内层 finally 状态迁移）")
+                self.assertFalse(station.write_uncertain)
+            finally:
+                station.close()
+
+
+class PurposeGuiWiring(unittest.TestCase):
+    """Phase D2: GUI same-process IR_BUSY fix, live confirmation and cancellation wiring."""
+
+    def setUp(self):
+        self.app = W.QApplication.instance() or W.QApplication([])
+
+    def _window(self, tmp):
+        cfg = load_station(DEFAULT_STATION)
+        cfg["output_dir"] = str(Path(tmp) / "runs")
+        window = Window(cfg)
+        window.poll.stop()
+        self.addCleanup(self._dispose, window)
+        return window
+
+    def _drain(self, window, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while window.future is not None and time.monotonic() < deadline:
+            self.app.processEvents()
+            window.tick()
+            time.sleep(0.01)
+        self.assertIsNone(window.future, "worker 任务未在超时内完成")
+
+    def _dispose(self, window):
+        window.future = None
+        window.closing = False
+        window._purpose_cancel_event = None
+        window.close()
+        self.app.processEvents()
+
+    def test_run_purpose_suite_never_bypasses_the_live_confirmation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            window = self._window(tmp)
+            window.purpose_target.setCurrentText("live")
+            requests = []
+            window.purpose_runner = lambda ids, **kwargs: requests.append((list(ids), dict(kwargs)))
+            window.submit = lambda command, result, cancel_event=None: result(command())
+            with patch.object(W.QMessageBox, "question",
+                              side_effect=[W.QMessageBox.StandardButton.Yes,
+                                           W.QMessageBox.StandardButton.No]) as confirm:
+                window.run_purpose_suite()
+            self.assertEqual(len(confirm.call_args_list), 2,
+                             "套件确认 + 实机确认都必须弹窗")
+            self.assertIn("确认实机执行", confirm.call_args_list[1].args[1])
+            self.assertEqual(requests, [])
+            self.assertIsNone(window._purpose_cancel_event)
+
+            with patch.object(W.QMessageBox, "question",
+                              return_value=W.QMessageBox.StandardButton.Yes):
+                window.run_purpose_suite()
+            self.assertEqual(len(requests), 1)
+            self.assertEqual(len(requests[0][0]), 13)
+            self.assertEqual(requests[0][1]["target"], "live")
+            self.assertIsInstance(requests[0][1]["cancel_event"], threading.Event)
+            self.assertIs(requests[0][1]["station"], window.station,
+                          "实机目的必须复用权威 self.station，而不是再开一个新 Station")
+
+    def test_live_purpose_run_forwards_the_authoritative_station(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            window = self._window(tmp)
+            released = []
+            window.station.release_all_handles = lambda: released.append("released")
+            order = []
+            real_assert = window.station.assert_operable
+
+            def observe(action="purpose", **kwargs):
+                order.append(("assert", action))
+                return real_assert(action, **kwargs)
+
+            window.station.assert_operable = observe
+            requests = []
+
+            def runner(ids, **kwargs):
+                order.append(("run", dict(kwargs)))
+                requests.append(dict(kwargs))
+
+            window.purpose_runner = runner
+            window.submit = lambda command, result, cancel_event=None: result(command())
+            window.purpose_list.item(0).setCheckState(C.Qt.CheckState.Checked)
+            with patch.object(W.QMessageBox, "question",
+                              return_value=W.QMessageBox.StandardButton.Yes):
+                window.purpose_target.setCurrentText("live")
+                window.run_selected_purpose()
+            self.assertEqual(len(requests), 1)
+            # Station-wide preflight runs FIRST, before the purpose engine is invoked.
+            self.assertEqual(order[0], ("assert", "live purpose"))
+            self.assertEqual(order[1][0], "run")
+            # The authoritative session (ledger/ownership/isolation/write_uncertain/Hub leases)
+            # is forwarded as-is: it must never be released, replaced or closed.
+            self.assertIs(requests[0]["station"], window.station)
+            self.assertIsInstance(requests[0]["cancel_event"], threading.Event)
+            self.assertEqual(released, [])
+            self.assertFalse(window.station.write_uncertain)
+            self.assertNotEqual(window.station.state, "CLOSED")
+
+            window.purpose_target.setCurrentText("sim-fpa")
+            with patch.object(W.QMessageBox, "question",
+                              return_value=W.QMessageBox.StandardButton.Yes):
+                window.run_selected_purpose()
+            self.assertIsNone(requests[1]["station"], "虚拟目的不绑定实机 Station")
+            self.assertEqual(released, [])
+            self.assertEqual([entry for entry in order if entry[0] == "assert"],
+                             [("assert", "live purpose")], "虚拟目的不预检实机会话")
+
+    def test_custom_runner_without_station_parameters_still_works(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            window = self._window(tmp)
+            released = []
+            window.station.release_all_handles = lambda: released.append("released")
+            calls = []
+
+            def legacy_runner(purpose_ids, *, target="sim-fpa", out_dir="runs", state_file=None,
+                              frames=0, fast=False, skip=False, profile="FPA", log=None):
+                # No ``station`` / ``cancel_event`` parameters: must not raise TypeError.
+                calls.append((list(purpose_ids), target))
+                return {"purposes": [], "status": "ok"}
+
+            window.purpose_runner = legacy_runner
+            window.submit = lambda command, result, cancel_event=None: result(command())
+            window.purpose_list.item(0).setCheckState(C.Qt.CheckState.Checked)
+            with patch.object(W.QMessageBox, "question",
+                              return_value=W.QMessageBox.StandardButton.Yes):
+                window.purpose_target.setCurrentText("live")
+                window.run_selected_purpose()
+            self.assertEqual(calls, [(["p01"], "live")])
+            self.assertEqual(released, ["released"],
+                             "独立会话的自定义 runner 必须先释放本工位句柄以避免 IR_BUSY")
+
+    def test_custom_runner_is_rejected_when_the_gui_session_is_unsafe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            window = self._window(tmp)
+            released = []
+            window.station.release_all_handles = lambda: released.append("released")
+            def strict_runner(purpose_ids, *, target="sim-fpa", out_dir="runs",
+                              state_file=None, frames=0, fast=False, skip=False, profile="FPA",
+                              log=None):
+                return {"purposes": [], "status": "ok"}
+
+            window.purpose_runner = strict_runner
+            window.submit = lambda command, result, cancel_event=None: result(command())
+            window.purpose_list.item(0).setCheckState(C.Qt.CheckState.Checked)
+            window.purpose_target.setCurrentText("live")
+
+            window.station.write_uncertain = True
+            with patch.object(W.QMessageBox, "question",
+                              return_value=W.QMessageBox.StandardButton.Yes):
+                with self.assertRaisesRegex(RuntimeError, "write_uncertain"):
+                    window.run_selected_purpose()
+            self.assertEqual(released, [])
+            window.station.write_uncertain = False
+
+            window.station.ownership["detector"].isolated = True
+            window.station.ownership["detector"].isolated_reason = "交接未提交即中断"
+            with patch.object(W.QMessageBox, "question",
+                              return_value=W.QMessageBox.StandardButton.Yes):
+                with self.assertRaisesRegex(RuntimeError, "隔离"):
+                    window.run_selected_purpose()
+            self.assertEqual(released, [])
+            window.station.ownership["detector"].isolated = False
+
+    def test_hub_lease_guard_blocks_a_custom_runner_handoff(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            window = self._window(tmp)
+            hub_port = SimpleNamespace(has_active_leases=lambda: True)
+            window.station._hub_port = hub_port
+            self.addCleanup(setattr, window.station, "_hub_port", None)
+
+            def strict_runner(purpose_ids, *, target="sim-fpa", out_dir="runs",
+                              state_file=None, frames=0, fast=False, skip=False, profile="FPA",
+                              log=None):
+                return {"purposes": [], "status": "ok"}
+
+            window.purpose_runner = strict_runner
+            window.submit = lambda command, result, cancel_event=None: result(command())
+            window.purpose_list.item(0).setCheckState(C.Qt.CheckState.Checked)
+            window.purpose_target.setCurrentText("live")
+            with patch.object(W.QMessageBox, "question",
+                              return_value=W.QMessageBox.StandardButton.Yes):
+                with self.assertRaisesRegex(RuntimeError, "活跃 Hub 租约"):
+                    window.run_selected_purpose()
+
+    def test_submit_binds_the_cancel_event_only_to_the_submitted_job(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            window = self._window(tmp)
+            event = threading.Event()
+            window.submit(lambda: {"detector_power": "待读取"}, window.show_equipment,
+                          cancel_event=event)
+            self.assertIs(window._purpose_cancel_event, event)
+            self.assertTrue(window.purpose_cancel.isEnabled())
+            self._drain(window)
+            self.assertIsNone(window._purpose_cancel_event,
+                              "任务完成后必须解除取消句柄")
+            self.assertFalse(window.purpose_cancel.isEnabled())
+
+    def test_preview_drain_reserves_the_queue_for_the_deferred_job(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            window = self._window(tmp)
+            runs = []
+
+            class PreviewFuture:
+                @staticmethod
+                def done():
+                    return False
+
+            window.future = PreviewFuture()
+            window.preview_job = True
+            window.submit(lambda: runs.append("first") or {"detector_power": "ok"},
+                          window.show_equipment)
+            first = window._queued_action
+            self.assertIsNotNone(first, "预览排空期间必须占位队列")
+            self.assertFalse(window.controls[0].isEnabled(),
+                             "占位期间禁止其它任务插队")
+            # A second submission during the drain must NOT replace the reserved job.
+            window.submit(lambda: runs.append("second") or {"detector_power": "ok"},
+                          window.show_equipment)
+            self.assertIs(window._queued_action, first)
+            self.assertEqual(runs, [])
+
+    def test_queued_purpose_cannot_be_displaced_by_another_job(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            window = self._window(tmp)
+            runs = []
+            events = []
+
+            class FinishedPreview:
+                @staticmethod
+                def done():
+                    return True
+
+                @staticmethod
+                def result():
+                    return None
+
+            window.future = FinishedPreview()
+            window.preview_job = True
+            window.result = lambda _value: None
+            cancel_event = threading.Event()
+            window.submit(lambda: runs.append("purpose"), window.show_purpose_result,
+                          cancel_event=cancel_event)
+            self.assertIsNotNone(window._queued_action)
+            # Preview completion must start the reserved job synchronously inside tick(); a
+            # competing submit must never steal the worker slot in a timer gap.
+            window.tick()
+            self.assertEqual(runs, ["purpose"], "预览完成后必须零间隙启动被占位的任务")
+            self.assertIsNotNone(window.future, "被占位任务必须是当前 future")
+            self.assertIs(window._purpose_cancel_event, cancel_event,
+                          "取消句柄必须绑定到被占位任务")
+            self._drain(window)
+            self.assertIsNone(window._purpose_cancel_event)
+
+    def test_worker_logs_through_the_thread_safe_signal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            window = self._window(tmp)
+            lines = []
+            window.logged.connect(lines.append)
+            calls = []
+
+            def legacy_runner(purpose_ids, *, target="sim-fpa", out_dir="runs", state_file=None,
+                              frames=0, fast=False, skip=False, profile="FPA", log=None):
+                calls.append(target)
+                return {"purposes": [], "status": "ok"}
+
+            window.purpose_runner = legacy_runner
+            worker = threading.Thread(target=lambda: window._purpose_job(
+                ["p01"], None, {"target": "live"}))
+            worker.start()
+            worker.join(10)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(calls, ["live"])
+            self.assertEqual(lines, [], "跨线程 logged.emit 必须排队到 GUI 线程")
+            self.app.processEvents()
+            self.assertTrue(any("句柄" in line for line in lines),
+                            "工作线程必须通过 logged.emit 投递日志")
+
+    def test_tick_alerts_loudly_when_a_cancel_failed_the_safe_power_off(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            window = self._window(tmp)
+            window.result = lambda _value: None
+
+            class FailingFuture:
+                def __init__(self, error):
+                    self.error = error
+
+                @staticmethod
+                def done():
+                    return True
+
+                def result(self):
+                    raise self.error
+
+            escalated = RuntimeError("目的已取消，但安全断电失败（电源状态未证实）: cooler_power")
+            escalated.cleanup_error = "RuntimeError: cooler_power 关断未通过电流门槛"
+            escalated.cancelled = True
+            window._purpose_cancel_event = threading.Event()
+            window.future = FailingFuture(escalated)
+            with patch.object(W.QMessageBox, "critical") as critical:
+                window.tick()
+            self.assertTrue(critical.called, "安全断电失败必须弹窗告警而不能静默")
+            self.assertIn("安全断电失败", window.purpose_status.text())
+            self.assertIsNone(window._purpose_cancel_event)
+
+            quiet = PurposeCancelledError("操作员已取消当前目的")
+            window._purpose_cancel_event = threading.Event()
+            window.future = FailingFuture(quiet)
+            with patch.object(W.QMessageBox, "critical") as critical:
+                with patch.object(W.QMessageBox, "warning") as warning:
+                    window.tick()
+            self.assertFalse(critical.called)
+            self.assertFalse(warning.called)
+            self.assertEqual(window.purpose_status.text(), "已取消")
+
+    def test_closing_the_window_still_alerts_a_failed_safe_off(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            window = self._window(tmp)
+            window.result = lambda _value: None
+            escalated = RuntimeError("目的已取消，但安全断电失败（电源状态未证实）: cooler_power")
+            escalated.cleanup_error = "RuntimeError: cooler_power 关断未通过电流门槛"
+            escalated.cancelled = True
+
+            class FailingFuture:
+                def __init__(self, error):
+                    self.error = error
+
+                @staticmethod
+                def done():
+                    return True
+
+                def result(self):
+                    raise self.error
+
+            window._purpose_cancel_event = threading.Event()
+            window.future = FailingFuture(escalated)
+            window.closing = True
+            close_calls = []
+            original_close = window.close
+            window.close = lambda: close_calls.append(True)
+            self.addCleanup(setattr, window, "close", original_close)
+            with patch.object(W.QMessageBox, "critical") as critical:
+                window.tick()
+            self.assertTrue(critical.called, "关闭窗口时安全断电失败也必须弹窗告警")
+            self.assertEqual(critical.call_args.args[1], "安全断电失败")
+            self.assertEqual(close_calls, [True], "告警之后仍必须完成关闭")
+
+            # An ORDINARY body failure whose safe-off also failed must alert the same way.
+            ordinary = RuntimeError("purpose body boom")
+            ordinary.cleanup_error = "RuntimeError: cooler_power 关断未通过电流门槛"
+            window._purpose_cancel_event = threading.Event()
+            window.future = FailingFuture(ordinary)
+            window.closing = True
+            close_calls.clear()
+            with patch.object(W.QMessageBox, "critical") as critical:
+                window.tick()
+            self.assertTrue(critical.called, "普通异常 + 安全断电失败在关闭时也必须告警")
+            self.assertEqual(critical.call_args.args[1], "安全断电失败")
+            self.assertEqual(close_calls, [True])
+
+            # Body SUCCEEDED but the safe-off failed (the wrapper's own raised exception) must
+            # still alert before the window finishes closing.
+            clean_body = RuntimeError("cooler_power 关断未通过电流门槛")
+            clean_body.cleanup_error = "RuntimeError: cooler_power 关断未通过电流门槛"
+            window._purpose_cancel_event = threading.Event()
+            window.future = FailingFuture(clean_body)
+            window.closing = True
+            close_calls.clear()
+            with patch.object(W.QMessageBox, "critical") as critical:
+                window.tick()
+            self.assertTrue(critical.called, "body 成功但安全断电失败也必须告警")
+            self.assertEqual(critical.call_args.args[1], "安全断电失败")
+            self.assertEqual(close_calls, [True])
+
+    def test_cancel_button_and_close_event_signal_the_running_purpose(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            window = self._window(tmp)
+            window._refresh_control_states()
+            self.assertFalse(window.purpose_cancel.isEnabled())
+
+            event = threading.Event()
+            window._purpose_cancel_event = event
+            window._refresh_control_states()
+            self.assertTrue(window.purpose_cancel.isEnabled())
+            window.purpose_cancel.click()
+            self.assertTrue(event.is_set())
+            self.assertIn("取消中", window.purpose_status.text())
+
+            second = threading.Event()
+            window._purpose_cancel_event = second
+            window.future = object()
+            window.closeEvent(SimpleNamespace(ignore=lambda: None))
+            self.assertTrue(second.is_set(), "关闭窗口必须取消正在运行的目的")
+            self.assertTrue(window.closing)
+
+            window.future = None
+            window.closing = False
+            window._purpose_cancel_event = None
+
+
+class DetectorWriteInterlock(unittest.TestCase):
+    """Codex Major #1 / Claude Minor #3: no register write while the rail is OFF or booting."""
+
+    def _station(self, tmp, hardware, ready_after=0.0):
+        cfg = load_station(DEFAULT_STATION)
+        cfg["sdk_dir"] = str(SDK_BIN_DIR)
+        cfg["output_dir"] = str(Path(tmp) / "runs")
+        cfg["detector_boot_wait_sec"] = 0
+        cfg["allow_simulated_capture"] = True
+        cfg["profile"] = _ensure_profile(tmp, cfg["profile"])
+        station = Station(cfg, lambda _m: None)
+        station.sdk = hardware
+        station.detector_ready_after = time.monotonic() + float(ready_after)
+        self.addCleanup(StationHardwareOps._close_station, station)
+        return read_profile(cfg["profile"]), station
+
+    def test_gpol_and_timing_refuse_an_off_detector_rail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hardware = FakeHardware(power_on=False)
+            profile, station = self._station(tmp, hardware)
+            for call in (lambda: station.set_gpol(1.1),
+                         lambda: station.apply_timing({}, profile)):
+                with self.subTest(call=call):
+                    with self.assertRaisesRegex(RuntimeError, "输出未开启"):
+                        call()
+            self.assertEqual(hardware.gpol, [])
+            self.assertEqual(hardware.applied, [])
+
+    def test_boot_wait_is_honoured_and_cancellable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hardware = FakeHardware()
+            profile, station = self._station(tmp, hardware, ready_after=0.2)
+            started = time.monotonic()
+            station.set_gpol(1.25)
+            self.assertGreaterEqual(time.monotonic() - started, 0.15,
+                                    "detector_ready_after 未等待就写寄存器")
+            self.assertEqual(len(hardware.gpol), 1)
+
+            station.detector_ready_after = time.monotonic() + 30.0
+            event = threading.Event()
+            event.set()
+            started = time.monotonic()
+            with self.assertRaises(PurposeCancelledError):
+                station.apply_timing({}, profile, cancel_event=event)
+            self.assertLess(time.monotonic() - started, 2.0)
+            self.assertEqual(len(hardware.applied), 0)
+
+    def test_preset_cancel_blocks_every_write_even_with_an_elapsed_boot_deadline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hardware = FakeHardware()
+            profile, station = self._station(tmp, hardware, ready_after=-5.0)
+            event = threading.Event()
+            event.set()
+            for call in (lambda: station.set_gpol(1.1, cancel_event=event),
+                         lambda: station.apply_timing({}, profile, cancel_event=event),
+                         lambda: station.initialize_detector(
+                             list(station.config["steps"]), station.config["settings"],
+                             profile, cancel_event=event)):
+                with self.subTest(call=call):
+                    with self.assertRaises(PurposeCancelledError):
+                        call()
+            self.assertEqual(hardware.gpol, [])
+            self.assertEqual(hardware.applied, [])
+            self.assertFalse(station.write_uncertain,
+                             "尚未写入任何寄存器时取消不得标记 write_uncertain")
+
+    def test_cancel_between_initialize_steps_marks_a_partial_write_uncertain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            event = threading.Event()
+
+            class CancelAfterTwo(FakeHardware):
+                def apply(self, frames, progress, device_id, device_cfg):
+                    super().apply(frames, progress, device_id, device_cfg)
+                    if len(self.applied) >= 2:
+                        event.set()
+
+            hardware = CancelAfterTwo()
+            profile, station = self._station(tmp, hardware)
+            steps = list(station.config["steps"])
+            with self.assertRaises(PurposeCancelledError):
+                station.initialize_detector(steps, station.config["settings"], profile,
+                                            cancel_event=event)
+            self.assertEqual([device for device, _wire in hardware.applied],
+                             [station.config["roles"]["detector"]["device"]] * 2,
+                             "取消必须发生在下一步写入之前")
+            self.assertTrue(station.write_uncertain, "部分写入后取消必须 fail-closed")
+            self.assertEqual(station.state, "AWAITING_RETEST_DECISION")
+
+    def test_release_all_handles_refuses_active_hub_leases(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hardware = FakeHardware()
+            _profile, station = self._station(tmp, hardware)
+            station._hub_port = SimpleNamespace(has_active_leases=lambda: True)
+            with self.assertRaisesRegex(RuntimeError, "活跃 Hub 租约"):
+                station.release_all_handles()
+            self.assertEqual(hardware.closed, 0)
+            self.assertIs(station.sdk, hardware)
+
+            station._hub_port = SimpleNamespace(has_active_leases=lambda: False)
+            self.assertTrue(station.release_all_handles())
+            self.assertEqual(hardware.closed, 1)
+            station.sdk = hardware
+
+
+class RunArchiveSafety(unittest.TestCase):
+    """Codex Major #5 / Claude Minor #4: RUNNING survives archiving, archive errors never mask."""
+
+    def _station(self, tmp, *, fail_apply=False):
+        if not (SDK_BIN_DIR / "IR_station.dll").is_file():
+            self.skipTest("SDK bin not available; set IR_SDK_ROOT or IR_SDK_BIN_DIR")
+        cfg = load_station(DEFAULT_STATION)
+        cfg["sdk_dir"] = str(SDK_BIN_DIR)
+        cfg["output_dir"] = str(Path(tmp) / "runs")
+        cfg["raw_source"] = str(_ensure_raw_source(tmp))
+        cfg["profile"] = _ensure_profile(tmp, cfg["profile"])
+        cfg["allow_simulated_capture"] = True
+        cfg["detector_boot_wait_sec"] = 0
+        cfg["settings"] = {**cfg["settings"], "frames": 2, "discard": 0}
+        bench = Bench(cfg)
+        bench.read_power = lambda *_a: {"enabled": True, "set_voltage": 12.0,
+                                        "set_current": 2.0, "voltage": 12.0, "current": 0.25}
+        if fail_apply:
+            def apply(*_args):
+                raise TimeoutError("COM5 write timeout")
+            bench.apply = apply
+        else:
+            bench.apply = lambda *_a: None
+        station = Station(cfg, lambda _m: None)
+        station.sdk = bench
+        return cfg, station
+
+    def test_write_failure_keeps_running_until_the_archive_finishes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg, station = self._station(tmp, fail_apply=True)
+            seen = []
+            original = station._archive_result
+
+            def spy(attempt, report):
+                seen.append((station.state, report["station_state"], station.write_uncertain))
+                return original(attempt, report)
+
+            station._archive_result = spy
+            try:
+                with self.assertRaises(TimeoutError):
+                    station.run(["sample"], cfg["settings"], cfg["profile"])
+                state_after = station.state
+            finally:
+                station.close()
+            self.assertEqual(seen, [("RUNNING", "AWAITING_RETEST_DECISION", True)],
+                             "写失败后归档期间必须保持 RUNNING")
+            self.assertEqual(state_after, "AWAITING_RETEST_DECISION")
+            self.assertTrue(station.write_uncertain)
+
+    def test_archive_failure_does_not_mask_the_original_run_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg, station = self._station(tmp, fail_apply=True)
+
+            def boom(_attempt, _report):
+                raise OSError("disk full")
+
+            station._archive_result = boom
+            try:
+                with self.assertRaisesRegex(TimeoutError, "COM5 write timeout"):
+                    station.run(["sample"], cfg["settings"], cfg["profile"])
+                self.assertEqual(station.state, "AWAITING_RETEST_DECISION")
+                self.assertTrue(station.write_uncertain)
+            finally:
+                station.close()
+
+    def test_archive_failure_without_a_run_error_still_surfaces(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg, station = self._station(tmp)
+
+            def boom(_attempt, _report):
+                raise OSError("disk full")
+
+            station._archive_result = boom
+            try:
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    station.run(["sample"], cfg["settings"], cfg["profile"])
+                self.assertEqual(station.state, "READY")
+            finally:
+                station.close()
+
+
+class StationWidePreflight(unittest.TestCase):
+    """Codex Blocker: ``assert_operable`` is the single station-wide hardware preflight."""
+
+    @staticmethod
+    def _station(tmp):
+        cfg = load_station(DEFAULT_STATION)
+        cfg["sdk_dir"] = str(SDK_BIN_DIR)
+        cfg["output_dir"] = str(Path(tmp) / "runs")
+        station = Station(cfg, lambda _m: None)
+        return cfg, station
+
+    def test_assert_operable_rejects_busy_isolated_or_uncertain_sessions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _cfg, station = self._station(tmp)
+            try:
+                self.assertTrue(station.assert_operable("probe"))
+                for state in ("PAUSED", "RUNNING", "HANDOFF_PENDING", "TEARDOWN", "CLOSED"):
+                    with self.subTest(state=state):
+                        station.state = state
+                        with self.assertRaisesRegex(RuntimeError, state):
+                            station.assert_operable("probe")
+                station.state = "READY"
+                station._in_native_recipe = True
+                with self.assertRaisesRegex(RuntimeError, "READY"):
+                    station.assert_operable("probe")
+                station._in_native_recipe = False
+                station.write_uncertain = True
+                with self.assertRaisesRegex(RuntimeError, "write_uncertain"):
+                    station.assert_operable("probe")
+                self.assertTrue(station.assert_operable("probe", check_write_uncertain=False))
+                station.write_uncertain = False
+                station.ownership["detector"].isolated = True
+                station.ownership["detector"].isolated_reason = "交接未提交即中断"
+                with self.assertRaisesRegex(RuntimeError, "隔离"):
+                    station.assert_operable("probe")
+            finally:
+                station.state = "READY"
+                station.close()
+
+
+class PurposePreflightBeforePowerCycle(unittest.TestCase):
+    """Codex Blocker: ``run_with_power_cycle`` preflights before ANY hardware/power command."""
+
+    @staticmethod
+    def _context(station):
+        from purposes import common as purpose_common
+
+        ctx = SimpleNamespace(
+            station=station,
+            provider=SimpleNamespace(),
+            config={"roles": {}},
+            audit=[],
+            cleanup_error=None,
+            cancel_event=None,
+        )
+        ctx.log = lambda _m: None
+        ctx.close_detector = lambda: (_ for _ in ()).throw(AssertionError("close 不得被调用"))
+        ctx.power = lambda role: {"enabled": True, "current": 0.25}
+        ctx.output = lambda role, enabled: (_ for _ in ()).throw(
+            AssertionError(f"预检失败后禁止下发电源命令 {role}={enabled}"))
+        ctx.check_cancelled = lambda *a, **k: None
+        ctx.check_cancel = lambda *a, **k: None
+        return purpose_common, ctx
+
+    def test_isolated_role_blocks_the_cycle_before_any_output(self):
+        station = Station({}, lambda _m: None)
+        station.ownership["detector"] = RoleOwnership.from_role(
+            "detector", {"device": "det", "mode": "managed"})
+        station.ownership["detector"].isolated = True
+        station.ownership["detector"].isolated_reason = "交接未提交即中断"
+        purpose_common, ctx = self._context(station)
+        with self.assertRaisesRegex(RuntimeError, "隔离"):
+            purpose_common.run_with_power_cycle(ctx, lambda: {"status": "ok"})
+        self.assertEqual(ctx.audit, [], "预检失败禁止写入上下电审计")
+
+    def test_paused_station_blocks_the_cycle_before_any_output(self):
+        station = Station({}, lambda _m: None)
+        station.state = "PAUSED"
+        purpose_common, ctx = self._context(station)
+        with self.assertRaisesRegex(RuntimeError, "PAUSED"):
+            purpose_common.run_with_power_cycle(ctx, lambda: {"status": "ok"})
+        self.assertEqual(ctx.audit, [])
+
+    def test_write_uncertain_blocks_the_cycle_before_any_output(self):
+        station = Station({}, lambda _m: None)
+        station.write_uncertain = True
+        purpose_common, ctx = self._context(station)
+        with self.assertRaisesRegex(RuntimeError, "write_uncertain"):
+            purpose_common.run_with_power_cycle(ctx, lambda: {"status": "ok"})
+        self.assertEqual(ctx.audit, [])
+
+
+class LiveGuiPreflight(unittest.TestCase):
+    """Codex Blocker: the live GUI handoff preflights the authoritative Station first."""
+
+    def setUp(self):
+        self.app = W.QApplication.instance() or W.QApplication([])
+
+    def test_live_gui_run_rejected_before_any_power_command(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = load_station(DEFAULT_STATION)
+            cfg["output_dir"] = str(Path(tmp) / "runs")
+            window = Window(cfg)
+            window.poll.stop()
+            self.addCleanup(window.close)
+            window.purpose_list.item(0).setCheckState(C.Qt.CheckState.Checked)
+            window.purpose_target.setCurrentText("live")
+            calls = []
+            window.purpose_runner = lambda ids, **kwargs: calls.append(kwargs)
+            window.submit = lambda command, result, cancel_event=None: result(command())
+            with patch.object(W.QMessageBox, "question",
+                              return_value=W.QMessageBox.StandardButton.Yes):
+                window.station.ownership["cooler_power"].isolated = True
+                window.station.ownership["cooler_power"].isolated_reason = "交接未提交即中断"
+                with self.assertRaisesRegex(RuntimeError, "隔离"):
+                    window.run_selected_purpose()
+                self.assertEqual(calls, [], "预检失败后不得调用目的引擎")
+
+                window.station.ownership["cooler_power"].isolated = False
+                window.station.state = "PAUSED"
+                with self.assertRaisesRegex(RuntimeError, "PAUSED"):
+                    window.run_selected_purpose()
+                self.assertEqual(calls, [])
+                window.station.state = "READY"
+
+                window.station.write_uncertain = True
+                with self.assertRaisesRegex(RuntimeError, "write_uncertain"):
+                    window.run_selected_purpose()
+                self.assertEqual(calls, [])
+                window.station.write_uncertain = False

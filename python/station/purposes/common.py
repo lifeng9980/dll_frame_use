@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+from contextlib import contextmanager
 import inspect
 import json
 import math
@@ -32,7 +33,7 @@ import urllib.request
 from config_loader import load_analysis_config, load_station, validate_calc_integration_sync
 from powers import check_power_off_reading
 from sdk_binding import default_sdk_dir, traceability_metadata
-from station_core import Station
+from station_core import PurposeCancelledError, Station
 
 STATION_DIR = Path(__file__).resolve().parents[1]
 USE_ROOT = STATION_DIR.parents[1]
@@ -85,6 +86,61 @@ SIM_TEMPORAL_NOISE_DN = 9.0
 SIM_FLICKER_DN = 200.0
 SIM_FLICKER_PIXELS = 5
 SIM_DMM_DIODE_V = 1.080
+
+
+_CANCEL_SCOPE = threading.local()
+_STATION_SCOPE = threading.local()
+
+
+def current_cancel_event():
+    """Ambient cancellation event published by :func:`cancel_scope` (``None`` outside a suite)."""
+    return getattr(_CANCEL_SCOPE, "event", None)
+
+
+@contextmanager
+def cancel_scope(cancel_event):
+    """Publish ``cancel_event`` for nested ``run_purpose`` calls (used by the suite runner)."""
+    previous = getattr(_CANCEL_SCOPE, "event", None)
+    _CANCEL_SCOPE.event = cancel_event
+    try:
+        yield cancel_event
+    finally:
+        _CANCEL_SCOPE.event = previous
+
+
+def current_station():
+    """Ambient ``Station`` published by :func:`station_scope` (``None`` outside a scope)."""
+    return getattr(_STATION_SCOPE, "station", None)
+
+
+@contextmanager
+def station_scope(station):
+    """Publish ``station`` so nested ``build_context`` calls reuse it instead of opening a new one."""
+    previous = getattr(_STATION_SCOPE, "station", None)
+    _STATION_SCOPE.station = station
+    try:
+        yield station
+    finally:
+        _STATION_SCOPE.station = previous
+
+
+def _wait_or_cancel(cancel_event, seconds):
+    """Cancellable wait: raise :class:`PurposeCancelledError` as soon as the event is set."""
+    seconds = float(seconds or 0.0)
+    if seconds <= 0:
+        if cancel_event is not None and cancel_event.is_set():
+            raise PurposeCancelledError("操作员已取消当前目的")
+        return
+    if cancel_event is None:
+        time.sleep(seconds)
+        return
+    if cancel_event.wait(seconds):
+        raise PurposeCancelledError("操作员已取消当前目的")
+
+
+def check_cancelled(cancel_event=None):
+    if cancel_event is not None and cancel_event.is_set():
+        raise PurposeCancelledError("操作员已取消当前目的")
 
 
 def utc_now():
@@ -584,7 +640,7 @@ class SimProvider:
             else:
                 self._bench.config["raw_source"] = str(tmp)
             pixels, _stamps, mean_map, noise_map, summary, mono = self._bench.capture_with_maps(
-                int(frames), int(discard), sample_std=CAPTURE_SAMPLE_STD)
+                int(frames), int(discard), sample_std=CAPTURE_SAMPLE_STD, keep=bool(keep))
         finally:
             if self._bench is not None:
                 try:
@@ -597,28 +653,49 @@ class SimProvider:
 
 
 class LiveProvider:
-    """Real bench: detector serial writes + FX3 capture through the SDK C ABI."""
+    """Real bench: detector serial writes + FX3 capture through the single guarded ``Station`` path."""
 
     name = "live"
 
+    @staticmethod
+    def _station_op(ctx, name):
+        """Unified ``Station`` hardware method, or ``None`` for a legacy test stub.
+
+        Lightweight mock/stub stations in the unit tests only expose ``bench()``; they keep working
+        through the explicit fallback while every production path goes through ``Station``.
+        """
+        return getattr(ctx.station, name, None)
+
     def initialize(self, ctx):
         ctx.log("[live] detector initialisation (6 steps)")
-        det_id, det_cfg = ctx.detector_device()
-        bench = ctx.station.bench()
-        for step in ctx.steps:
-            wire = commands(step, ctx.settings, ctx.profile_data)
-            bench.apply(wire, ctx.log, det_id, det_cfg)
+        method = self._station_op(ctx, "initialize_detector")
+        if method is not None:
+            method(ctx.steps, ctx.settings, ctx.profile_data, log_fn=ctx.log,
+                   cancel_event=getattr(ctx, "cancel_event", None))
+        else:
+            det_id, det_cfg = ctx.detector_device()
+            bench = ctx.station.bench()
+            for step in ctx.steps:
+                wire = commands(step, ctx.settings, ctx.profile_data)
+                bench.apply(wire, ctx.log, det_id, det_cfg)
         ctx.state.set("detector_initialized", True)
 
     def set_gpol(self, ctx, gpol_v):
+        method = self._station_op(ctx, "set_gpol")
+        if method is not None:
+            return method(float(gpol_v), cancel_event=getattr(ctx, "cancel_event", None))
         det_id, det_cfg = ctx.detector_device()
-        ctx.station.bench().set_detector_gpol(det_id, det_cfg, float(gpol_v))
+        return ctx.station.bench().set_detector_gpol(det_id, det_cfg, float(gpol_v))
 
     def apply_timing(self, ctx, integration_us, frame_hz, settings=None):
-        det_id, det_cfg = ctx.detector_device()
         merged = _timing_settings(ctx, integration_us, frame_hz, settings)
+        method = self._station_op(ctx, "apply_timing")
+        if method is not None:
+            return method(merged, ctx.profile_data, log_fn=ctx.log,
+                          cancel_event=getattr(ctx, "cancel_event", None))
+        det_id, det_cfg = ctx.detector_device()
         wire = commands("timing", merged, ctx.profile_data)
-        ctx.station.bench().apply(wire, ctx.log, det_id, det_cfg)
+        return ctx.station.bench().apply(wire, ctx.log, det_id, det_cfg)
 
     def capture(self, ctx, *, integration_us, frame_hz, gpol_v, frames, discard, keep=False):
         self.set_gpol(ctx, gpol_v)
@@ -627,8 +704,14 @@ class LiveProvider:
             self.apply_timing(ctx, integration_us, frame_hz, settings=overrides)
         else:
             self.apply_timing(ctx, integration_us, frame_hz)
-        pixels, _stamps, mean_map, noise_map, summary, mono = ctx.station.bench().capture_with_maps(
-            int(frames), int(discard), sample_std=CAPTURE_SAMPLE_STD)
+        method = self._station_op(ctx, "capture_measurement")
+        if method is not None:
+            result = method(int(frames), int(discard), sample_std=CAPTURE_SAMPLE_STD,
+                            keep_pixels=bool(keep))
+        else:
+            result = ctx.station.bench().capture_with_maps(
+                int(frames), int(discard), sample_std=CAPTURE_SAMPLE_STD, keep=bool(keep))
+        pixels, _stamps, mean_map, noise_map, summary, mono = result
         return _result_from_maps(integration_us, frame_hz, gpol_v, frames, mean_map, noise_map, summary,
                                  pixels if keep else None, mono)
 
@@ -656,12 +739,16 @@ class PurposeOptions:
 
 
 class PurposeContext:
-    def __init__(self, options, station, provider, state, log=None):
+    def __init__(self, options, station, provider, state, log=None, cancel_event=None,
+                 owns_station=True):
         self.options = options
         self.station = station
         self.provider = provider
         self.state = state
         self._log_fn = log
+        self.cancel_event = cancel_event
+        # ``False`` when the Station was injected (GUI authoritative session): never close it.
+        self.owns_station = bool(owns_station)
         self.audit = []
         # Populated by run_with_power_cycle when a shutdown (power-off) step fails.
         self.cleanup_error = None
@@ -672,6 +759,9 @@ class PurposeContext:
         self.settings = dict(self.config.get("settings") or {})
         self.sdk_dir = Path(self.config.get("sdk_dir") or (options.sdk_dir or SDK_RELEASE_BIN))
         self.blackbody_c = float(state.get("blackbody_c", 20.0))
+        # Context-scoped simulated blackbody for a reused Station without a ``blackbody`` role.
+        # ``None`` until first use so a configured bench never opens a loopback socket.
+        self._bb_fallback = None
         self._bb_requested_c = None
         self._bb_effective_c = None
         self._bb_clamped = False
@@ -691,6 +781,20 @@ class PurposeContext:
     @property
     def fast(self):
         return bool(self.options.fast)
+
+    # ---- cancellation
+    def resolve_cancel_event(self, cancel_event=None):
+        return self.cancel_event if cancel_event is None else cancel_event
+
+    def check_cancel(self, cancel_event=None):
+        check_cancelled(self.resolve_cancel_event(cancel_event))
+
+    # Canonical spelling used by the purpose engine / power-cycle wrapper.
+    check_cancelled = check_cancel
+
+    def wait_interval(self, seconds, *, cancel_event=None):
+        """Cancellable wait (the only sleep allowed in the purpose engine)."""
+        _wait_or_cancel(self.resolve_cancel_event(cancel_event), seconds)
 
     def role(self, name):
         return (self.config.get("roles") or {}).get(name) or {}
@@ -726,14 +830,32 @@ class PurposeContext:
         self.station.close_detector_connections()
 
     def initialize(self):
+        self.check_cancelled()
         self._timing_overrides = None
         self.provider.initialize(self)
 
+    @staticmethod
+    def _call_station_hw(method, *args, **kwargs):
+        """Call a unified ``Station`` hardware method, dropping kwargs a legacy stub lacks."""
+        try:
+            parameters = inspect.signature(method).parameters
+        except (TypeError, ValueError):  # pragma: no cover - builtins / C callables
+            parameters = {}
+        accepts_extra = any(parameter.kind is inspect.Parameter.VAR_KEYWORD
+                            for parameter in parameters.values())
+        accepted = {} if accepts_extra else {
+            key: value for key, value in kwargs.items() if key in parameters}
+        return method(*args, **accepted)
+
     def set_gpol(self, gpol_v):
-        """Re-apply the detector GPOL bias (provider override or the SDK C ABI)."""
+        """Re-apply the detector GPOL bias (provider override or the single guarded Station path)."""
+        self.check_cancelled()
         provider_set = getattr(self.provider, "set_gpol", None)
         if provider_set is not None:
             return provider_set(self, float(gpol_v))
+        method = getattr(self.station, "set_gpol", None)
+        if method is not None:
+            return self._call_station_hw(method, float(gpol_v), cancel_event=self.cancel_event)
         det_id, det_cfg = self.detector_device()
         return self.station.bench().set_detector_gpol(det_id, det_cfg, float(gpol_v))
 
@@ -744,6 +866,7 @@ class PurposeContext:
         hook owns the detector write path and merges ``ctx.settings`` + overrides internally; only
         when no provider hook exists is the timing frame written through the SDK C ABI here.
         """
+        self.check_cancelled()
         integration_us, frame_hz = int(integration_us), int(frame_hz)
         overrides = dict(settings or {})
         if overrides:
@@ -765,6 +888,10 @@ class PurposeContext:
         if self.role("detector").get("device") is None:
             return None
         merged = _timing_settings(self, integration_us, frame_hz, overrides)
+        method = getattr(self.station, "apply_timing", None)
+        if method is not None:
+            return self._call_station_hw(method, merged, self.profile_data, log_fn=self.log,
+                                         cancel_event=self.cancel_event)
         det_id, det_cfg = self.detector_device()
         return self.station.bench().apply(commands("timing", merged, self.profile_data),
                                           self.log, det_id, det_cfg)
@@ -777,6 +904,48 @@ class PurposeContext:
         return dict(overrides) if key == (int(integration_us), int(frame_hz)) else None
 
     # ---- blackbody / dmm
+    def has_blackbody_role(self):
+        return bool((self.config.get("roles") or {}).get("blackbody"))
+
+    def blackbody_fallback(self):
+        """Return ``(device_id, device_cfg)`` for the context-scoped simulated blackbody.
+
+        A reused authoritative ``Station`` (GUI session) may have been loaded from a config without
+        a ``blackbody`` role (the tracked ``station.json``).  The purpose engine then talks to an
+        in-process simulated blackbody only, without mutating ``station.config``/``ownership``.
+        """
+        if self._bb_fallback is None:
+            self._bb_fallback = sim_blackbody_device()
+        return self._bb_fallback
+
+    def prepare_blackbody_fallback(self):
+        """Start the fallback eagerly so a live run fails before any power change."""
+        return self.blackbody_fallback()
+
+    def close_blackbody_fallback(self):
+        """Evict the cached fallback device handle so a restarted simulator is really reopened.
+
+        The fallback simulator binds a new TCP port on every start; keeping the previous ``bb_sim``
+        handle would point at a dead port for the next purpose in the same reused ``Station``.
+        """
+        if self._bb_fallback is None:
+            return False
+        device_id = self._bb_fallback[0]
+        self._bb_fallback = None
+        sdk = getattr(self.station, "sdk", None)
+        close_device = getattr(sdk, "close_device", None) if sdk is not None else None
+        if not callable(close_device):
+            return False
+        return bool(close_device(device_id))
+
+    def _fallback_blackbody(self, setpoint_c=None):
+        """Read (``setpoint_c is None``) or set the context-scoped simulated blackbody."""
+        device_id, device_cfg = self.blackbody_fallback()
+        bench = self.station.bench()
+        if setpoint_c is None:
+            return bench.read_blackbody(device_id, device_cfg)
+        return bench.set_blackbody(device_id, device_cfg, float(setpoint_c))
+
     def _resolve_blackbody_setpoint(self, target_c):
         requested = float(target_c)
         if isinstance(self.provider, SimProvider) and not self.provider.use_server:
@@ -810,7 +979,14 @@ class PurposeContext:
         else:
             bb_role = self.role("blackbody")
             bb_id = bb_role.get("device")
-            reading = self.station.bench().set_blackbody(bb_id, self.device(bb_id), effective_c)
+            method = getattr(self.station, "set_blackbody", None)
+            if not self.has_blackbody_role():
+                # No blackbody role on the authoritative station: context-scoped simulated device.
+                reading = self._fallback_blackbody(effective_c)
+            elif method is not None:
+                reading = method(effective_c)
+            else:
+                reading = self.station.bench().set_blackbody(bb_id, self.device(bb_id), effective_c)
         if not isinstance(reading, dict):
             val = float(reading if reading is not None else effective_c)
             reading = {"actual_c": val, "setpoint_c": val, "stable": True}
@@ -830,9 +1006,15 @@ class PurposeContext:
         if provider_read is not None:
             reading = provider_read(self)
         else:
-            bb_role = self.role("blackbody")
-            bb_id = bb_role.get("device")
-            reading = self.station.bench().read_blackbody(bb_id, self.device(bb_id))
+            method = getattr(self.station, "read_blackbody", None)
+            if not self.has_blackbody_role():
+                reading = self._fallback_blackbody()
+            elif method is not None:
+                reading = method()
+            else:
+                bb_role = self.role("blackbody")
+                bb_id = bb_role.get("device")
+                reading = self.station.bench().read_blackbody(bb_id, self.device(bb_id))
         if isinstance(reading, dict) and reading.get("actual_c") is not None:
             self.blackbody_c = float(reading["actual_c"])
         return reading
@@ -841,6 +1023,9 @@ class PurposeContext:
         provider_read = getattr(self.provider, "read_dmm", None)
         if provider_read is not None:
             return float(provider_read(self))
+        method = getattr(self.station, "read_dmm", None)
+        if method is not None:
+            return float(method())
         dmm_role = self.role("dmm")
         dmm_id = dmm_role.get("device")
         if dmm_id is None:
@@ -853,7 +1038,7 @@ class PurposeContext:
             reading = self.read_blackbody()
             out.append(float(reading["actual_c"]))
             if index + 1 < int(points) and interval_s > 0:
-                time.sleep(float(interval_s))
+                self.wait_interval(float(interval_s))
         return out
 
     def sample_dmm(self, *, points, interval_s):
@@ -861,10 +1046,12 @@ class PurposeContext:
         for index in range(int(points)):
             out.append(self.read_dmm())
             if index + 1 < int(points) and interval_s > 0:
-                time.sleep(float(interval_s))
+                self.wait_interval(float(interval_s))
         return out
 
-    def wait_blackbody(self, setpoint_c, *, timeout_s=600.0, interval_s=None, criteria_kwargs=None):
+    def wait_blackbody(self, setpoint_c, *, timeout_s=600.0, interval_s=None, criteria_kwargs=None,
+                       cancel_event=None):
+        cancel_event = self.resolve_cancel_event(cancel_event)
         fast = self.fast
         interval_s = 0.05 if interval_s is None else float(interval_s)
         requested_c = float(setpoint_c)
@@ -878,8 +1065,11 @@ class PurposeContext:
         deadline = time.monotonic() + float(timeout_s)
         samples = []
         result = None
+        check_cancelled(cancel_event)
         while True:
             samples.append(float(self.read_blackbody()["actual_c"]))
+            # A cancel arriving during the read must not be reported as a stability verdict.
+            check_cancelled(cancel_event)
             result = evaluate_blackbody_stability(samples, effective, fast=fast, **(criteria_kwargs or {}))
             if clamped_match:
                 result["requested_c"] = requested_c
@@ -892,17 +1082,21 @@ class PurposeContext:
                 raise TimeoutError(f"黑体 {effective:.2f} °C 稳定超时: {json.dumps(result, ensure_ascii=False)}")
             if len(samples) > max(4000, points * 4):
                 samples = samples[-max(points * 2, 64):]
-            time.sleep(interval_s)
+            _wait_or_cancel(cancel_event, interval_s)
 
     def wait_dmm_stable(self, *, timeout_s, interval_s=None, criteria_kwargs=None,
-                        alarm_on_timeout=False):
+                        alarm_on_timeout=False, cancel_event=None):
+        cancel_event = self.resolve_cancel_event(cancel_event)
         fast = self.fast
         interval_s = 0.05 if interval_s is None else float(interval_s)
         points = int((criteria_kwargs or {}).get("tail_points") or (DMM_FAST_POINTS if fast else DMM_TAIL_POINTS))
         deadline = time.monotonic() + float(timeout_s)
         samples = []
+        check_cancelled(cancel_event)
         while True:
             samples.append(self.read_dmm())
+            # A cancel arriving during the read must not be reported as a stability verdict.
+            check_cancelled(cancel_event)
             result = evaluate_dmm_stability(samples, profile=self.options.profile, fast=fast, **(criteria_kwargs or {}))
             if result["passed"]:
                 return result
@@ -915,10 +1109,11 @@ class PurposeContext:
                 raise TimeoutError(f"DMM 温稳超时: {json.dumps(result, ensure_ascii=False)}")
             if len(samples) > max(4000, points * 4):
                 samples = samples[-max(points * 2, 64):]
-            time.sleep(interval_s)
+            _wait_or_cancel(cancel_event, interval_s)
 
     # ---- capture
     def capture(self, *, integration_us, frame_hz, gpol_v, frames=None, discard=None, keep=False):
+        self.check_cancelled()
         frames = int(frames if frames is not None else self.default_frames())
         discard = int(discard if discard is not None else self.default_discard())
         return self.provider.capture(self, integration_us=int(integration_us), frame_hz=int(frame_hz),
@@ -954,7 +1149,17 @@ def _residual_current(reading):
     return value if math.isfinite(value) else None
 
 
-def _safe_off(ctx, role, *, threshold, wait_s, retries, audit):
+def _wait_step(ctx, seconds, *, cancellable=True):
+    """Interruptible wait for the power-cycle engine (never interruptible in the safe-off)."""
+    if not seconds:
+        return
+    if not cancellable:
+        time.sleep(float(seconds))
+        return
+    _wait_or_cancel(getattr(ctx, "cancel_event", None), seconds)
+
+
+def _safe_off(ctx, role, *, threshold, wait_s, retries, audit, cancellable=True):
     check = None
     for _attempt in range(1, int(retries) + 2):
         force_off = False
@@ -973,7 +1178,7 @@ def _safe_off(ctx, role, *, threshold, wait_s, retries, audit):
                 # An ambiguous OFF command must not abort the remaining retries/readback.
                 _record(audit, "safe_off_cmd", role, f"断电命令失败: {exc}", False)
             if wait_s:
-                time.sleep(float(wait_s))
+                _wait_step(ctx, wait_s, cancellable=cancellable)
         try:
             check = evaluate_power_off(ctx.power(role), threshold)
         except Exception as exc:
@@ -987,11 +1192,11 @@ def _safe_off(ctx, role, *, threshold, wait_s, retries, audit):
     raise RuntimeError(f"{role} 关断未通过电流门槛: {detail}")
 
 
-def _safe_on(ctx, role, *, threshold, wait_s, retries, audit):
+def _safe_on(ctx, role, *, threshold, wait_s, retries, audit, cancellable=True):
     for _attempt in range(1, int(retries) + 2):
         ctx.output(role, True)
         if wait_s:
-            time.sleep(float(wait_s))
+            _wait_step(ctx, wait_s, cancellable=cancellable)
         check = evaluate_power_on(ctx.power(role), threshold)
         _record(audit, "safe_on", role, json.dumps(check, ensure_ascii=False), check["passed"])
         if check["passed"]:
@@ -1002,75 +1207,197 @@ def _safe_on(ctx, role, *, threshold, wait_s, retries, audit):
 safe_power_on = _safe_on
 
 
+def _verify_reuse_power(ctx, *, skip_detector_on_initially=False):
+    """Prove the reused rails are really ON before a ``require_power_cycle=False`` retest.
+
+    This verifies the *live ON state* (plus a finite current when the rail reports one) instead of
+    requiring the initial inrush threshold used by the regular power-on phase: a rail powered for
+    hours legitimately draws far less than the cold-start threshold.
+
+    Mode-appropriate evidence:
+    * unbound ``manual`` rail -> fresh operator attestation (``source == "manual"``, fresh,
+      ``enabled is True``);
+    * ``managed`` / ``attach`` / bound ``manual`` -> live readback with ``enabled is True``.
+    """
+    roles = ctx.config.get("roles") or {}
+    if not roles:  # no role topology configured: nothing to prove
+        return True
+    audit = ctx.audit
+    for role, required in (("cooler_power", True),
+                           ("detector_power", not skip_detector_on_initially)):
+        if not required:
+            continue
+        if role not in roles:
+            raise RuntimeError(
+                f"reuse_power_state 需要 {role} 角色保持上电，工位配置缺少该角色，拒绝保电重测")
+        role_cfg = roles.get(role) or {}
+        role_mode = getattr(ctx.station, "_role_mode", None)
+        mode = role_mode(role) if callable(role_mode) else role_cfg.get("mode", "managed")
+        if mode == "manual" and role_cfg.get("device") is None:
+            observation = ctx.station.supply(role).observation
+            reading = observation.last_reading or {}
+            fresh = observation.source == "manual" and observation.is_fresh()
+            enabled = reading.get("enabled") is True
+            ok = bool(fresh and enabled)
+            _record(audit, "verify_reuse_power", role,
+                    json.dumps({"mode": mode, "source": observation.source, "fresh": bool(fresh),
+                                "reading": reading}, ensure_ascii=False, default=_json_default), ok)
+            if not ok:
+                raise RuntimeError(
+                    f"reuse_power_state 要求 {role} 有新鲜的人工上电确认，"
+                    "当前缺失/已陈旧/为断开，拒绝保电重测")
+            continue
+        reading = ctx.power(role) or {}
+        enabled = reading.get("enabled") is True
+        current = reading.get("current")
+        finite_current = current is None or (
+            not isinstance(current, bool) and isinstance(current, (int, float))
+            and math.isfinite(float(current)))
+        ok = bool(enabled and finite_current)
+        _record(audit, "verify_reuse_power", role,
+                json.dumps({"mode": mode, "enabled": enabled, "current": current,
+                            "reading": reading}, ensure_ascii=False, default=_json_default), ok)
+        if not enabled:
+            raise RuntimeError(
+                f"reuse_power_state 要求 {role} 保持上电，实测 enabled=False，拒绝在未知供电状态下重测")
+        if not finite_current:
+            raise RuntimeError(
+                f"reuse_power_state 要求 {role} 回读电流有效，实测 current={current!r}，拒绝保电重测")
+    return True
+
+
 def run_with_power_cycle(ctx, body, *, skip_detector_on_initially=False, power_off_only=False,
-                         cooler_wait_s=None, reuse_power_state=False):
+                         cooler_wait_s=None, reuse_power_state=False, power_off_on_exit=None):
     """Strict lifecycle: pre-off -> safe on -> init -> body -> finally safe off (detector before cooler).
 
     ``reuse_power_state=True`` is used by :func:`retest_purpose` for a ``RestartPoint`` that declares
     ``require_power_cycle=False``: the current power state is kept, but the detector link is closed
     and the full initialisation sequence is replayed so no register write is assumed reversible.
+
+    ``power_off_on_exit`` defaults to ``not reuse_power_state``: a normal run always cuts both
+    supplies in the ``finally`` block, while a power-preserving retest leaves a healthy, powered
+    and connected detector running.  Pass ``power_off_on_exit=True`` to force the strict safe-off
+    after a reuse run, or ``False`` to keep the supplies up after a regular run.
     """
     audit = ctx.audit
+    if reuse_power_state and power_off_only:
+        raise ValueError(
+            "reuse_power_state=True 与 power_off_only=True 互斥：保电重测不能以关断收尾为目标")
+    # Station-wide preflight BEFORE prepare()/close_detector()/any power command: a paused,
+    # running, isolated or write_uncertain session must never touch the bench.
+    assert_operable = getattr(ctx.station, "assert_operable", None)
+    if callable(assert_operable):
+        assert_operable("purpose")
     ctx.cleanup_error = None
     body_error = None
+    lifecycle_entered = False
     cooler_wait_s = COOLER_ON_WAIT_S if cooler_wait_s is None else float(cooler_wait_s)
-    prepare = getattr(ctx.provider, "prepare", None)
-    if callable(prepare):
-        prepare(ctx)
+    if power_off_on_exit is None:
+        power_off_on_exit = not reuse_power_state
+    power_off_on_exit = bool(power_off_on_exit)
     try:
+        # From here on every failure must still end with the strict safe-off.
+        lifecycle_entered = True
+        prepare = getattr(ctx.provider, "prepare", None)
+        if callable(prepare):
+            prepare(ctx)
         ctx.close_detector()
         _record(audit, "close_detector", None, "释放探测器串口与 FX3", True)
         if reuse_power_state:
             _record(audit, "reuse_power_state", None, "保持当前供电，按 RestartPoint 重放前置条件", True)
-            if not power_off_only:
-                ctx.initialize()
-            return body()
-        _safe_off(ctx, "detector_power", threshold=POWER_OFF_I_DETECTOR_A, wait_s=0.0,
-                  retries=DETECTOR_OFF_RETRIES, audit=audit)
-        _safe_off(ctx, "cooler_power", threshold=POWER_OFF_I_COOLER_A, wait_s=COOLER_OFF_WAIT_S,
-                  retries=COOLER_OFF_RETRIES, audit=audit)
-        if not power_off_only:
-            _safe_on(ctx, "cooler_power", threshold=POWER_ON_I_COOLER_A, wait_s=cooler_wait_s,
-                     retries=POWER_ON_RETRIES, audit=audit)
+            # Never cycle OFF/ON on entry: only prove the reused state is really ON.
+            _verify_reuse_power(ctx, skip_detector_on_initially=skip_detector_on_initially)
+            ctx.check_cancelled()
             if not skip_detector_on_initially:
-                _safe_on(ctx, "detector_power", threshold=POWER_ON_I_DETECTOR_A, wait_s=0.0,
-                         retries=POWER_ON_RETRIES, audit=audit)
-                wait_s = float(ctx.config.get("detector_boot_wait_sec", 0) or 0)
-                if wait_s > 0:
-                    _record(audit, "detector_boot_wait", "detector_power", f"等待 {wait_s}s", True)
-                    time.sleep(wait_s)
                 ctx.initialize()
+        else:
+            ctx.check_cancelled()
+            _safe_off(ctx, "detector_power", threshold=POWER_OFF_I_DETECTOR_A, wait_s=0.0,
+                      retries=DETECTOR_OFF_RETRIES, audit=audit)
+            _safe_off(ctx, "cooler_power", threshold=POWER_OFF_I_COOLER_A, wait_s=COOLER_OFF_WAIT_S,
+                      retries=COOLER_OFF_RETRIES, audit=audit)
+            if not power_off_only:
+                # No rail may be energized after a cancel: check before every ON command.
+                ctx.check_cancelled()
+                _safe_on(ctx, "cooler_power", threshold=POWER_ON_I_COOLER_A, wait_s=cooler_wait_s,
+                         retries=POWER_ON_RETRIES, audit=audit)
+                if not skip_detector_on_initially:
+                    ctx.check_cancelled()
+                    _safe_on(ctx, "detector_power", threshold=POWER_ON_I_DETECTOR_A, wait_s=0.0,
+                             retries=POWER_ON_RETRIES, audit=audit)
+                    ctx.check_cancelled()
+                    wait_s = float(ctx.config.get("detector_boot_wait_sec", 0) or 0)
+                    if wait_s > 0:
+                        _record(audit, "detector_boot_wait", "detector_power", f"等待 {wait_s}s", True)
+                        _wait_or_cancel(getattr(ctx, "cancel_event", None), wait_s)
+                    ctx.check_cancelled()
+                    ctx.initialize()
+        ctx.check_cancelled()
         return body()
     except BaseException as exc:
         body_error = exc
         raise
     finally:
-        try:
-            ctx.close_detector()
-            _record(audit, "close_detector", None, "收尾释放探测器串口与 FX3", True)
-        except Exception as exc:  # pragma: no cover
-            _record(audit, "close_detector", None, f"失败: {exc}", False)
-        cleanup_error = None
-        try:
-            _safe_off(ctx, "detector_power", threshold=POWER_OFF_I_DETECTOR_A, wait_s=0.0,
-                      retries=DETECTOR_OFF_RETRIES, audit=audit)
-        except Exception as exc:
-            # Fail-closed interlock: never cut the cooler while the detector supply state is unproven.
-            cleanup_error = exc
-            _record(audit, "safe_off_blocked", "cooler_power",
-                    "detector_power 断电校验失败，保持 cooler_power 运行", False)
-        if cleanup_error is None:
-            try:
-                _safe_off(ctx, "cooler_power", threshold=POWER_OFF_I_COOLER_A, wait_s=COOLER_OFF_WAIT_S,
-                          retries=COOLER_OFF_RETRIES, audit=audit)
-            except Exception as exc:
-                cleanup_error = exc
-                _record(audit, "safe_off", "cooler_power", f"失败: {exc}", False)
-        if cleanup_error is not None:
-            ctx.cleanup_error = f"{type(cleanup_error).__name__}: {cleanup_error}"
-            if body_error is None:
-                # A failed power-off must never be reported as a successful purpose run.
-                raise cleanup_error
+        if lifecycle_entered:
+            cleanup_error = None
+            if power_off_on_exit:
+                try:
+                    ctx.close_detector()
+                    _record(audit, "close_detector", None, "收尾释放探测器串口与 FX3", True)
+                except Exception as exc:  # pragma: no cover
+                    _record(audit, "close_detector", None, f"失败: {exc}", False)
+                try:
+                    # Never cancellable: a pending cancel must not skip the strict safe-off.
+                    _safe_off(ctx, "detector_power", threshold=POWER_OFF_I_DETECTOR_A, wait_s=0.0,
+                              retries=DETECTOR_OFF_RETRIES, audit=audit, cancellable=False)
+                except Exception as exc:
+                    # Fail-closed interlock: never cut the cooler while the detector supply state is unproven.
+                    cleanup_error = exc
+                    _record(audit, "safe_off_blocked", "cooler_power",
+                            "detector_power 断电校验失败，保持 cooler_power 运行", False)
+                if cleanup_error is None:
+                    try:
+                        _safe_off(ctx, "cooler_power", threshold=POWER_OFF_I_COOLER_A, wait_s=COOLER_OFF_WAIT_S,
+                                  retries=COOLER_OFF_RETRIES, audit=audit, cancellable=False)
+                    except Exception as exc:
+                        cleanup_error = exc
+                        _record(audit, "safe_off", "cooler_power", f"失败: {exc}", False)
+                if cleanup_error is not None:
+                    ctx.cleanup_error = f"{type(cleanup_error).__name__}: {cleanup_error}"
+                    # Tag the safe-off failure onto the exception we are about to propagate (also
+                    # when the body itself succeeded) so the suite/GUI never suppress the alert.
+                    try:
+                        cleanup_error.cleanup_error = ctx.cleanup_error
+                    except AttributeError:  # pragma: no cover - exotic exception types
+                        pass
+                    if body_error is None:
+                        # A failed power-off must never be reported as a successful purpose run.
+                        raise cleanup_error
+                    if isinstance(body_error, PurposeCancelledError):
+                        # Cleanup failure ALWAYS has precedence over cancellation: the rails are NOT
+                        # proven off, so this can never be reported as a quiet operator cancel.
+                        escalated = RuntimeError(
+                            "目的已取消，但安全断电失败（电源状态未证实）: " + ctx.cleanup_error)
+                        escalated.cleanup_error = ctx.cleanup_error
+                        escalated.cancelled = True
+                        raise escalated from cleanup_error
+                    # Attach the failed safe-off to the ORIGINAL body exception (diagnostic context
+                    # preserved) so the suite/GUI never suppress a "安全断电失败" alert.
+                    try:
+                        body_error.cleanup_error = ctx.cleanup_error
+                    except AttributeError:  # pragma: no cover - exotic exception types
+                        pass
+            else:
+                # Power-preserving exit: no OFF command may be issued here.
+                _record(audit, "preserve_power_on_exit", None,
+                        "保持 detector_power / cooler_power 上电，不执行上下电收尾", True)
+                if body_error is not None:
+                    # Only a failed body closes the detector link; a clean exit keeps it healthy.
+                    try:
+                        ctx.close_detector()
+                        _record(audit, "close_detector", None, "异常收尾释放探测器串口与 FX3", True)
+                    except Exception as exc:  # pragma: no cover
+                        _record(audit, "close_detector", None, f"失败: {exc}", False)
 
 
 # --------------------------------------------------------------------------- restart points
@@ -1521,6 +1848,16 @@ SIM_FPA_SERIAL_PORTS = {
 
 _SIM_BLACKBODY = None
 
+SIM_BLACKBODY_DEVICE_ID = "bb_sim"
+
+
+def start_sim_blackbody(temperature=20.0):
+    """Start (or reuse) the in-process DOC058 simulated blackbody and return its server."""
+    global _SIM_BLACKBODY
+    if _SIM_BLACKBODY is None:
+        _SIM_BLACKBODY = SimBlackbodyServer(float(temperature)).start()
+    return _SIM_BLACKBODY
+
 
 def stop_sim_blackbody():
     global _SIM_BLACKBODY
@@ -1529,6 +1866,17 @@ def stop_sim_blackbody():
             _SIM_BLACKBODY.close()
         finally:
             _SIM_BLACKBODY = None
+
+
+def sim_blackbody_device(server=None, device_id=SIM_BLACKBODY_DEVICE_ID):
+    """Return ``(device_id, device_cfg)`` for the in-process simulated blackbody."""
+    server = start_sim_blackbody() if server is None else server
+    return device_id, {
+        "driver": "pcn7-lt",
+        "source": "simulated",
+        "connection": {"type": "tcp", "host": "127.0.0.1", "tcp_port": server.port,
+                       "timeout_ms": 1500},
+    }
 
 
 def _make_station(options):
@@ -1565,21 +1913,21 @@ def _make_station(options):
         config = load_station(options.station)
         config["output_dir"] = str(Path(options.out_dir) / "attempts")
         if "blackbody" not in (config.get("roles") or {}):
-            _SIM_BLACKBODY = SimBlackbodyServer(20.0).start()
-            config.setdefault("devices", {})["bb_sim"] = {
-                "driver": "pcn7-lt",
-                "source": "simulated",
-                "connection": {"type": "tcp", "host": "127.0.0.1",
-                               "tcp_port": _SIM_BLACKBODY.port, "timeout_ms": 1500},
-            }
-            config.setdefault("roles", {})["blackbody"] = {"device": "bb_sim", "mode": "managed"}
+            device_id, device_cfg = sim_blackbody_device()
+            config.setdefault("devices", {})[device_id] = device_cfg
+            config.setdefault("roles", {})["blackbody"] = {"device": device_id,
+                                                           "mode": "managed"}
     return config
 
 
 def build_context(argv=None, *, station=None, provider=None, station_factory=None, provider_factory=None,
-                  log=None):
+                  log=None, cancel_event=None):
     args = build_parser().parse_args(argv)
     options = options_from_args(args)
+    if station is None:
+        # An injected/scoped Station (GUI authoritative session) must be reused, never replaced.
+        station = current_station()
+    owns_station = station is None
     custom_station = station is not None or station_factory is not None
     state = StateFile(options.state_file)
     if station is None:
@@ -1596,25 +1944,44 @@ def build_context(argv=None, *, station=None, provider=None, station_factory=Non
                                    use_server=not custom_station)
         else:
             provider = LiveProvider()
-    return PurposeContext(options, station, provider, state, log=log)
+    ctx = PurposeContext(options, station, provider, state, log=log, cancel_event=cancel_event,
+                         owns_station=owns_station)
+    if options.target == "live" and not ctx.has_blackbody_role():
+        # The live flow must not power-cycle hardware and then discover it has no blackbody source.
+        ctx.prepare_blackbody_fallback()
+    return ctx
 
 
 def execute_purpose(purpose_id, title, run_fn, ctx, *, skip_detector_on_initially=False,
-                    power_off_only=False, notes=None, reuse_power_state=False, trace_extra=None):
+                    power_off_only=False, notes=None, reuse_power_state=False, trace_extra=None,
+                    power_off_on_exit=None):
     ctx.state.set("last_purpose", purpose_id)
     started = utc_now()
     body_result = {}
     error = None
+    cancelled = False
+    cancel_error = None
     try:
         body_result = run_with_power_cycle(
             ctx, lambda: run_fn(ctx), skip_detector_on_initially=skip_detector_on_initially,
             power_off_only=power_off_only, cooler_wait_s=ctx.options.power_wait_s,
-            reuse_power_state=reuse_power_state)
+            reuse_power_state=reuse_power_state, power_off_on_exit=power_off_on_exit)
         if body_result is None:
             body_result = {}
+    except PurposeCancelledError as exc:
+        # Cancellation is not a failure: record it and keep the diagnostic artifacts.
+        cancelled = True
+        cancel_error = exc
+        error = f"{type(exc).__name__}: {exc}"
+        body_result = {"error": error, "cancelled": True}
+        raise
     except Exception as exc:  # keep artifacts for diagnosis
         error = f"{type(exc).__name__}: {exc}"
         body_result = {"error": error}
+        if getattr(exc, "cancelled", False):
+            # A cancel whose safe power-off failed is escalated to a hard error upstream.
+            cancelled = True
+            cancel_error = exc
         raise
     finally:
         summary = dict(body_result or {})
@@ -1643,9 +2010,21 @@ def execute_purpose(purpose_id, title, run_fn, ctx, *, skip_detector_on_initiall
         summary["power_cycle_audit"] = list(ctx.audit)
         summary["state"] = ctx.state.snapshot()
         cleanup_error = getattr(ctx, "cleanup_error", None)
+        if cancelled:
+            summary["cancelled"] = True
         if cleanup_error:
+            # A failed safe-off always escalates a cancelled run to a hard error.
             summary["cleanup_error"] = cleanup_error
-        if error or cleanup_error:
+            summary["status"] = "error"
+            if cancel_error is not None:
+                cancel_error.cleanup_error = cleanup_error
+                cancel_error.summary = summary
+        elif cancelled:
+            summary["status"] = "cancelled"
+            if cancel_error is not None:
+                cancel_error.cleanup_error = None
+                cancel_error.summary = summary
+        elif error:
             summary["status"] = "error"
         else:
             summary.setdefault("status", "ok")
@@ -1662,8 +2041,10 @@ def execute_purpose(purpose_id, title, run_fn, ctx, *, skip_detector_on_initiall
 
 
 def run_purpose(purpose_id, title, run_fn, argv=None, *, skip_detector_on_initially=False,
-                power_off_only=False, notes=None, **context_kwargs):
-    ctx = build_context(argv, **context_kwargs)
+                power_off_only=False, notes=None, cancel_event=None, **context_kwargs):
+    if cancel_event is None:
+        cancel_event = current_cancel_event()
+    ctx = build_context(argv, cancel_event=cancel_event, **context_kwargs)
     try:
         summary = execute_purpose(purpose_id, title, run_fn, ctx,
                                   skip_detector_on_initially=skip_detector_on_initially,
@@ -1675,11 +2056,18 @@ def run_purpose(purpose_id, title, run_fn, argv=None, *, skip_detector_on_initia
                 close_provider()
             except Exception:  # pragma: no cover
                 pass
-        stop_sim_blackbody()
         try:
-            ctx.station.close()
-        except Exception:  # pragma: no cover
-            pass
+            # Close the cached bb_sim handle BEFORE the simulator socket is torn down.
+            ctx.close_blackbody_fallback()
+        except Exception as exc:  # pragma: no cover - never mask the purpose result
+            ctx.log(f"[warn] 释放模拟黑体句柄失败: {exc}")
+        stop_sim_blackbody()
+        if getattr(ctx, "owns_station", True):
+            # An injected Station (GUI authoritative session) keeps its handles/ownership state.
+            try:
+                ctx.station.close()
+            except Exception:  # pragma: no cover
+                pass
     print(f"[{purpose_id}] {summary['status']} -> {summary['_artifacts_dir']}", flush=True)
     return summary
 

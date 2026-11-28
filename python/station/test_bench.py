@@ -5,11 +5,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from bench import Bench, commands, read_profile
+from sdk_binding import default_sdk_dir
 
 
 def _resolve_sdk_and_raw():
     sdk_root = Path(os.environ.get("IR_SDK_ROOT") or (Path(__file__).resolve().parents[3] / "dll_frame"))
-    sdk_dir = Path(os.environ.get("IR_SDK_BIN_DIR") or (sdk_root / "实验" / "build-release" / "bin"))
+    sdk_dir = Path(default_sdk_dir())
     raw_dir = Path(os.environ.get("IR_RAW_SOURCE_DIR") or (sdk_root / "examples" / "data" / "tc002a_640"))
     return sdk_dir, raw_dir
 

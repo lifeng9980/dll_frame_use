@@ -32,7 +32,18 @@ def parse_args(argv=None):
     return parser.parse_args(argv)
 
 
-def main(argv=None):
+def main(argv=None, *, cancel_event=None, station=None):
+    """Run the selected purposes in sequence.
+
+    ``cancel_event`` is checked between purposes and propagated into each child purpose via
+    :func:`purposes.common.cancel_scope`, so a suite cancellation still performs every strict
+    safe power-off.  A cancelled suite writes ``status="cancelled"`` to ``suite_summary.json``.
+
+    ``station`` is published through :func:`purposes.common.station_scope`, so every child purpose
+    reuses that authoritative ``Station`` (GUI session with its ownership/isolation/Hub leases)
+    instead of opening a second one.  A failed safe power-off always wins over a cancellation:
+    the suite then reports ``status="error"`` with ``cleanup_error`` and re-raises.
+    """
     args = parse_args(argv)
     wanted = set()
     for part in args.only.split(","):
@@ -48,7 +59,13 @@ def main(argv=None):
     out_dir.mkdir(parents=True, exist_ok=True)
     state_file = args.state_file or str(out_dir / "state.json")
     results = []
+    cancelled = False
+    failure = None
     for pid, module_name, title, _temp in selected:
+        if cancel_event is not None and cancel_event.is_set():
+            cancelled = True
+            print(f"[suite] cancelled before {pid}", flush=True)
+            break
         module = purpose_module(pid)
         child_argv = [
             "--target", args.target,
@@ -68,7 +85,53 @@ def main(argv=None):
         if args.discard is not None:
             child_argv.extend(["--discard", str(args.discard)])
         print(f"[suite] {pid} {title} ...", flush=True)
-        summary = module.main(child_argv)
+        try:
+            with common.cancel_scope(cancel_event), common.station_scope(station):
+                summary = module.main(child_argv)
+        except common.PurposeCancelledError as exc:
+            cleanup_error = getattr(exc, "cleanup_error", None)
+            child_summary = getattr(exc, "summary", None) or {}
+            if cleanup_error or child_summary.get("status") == "error":
+                # Cleanup failure has precedence: this is a hard error, never a quiet cancel.
+                failure = exc
+                entry = {
+                    "purpose_id": pid,
+                    "title": title,
+                    "status": "error",
+                    "error": cleanup_error or str(exc),
+                    "artifacts": str(out_dir / pid),
+                }
+                if cleanup_error:
+                    entry["cleanup_error"] = cleanup_error
+                results.append(entry)
+                print(f"[suite] error during {pid}: {cleanup_error or exc}", flush=True)
+            else:
+                cancelled = True
+                results.append({
+                    "purpose_id": pid,
+                    "title": title,
+                    "status": "cancelled",
+                    "artifacts": str(out_dir / pid),
+                })
+                print(f"[suite] cancelled during {pid}", flush=True)
+            break
+        except Exception as exc:
+            # Any other failure (including a safe-off error raised after a cancel) is fatal.
+            failure = exc
+            cleanup_error = getattr(exc, "cleanup_error", None)
+            entry = {
+                "purpose_id": pid,
+                "title": title,
+                "status": "error",
+                "error": f"{type(exc).__name__}: {exc}",
+                "artifacts": str(out_dir / pid),
+            }
+            if cleanup_error:
+                # Preserved on the re-raised exception and in suite_summary.json.
+                entry["cleanup_error"] = cleanup_error
+            results.append(entry)
+            print(f"[suite] error during {pid}: {exc}", flush=True)
+            break
         results.append({
             "purpose_id": pid,
             "title": title,
@@ -82,11 +145,14 @@ def main(argv=None):
             "fast_mode": bool(args.fast),
             "use_hub": bool(args.use_hub),
             "cycle_each": True,
+            "cancelled": bool(cancelled),
             "state_file": str(state_file),
             "started_utc": common.utc_now(),
         },
         "purposes": results,
-        "status": "ok" if all(item["status"] in ("ok", "skipped") for item in results) else "error",
+        "status": ("error" if failure is not None else
+                   "cancelled" if cancelled else
+                   "ok" if all(item["status"] in ("ok", "skipped") for item in results) else "error"),
     }
     path = out_dir / "suite_summary.json"
     path.write_text(json.dumps(suite, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -99,6 +165,9 @@ def main(argv=None):
         lines.append(f"| {item['purpose_id']} | {item['title']} | {item['status']} | `{item['artifacts']}` |")
     (out_dir / "suite_report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print(f"[suite] {suite['status']} -> {path}", flush=True)
+    if failure is not None:
+        # Propagate so the GUI/CLI alerts loudly instead of reporting a quiet cancel.
+        raise failure
     return suite
 
 
