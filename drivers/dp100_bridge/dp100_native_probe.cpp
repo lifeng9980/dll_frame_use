@@ -1,8 +1,9 @@
 #include "IR_power_driver_abi.h"
+#include "dp100_json.h"
 #include "dp100_sample_gate.h"
 
-#include <nlohmann/json.hpp>
 #include <Windows.h>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -13,8 +14,9 @@
 #include <vector>
 
 namespace {
-using Json = nlohmann::json;
 
+// dp100_bridge_internal.h is intentionally not included here: the probe only exercises the
+// public power-driver ABI plus the shared self-contained JSON helper.
 std::wstring utf8ToWide(const std::string &text)
 {
     if (text.empty()) return {};
@@ -165,24 +167,153 @@ int testValidate(const std::string &bridgePath)
     }
 
     char err[512]{};
-    const std::string validCfg = Json{
-        {"dll_path", "C:/dummy/ATK-DP100DLL(x64).dll"},
-        {"serial", "1427A905"},
-        {"timeout_ms", 1500}
-    }.dump();
+    const std::string validCfg = dp100_json::ObjectBuilder()
+                                     .setString("dll_path", "C:/dummy/ATK-DP100DLL(x64).dll")
+                                     .setString("serial", "1427A905")
+                                     .setInteger("timeout_ms", 1500)
+                                     .build();
     if (desc->validate_config(validCfg.c_str(), err, sizeof(err)) != IR_OK) {
         FreeLibrary(mod);
         return fail(std::string("Valid config rejected: ") + err);
     }
+    {
+        // The builder must emit strict RFC 8259 JSON and keep timeout_ms an exact integer.
+        dp100_json::Value roundTrip;
+        std::string parseErr;
+        if (!dp100_json::parseObject(validCfg, roundTrip, parseErr)) {
+            FreeLibrary(mod);
+            return fail("Object builder emitted unparsable JSON: " + parseErr);
+        }
+        const dp100_json::Value *timeout = roundTrip.find("timeout_ms");
+        if (!timeout || !timeout->isInteger() || timeout->int_value != 1500) {
+            FreeLibrary(mod);
+            return fail("Object builder lost the integer timeout_ms value");
+        }
+    }
+
+    // Escape handling that must be accepted: escaped backslash, escaped quote, BMP \uXXXX,
+    // a UTF-16 surrogate pair, and arbitrary whitespace / key order.
+    const std::vector<std::string> escapedCfgs{
+        R"({"dll_path":"C:\\dummy\\ATK-DP100DLL(x64).dll","serial":"1427A905","timeout_ms":1500})",
+        "{\"dll_path\":\"\\u0041\\u00e9\\\"quoted\\\".dll\",\"serial\":\"\\ud83d\\ude00-1427A905\"}",
+        "{\n\t \"timeout_ms\" : 50 ,\r\n \"serial\":\"1427A905\",\t\"dll_path\":\"x.dll\"\n}",
+        // Valid raw multi-byte UTF-8 (2-, 3- and 4-byte sequences) must be accepted verbatim;
+        // only *malformed* sequences are rejected (see the invalidUtf8 negatives below).
+        "{\"dll_path\":\"C:/dummy/\xE6\xB5\x8B\xE8\xAF\x95-\xC3\xA9-\xF0\x9F\x98\x80.dll\","
+        "\"serial\":\"1427A905\",\"timeout_ms\":1500}",
+    };
+    for (const auto &cfg : escapedCfgs) {
+        if (desc->validate_config(cfg.c_str(), err, sizeof(err)) != IR_OK) {
+            FreeLibrary(mod);
+            return fail("Escaped/whitespace config rejected: " + cfg + " -> " + err);
+        }
+    }
+
+    // Recursion guard: exactly kMaxDepth nested arrays parse, kMaxDepth + 1 must fail with an
+    // error that names the cap (exercised directly on dp100_json::parse, no HID involved).
+    {
+        const auto nested = [](int depth) {
+            return std::string(static_cast<size_t>(depth), '[') + "1" +
+                   std::string(static_cast<size_t>(depth), ']');
+        };
+        dp100_json::Value atLimit;
+        dp100_json::Value overLimit;
+        std::string depthErr;
+        if (!dp100_json::parse(nested(dp100_json::kMaxDepth), atLimit, depthErr)) {
+            FreeLibrary(mod);
+            return fail("dp100_json rejected a document at kMaxDepth: " + depthErr);
+        }
+        if (dp100_json::parse(nested(dp100_json::kMaxDepth + 1), overLimit, depthErr)) {
+            FreeLibrary(mod);
+            return fail("dp100_json accepted nesting beyond kMaxDepth");
+        }
+        if (depthErr.find("kMaxDepth") == std::string::npos) {
+            FreeLibrary(mod);
+            return fail("depth-limit error does not name kMaxDepth: " + depthErr);
+        }
+    }
+
+    // Exact int64_t range (uint64_t accumulation): INT64_MIN must fit, INT64_MAX + 1 must not.
+    {
+        dp100_json::Value number;
+        std::string numberErr;
+        if (!dp100_json::parse("-9223372036854775808", number, numberErr) ||
+            !number.isInteger() || number.int_value != INT64_MIN) {
+            FreeLibrary(mod);
+            return fail("dp100_json rejected INT64_MIN as an integer: " + numberErr);
+        }
+        if (!dp100_json::parse("9223372036854775807", number, numberErr) ||
+            !number.isInteger() || number.int_value != INT64_MAX) {
+            FreeLibrary(mod);
+            return fail("dp100_json rejected INT64_MAX as an integer: " + numberErr);
+        }
+        if (!dp100_json::parse("9223372036854775808", number, numberErr) ||
+            number.isInteger()) {
+            FreeLibrary(mod);
+            return fail("dp100_json accepted INT64_MAX + 1 as an integer");
+        }
+        if (!dp100_json::parse("-9223372036854775809", number, numberErr) ||
+            number.isInteger()) {
+            FreeLibrary(mod);
+            return fail("dp100_json accepted INT64_MIN - 1 as an integer");
+        }
+    }
+
+    // Same cap through the public callback: the object prefix stays valid, only the value of
+    // ``extra`` exceeds the limit, so the rejection message must name kMaxDepth.
+    std::string deepCfg = R"({"dll_path":"x.dll","serial":"1427A905","extra":)";
+    deepCfg += std::string(static_cast<size_t>(dp100_json::kMaxDepth + 6), '[');
+    deepCfg += '1';
+    deepCfg += std::string(static_cast<size_t>(dp100_json::kMaxDepth + 6), ']');
+    deepCfg += '}';
+
+    // Raw (unescaped) non-ASCII bytes must be well-formed UTF-8: on Windows the config string
+    // originates from UTF-8 JSON, so stray/invalid bytes indicate corruption and are rejected.
+    const auto invalidUtf8 = [](const std::string &bytes) {
+        return std::string(R"({"dll_path":"x)") + bytes + R"(.dll","serial":"1427A905"})";
+    };
 
     const std::vector<std::string> badCfgs{
-        "",
-        "{",
-        "[]",
-        Json{{"serial", "1427A905"}}.dump(),
-        Json{{"dll_path", "x.dll"}, {"serial", ""}}.dump(),
-        Json{{"dll_path", "x.dll"}, {"serial", "1427A905"}, {"timeout_ms", 10}}.dump(),
-        Json{{"dll_path", "x.dll"}, {"serial", "1427A905"}, {"extra", 1}}.dump(),
+        "",                                                    // empty input
+        invalidUtf8("\xFF"),                                   // F5..FF lead byte
+        invalidUtf8("\xC3\x28"),                               // 2-byte lead + ASCII
+        invalidUtf8("\xC0\xAF"),                               // overlong '/'
+        invalidUtf8("\xED\xA0\x80"),                           // UTF-8-encoded surrogate
+        invalidUtf8("\xE2\x82"),                               // truncated 3-byte sequence
+        invalidUtf8(std::string("\x80", 1)),                   // stray continuation byte
+        invalidUtf8("\xF4\x90\x80\x80"),                       // above U+10FFFF
+        "{",                                                   // truncated object
+        "[]",                                                  // non-object root
+        "null",                                                // non-object root
+        R"({"dll_path":"x.dll","serial":"1427A905"} trailing)",          // trailing garbage
+        R"({"dll_path":"x.dll","serial":"1427A905",})",                 // trailing comma
+        R"({'dll_path':'x.dll','serial':'1427A905'})",                       // single quotes
+        R"({"dll_path":"x.dll","dll_path":"y.dll","serial":"1427A905"})", // duplicate key
+        R"({"dll_path":"x\u0000y.dll","serial":"1427A905"})",             // embedded NUL
+        R"({"dll_path":"x\ud800.dll","serial":"1427A905"})",              // lone high surrogate
+        R"({"dll_path":"x\udc00.dll","serial":"1427A905"})",              // lone low surrogate
+        R"({"dll_path":"x\ud800\u0041.dll","serial":"1427A905"})",        // high + non-low
+        R"({"dll_path":"x\u12.dll","serial":"1427A905"})",                // truncated \u
+        "{\"dll_path\":\"x\ty.dll\",\"serial\":\"1427A905\"}",           // raw TAB
+        R"({"dll_path":"x\q.dll","serial":"1427A905"})",                  // unknown escape
+        R"({"dll_path":01500,"serial":"1427A905"})",                       // leading zero
+        R"({"dll_path":"x.dll","serial":"1427A905","timeout_ms":1500.5})",  // float
+        R"({"dll_path":"x.dll","serial":"1427A905","timeout_ms":1500.0})",  // float form
+        R"({"dll_path":"x.dll","serial":"1427A905","timeout_ms":1e3})",     // exponent
+        R"({"dll_path":"x.dll","serial":"1427A905","timeout_ms":true})",    // bool
+        R"({"dll_path":"x.dll","serial":"1427A905","timeout_ms":"1500"})",  // string
+        R"({"dll_path":"x.dll","serial":"1427A905","timeout_ms":null})",    // null
+        R"({"dll_path":"x.dll","serial":"1427A905","timeout_ms":49})",      // below range
+        R"({"dll_path":"x.dll","serial":"1427A905","timeout_ms":60001})",   // above range
+        R"({"dll_path":"x.dll","serial":"1427A905","timeout_ms":-1})",      // negative
+        R"({"dll_path":"x.dll","serial":"1427A905","timeout_ms":99999999999999999999})",
+        R"({"dll_path":["x"],"serial":"1427A905"})",                     // array, not string
+        R"({"dll_path":{"a":1},"serial":"1427A905"})",                    // object, not string
+        R"({"serial":"1427A905"})",                                        // missing dll_path
+        R"({"dll_path":"x.dll"})",                                         // missing serial
+        R"({"dll_path":"x.dll","serial":"   "})",                        // blank serial
+        R"({"dll_path":"x.dll","serial":"1427A905","extra":1})",        // unsupported key
+        R"({"dll_path":"x.dll","serial":"1427A905","extra":{"a":[1,2,{"b":null}]}})",
     };
     for (const auto &cfg : badCfgs) {
         if (desc->validate_config(cfg.c_str(), err, sizeof(err)) != IR_BAD_ARGUMENT) {
@@ -190,9 +321,21 @@ int testValidate(const std::string &bridgePath)
             return fail("Bad config was not rejected with IR_BAD_ARGUMENT: " + cfg);
         }
     }
+    err[0] = '\0';
+    if (desc->validate_config(deepCfg.c_str(), err, sizeof(err)) != IR_BAD_ARGUMENT) {
+        FreeLibrary(mod);
+        return fail("Over-deep nested JSON was not rejected with IR_BAD_ARGUMENT");
+    }
+    if (std::string(err).find("kMaxDepth") == std::string::npos) {
+        FreeLibrary(mod);
+        return fail("Over-deep rejection does not name kMaxDepth: " + std::string(err));
+    }
 
     FreeLibrary(mod);
-    std::cout << "[PASS] test-validate: descriptor ABI & static precheck verified (no HID opened)\n";
+    std::cout << "[PASS] test-validate: descriptor ABI & " << (1 + escapedCfgs.size())
+              << " accepted (UTF-8/escape/whitespace) + " << (badCfgs.size() + 1)
+              << " rejected (malformed JSON/UTF-8/semantics/depth) configs verified"
+                 " (no HID opened)\n";
     return 0;
 }
 
@@ -208,11 +351,11 @@ int probeLive(const std::string &bridgePath, const std::string &vendorDll,
     IRPowerDriverHandle handle = nullptr;
 
     // 1. Wrong serial must fail cleanly and release HID.
-    const std::string wrongCfg = Json{
-        {"dll_path", vendorDll},
-        {"serial", "WRONG_SN_TEST"},
-        {"timeout_ms", timeoutMs}
-    }.dump();
+    const std::string wrongCfg = dp100_json::ObjectBuilder()
+                                     .setString("dll_path", vendorDll)
+                                     .setString("serial", "WRONG_SN_TEST")
+                                     .setInteger("timeout_ms", timeoutMs)
+                                     .build();
     const int32_t wrongRc = desc->open(wrongCfg.c_str(), &handle, identity, sizeof(identity),
                                        err, sizeof(err));
     if (wrongRc == IR_OK || handle != nullptr) {
@@ -223,11 +366,11 @@ int probeLive(const std::string &bridgePath, const std::string &vendorDll,
     std::cout << "[INFO] wrong-serial rejected as expected: " << err << "\n";
 
     // 2. Open #1 -> read #1 -> check invalid channel -> close #1.
-    const std::string goodCfg = Json{
-        {"dll_path", vendorDll},
-        {"serial", serial},
-        {"timeout_ms", timeoutMs}
-    }.dump();
+    const std::string goodCfg = dp100_json::ObjectBuilder()
+                                    .setString("dll_path", vendorDll)
+                                    .setString("serial", serial)
+                                    .setInteger("timeout_ms", timeoutMs)
+                                    .build();
     if (desc->open(goodCfg.c_str(), &handle, identity, sizeof(identity),
                    err, sizeof(err)) != IR_OK || !handle) {
         FreeLibrary(mod);

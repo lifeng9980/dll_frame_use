@@ -1,6 +1,6 @@
 # 红外探测器工位
 
-Windows x64 下调用 `dll_frame` 的 PySide6 工位界面 + 零 Qt 工位核心 + 二类生产测试目的。SDK Release DLL 默认从相邻仓库的构建目录加载。
+Windows x64 下调用 `dll_frame` 的 PySide6 工位界面 + 零 Qt 工位核心 + 二类生产测试目的。SDK DLL 与 ctypes 绑定均来自**已安装的 IR SDK 前缀**（`IRSDK_DIR` / `IR_SDK_ROOT`，或 `pip install <sdk>/bindings/python`）；未设置时回退到相邻仓库的 Release 构建目录。
 
 ```powershell
 & D:\CS\py\.venv_3_12\Scripts\python.exe -m pip install -r python/station/requirements.txt
@@ -11,7 +11,7 @@ Windows x64 下调用 `dll_frame` 的 PySide6 工位界面 + 零 Qt 工位核心
 
 | 层 | 模块 | 职责 |
 |---|---|---|
-| L1 | `sdk_binding.py`、`bench.py` | 纯 C ABI ctypes 绑定（含 x64/LP64 结构体布局断言）、设备句柄与批次缓存、采集批次；`bench.commands()`/`VOLTAGES` 仅为 `detector_adapter` 的瘦兼容委托 |
+| L1 | `sdk_binding.py`、`bench.py` | 官方 `irsdk` 绑定的 re-export（零重复 `ctypes.Structure`/签名表）、设备句柄与批次缓存、采集批次；`bench.commands()`/`VOLTAGES` 仅为 `detector_adapter` 的瘦兼容委托 |
 | L2 | `detector_adapter.py` + `config/features/*.jsonc` | 面阵特性描述符驱动的探测器线协议编码（TC002A 与 S07-H1A 两套描述符，含 `response_slope_sign`） |
 | L3 | `station_core.py` | **零 PySide6** 核心：安全锁、单线程采集归属、上下电依赖链、`Station.run()` 状态机、`write_uncertain` 恢复守卫、追溯字段落盘 |
 | L3.5 | `gui.py` | 薄 PySide6 壳：预览/曲线/手动控制/二类测试目的入口/人工判定复核面板 |
@@ -25,10 +25,28 @@ Windows x64 下调用 `dll_frame` 的 PySide6 工位界面 + 零 Qt 工位核心
 - **追溯 5 字段**：`sdk_station_version`、`sdk_analysis_version`、`sdk_version_error`、`sdk_dir`、`station_config_hash`（另有 `detector_profile_hash`/`statistics_mode`），统一由 `sdk_binding.traceability_metadata()` 写入 `result.json` 与目的 `summary.json`。
 - **写不确定守卫**：寄存器写入失败置 `write_uncertain`；只有覆盖全部初始化步骤的 `run(..., acknowledge_uncertain=True)` 才能清除，缺步即 fail-closed 保留不确定态。
 
+## IR SDK 前缀与官方 `irsdk` 绑定
+
+- ABI 唯一真相源是 SDK 自带的 `irsdk` 包：`python/station/sdk_binding.py` 只做 re-export（`BINDING_SOURCE = "irsdk"`），并用 `test_sdk_binding.py` 断言“零重复结构体/签名表”。
+- `irsdk` 发现顺序：① 已在 `sys.path`；② `IRSDK_DIR` / `IR_SDK_ROOT`（支持 `<root>/bindings/python`、`<pkg>/cmake`、`<prefix>/lib/cmake/IRSDK`）；③ 环境变量都没设时才回退 `<本仓>/../dll_frame/bindings/python`。
+- SDK DLL 目录：`IR_SDK_BIN_DIR` → `IR_SDK_LIB_DIR` → `IRSDK_DIR` → `IR_SDK_ROOT` → 相邻 `dll_frame/实验/build-release/bin`；`station.json` 未写 `sdk_dir` 时自动采用该顺序，写了的 `sdk_dir` 为权威值（目录内缺 DLL 即报错，不静默换 SDK）。
+
+```powershell
+$env:IRSDK_DIR = 'C:\path\to\irsdk_stage_1_8_0'          # 已安装前缀（含 include/ bin/ bindings/python/）
+& D:\CS\py\.venv_3_12\Scripts\python.exe -m pip install "$env:IRSDK_DIR\bindings\python"   # 可选：安装官方绑定
+
+# 双工位虚拟 HIL 验收（先启动 ir_virtual_station.py --mode serial-map；用专用虚拟工位配置）
+& D:\CS\py\.venv_3_12\Scripts\python.exe tools/verify_dual_station.py split '<virtual-hil>\station.split-pcn.json'
+& D:\CS\py\.venv_3_12\Scripts\python.exe tools/verify_dual_station.py fpa '<virtual-hil>\station.fpa-dcn.json'
+```
+
+> `config/bench.example.jsonc` 是**双系统实机**模板（探测器 `COM5` + FX3 直连），**不得**传给 `tools/verify_dual_station.py`：其 `check_virtual_config` 要求虚拟串口映射 `COM16`/`COM17`、`COM14`/`COM15`、`COM10` 与 TCP `2101`，实机端点会直接报错。需 `--system-id` 选系统的多系统配置请用 `<virtual-hil>\station.dual-virtual.json` 配 `--system-id split_station|fpa_station`。
+> `tools/verify_dual_station.py` 的每项检查均走 `_require(...)`（`RuntimeError`），`python -O` 不会剔除虚拟 HIL 与断电安全检查。
+
 ## 工位使用
 
 - `station.json` 保留旧版 `power_devices` / `power_roles` 格式（入口加载时仍可读取并一次性归一）；新组态推荐参考 `station.example.json`，使用统一的 `devices`（含 `driver` 与显式 `connection.type`）和 `roles`（电源角色含 `channel`）。可以复制为 `station.local.json`，用 `python/station/gui.py --station station.local.json` 启动。相对路径以工位配置所在目录为准。
-- 电源统一经 `IR_station.dll` C ABI 访问：UDP6730 使用原生串口 SCPI（COM6），DP100 使用 `drivers/dp100_bridge/build_dp100_bridge.ps1` 编译的 Windows x64 C++/CLI 桥接 DLL（`ir_dp100_bridge.dll`）加载厂商程序集。开启输出前，两路额定设定应为 12.00 V / 2.000 A。DMM6500 通过 NI-VISA 读取二极管电压。
+- 电源统一经 `IR_station.dll` C ABI 访问：UDP6730 使用原生串口 SCPI（COM6），DP100 使用 `drivers/dp100_bridge/build_dp100_bridge.ps1 -SdkDir '<IR SDK 前缀>'` 编译的 Windows x64 C++/CLI 桥接 DLL（`ir_dp100_bridge.dll`）加载厂商程序集；桥接侧 JSON 由自带的 `dp100_json.h`（严格 RFC 8259、原始 UTF-8 字节序列校验、完整 `int64_t` 整数范围、深度上限 64、零外部头文件）解析，编译期只需 `-I<prefix>\include -I<scriptDir>`。开启输出前，两路额定设定应为 12.00 V / 2.000 A。DMM6500 通过 NI-VISA 读取二极管电压。
 - 实机初始化前，在原 FPA 上位机释放 COM5 和 FX3。点击“刷新设备读数”可确认供电与 DMM，再点击“按配置初始化并取图”。切换 `detector_power` 角色输出时会释放 COM5 和 FX3；重新上电后，初始化会等到 `detector_boot_wait_sec` 届满，再打开设备。
 - 可选中相位等单个步骤再次执行，保持供电并复用连接，清队列并丢弃过渡帧后重采。每次尝试在预检前即创建唯一归档目录并写出诊断 `result.json`；关闭界面释放 SDK 和仪器句柄。
 - 每次采集在 `runs` 下生成唯一目录，包括 RAW16、帧索引、探测器配置快照和诊断结果。均匀帧的索引记录在 `result.json`。可给工位配置加入 `raw_source` 指向一份 SDK RAW16 回放目录，用“采集并保存一批”离线复算。
@@ -41,7 +59,7 @@ Windows x64 下调用 `dll_frame` 的 PySide6 工位界面 + 零 Qt 工位核心
 - `find_integration_for_target(..., slope_sign="auto")` 先探测响应极性再二分：正斜率模拟器（S07-H1A，`+1`）与负斜率真实 TC002A（`-1`）都能收敛。
 - p01/p02 目视与 RMS 人工结论经 `purposes.common.record_manual_review(summary_path, decision=..., operator=..., note=...)` 写回 `manual_review` 与 `manual_review_history`；界面「人工判定复核」面板直接调用该接口。
 
-在仓库根目录运行工位测试（当前 141 个离线单测，零硬件）。
+在仓库根目录运行工位测试（当前 147 个离线单测，零硬件；建议先设 `IRSDK_DIR`）。
 
 ```powershell
 & D:\CS\py\.venv_3_12\Scripts\python.exe -m unittest discover -s python/station -p "test_*.py" -v

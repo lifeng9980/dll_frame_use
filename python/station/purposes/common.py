@@ -29,7 +29,7 @@ from ctypes import byref
 import urllib.error
 import urllib.request
 from config_loader import load_analysis_config, load_station, validate_calc_integration_sync
-from sdk_binding import traceability_metadata
+from sdk_binding import default_sdk_dir, traceability_metadata
 from station_core import Station
 
 STATION_DIR = Path(__file__).resolve().parents[1]
@@ -37,7 +37,9 @@ USE_ROOT = STATION_DIR.parents[1]
 DEFAULT_STATION = USE_ROOT / "station.json"
 DEFAULT_SIM_BENCH = USE_ROOT / "config" / "bench.example.jsonc"
 DEFAULT_ANALYSIS = USE_ROOT / "config" / "analysis" / "gjb_tc002a.jsonc"
-SDK_RELEASE_BIN = USE_ROOT.parent / "dll_frame" / "实验" / "build-release" / "bin"
+# SDK libraries when the station/purpose config does not pin ``sdk_dir``.  Resolution order:
+# IR_SDK_BIN_DIR -> IR_SDK_LIB_DIR -> IRSDK_DIR -> IR_SDK_ROOT -> sibling dev checkout.
+SDK_RELEASE_BIN = Path(default_sdk_dir())
 
 DETECTOR_STEPS = tuple(DETECTOR_STEPS)  # canonical order, re-exported from bench
 

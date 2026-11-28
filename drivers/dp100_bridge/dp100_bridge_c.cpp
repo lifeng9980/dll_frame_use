@@ -1,15 +1,14 @@
 #include "IR_power_driver_abi.h"
 #include "dp100_bridge_internal.h"
+#include "dp100_json.h"
 
-#include <nlohmann/json.hpp>
 #include <algorithm>
-#include <cmath>
 #include <cstring>
+#include <new>
 #include <string>
 #include <string_view>
 
 namespace {
-using Json = nlohmann::json;
 
 void writeBuffer(char *buf, int32_t bufBytes, std::string_view text) noexcept
 {
@@ -20,85 +19,119 @@ void writeBuffer(char *buf, int32_t bufBytes, std::string_view text) noexcept
     buf[n] = '\0';
 }
 
-bool parseConfig(const char *configJsonUtf8, ir_dp100::Dp100Config &outCfg, std::string &outErr) noexcept
+// Concatenate up to three views into the caller's raw buffer without allocating a
+// ``std::string``: diagnostics must stay allocation-free on the failure path.
+void writeBufferParts(char *buf, int32_t bufBytes, std::string_view a, std::string_view b,
+                      std::string_view c = {}) noexcept
+{
+    if (!buf || bufBytes <= 0) return;
+    const size_t maxCopy = static_cast<size_t>(bufBytes - 1);
+    size_t written = 0;
+    for (const std::string_view part : {a, b, c}) {
+        const size_t n = std::min(maxCopy - written, part.size());
+        if (n > 0) std::memcpy(buf + written, part.data(), n);
+        written += n;
+    }
+    buf[written] = '\0';
+}
+
+// Validates the DP100 driver_config object and fills ``outCfg``.  Deliberately *not* noexcept:
+// an allocation failure must unwind out of here so the extern "C" noexcept entry points below
+// can turn it into a fixed-literal IR_COMPUTATION_FAILED instead of terminating the host
+// process.  Returns IR_OK / IR_BAD_ARGUMENT and writes the diagnostic straight into ``err``.
+int32_t parseConfig(const char *configJsonUtf8, ir_dp100::Dp100Config &outCfg,
+                    char *err, int32_t errBytes)
 {
     if (!configJsonUtf8 || !*configJsonUtf8) {
-        outErr = "DP100 config JSON is empty";
-        return false;
+        writeBuffer(err, errBytes, "DP100 config JSON is empty");
+        return IR_BAD_ARGUMENT;
     }
+    dp100_json::Value config;
+    std::string parseErr;
+    if (!dp100_json::parseObject(configJsonUtf8, config, parseErr)) {
+        writeBufferParts(err, errBytes, "DP100 config contains invalid JSON: ", parseErr);
+        return IR_BAD_ARGUMENT;
+    }
+    for (const dp100_json::Value::Member &member : config.members) {
+        const std::string &k = member.first;
+        if (k != "dll_path" && k != "serial" && k != "timeout_ms") {
+            writeBufferParts(err, errBytes, "DP100 config has unsupported field: ", k);
+            return IR_BAD_ARGUMENT;
+        }
+    }
+    const auto readReqString = [&](const char *key, std::string &dst) -> int32_t {
+        const dp100_json::Value *node = config.find(key);
+        if (!node || !node->isString()) {
+            writeBufferParts(err, errBytes, "DP100 config.", key, " must be a string");
+            return IR_BAD_ARGUMENT;
+        }
+        const std::string &s = node->text;
+        if (s.find('\0') != std::string::npos) {
+            writeBufferParts(err, errBytes, "DP100 config.", key, " must not contain NUL");
+            return IR_BAD_ARGUMENT;
+        }
+        const auto first = s.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos) {
+            writeBufferParts(err, errBytes, "DP100 config.", key, " must be nonempty");
+            return IR_BAD_ARGUMENT;
+        }
+        dst = s.substr(first, s.find_last_not_of(" \t\r\n") - first + 1);
+        return IR_OK;
+    };
+
+    if (const int32_t rc = readReqString("dll_path", outCfg.dllPath); rc != IR_OK) return rc;
+    if (const int32_t rc = readReqString("serial", outCfg.serial); rc != IR_OK) return rc;
+
+    if (const dp100_json::Value *timeout = config.find("timeout_ms")) {
+        if (!timeout->isNumber()) {
+            writeBuffer(err, errBytes, "DP100 config.timeout_ms must be a number");
+            return IR_BAD_ARGUMENT;
+        }
+        // Strict integer literal only: ``1500.5``, ``1500.0``, ``1e3`` and ``true`` are all
+        // rejected so the HID timeout can never be silently rounded.
+        if (!timeout->isInteger()) {
+            writeBuffer(err, errBytes, "DP100 config.timeout_ms must be an integer in [50, 60000]");
+            return IR_BAD_ARGUMENT;
+        }
+        if (timeout->int_value < 50 || timeout->int_value > 60000) {
+            writeBuffer(err, errBytes, "DP100 config.timeout_ms must be an integer in [50, 60000]");
+            return IR_BAD_ARGUMENT;
+        }
+        outCfg.timeoutMs = static_cast<int32_t>(timeout->int_value);
+    } else {
+        outCfg.timeoutMs = 1500;
+    }
+    return IR_OK;
+}
+
+// Converts any escaping exception into a status without allocating inside the catch block:
+// ``std::bad_alloc`` and unknown exceptions use fixed literals, ``std::exception`` reuses the
+// live ``what()`` pointer (copied into the caller buffer before the exception object dies).
+template <typename Body>
+int32_t guardFailures(char *err, int32_t errBytes, Body &&body) noexcept
+{
     try {
-        const Json json = Json::parse(configJsonUtf8);
-        if (!json.is_object()) {
-            outErr = "DP100 config must be a JSON object";
-            return false;
-        }
-        for (auto it = json.begin(); it != json.end(); ++it) {
-            const std::string &k = it.key();
-            if (k != "dll_path" && k != "serial" && k != "timeout_ms") {
-                outErr = "DP100 config has unsupported field: " + k;
-                return false;
-            }
-        }
-        auto readReqString = [&](const char *key, std::string &dst) -> bool {
-            const auto it = json.find(key);
-            if (it == json.end() || !it->is_string()) {
-                outErr = std::string("DP100 config.") + key + " must be a string";
-                return false;
-            }
-            const auto &s = it->get_ref<const std::string &>();
-            if (s.find('\0') != std::string::npos) {
-                outErr = std::string("DP100 config.") + key + " must not contain NUL";
-                return false;
-            }
-            const auto first = s.find_first_not_of(" \t\r\n");
-            if (first == std::string::npos) {
-                outErr = std::string("DP100 config.") + key + " must be nonempty";
-                return false;
-            }
-            dst = s.substr(first, s.find_last_not_of(" \t\r\n") - first + 1);
-            return true;
-        };
-
-        if (!readReqString("dll_path", outCfg.dllPath)) return false;
-        if (!readReqString("serial", outCfg.serial)) return false;
-
-        if (const auto it = json.find("timeout_ms"); it != json.end()) {
-            if (!it->is_number()) {
-                outErr = "DP100 config.timeout_ms must be a number";
-                return false;
-            }
-            const double val = it->get<double>();
-            if (!std::isfinite(val) || std::trunc(val) != val || val < 50.0 || val > 60000.0) {
-                outErr = "DP100 config.timeout_ms must be an integer in [50, 60000]";
-                return false;
-            }
-            outCfg.timeoutMs = static_cast<int32_t>(val);
-        } else {
-            outCfg.timeoutMs = 1500;
-        }
-        return true;
-    } catch (const Json::parse_error &ex) {
-        outErr = std::string("DP100 config contains invalid JSON: ") + ex.what();
-        return false;
+        return body();
+    } catch (const std::bad_alloc &) {
+        writeBuffer(err, errBytes, "Out of memory in DP100 bridge");
+        return IR_COMPUTATION_FAILED;
     } catch (const std::exception &ex) {
-        outErr = ex.what();
-        return false;
+        writeBuffer(err, errBytes,
+                    ex.what() ? ex.what() : "Native exception in DP100 bridge");
+        return IR_COMPUTATION_FAILED;
     } catch (...) {
-        outErr = "Unknown error parsing DP100 config";
-        return false;
+        writeBuffer(err, errBytes, "Unknown error in DP100 bridge");
+        return IR_COMPUTATION_FAILED;
     }
 }
 
 int32_t dp100ValidateConfig(const char *config_json_utf8, char *err, int32_t err_bytes) noexcept
 {
     writeBuffer(err, err_bytes, {});
-    ir_dp100::Dp100Config cfg;
-    std::string msg;
-    if (!parseConfig(config_json_utf8, cfg, msg)) {
-        writeBuffer(err, err_bytes, msg);
-        return IR_BAD_ARGUMENT;
-    }
-    return IR_OK;
+    return guardFailures(err, err_bytes, [&]() {
+        ir_dp100::Dp100Config cfg;
+        return parseConfig(config_json_utf8, cfg, err, err_bytes);
+    });
 }
 
 int32_t dp100Open(const char *config_json_utf8, IRPowerDriverHandle *out_handle,
@@ -112,24 +145,22 @@ int32_t dp100Open(const char *config_json_utf8, IRPowerDriverHandle *out_handle,
         return IR_NULL_POINTER;
     }
     *out_handle = nullptr;
-
-    ir_dp100::Dp100Config cfg;
-    std::string msg;
-    if (!parseConfig(config_json_utf8, cfg, msg)) {
-        writeBuffer(err, err_bytes, msg);
-        return IR_BAD_ARGUMENT;
-    }
-
-    void *session = nullptr;
-    std::string identity;
-    const int32_t rc = ir_dp100::dp100ClrOpen(cfg, &session, identity, msg);
-    if (rc != IR_OK) {
-        writeBuffer(err, err_bytes, msg);
-        return rc;
-    }
-    *out_handle = session;
-    writeBuffer(identity_utf8, identity_bytes, identity);
-    return IR_OK;
+    return guardFailures(err, err_bytes, [&]() -> int32_t {
+        ir_dp100::Dp100Config cfg;
+        if (const int32_t rc = parseConfig(config_json_utf8, cfg, err, err_bytes); rc != IR_OK) {
+            return rc;
+        }
+        // Diagnostics and the identity string are written straight into the caller's buffers:
+        // no std::string is alive across the managed/native boundary.
+        void *session = nullptr;
+        if (const int32_t rc = ir_dp100::dp100ClrOpen(cfg, &session, identity_utf8,
+                                                      identity_bytes, err, err_bytes);
+            rc != IR_OK) {
+            return rc;
+        }
+        *out_handle = session;
+        return IR_OK;
+    });
 }
 
 int32_t dp100Read(IRPowerDriverHandle handle, int32_t channel,
@@ -149,12 +180,11 @@ int32_t dp100Read(IRPowerDriverHandle handle, int32_t channel,
         return IR_BAD_ARGUMENT;
     }
 
-    std::string msg;
-    const int32_t rc = ir_dp100::dp100ClrRead(handle, *out_reading, msg);
-    if (rc != IR_OK) {
-        writeBuffer(err, err_bytes, msg);
-    }
-    return rc;
+    // The CLR helper reports straight into ``err``; guardFailures still converts any escaping
+    // allocation failure into IR_COMPUTATION_FAILED (this callback is noexcept).
+    return guardFailures(err, err_bytes, [&]() {
+        return ir_dp100::dp100ClrRead(handle, *out_reading, err, err_bytes);
+    });
 }
 
 int32_t dp100SetOutput(IRPowerDriverHandle handle, int32_t channel, int32_t enabled,
@@ -174,12 +204,9 @@ int32_t dp100SetOutput(IRPowerDriverHandle handle, int32_t channel, int32_t enab
         return IR_BAD_ARGUMENT;
     }
 
-    std::string msg;
-    const int32_t rc = ir_dp100::dp100ClrSetOutput(handle, enabled != 0, *out_readback, msg);
-    if (rc != IR_OK) {
-        writeBuffer(err, err_bytes, msg);
-    }
-    return rc;
+    return guardFailures(err, err_bytes, [&]() {
+        return ir_dp100::dp100ClrSetOutput(handle, enabled != 0, *out_readback, err, err_bytes);
+    });
 }
 
 int32_t dp100Close(IRPowerDriverHandle handle, char *err, int32_t err_bytes) noexcept
@@ -189,12 +216,9 @@ int32_t dp100Close(IRPowerDriverHandle handle, char *err, int32_t err_bytes) noe
         writeBuffer(err, err_bytes, "DP100 handle is NULL");
         return IR_INVALID_HANDLE;
     }
-    std::string msg;
-    const int32_t rc = ir_dp100::dp100ClrClose(handle, msg);
-    if (rc != IR_OK) {
-        writeBuffer(err, err_bytes, msg);
-    }
-    return rc;
+    return guardFailures(err, err_bytes, [&]() {
+        return ir_dp100::dp100ClrClose(handle, err, err_bytes);
+    });
 }
 
 const IRPowerDriverDescriptor kDp100Descriptor{

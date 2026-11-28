@@ -71,7 +71,7 @@ python/station/app.py（薄向后兼容壳：re-export station_core + gui）
             ├─ python/station/detector_adapter.py（L2 特性描述符驱动的探测器编码器）
             │    └─ config/features/{tc002a,s07_h1a}.jsonc（GenICam-lite 描述符 + detector_encoding）
             └─ python/station/bench.py（L1 台架工作流；寄存器协议已委托 detector_adapter）
-                 └─ python/station/sdk_binding.py（ctypes 绑定 + ABI 布局断言 + 追溯字段）
+                 └─ python/station/sdk_binding.py（re-export 官方 irsdk 绑定 + 追溯字段）
                       ├─ IR_OpenDevice(IR_DETECTOR_SERIAL=7)  ──→ COM5 探测器 0xCC 协议
                       ├─ IR_OpenDevice(IR_DMM6500=6)          ──→ NI-VISA USBTMC 万用表
                       ├─ IR_OpenDevice(IR_UDP6730=9)          ──→ COM6 原生串口 SCPI 电源
@@ -86,7 +86,7 @@ python/station/app.py（薄向后兼容壳：re-export station_core + gui）
 
 | 层 | 模块 | 职责 | 禁止事项 |
 |---|---|---|---|
-| L1 | `sdk_binding.py` + `bench.py` | 纯 C ABI 绑定、结构体布局断言、设备句柄/批次缓存、采集批次 | 不含业务判定、不含 GUI、不含寄存器换算公式 |
+| L1 | `sdk_binding.py` + `bench.py` | 官方 `irsdk` 绑定 re-export（零重复 ABI 声明与签名表）、设备句柄/批次缓存、采集批次 | 不含业务判定、不含 GUI、不含寄存器换算公式 |
 | L2 | `detector_adapter.py` + `config/features/*.jsonc` | 面阵特性描述符（寄存器码/DAC/位域/时序帧宽/响应极性）驱动的线协议编码 | 不打开设备、不写 IO、不依赖 Qt |
 | L3 | `station_core.py` | 安全锁、单线程采集归属、上下电依赖链、`run()` 状态机、`write_uncertain` 恢复守卫、追溯字段落盘 | **严禁 import PySide6/Qt** |
 | L3.5 | `gui.py` | 预览/曲线/手动控制/目的入口/人工复核面板（仅挂接，不持状态机） | 不直接调用 IR_* C ABI |
@@ -102,7 +102,7 @@ python/station/app.py（薄向后兼容壳：re-export station_core + gui）
    - 仅当配置 `kind == IR_EXTERNAL_POWER (10)` 且给出 `driver_path` 时，`loadExternalDriver()` 才加载外部 DLL（Windows 上绝对路径用 `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)`，相对路径用 `LoadLibraryW`；Linux 用 `dlopen(..., RTLD_NOW | RTLD_LOCAL)`），并按规范化路径缓存于进程级 `externalDrivers`。
    - 未配置外部电源的纯 SCPI 宿主永不装载 `ir_dp100_bridge.dll`；在门禁验证中，原生探测进程加载指定 `IR_station.dll` 后未检测到 `clr.dll` / `mscoree.dll`（注：`--check-no-clr` 门禁本身未实际打开 SCPI 设备）。
 2. **混合模式桥接分层（`dll_frame_use/drivers/dp100_bridge/`）**：
-   - `dp100_bridge_c.cpp`（纯原生 `/std:c++20 /EHsc`）：解析 `driver_config` JSON（`dll_path`、`serial`、`timeout_ms`）、导出 `ir_power_driver_query` 与全部纯 C 回调，向调用方零异常泄漏。
+   - `dp100_bridge_c.cpp`（纯原生 `/std:c++20 /EHsc`）：用自带 `dp100_json.h`（严格 RFC 8259 解析/序列化，零外部头文件、零 `third_party/nlohmann_json`）解析 `driver_config` JSON（`dll_path`、`serial`、`timeout_ms`）、导出 `ir_power_driver_query` 与全部纯 C 回调。该头文件对字符串内的原始非 ASCII 字节做严格 UTF-8 校验（拒绝过长编码、UTF-8 代理对、截断序列、`F5..FF`），整数按 `uint64_t` 累加覆盖完整 `int64_t` 范围（含 `INT64_MIN`），嵌套深度上限 `kMaxDepth = 64`；`parseConfig` 不再 `noexcept`，由 `guardFailures` 在 catch 内零分配地把 `std::bad_alloc` 转为固定文案的 `IR_COMPUTATION_FAILED`，向调用方零异常泄漏。
    - `dp100_bridge_clr.cpp`（托管混合模式 `/clr /EHa`）：通过反射 `Assembly::LoadFrom(managedDllPath)` 加载 `ATK_DP100DLL.ATKDP100API`，校验型号含 `DP100` 且序列号匹配，并通过 `msclr::gcroot` 持有托管对象。
 3. **迟到异步回调隔离与托管锁防 UAF**：
    - **回调门控（`dp100_sample_gate.h` — `Dp100SampleGate`）**：基于 Win32 `CRITICAL_SECTION` + `CONDITION_VARIABLE` 维护单调 `epoch_` 与 `waiting_` 标志。门控关闭期间到达的回调会被丢弃；`wait()` 超时后立即置 `waiting_ = false` 并递增 `epoch_`。注意 `deliver()` 无请求标识且不比对 `epoch_`，下一次 `beginWait()` 之后到达的旧回调仍可能被接收；`--test-gate` 覆盖的是门控关闭期间的迟到回调。
@@ -493,7 +493,8 @@ p01（室温）/p02（关断）需要目视与 RMS 人工复核：
 | **C++ 标准 / 构建器** | C++20，VS 内置 `cmake` / `ninja` | 需在 VS Developer 环境或脚本内调用，`CMakePresets.json` 提供 `windows` / `windows-release` |
 | **.NET Framework** | v4.0–v4.8 Reference Assemblies | 用于编译 `dp100_bridge_clr.cpp`（`/clr /EHa`）及加载 `ATK-DP100DLL(x64).dll`（`.NET 4.0 x64`） |
 | **Python 环境** | `D:\CS\py\.venv_3_12\Scripts\python.exe`（`Python 3.12.16`） | 依赖 `python/station/requirements.txt`：`PySide6`、`numpy`、`json5`（已移除 `pyserial`/`pythonnet`） |
-| **两仓目录布局** | `…\sln\module\dll_frame` 与 `…\sln\module\dll_frame_use` 同级 | `station.json`、`build_dp100_bridge.ps1`、`hil_accept_step4.py` 均按同级相对路径定位 |
+| **两仓目录布局** | `…\sln\module\dll_frame` 与 `…\sln\module\dll_frame_use` 同级 | `station.json` 等按同级相对路径定位；SDK 绑定不再依赖 `dll_frame` 源码树 |
+| **IR SDK 安装前缀** | `IRSDK_DIR`（或 `IR_SDK_ROOT`）指向已安装前缀 | 该前缀需含 `include/IR_*.h`、`bin/IR_station.dll`+`bin/IR_analysis.dll`、`bindings/python/irsdk`；也接受 `<prefix>/lib/cmake/IRSDK` 与 `<sdk>/bindings/python` 的 `pip install` |
 
 ```powershell
 # 一次性安装工位 Python 依赖
@@ -524,7 +525,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\verify_windows.ps1 `
 cd D:\ProjectFile\ProjectFile_QDL\sln\module\dll_frame_use
 
 # 编译 Windows x64 C++/CLI 混合模式桥接 DLL 与原生探测宿主（默认 Release）
-powershell -NoProfile -ExecutionPolicy Bypass -File .\drivers\dp100_bridge\build_dp100_bridge.ps1
+# SDK 前缀解析顺序：-SdkDir -> $env:IRSDK_DIR -> $env:IR_SDK_ROOT（缺失 include\IR_power_driver_abi.h 时报错并列出已检索路径）
+powershell -NoProfile -ExecutionPolicy Bypass -File .\drivers\dp100_bridge\build_dp100_bridge.ps1 `
+  -SdkDir '<IR SDK 安装前缀，例如 C:\irsdk_stage_1_8_0>'
+# 编译期仅使用 /I"<prefix>\include" /I"<scriptDir>"：桥接侧不再引用 dll_frame 源码树或 third_party\nlohmann_json
 
 # 门禁 1：原生探测进程加载指定 IR_station.dll 后零 CLR 加载校验（须传绝对路径以配合 LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR 加载同目录 IR_analysis.dll）
 .\drivers\dp100_bridge\build-release\dp100_native_probe.exe --check-no-clr `
@@ -548,11 +552,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\drivers\dp100_bridge\build
 
 ## 5.4 `dll_frame_use` 单测、冒烟与启动
 
-当前测试套件按域拆分（共 **141** 个离线单测，全部零硬件）：
+当前测试套件按域拆分（共 **147** 个离线单测，全部零硬件）：
 
 | 文件 | 覆盖域 |
 |---|---|
-| `test_sdk_binding.py` | L1 ctypes 结构体布局、导出函数约定、`IR_GetCaptureStats`、双点 NUC/仿射/闪元算子、追溯 5 字段哈希 |
+| `test_sdk_binding.py` | 官方 `irsdk` re-export（`BINDING_SOURCE`、零 `ctypes.Structure`、`IRSDK_DIR` 前缀/CMake 布局发现）、结构体布局、导出函数约定、`IR_GetCaptureStats`、双点 NUC/仿射/闪元算子、追溯 5 字段哈希 |
 | `test_bench.py` | 台架工作流（寄存器写入字节、批缓存复用、句柄收尾） |
 | `test_detector_adapter.py` | L2 描述符驱动编码器：TC002A 与原版逐字节一致、S07-H1A 差异化编码、描述符校验、`slope_sign` 正/负/auto 收敛 |
 | `test_app.py` | 角色绑定、共享设备、Qt 按钮接线、`write_uncertain` 与采集重试、保电重测 A-B-A |
@@ -564,7 +568,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\drivers\dp100_bridge\build
 ```powershell
 cd D:\ProjectFile\ProjectFile_QDL\sln\module\dll_frame_use
 
-# 1) 全量离线单测（141 个，当前基线全部通过）
+# 1) 全量离线单测（147 个，当前基线全部通过；建议带 IRSDK_DIR 指向已安装前缀）
+$env:IRSDK_DIR = '<IR SDK 安装前缀>'
 & D:\CS\py\.venv_3_12\Scripts\python.exe -m unittest discover -s python/station -p "test_*.py" -v
 
 # 2) 无界面 GUI 冒烟（offscreen，不触碰硬件）
@@ -579,6 +584,37 @@ $env:QT_QPA_PLATFORM="offscreen"
 Copy-Item station.json station.local.json
 & D:\CS\py\.venv_3_12\Scripts\python.exe python/station/gui.py --station station.local.json
 ```
+
+## 5.5 官方 `irsdk` 绑定、`IRSDK_DIR` 与双工位验收脚本
+
+**绑定来源（唯一真相源在 SDK 侧）**：
+
+- `python/station/sdk_binding.py` 不再声明任何 `ctypes.Structure` 或签名表，而是从官方 `irsdk` 包 re-export 全部结构体/枚举/常量/`EXPECTED_SIZES`/`verify_struct_sizes`/`STATION_SIGNATURES`/`ANALYSIS_SIGNATURES`/`STATION_EXPORTS`/`ANALYSIS_EXPORTS`/loader，仅保留工位应用短名（`Geometry`/`Array`/`Source`/`Stamp`/`Batch`/`Dmm`/`PowerReading`/`BlackbodyReading`/`CaptureStats`/`DRIVER_KINDS`/`_call_analysis`/`STRUCT_SIZES`）与追溯字段；`sdk_binding.BINDING_SOURCE == "irsdk"` 可用于报告自证。
+- `irsdk` 发现顺序：① 已在 `sys.path` 上（推荐 `python -m pip install <sdk-prefix>/bindings/python`）；② `$IRSDK_DIR` / `$IR_SDK_ROOT`（支持 `<root>/bindings/python`、`<pkg>/cmake` 与 `<prefix>/lib/cmake/IRSDK` 两种 CMake 布局）；③ 环境变量都未设置时的兼容回退 `<本仓>/../dll_frame/bindings/python`。三者均不可用时报 `ImportError` 并提示 `IRSDK_DIR` / pip 安装。
+- SDK DLL 目录解析（`sdk_binding.default_sdk_dir()`）：`IR_SDK_BIN_DIR` → `IR_SDK_LIB_DIR` → `IRSDK_DIR` → `IR_SDK_ROOT`（经 `irsdk.resolve_sdk_library_dir`）→ 最后才是 `dll_frame/实验/build-release/bin` 开发构建。`station.json` 未写 `sdk_dir` 时 `Bench` 也走同一回退，因此只要设置 `IRSDK_DIR` 即可运行。
+- 显式 `sdk_dir`（`station.json` / `Bench({...})`）为权威值：若该目录不含 `IR_station`+`IR_analysis`，直接报 `FileNotFoundError`，**不会**静默改用 `IRSDK_DIR` 指向的另一个 SDK（避免追溯版本与实载 DLL 不一致）。
+
+```powershell
+$env:IRSDK_DIR = '<IR SDK 安装前缀>'
+# 安装官方绑定（可选；只需一次，之后 IRSDK_DIR 可不再设置）
+& D:\CS\py\.venv_3_12\Scripts\python.exe -m pip install "$env:IRSDK_DIR\bindings\python"
+
+# 双工位虚拟 HIL 验收（先启动：simulators/ir_virtual_station.py --mode serial-map）
+# 专用虚拟 HIL 配置：<virtual-hil>\station.split-pcn.json / <virtual-hil>\station.fpa-dcn.json
+& D:\CS\py\.venv_3_12\Scripts\python.exe tools/verify_dual_station.py split '<virtual-hil>\station.split-pcn.json' `
+  --control-port 29101 --output runs/verification.split.json
+& D:\CS\py\.venv_3_12\Scripts\python.exe tools/verify_dual_station.py fpa '<virtual-hil>\station.fpa-dcn.json' `
+  --control-port 29101 --output runs/verification.fpa.json
+
+# 多系统虚拟 HIL 配置（如 <virtual-hil>\station.dual-virtual.json）同样可用 --system-id 选系统：
+& D:\CS\py\.venv_3_12\Scripts\python.exe tools/verify_dual_station.py split '<virtual-hil>\station.dual-virtual.json' `
+  --system-id split_station --control-port 29101
+
+# 注意：config/bench.example.jsonc 是**实机**双系统模板（探测器 COM5 + FX3 直连），不得传给本脚本：
+#   check_virtual_config 要求虚拟串口映射 COM16/COM17、COM14/COM15、COM10 与 TCP 2101。
+```
+
+> `tools/verify_dual_station.py` 默认以仓库根（`Path(__file__).resolve().parents[1]`）为应用根，从 `station_core` 导入 `Station`/`load_station`（`--system-id` 透传为 `load_station(..., system_id=...)`）、从 `sdk_binding` 导入 `PowerReading`，并对 `127.0.0.1` 控制面显式绕过 HTTP 代理（`urllib.request.build_opener(ProxyHandler({}))`）。所有校验均以 `_require(condition, message)` 抛 `RuntimeError` 实现，**不使用 `assert`**，因此 `python -O` 无法剔除虚拟 HIL / 断电安全检查。
 
 ---
 
@@ -642,7 +678,7 @@ cd D:\ProjectFile\ProjectFile_QDL\sln\module\dll_frame_use
 | `请先在设备上确认设定为 12.00 V、2.000 A` | 设备实际设定偏离 `expected_*` 超出 `±0.05 V` / `±0.02 A` | 在电源面板核对设定值或同步更新 `station.json` 中 `expected_*` |
 | `detector_power 输出未开启` | 预检发现探测器供电处于关闭状态 | 按 6.2 顺序开启制冷机与探测器电源并等满 4 s |
 | `Insufficient disk space` | 磁盘余量 `<= 1 GiB` | 归档或清理已 `.gitignore` 的 `runs/` 目录 |
-| `CDLL` 找不到 `IR_station.dll` | `sdk_dir` 指向未构建目录（默认 Release） | 先运行 5.2 Release 验收脚本生成 `实验/build-release/bin`，或在 `station.local.json` 指向 `build-debug/bin` |
+| `CDLL` 找不到 `IR_station.dll` | 未设 `IRSDK_DIR` / `IR_SDK_BIN_DIR`，且 `sdk_dir` 指向未构建目录（默认 Release） | 设置 `IRSDK_DIR` 指向已安装前缀，或在 `station.local.json` 指向 `build-debug/bin`；显式 `sdk_dir` 不含 DLL 时故意报错而非静默切换 SDK |
 | DMM6500 读数异常或为空 | NI-VISA Runtime 未装或 `visa_resource` 地址不符 | 核对 `USB0::0x05E6::0x6500::04642754::INSTR` 与二极管档状态（稳态约 `0.962 V`） |
 
 ---
@@ -657,11 +693,12 @@ cd D:\ProjectFile\ProjectFile_QDL\sln\module\dll_frame_use
 - [ ] `dll_frame` 工作区完全干净，未混入任何 `optmeas-usb`、`D:\`、`C:\Users\` 等跨仓内部文档或引用。
 
 ### B. `dp100_bridge`（外部电源桥接层）
-- [ ] `build_dp100_bridge.ps1` 成功构建 `ir_dp100_bridge.dll` 与 `dp100_native_probe.exe`。
-- [ ] 4 项门禁全绿：`--check-no-clr --sdk-station (Resolve-Path -LiteralPath '..\dll_frame\实验\build-release\bin\IR_station.dll').Path`、`--test-gate`、`--test-validate …`、`--probe-live … --dll … --serial 1427A905`。
+- [ ] `build_dp100_bridge.ps1 -SdkDir '<IR SDK 安装前缀>'` 成功构建 `ir_dp100_bridge.dll` 与 `dp100_native_probe.exe`（编译期只有 `-I<prefix>\include -I<scriptDir>`，无 `dll_frame` 源码树、无 `third_party/nlohmann_json`）。
+- [ ] 4 项门禁全绿：`--check-no-clr --sdk-station (Resolve-Path -LiteralPath '..\dll_frame\实验\build-release\bin\IR_station.dll').Path`、`--test-gate`、`--test-validate …`（含转义/`\uXXXX`/`\u0000`/尾部垃圾/浮点或布尔 `timeout_ms`/前导零/重复键等负例）、`--probe-live … --dll … --serial 1427A905`。
 
 ### C. `dll_frame_use`（工位应用）
-- [ ] `python -m unittest discover -s python/station -p "test_*.py" -v` **141/141** 通过（见 5.4 表：L1/L2/L3/L3.5/L4 分域套件）。
+- [ ] `IRSDK_DIR`（或 `pip install <sdk>/bindings/python`）可用，`sdk_binding.BINDING_SOURCE == "irsdk"` 且 `sdk_binding.py` 内零 `ctypes.Structure`。
+- [ ] `python -m unittest discover -s python/station -p "test_*.py" -v` **147/147** 通过（见 5.4 表：L1/L2/L3/L3.5/L4 分域套件）。
 - [ ] `python/station/gui.py --smoke` 与 `python/station/app.py --smoke` 退出码均为 `0`（`QT_QPA_PLATFORM=offscreen`）。
 - [ ] GUI 实机启动后「刷新设备读数」正常显示双路 `12.00 V / 2.000 A` 与 DMM `~0.96 V`。
 - [ ] `runs/`、`station.local.json`、`drivers/*/build*/`、`.vscode/` 均被 `.gitignore` 排除。

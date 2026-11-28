@@ -10,11 +10,15 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import csv
 import ctypes as c
+import importlib.util
 import json
+import os
+import re
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -23,12 +27,52 @@ if str(STATION_DIR) not in sys.path:
     sys.path.insert(0, str(STATION_DIR))
 
 import analysis_api  # noqa: E402
+import irsdk  # noqa: E402  (the official binding re-exported by sdk_binding)
 import sdk_binding as sdk  # noqa: E402
 from bench import Bench  # noqa: E402
 
-SDK_BIN_DIR = Path(os.environ.get("IR_SDK_BIN_DIR")
-                   or (STATION_DIR.parents[2] / "dll_frame" / "实验" / "build-release" / "bin"))
+# Explicit ``IR_SDK_BIN_DIR`` wins, otherwise the same discovery the app uses
+# (IR_SDK_LIB_DIR -> IRSDK_DIR -> IR_SDK_ROOT -> sibling dev checkout).
+SDK_BIN_DIR = Path(os.environ.get("IR_SDK_BIN_DIR") or sdk.default_sdk_dir())
 SDK_READY = (SDK_BIN_DIR / "IR_station.dll").is_file() and (SDK_BIN_DIR / "IR_analysis.dll").is_file()
+
+SDK_ENV_VARS = ("IRSDK_DIR", "IR_SDK_ROOT", "IR_SDK_BIN_DIR", "IR_SDK_LIB_DIR")
+USE_ROOT = STATION_DIR.parents[1]
+VERIFY_DUAL_STATION = USE_ROOT / "tools" / "verify_dual_station.py"
+
+
+def _patched_sdk_env(**values):
+    """Patch the SDK discovery environment, dropping every other SDK variable."""
+    env = {key: value for key, value in os.environ.items() if key not in SDK_ENV_VARS}
+    env.update(values)
+    return mock.patch.dict(os.environ, env, clear=True)
+
+
+def _fake_sdk_prefix(root):
+    """Create a disposable SDK prefix layout: <root>/bin/{IR_station,IR_analysis}.dll."""
+    prefix = Path(root)
+    (prefix / "bin").mkdir(parents=True, exist_ok=True)
+    for name in ("IR_station.dll", "IR_analysis.dll"):
+        (prefix / "bin" / name).write_bytes(b"")
+    return prefix
+
+
+def _fake_installed_cmake_package(prefix):
+    """Add the real CMake install layout: <prefix>/lib/cmake/IRSDK/IRSDK{Config,Targets}.cmake."""
+    package = Path(prefix) / "lib" / "cmake" / "IRSDK"
+    package.mkdir(parents=True, exist_ok=True)
+    (package / "IRSDKConfig.cmake").write_text("# IRSDK package config\n", encoding="utf-8")
+    (package / "IRSDKTargets.cmake").write_text("# IRSDK imported targets\n", encoding="utf-8")
+    return package
+
+
+def _fake_archive_cmake_package(root):
+    """Add the CMake archive layout: <root>/cmake/IRSDKConfig.cmake next to <root>/bin."""
+    archive = _fake_sdk_prefix(root)
+    (archive / "cmake").mkdir(parents=True, exist_ok=True)
+    (archive / "cmake" / "IRSDKConfig.cmake").write_text("# IRSDK package config\n",
+                                                         encoding="utf-8")
+    return archive
 
 REQUIRED_STATION_API = (
     "IR_StationVersion", "IR_RequestStop", "IR_StopFrames", "IR_SetFrameQueueCapacity",
@@ -112,6 +156,10 @@ class SdkLibraryTests(unittest.TestCase):
         self.assertIsNone(versions["error"])
         self.assertEqual(versions["station"], self.libs.station_version)
         self.assertEqual(versions["analysis"], self.libs.analysis_version)
+        # ``sdk_dir`` stays the station-app name; ``library_dir`` mirrors the official binding.
+        self.assertEqual(versions["sdk_dir"], str(self.libs.sdk_dir))
+        self.assertEqual(versions["library_dir"], str(self.libs.library_dir))
+        self.assertEqual(Path(self.libs.sdk_dir), Path(self.libs.library_dir))
 
         missing = sdk.sdk_versions(Path(tempfile.gettempdir()) / "ir_sdk_missing_dir")
         self.assertIsNone(missing["station"])
@@ -328,6 +376,132 @@ class TraceabilityTests(unittest.TestCase):
         self.assertEqual(sdk.statistics_mode(1), "sample")
         self.assertEqual(sdk.statistics_mode("0"), "population")
         self.assertEqual(sdk.statistics_mode(2), "sample")
+
+
+class OfficialBindingTests(unittest.TestCase):
+    """The station app must consume the SDK-shipped ``irsdk`` binding, not its own ABI copy."""
+
+    def test_binding_source_is_the_official_package(self):
+        self.assertEqual(sdk.BINDING_SOURCE, "irsdk")
+        self.assertEqual(sdk._irsdk, irsdk)
+        self.assertIs(sdk.IRGeometry, irsdk.IRGeometry)
+        self.assertIs(sdk.IRPowerReading, irsdk.IRPowerReading)
+        self.assertIs(sdk.IRArrayView, irsdk.IRArrayView)
+        self.assertIs(sdk.verify_struct_sizes, irsdk.verify_struct_sizes)
+        self.assertEqual(sdk.EXPECTED_SIZES, irsdk.EXPECTED_SIZES)
+        self.assertEqual(sdk.STRUCT_SIZES, irsdk.STRUCT_SIZES)
+        self.assertIs(sdk.STATION_SIGNATURES, irsdk.STATION_SIGNATURES)
+        self.assertIs(sdk.ANALYSIS_SIGNATURES, irsdk.ANALYSIS_SIGNATURES)
+        self.assertIs(sdk.STATION_EXPORTS, irsdk.STATION_EXPORTS)
+        self.assertIs(sdk.ANALYSIS_EXPORTS, irsdk.ANALYSIS_EXPORTS)
+        self.assertIs(sdk.call_sdk, irsdk.call_sdk)
+        self.assertIs(sdk._call_analysis, irsdk.call_sdk)
+        self.assertIs(sdk.error_text, irsdk.error_text)
+        self.assertIs(sdk.status_name, irsdk.status_name)
+        self.assertIs(sdk.resolve_sdk_library_dir, irsdk.resolve_sdk_library_dir)
+        self.assertIs(sdk.bind_station_dll, irsdk.bind_station_dll)
+        self.assertIs(sdk.bind_analysis_dll, irsdk.bind_analysis_dll)
+        self.assertIs(sdk.load_station, irsdk.load_station)
+        self.assertIs(sdk.load_analysis, irsdk.load_analysis)
+        for name in ("D", "I", "I64", "U8", "U16", "U32", "U64", "HANDLE", "P"):
+            self.assertIs(getattr(sdk, name), getattr(irsdk, name), name)
+
+    def test_station_short_aliases_point_at_the_official_classes(self):
+        for short, official in (("Geometry", "IRGeometry"), ("Array", "IRArrayView"),
+                                ("Source", "IRFrameSourceInfo"), ("Stamp", "IRFrameStamp"),
+                                ("Batch", "IRFrameBatchView"), ("Dmm", "IRDmmReading"),
+                                ("PowerReading", "IRPowerReading"),
+                                ("BlackbodyReading", "IRBlackbodyReading"),
+                                ("CaptureStats", "IRCaptureStats")):
+            self.assertIs(getattr(sdk, short), getattr(irsdk, official), short)
+        self.assertEqual(sdk.DRIVER_KINDS, irsdk.DRIVER_KINDS)
+
+    def test_sdk_binding_duplicates_no_ctypes_layout_or_signature_table(self):
+        source = (STATION_DIR / "sdk_binding.py").read_text(encoding="utf-8")
+        # No ctypes.Structure subclass and no _fields_ layout may be declared here.
+        self.assertIsNone(re.search(r"class\s+\w+\s*\([^)]*Structure[^)]*\)", source))
+        self.assertNotIn("_fields_", source)
+        self.assertNotIn("class IR", source)
+        # Signature tables and ABI size maps must come from irsdk, not be re-typed here.
+        self.assertNotIn("IR_OpenFrames", source)
+        self.assertNotIn('"IRGeometry": 12', source)
+
+    def test_irsdk_dir_prefix_and_cmake_layouts_are_discovered(self):
+        prefix = _fake_sdk_prefix(self.enterContext(tempfile.TemporaryDirectory()))
+        expected_library_dir = (prefix / "bin").resolve()
+        bindings = (prefix / "bindings" / "python").resolve()
+
+        def assert_resolves_to_prefix():
+            self.assertEqual(Path(sdk.default_sdk_dir()).resolve(), expected_library_dir)
+            self.assertEqual([Path(path).resolve() for path in sdk.irsdk_search_paths()],
+                             [bindings])
+
+        # 1) plain install prefix
+        with _patched_sdk_env(IRSDK_DIR=str(prefix)):
+            assert_resolves_to_prefix()
+            self.assertEqual(Path(sdk._requested_library_dir(prefix)).resolve(),
+                             expected_library_dir)
+
+        # 2) the real installed CMake layout <prefix>/lib/cmake/IRSDK with IRSDKConfig.cmake and
+        #    IRSDKTargets.cmake present (this is the case the generic Config probe used to break).
+        cmake_package = _fake_installed_cmake_package(prefix)
+        with _patched_sdk_env(IRSDK_DIR=str(cmake_package)):
+            assert_resolves_to_prefix()
+            self.assertEqual(Path(sdk._requested_library_dir(cmake_package)).resolve(),
+                             expected_library_dir)
+            self.assertEqual(Path(sdk._install_prefix(cmake_package)).resolve(),
+                             prefix.resolve())
+            self.assertEqual(Path(sdk._install_prefix(cmake_package / "IRSDKConfig.cmake"))
+                             .resolve(), prefix.resolve())
+
+        # 3) CMake archive layout <archive>/cmake/IRSDKConfig.cmake
+        archive = _fake_archive_cmake_package(self.enterContext(tempfile.TemporaryDirectory()))
+        archive_bindings = (archive / "bindings" / "python").resolve()
+        with _patched_sdk_env(IRSDK_DIR=str(archive / "cmake")):
+            self.assertEqual(Path(sdk.default_sdk_dir()).resolve(), (archive / "bin").resolve())
+            self.assertEqual([Path(path).resolve() for path in sdk.irsdk_search_paths()],
+                             [archive_bindings])
+            self.assertEqual(Path(sdk._requested_library_dir(archive / "cmake")).resolve(),
+                             (archive / "bin").resolve())
+
+        # 4) IR_SDK_ROOT is honoured the same way
+        with _patched_sdk_env(IR_SDK_ROOT=str(prefix)):
+            assert_resolves_to_prefix()
+
+        # 5) a misconfigured IR_SDK_BIN_DIR must not mask a valid IRSDK_DIR
+        with _patched_sdk_env(IR_SDK_BIN_DIR=str(prefix / "does-not-exist"),
+                              IRSDK_DIR=str(cmake_package)):
+            assert_resolves_to_prefix()
+
+    def test_explicit_sdk_dir_is_authoritative_over_the_environment(self):
+        prefix = _fake_sdk_prefix(self.enterContext(tempfile.TemporaryDirectory()))
+        missing = Path(self.enterContext(tempfile.TemporaryDirectory())) / "no-sdk-here"
+        with _patched_sdk_env(IRSDK_DIR=str(prefix)):
+            with self.assertRaises(FileNotFoundError):
+                sdk.load_sdk(missing)
+            versions = sdk.sdk_versions(missing)
+            self.assertIsNone(versions["station"])
+            self.assertTrue(versions["error"])
+
+    def test_verify_dual_station_imports_cleanly(self):
+        self.assertTrue(VERIFY_DUAL_STATION.is_file(), VERIFY_DUAL_STATION)
+        spec = importlib.util.spec_from_file_location("verify_dual_station", VERIFY_DUAL_STATION)
+        module = importlib.util.module_from_spec(spec)
+        with mock.patch.object(sys, "dont_write_bytecode", True):  # never leave tools/__pycache__
+            spec.loader.exec_module(module)
+        self.assertTrue(callable(module.main))
+        self.assertEqual(Path(module._resolve_station_app(None)).resolve(), USE_ROOT.resolve())
+        self.assertFalse(hasattr(module, "urlopen"))  # loopback goes through a proxy-free opener
+
+        # ``python -O`` must not be able to strip the virtual-HIL / power-off checks, and the
+        # multi-system bench template needs an explicit --system-id selector.
+        source = VERIFY_DUAL_STATION.read_text(encoding="utf-8")
+        self.assertNotIn("\n    assert ", source)
+        self.assertIn("--system-id", source)
+        self.assertIn("system_id=args.system_id", source)
+        with self.assertRaises(RuntimeError):
+            module._require(False, "verification failed")
+        self.assertIsNone(module._require(True, "never raised"))
 
 
 if __name__ == "__main__":

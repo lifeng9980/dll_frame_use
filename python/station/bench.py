@@ -42,6 +42,7 @@ from sdk_binding import (  # noqa: F401 - re-exported for backwards compatibilit
     Stamp,
     PowerReading,
     call_sdk,
+    default_sdk_dir,
     load_sdk,
 )
 
@@ -122,7 +123,10 @@ class Bench:
         self.camera = None
         self._batch_cache = None
         self._preview_cache = None
-        path = Path(config["sdk_dir"]).resolve()
+        # ``station.json`` may omit ``sdk_dir``: fall back to IR_SDK_BIN_DIR / IR_SDK_LIB_DIR /
+        # IRSDK_DIR / IR_SDK_ROOT (then the sibling dev checkout) instead of failing.
+        configured_sdk_dir = config.get("sdk_dir")
+        path = Path(configured_sdk_dir).resolve() if configured_sdk_dir else default_sdk_dir()
         self.libraries = load_sdk(path)
         self.station = self.libraries.station
         self.analysis = self.libraries.analysis
