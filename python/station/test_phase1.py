@@ -938,8 +938,12 @@ threading.Event().wait()
         window.submit(window.station.telemetry, window.show_equipment)
         window.future.result(timeout=2)
         window.tick()
-        for key in ("detector_power", "cooler_power"):
-            self.assertTrue(all(not button.isEnabled() for button in window.power_buttons[key]))
+        # Unbound manual detector: ON stays disabled, OFF becomes the operator attestation button.
+        on_btn, off_btn = window.power_buttons["detector_power"]
+        self.assertFalse(on_btn.isEnabled())
+        self.assertTrue(off_btn.isEnabled())
+        self.assertEqual(off_btn.text(), "确认已断电")
+        self.assertTrue(all(not button.isEnabled() for button in window.power_buttons["cooler_power"]))
         self.assertIn("待人工确认", window.power_labels["detector_power"].text())
         self.assertIsNotNone(qt_app)
 

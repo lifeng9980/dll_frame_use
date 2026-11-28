@@ -8,6 +8,45 @@ import time
 
 VALID_SEVERITIES = ("NO_ALARM", "MINOR", "MAJOR", "INVALID")
 
+# Single station-wide definition of "the output is really off".
+DEFAULT_POWER_OFF_MAX_CURRENT_A = 0.01
+
+
+def validate_power_off_limit(value, name="off_current_max_a"):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} 必须为有限非负数，当前为 {value!r}")
+    num = float(value)
+    if not math.isfinite(num) or num < 0.0:
+        raise ValueError(f"{name} 必须为有限非负数，当前为 {value!r}")
+    return num
+
+
+def check_power_off_reading(reading, max_current_a=DEFAULT_POWER_OFF_MAX_CURRENT_A):
+    """Strict "output is off" predicate: explicit ``enabled is False`` + finite residual current.
+
+    Returns ``(passed, reason, current_a)`` where ``reason`` is ``None`` on success, one of
+    ``enabled_output`` / ``missing_or_enabled_output`` / ``invalid_current`` /
+    ``residual_current_exceeded`` otherwise.  A missing measurement is never coerced to ``0.0``.
+    """
+    limit = validate_power_off_limit(max_current_a, "off_current_max_a")
+    if not isinstance(reading, dict):
+        return False, "missing_or_enabled_output", None
+    enabled = reading.get("enabled")
+    if enabled is not False:
+        return False, ("enabled_output" if enabled is True else "missing_or_enabled_output"), None
+    raw_cur = reading.get("current")
+    if raw_cur is None or isinstance(raw_cur, bool) or isinstance(raw_cur, (str, bytes)):
+        return False, "invalid_current", None
+    try:
+        value = float(raw_cur)
+    except (TypeError, ValueError):
+        return False, "invalid_current", None
+    if not math.isfinite(value):
+        return False, "invalid_current", None
+    if abs(value) <= limit:
+        return True, None, value
+    return False, "residual_current_exceeded", value
+
 
 def _finite_positive(value, name):
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)) or float(value) <= 0:

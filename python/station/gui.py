@@ -157,8 +157,10 @@ class Window(W.QMainWindow):
             left.addWidget(label)
             if key != "dmm":
                 pair = W.QHBoxLayout()
+                unbound_manual = (mode == "manual" and roles.get(key, {}).get("device") is None)
                 on_btn = self.button(pair, "开启输出", lambda key=key: self.toggle(key, True))
-                off_btn = self.button(pair, "关闭输出", lambda key=key: self.toggle(key, False))
+                off_btn = self.button(pair, "确认已断电" if unbound_manual else "关闭输出",
+                                      lambda key=key: self.toggle(key, False))
                 self.power_buttons[key] = (on_btn, off_btn)
                 left.addLayout(pair)
         self.button(left, "刷新设备读数", lambda: self.submit(self.station.telemetry, self.show_equipment))
@@ -288,12 +290,15 @@ class Window(W.QMainWindow):
                 button.setEnabled(enabled)
         for key, (on_btn, off_btn) in self.power_buttons.items():
             own = self.station.ownership.get(key)
+            role_cfg = (self.station.config.get("roles") or {}).get(key) or {}
+            # An unbound manual supply has no readback instrument: OFF is an operator attestation.
+            unbound_manual = (own is not None and own.mode == "manual" and not own.isolated
+                              and role_cfg.get("device") is None)
             can_write = (own.mode == "managed" and own.write_authority and not own.isolated) if own else (
                 self.station._role_mode(key) == "managed"
             )
-            allow = enabled and can_write
-            on_btn.setEnabled(allow)
-            off_btn.setEnabled(allow)
+            on_btn.setEnabled(enabled and can_write)
+            off_btn.setEnabled((enabled and can_write) or (enabled and unbound_manual))
 
     def button(self, layout, name, callback):
         button = W.QPushButton(name)
@@ -366,6 +371,20 @@ class Window(W.QMainWindow):
             return
         role_cfg = self.station.config["roles"][key]
         model = role_cfg.get("label") or key
+        if not enabled and self.station._role_mode(key) == "manual" and role_cfg.get("device") is None:
+            operator, accepted = W.QInputDialog.getText(
+                self, "确认已断电", f"请输入操作员姓名以确认 {model} 已断电：")
+            if not accepted:
+                return
+            operator = (operator or "").strip()
+            if not operator:
+                W.QMessageBox.warning(self, "确认已断电", "操作员姓名不能为空")
+                return
+            self.submit(
+                lambda: {key: self.station.confirm_manual_power_off(
+                    key, operator=operator, manual_confirmed=True)},
+                self.show_equipment)
+            return
         action = "开启" if enabled else "关闭"
         if W.QMessageBox.question(self, "切换电源输出", f"{action} {model}输出？") == W.QMessageBox.StandardButton.Yes:
             self.submit(lambda: self.station.output(key, enabled), self.show_equipment)

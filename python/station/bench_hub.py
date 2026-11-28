@@ -24,6 +24,11 @@ import json5
 
 from bench import Bench
 from config_loader import canonical_endpoint_key, load_station
+from powers import (
+    DEFAULT_POWER_OFF_MAX_CURRENT_A,
+    check_power_off_reading,
+    validate_power_off_limit,
+)
 
 DRIVERS = {
     "it6332a": ("power", (1, 2, 3)),
@@ -81,12 +86,15 @@ class WriteRequest:
 class DeviceWorker:
     """Reserve one queue slot for the wakeup that drains durable safety work."""
 
-    def __init__(self, name, max_depth, bench):
+    def __init__(self, name, max_depth, bench, on_safety_error=None):
         self._queue = PriorityQueue(maxsize=max_depth + 1)
         self._slots = threading.BoundedSemaphore(max_depth)
         self._sequence = count()
-        self.thread = threading.Thread(target=self._run, name=f"BenchHub:{name}")
+        self.thread = threading.Thread(target=self._run, name=f"BenchHub:{name}", daemon=True)
         self._bench = bench
+        self._name = name
+        self._on_safety_error = on_safety_error
+        self._stop_requested = threading.Event()
 
     def submit(self, priority, deadline, operation):
         if not self._slots.acquire(blocking=False):
@@ -104,12 +112,21 @@ class DeviceWorker:
 
     def _run(self):
         try:
-            while True:
+            while not self._stop_requested.is_set():
                 _, _, deadline, operation, result = self._queue.get()
-                if operation is None:
+                if self._stop_requested.is_set() or operation is None:
                     return
                 if result is None:
-                    operation(self._bench)
+                    try:
+                        operation(self._bench)
+                    except Exception as error:
+                        # A safety operation must never kill the worker thread: isolate instead.
+                        LOG.warning("Safety worker %s failed: %s", self._name, error)
+                        if self._on_safety_error is not None:
+                            try:
+                                self._on_safety_error(self._name, error)
+                            except Exception:
+                                LOG.exception("Safety worker %s error handler failed", self._name)
                     continue
                 self._slots.release()
                 if not result.set_running_or_notify_cancel():
@@ -123,12 +140,21 @@ class DeviceWorker:
         finally:
             self._bench.close()
 
-    def close(self):
+    def close(self, timeout=None):
+        """Stop the worker without ever blocking the caller indefinitely."""
+        self._stop_requested.set()
         if self.thread.ident is None:
             self._bench.close()
-        else:
-            self._queue.put((100, next(self._sequence), None, None, None))
-            self.thread.join()
+            return
+        try:
+            self._queue.put_nowait((100, next(self._sequence), None, None, None))
+        except Full:
+            LOG.warning("BenchHub worker %s queue is full; skipping the stop sentinel", self._name)
+        self.thread.join(timeout=timeout)
+        if self.thread.is_alive():
+            # Never close the bench handle underneath a still-running operation, never hang forever.
+            LOG.warning("BenchHub worker %s did not stop within the shutdown budget; abandoning it",
+                        self._name)
 
 
 class BenchHub:
@@ -136,17 +162,20 @@ class BenchHub:
 
     def __init__(self, config, *, token, port=29200, ledger_path="hub_ledger.json",
                  admin_token=None, max_queue_depth=32, watchdog_interval_s=0.5,
-                 request_timeout_s=4.0, standby_c=25.0, bench_factory=Bench):
+                 request_timeout_s=4.0, standby_c=25.0, shutdown_timeout_s=15.0,
+                 bench_factory=Bench):
         if not token or admin_token == token:
             raise ValueError("Hub needs a nonempty token and a distinct optional admin token")
         if type(max_queue_depth) is not int or max_queue_depth < 1:
             raise ValueError("max_queue_depth must be a positive integer")
-        if not all(math.isfinite(n) and n > 0 for n in (watchdog_interval_s, request_timeout_s)):
+        if not all(math.isfinite(n) and n > 0
+                   for n in (watchdog_interval_s, request_timeout_s, shutdown_timeout_s)):
             raise ValueError("Hub intervals must be finite and positive")
         self.token = token.encode("utf-8")
         self.admin_token = admin_token.encode("utf-8") if admin_token else None
         self.watchdog_interval_s = watchdog_interval_s
         self.request_timeout_s = request_timeout_s
+        self.shutdown_timeout_s = shutdown_timeout_s
         self.standby_c = finite(standby_c, "standby_c")
         self.devices = {name: deepcopy(cfg) for name, cfg in config["devices"].items() if cfg.get("shared")}
         if not self.devices:
@@ -165,9 +194,13 @@ class BenchHub:
             self._keys.update((kind, name, channel) for channel in channels)
 
         self._lock = threading.Lock()
+        self._close_lock = threading.Lock()
         self._safety_changed = threading.Condition(self._lock)
         self._http_slots = threading.BoundedSemaphore(64)
         self._dependencies = {}
+        self._off_limits = {}
+        self._safety_inflight = set()
+        self._ledger_released = False
         self._unsafe_auto_shutdown = set()
         self._read_only_resources = set()
         self._configured_topology = False
@@ -188,6 +221,8 @@ class BenchHub:
         self._isolations = {}
         self._observations = {}
         self._workers = {}
+        self._close_drain_thread = None
+        self._close_drained = False
         self._ledger = Path(ledger_path).resolve()
         try:
             self._lock_ledger()
@@ -195,7 +230,8 @@ class BenchHub:
             self._configure_topology(config)
             self._persist()
             for name in self.devices:
-                self._workers[name] = DeviceWorker(name, max_queue_depth, bench_factory(config))
+                self._workers[name] = DeviceWorker(name, max_queue_depth, bench_factory(config),
+                                                   on_safety_error=self._on_worker_safety_error)
             self._server = ThreadingHTTPServer(("127.0.0.1", port), HubHandler)
             self._server.hub = self
             self.url = f"http://127.0.0.1:{self._server.server_port}"
@@ -229,6 +265,14 @@ class BenchHub:
                     configured.add(key)
                     if role.get("mode", "managed") == "managed":
                         managed.add(key)
+                    if key[0] == "power":
+                        limit = validate_power_off_limit(
+                            role.get("off_current_max_a", DEFAULT_POWER_OFF_MAX_CURRENT_A))
+                        # Shared channels must keep the strictest limit any system declared.
+                        if key in self._off_limits:
+                            self._off_limits[key] = min(self._off_limits[key], limit)
+                        else:
+                            self._off_limits[key] = limit
             cooler = roles.get("cooler_power")
             if cooler is None:
                 continue
@@ -261,6 +305,9 @@ class BenchHub:
         self._ledger_lock = stream
 
     def _persist(self):
+        if self._ledger_released:
+            # A hub that timed out on shutdown must never overwrite a replacement hub's ledger.
+            raise HubError(503, "BUSY: BenchHub ledger released")
         state = {
             "version": 1,
             "epoch": self._epoch,
@@ -326,45 +373,139 @@ class BenchHub:
         with self._lock:
             for device_id in {key[1] for key in self._probe}:
                 self._schedule_safety(device_id)
-        self._watchdog = threading.Thread(target=self._watch, name="BenchHub:watchdog")
+        self._watchdog = threading.Thread(target=self._watch, name="BenchHub:watchdog", daemon=True)
         self._watchdog.start()
         self._server_thread = threading.Thread(target=self._server.serve_forever,
-                                               kwargs={"poll_interval": 0.05}, name="BenchHub:http")
+                                               kwargs={"poll_interval": 0.05}, name="BenchHub:http",
+                                               daemon=True)
         self._server_thread.start()
         return self
 
-    def close(self):
-        if self._closed.is_set():
+    def _run_close_drain(self, deadline):
+        """Join the running drain or start a new bounded one; never run _persist() on the caller."""
+        if self._close_drained:
             return
-        self._closed.set()
-        if self._server_thread is not None:
-            self._server.shutdown()
-            self._server_thread.join()
-        if self._server is not None:
-            self._server.server_close()
-        if self._watchdog is not None:
-            self._watchdog.join()
+        thread = self._close_drain_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        if self._close_drained or (thread is not None and thread.is_alive()):
+            return
+        # The previous attempt finished without draining (lock contention or error): retry once.
+        self._close_drain_thread = threading.Thread(
+            target=self._close_drain_worker, args=(deadline,),
+            name="BenchHub:close-drain", daemon=True)
+        self._close_drain_thread.start()
+        self._close_drain_thread.join(timeout=max(0.0, deadline - time.monotonic()))
+
+    def _any_thread_alive(self):
+        threads = [self._server_thread, self._watchdog, self._close_drain_thread]
+        threads.extend(worker.thread for worker in self._workers.values())
+        return any(thread is not None and thread.is_alive() for thread in threads)
+
+    def _close_drain_worker(self, deadline):
+        acquired = self._lock.acquire(timeout=max(0.0, deadline - time.monotonic()))
+        if not acquired:
+            LOG.warning("BenchHub lock still held at shutdown; skipping the safety drain")
+            return
         try:
-            if self._server_thread is not None:
-                with self._safety_changed:
-                    if self._leases:
-                        leases = sorted(self._leases.values(), key=lambda lease: self._shutdown_rank(lease["_key"]))
-                        for lease in leases:
-                            self._retire(lease)
-                        try:
-                            self._commit_safety()
-                        except HubError:
-                            LOG.exception("Shutdown ledger unavailable; draining queued safety operations")
-                    while self._pending:
-                        self._schedule_pending()
-                        self._safety_changed.wait(timeout=self.watchdog_interval_s)
+            self._drain_on_close(deadline)
+            self._close_drained = True
+        except Exception:
+            LOG.exception("BenchHub shutdown safety drain failed")
         finally:
+            self._lock.release()
+
+    def _shutdown(self, deadline):
+        if self._server is not None and self._server_thread is not None and self._server_thread.is_alive():
+            # shutdown() must not block the caller: bound it like every other join.
+            stopper = threading.Thread(target=self._server.shutdown, daemon=True,
+                                       name="BenchHub:http-stop")
+            stopper.start()
+            stopper.join(timeout=max(0.0, deadline - time.monotonic()))
+            if stopper.is_alive():
+                LOG.warning("BenchHub HTTP shutdown call did not return within the shutdown budget")
+        if self._server_thread is not None:
+            self._server_thread.join(timeout=max(0.0, deadline - time.monotonic()))
+            if self._server_thread.is_alive():
+                LOG.warning("BenchHub HTTP thread did not stop within the shutdown budget")
+        if self._server is not None:
             try:
-                for worker in self._workers.values():
-                    worker.close()
-            finally:
-                if self._ledger_lock is not None:
-                    self._ledger_lock.close()
+                self._server.server_close()
+            except Exception:
+                LOG.exception("BenchHub HTTP socket close failed")
+        if self._watchdog is not None:
+            self._watchdog.join(timeout=max(0.0, deadline - time.monotonic()))
+            if self._watchdog.is_alive():
+                LOG.warning("BenchHub watchdog did not stop within the shutdown budget")
+        if self._server_thread is not None and not self._close_drained:
+            self._run_close_drain(deadline)
+            if self._close_drain_thread is not None and self._close_drain_thread.is_alive():
+                LOG.warning("BenchHub shutdown drain did not finish within the budget")
+        # Keep workers alive until the drain has actually run: a retry close() enqueues the leased
+        # safety OFF work onto these very workers, so stopping them early would isolate instead.
+        if self._server_thread is None or self._close_drained:
+            for worker in self._workers.values():
+                worker.close(timeout=max(0.0, deadline - time.monotonic()))
+        # The ledger may only be released when nothing in this Hub can still touch it.
+        if self._any_thread_alive():
+            LOG.error("BenchHub threads still alive at shutdown; keeping the ledger lock open")
+            return
+        ledger_acquired = self._lock.acquire(timeout=max(0.0, deadline - time.monotonic()))
+        if not ledger_acquired:
+            # A still-running thread (e.g. stuck in _persist) owns the lock: keep the file
+            # lock open so a replacement Hub cannot share a ledger this process may still
+            # write to.
+            LOG.error("BenchHub lock still held; keeping the ledger lock open")
+            return
+        try:
+            self._ledger_released = True
+        finally:
+            self._lock.release()
+        try:
+            if self._ledger_lock is not None:
+                self._ledger_lock.close()
+        except Exception:
+            LOG.exception("BenchHub ledger lock release failed")
+        finally:
+            self._ledger_lock = None
+
+    def close(self):
+        deadline = time.monotonic() + self.shutdown_timeout_s
+        if not self._close_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            LOG.warning("Concurrent BenchHub.close() still running; shutdown remains bounded")
+            return
+        try:
+            if (self._closed.is_set() and self._ledger_lock is None
+                    and not self._any_thread_alive()):
+                return
+            self._closed.set()
+            self._shutdown(deadline)
+        finally:
+            self._close_lock.release()
+
+    def _drain_on_close(self, deadline):
+        """Retire leases and drain queued safety work while ``self._lock`` is held by the caller."""
+        if self._leases:
+            leases = sorted(self._leases.values(), key=lambda lease: self._shutdown_rank(lease["_key"]))
+            for lease in leases:
+                self._retire(lease)
+            try:
+                self._commit_safety()
+            except HubError:
+                LOG.exception("Shutdown ledger unavailable; draining queued safety operations")
+        while self._pending:
+            if time.monotonic() >= deadline:
+                stuck = len(self._pending)
+                self._abandon_pending(
+                    "shutdown safety drain timed out",
+                    HubError(504, "Shutdown safety drain timed out"),
+                )
+                LOG.warning("Shutdown safety drain timed out with %d pending resource(s)", stuck)
+                break
+            self._schedule_pending()
+            self._safety_changed.wait(
+                timeout=min(self.watchdog_interval_s, max(0.01, deadline - time.monotonic()))
+            )
 
     @staticmethod
     def _public_lease(lease):
@@ -585,6 +726,48 @@ class BenchHub:
                 finally:
                     self._schedule_pending()
 
+    def _abandon_pending(self, reason, error):
+        """Isolate and stop waiting for safety cleanup that cannot complete in time (lock held)."""
+        for key in list(self._pending):
+            effective_reason = f"{reason} (in-flight)" if key in self._safety_inflight else reason
+            self._mark_isolated(key, effective_reason, "software")
+            del self._pending[key]
+            self._waking.discard(key[1])
+            waiter = self._cleanup_waiters.pop(key, None)
+            if waiter is not None and not waiter.done():
+                waiter.set_exception(error)
+        try:
+            self._persist()
+        except HubError:
+            LOG.warning("Could not persist isolated safety drain state", exc_info=True)
+        self._safety_changed.notify_all()
+
+    def _on_worker_safety_error(self, device_id, error):
+        """Keep the worker alive: isolate every resource of a device whose safety task crashed.
+
+        An existing operator/external handoff isolation is never overwritten: its reason, owner and
+        handoff token stay valid so the operator can still complete the handoff.
+        """
+        with self._lock:
+            self._waking.discard(device_id)
+            reason = f"safety worker failed: {error}"
+            for key in [item for item in self._keys if item[1] == device_id]:
+                existing = self._isolations.get(key)
+                if existing is not None and existing.get("shutdown_owner") in ("operator", "external"):
+                    existing["worker_error"] = str(error)
+                else:
+                    self._mark_isolated(key, reason, "software")
+                if key in self._pending:
+                    del self._pending[key]
+                    waiter = self._cleanup_waiters.pop(key, None)
+                    if waiter is not None and not waiter.done():
+                        waiter.set_exception(HubError(423, reason))
+            try:
+                self._persist()
+            except HubError:
+                LOG.warning("Could not persist safety worker isolation for %s", device_id, exc_info=True)
+            self._safety_changed.notify_all()
+
     def _schedule_safety(self, device_id):
         if device_id not in self._waking:
             self._waking.add(device_id)
@@ -612,7 +795,21 @@ class BenchHub:
                 elif key[0] == "power":
                     budget = max(2.0 * self.request_timeout_s, 1.0)
                     with self._verified_dependency_off(bench, key, time.monotonic() + budget):
-                        self._power_output(bench, key, False)
+                        # Fence late OFF dispatches under one lock: abandonment/isolation wins over
+                        # a cleanup that reached the dispatch point after its pending entry vanished.
+                        with self._lock:
+                            abandoned = (key not in self._pending or key in self._isolations
+                                         or self._ledger_released)
+                            if not abandoned:
+                                self._safety_inflight.add(key)
+                        if abandoned:
+                            LOG.warning("Skipping abandoned safety OFF for %r", key)
+                        else:
+                            try:
+                                self._power_output(bench, key, False)
+                            finally:
+                                with self._lock:
+                                    self._safety_inflight.discard(key)
                 else:
                     self._blackbody_set(bench, key, self.standby_c)
                     self._sample(bench, key)
@@ -621,24 +818,26 @@ class BenchHub:
                 self._observe(key, error=error)
             if cleanup:
                 with self._lock:
+                    abandoned = key not in self._pending
                     self._pending.pop(key, None)
-                    if error is not None and key not in self._isolations:
+                    if error is not None and not abandoned and key not in self._isolations:
                         self._mark_isolated(key, f"cleanup failed: {error}", "software")
                     waiter = self._cleanup_waiters.pop(key, None)
-                    try:
-                        self._persist()
-                    except HubError as failure:
-                        if waiter is not None:
-                            waiter.set_exception(failure)
-                    else:
-                        if waiter is not None:
-                            if error is None:
-                                waiter.set_result({"released": True, "cleanup_pending": False, "cleanup_confirmed": True})
-                            else:
-                                waiter.set_exception(HubError(423, f"Cleanup failed: {error}"))
-                    finally:
-                        self._schedule_pending()
-                        self._safety_changed.notify_all()
+                    persisted = False
+                    if not self._ledger_released:
+                        try:
+                            self._persist()
+                            persisted = True
+                        except HubError as failure:
+                            if waiter is not None and not waiter.done():
+                                waiter.set_exception(failure)
+                    if waiter is not None and not waiter.done() and persisted:
+                        if error is None:
+                            waiter.set_result({"released": True, "cleanup_pending": False, "cleanup_confirmed": True})
+                        else:
+                            waiter.set_exception(HubError(423, f"Cleanup failed: {error}"))
+                    self._schedule_pending()
+                    self._safety_changed.notify_all()
 
     @contextmanager
     def _verified_dependency_off(self, bench, key, deadline):
@@ -658,10 +857,22 @@ class BenchHub:
                     raise HubError(502, "Detector dependency readback timed out") from error
                 except Exception as error:
                     raise HubError(502, f"Detector dependency readback failed: {error}") from error
+                if not isinstance(reading, dict):
+                    raise HubError(502, "Detector dependency readback failed: output state unknown")
                 if reading.get("enabled") is True:
                     raise HubError(409, "Detector dependency remained powered ON")
                 if reading.get("enabled") is not False:
                     raise HubError(502, "Detector dependency readback failed: output state unknown")
+                limit = self._off_limits.get(dep, DEFAULT_POWER_OFF_MAX_CURRENT_A)
+                passed, reason, current = check_power_off_reading(reading, limit)
+                if not passed:
+                    if reason == "residual_current_exceeded":
+                        raise HubError(
+                            409,
+                            f"Detector dependency residual current {abs(current):.4f} A"
+                            f" exceeds {limit:.4f} A",
+                        )
+                    raise HubError(502, "Detector dependency readback failed: current unknown or non-finite")
             yield
         finally:
             if dep is not None:

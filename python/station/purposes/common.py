@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import inspect
 import json
 import math
 import os
@@ -29,6 +30,7 @@ from ctypes import byref
 import urllib.error
 import urllib.request
 from config_loader import load_analysis_config, load_station, validate_calc_integration_sync
+from powers import check_power_off_reading
 from sdk_binding import default_sdk_dir, traceability_metadata
 from station_core import Station
 
@@ -180,10 +182,14 @@ def evaluate_power_on(reading, threshold_a):
 
 
 def evaluate_power_off(reading, threshold_a):
-    current = float(reading.get("current") or 0.0)
-    ok = (not bool(reading.get("enabled"))) and current <= float(threshold_a)
-    return {"phase": "off", "enabled": bool(reading.get("enabled")), "current_a": current,
-            "threshold_a": float(threshold_a), "passed": ok}
+    """Strict off criterion: explicit ``enabled is False`` AND finite ``abs(current) <= threshold``."""
+    passed, reason, current = check_power_off_reading(reading, threshold_a)
+    return {"phase": "off",
+            "enabled": reading.get("enabled") if isinstance(reading, dict) else None,
+            "current_a": current,
+            "threshold_a": float(threshold_a),
+            "reason": reason,
+            "passed": bool(passed)}
 
 
 # --------------------------------------------------------------------------- state file
@@ -394,6 +400,22 @@ def synthesize_frames(*, integration_us, gpol_v, blackbody_c, frames, size=SIM_S
 # --------------------------------------------------------------------------- providers
 
 
+def _timing_settings(ctx, integration_us, frame_hz, settings=None):
+    """ctx.settings + declared overrides + (integration_us, frame_hz), defaulting ``empty_us``.
+
+    ``empty_us`` is derived from the frame rate only when the caller did not declare an explicit
+    override, so a replay point can pin the exact register value the detector must see.
+    """
+    integration_us, frame_hz = int(integration_us), int(frame_hz)
+    overrides = dict(settings or {})
+    merged = dict(ctx.settings)
+    merged.update(overrides)
+    merged.update(integration_us=integration_us, frame_hz=frame_hz)
+    if "empty_us" not in overrides:
+        merged["empty_us"] = max(0, 1_000_000 // frame_hz - integration_us)
+    return merged
+
+
 class SimProvider:
     """Synthetic FPA target: model -> temp RAW -> real IR_station/IR_analysis C ABI."""
 
@@ -504,15 +526,13 @@ class SimProvider:
             dev_id, dev_cfg = ctx.detector_device()
             self._station_bench(ctx).set_detector_gpol(dev_id, dev_cfg, float(gpol_v))
 
-    def apply_timing(self, ctx, integration_us, frame_hz):
+    def apply_timing(self, ctx, integration_us, frame_hz, settings=None):
         self.integration_us = int(integration_us)
         self.frame_hz = int(frame_hz)
         if self.use_server:
             dev_id, dev_cfg = ctx.detector_device()
-            empty_us = max(0, 1_000_000 // int(frame_hz) - int(integration_us))
-            settings = dict(ctx.settings, integration_us=int(integration_us), frame_hz=int(frame_hz),
-                            empty_us=empty_us)
-            self._station_bench(ctx).apply(commands("timing", settings, ctx.profile_data),
+            merged = _timing_settings(ctx, integration_us, frame_hz, settings)
+            self._station_bench(ctx).apply(commands("timing", merged, ctx.profile_data),
                                            ctx.log, dev_id, dev_cfg)
 
     def close(self):
@@ -534,7 +554,11 @@ class SimProvider:
             if len(outputs) < 2 or not outputs[1]:
                 raise RuntimeError("虚拟台架 state.power.output[1]=False（探测器通道未上电），拒绝合成采集")
             self.set_gpol(ctx, gpol_v)
-            self.apply_timing(ctx, integration_us, frame_hz)
+            overrides = ctx.timing_override_for(integration_us, frame_hz)
+            if overrides:
+                self.apply_timing(ctx, integration_us, frame_hz, settings=overrides)
+            else:
+                self.apply_timing(ctx, integration_us, frame_hz)
             state = self._server_state()
             detector = state.get("detector") or {}
             blackbody = state.get("blackbody") or {}
@@ -590,17 +614,19 @@ class LiveProvider:
         det_id, det_cfg = ctx.detector_device()
         ctx.station.bench().set_detector_gpol(det_id, det_cfg, float(gpol_v))
 
-    def apply_timing(self, ctx, integration_us, frame_hz):
+    def apply_timing(self, ctx, integration_us, frame_hz, settings=None):
         det_id, det_cfg = ctx.detector_device()
-        empty_us = max(0, 1_000_000 // int(frame_hz) - int(integration_us))
-        settings = dict(ctx.settings, integration_us=int(integration_us), frame_hz=int(frame_hz),
-                        empty_us=empty_us)
-        wire = commands("timing", settings, ctx.profile_data)
+        merged = _timing_settings(ctx, integration_us, frame_hz, settings)
+        wire = commands("timing", merged, ctx.profile_data)
         ctx.station.bench().apply(wire, ctx.log, det_id, det_cfg)
 
     def capture(self, ctx, *, integration_us, frame_hz, gpol_v, frames, discard, keep=False):
         self.set_gpol(ctx, gpol_v)
-        self.apply_timing(ctx, integration_us, frame_hz)
+        overrides = ctx.timing_override_for(integration_us, frame_hz)
+        if overrides:
+            self.apply_timing(ctx, integration_us, frame_hz, settings=overrides)
+        else:
+            self.apply_timing(ctx, integration_us, frame_hz)
         pixels, _stamps, mean_map, noise_map, summary, mono = ctx.station.bench().capture_with_maps(
             int(frames), int(discard), sample_std=CAPTURE_SAMPLE_STD)
         return _result_from_maps(integration_us, frame_hz, gpol_v, frames, mean_map, noise_map, summary,
@@ -637,6 +663,10 @@ class PurposeContext:
         self.state = state
         self._log_fn = log
         self.audit = []
+        # Populated by run_with_power_cycle when a shutdown (power-off) step fails.
+        self.cleanup_error = None
+        # Last explicitly declared timing overrides, replayed by capture() so ``empty_us`` survives.
+        self._timing_overrides = None
         self.profile_data = read_profile(self.config.get("profile"))
         self.steps = list(self.config.get("steps") or DETECTOR_STEPS)
         self.settings = dict(self.config.get("settings") or {})
@@ -696,6 +726,7 @@ class PurposeContext:
         self.station.close_detector_connections()
 
     def initialize(self):
+        self._timing_overrides = None
         self.provider.initialize(self)
 
     def set_gpol(self, gpol_v):
@@ -707,26 +738,43 @@ class PurposeContext:
         return self.station.bench().set_detector_gpol(det_id, det_cfg, float(gpol_v))
 
     def apply_timing(self, integration_us, frame_hz, settings=None):
-        """Re-apply integration/frame timing.
+        """Re-apply integration/frame timing exactly once.
 
-        ``settings`` carries extra timing overrides (``empty_us`` / clock …).  A provider timing hook
-        keeps ownership of the detector write path; when an override is declared the timing frame is
-        additionally written so the declared value is what the detector actually sees.
+        ``settings`` carries extra timing overrides (``empty_us`` / clock …).  The provider timing
+        hook owns the detector write path and merges ``ctx.settings`` + overrides internally; only
+        when no provider hook exists is the timing frame written through the SDK C ABI here.
         """
         integration_us, frame_hz = int(integration_us), int(frame_hz)
         overrides = dict(settings or {})
-        merged = dict(self.settings)
-        merged.update(overrides)
-        merged.update(integration_us=integration_us, frame_hz=frame_hz)
-        if "empty_us" not in overrides:
-            merged["empty_us"] = max(0, 1_000_000 // frame_hz - integration_us)
+        if overrides:
+            self._timing_overrides = ((integration_us, frame_hz), dict(overrides))
+        else:
+            self._timing_overrides = None
         provider_apply = getattr(self.provider, "apply_timing", None)
-        result = provider_apply(self, integration_us, frame_hz) if provider_apply is not None else None
-        if (provider_apply is None or "empty_us" in overrides) and self.role("detector").get("device") is not None:
-            det_id, det_cfg = self.detector_device()
-            result = self.station.bench().apply(commands("timing", merged, self.profile_data),
-                                                self.log, det_id, det_cfg)
-        return result
+        if provider_apply is not None:
+            parameters = inspect.signature(provider_apply).parameters
+            accepts_settings = "settings" in parameters or any(
+                parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
+            )
+            if accepts_settings:
+                return provider_apply(self, integration_us, frame_hz, settings=overrides)
+            if overrides:
+                # Never silently drop declared overrides on a legacy provider stub.
+                raise TypeError("provider.apply_timing does not accept settings overrides")
+            return provider_apply(self, integration_us, frame_hz)
+        if self.role("detector").get("device") is None:
+            return None
+        merged = _timing_settings(self, integration_us, frame_hz, overrides)
+        det_id, det_cfg = self.detector_device()
+        return self.station.bench().apply(commands("timing", merged, self.profile_data),
+                                          self.log, det_id, det_cfg)
+
+    def timing_override_for(self, integration_us, frame_hz):
+        """Declared timing overrides matching this capture (``None`` when none were declared)."""
+        if self._timing_overrides is None:
+            return None
+        key, overrides = self._timing_overrides
+        return dict(overrides) if key == (int(integration_us), int(frame_hz)) else None
 
     # ---- blackbody / dmm
     def _resolve_blackbody_setpoint(self, target_c):
@@ -894,22 +942,49 @@ def _record(audit, action, role, detail, ok):
     return entry
 
 
+def _residual_current(reading):
+    """Measured current magnitude, or ``None`` when the reading cannot prove the channel is off."""
+    value = (reading or {}).get("current")
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
+
+
 def _safe_off(ctx, role, *, threshold, wait_s, retries, audit):
-    for attempt in range(1, int(retries) + 2):
+    check = None
+    for _attempt in range(1, int(retries) + 2):
+        force_off = False
         try:
             reading = ctx.power(role)
         except Exception as exc:
             _record(audit, "read_before_off", role, f"读取失败: {exc}", False)
-            reading = {"enabled": False, "current": 0.0}
-        if reading.get("enabled"):
-            ctx.output(role, False)
+            ctx.log(f"[warn] 读取 {role} 状态失败，仍执行断电: {exc}")
+            reading = {}
+            force_off = True
+        residual = _residual_current(reading)
+        if force_off or reading.get("enabled") or residual is None or abs(residual) > float(threshold):
+            try:
+                ctx.output(role, False)
+            except Exception as exc:
+                # An ambiguous OFF command must not abort the remaining retries/readback.
+                _record(audit, "safe_off_cmd", role, f"断电命令失败: {exc}", False)
             if wait_s:
                 time.sleep(float(wait_s))
-        check = evaluate_power_off(ctx.power(role), threshold)
+        try:
+            check = evaluate_power_off(ctx.power(role), threshold)
+        except Exception as exc:
+            _record(audit, "safe_off", role, f"回读失败: {exc}", False)
+            check = None
+            continue
         _record(audit, "safe_off", role, json.dumps(check, ensure_ascii=False), check["passed"])
         if check["passed"]:
             return check
-    raise RuntimeError(f"{role} 关断未通过电流门槛: {json.dumps(check, ensure_ascii=False)}")
+    detail = json.dumps(check, ensure_ascii=False) if check is not None else "无有效断电回读"
+    raise RuntimeError(f"{role} 关断未通过电流门槛: {detail}")
 
 
 def _safe_on(ctx, role, *, threshold, wait_s, retries, audit):
@@ -936,6 +1011,8 @@ def run_with_power_cycle(ctx, body, *, skip_detector_on_initially=False, power_o
     and the full initialisation sequence is replayed so no register write is assumed reversible.
     """
     audit = ctx.audit
+    ctx.cleanup_error = None
+    body_error = None
     cooler_wait_s = COOLER_ON_WAIT_S if cooler_wait_s is None else float(cooler_wait_s)
     prepare = getattr(ctx.provider, "prepare", None)
     if callable(prepare):
@@ -964,21 +1041,36 @@ def run_with_power_cycle(ctx, body, *, skip_detector_on_initially=False, power_o
                     time.sleep(wait_s)
                 ctx.initialize()
         return body()
+    except BaseException as exc:
+        body_error = exc
+        raise
     finally:
         try:
             ctx.close_detector()
             _record(audit, "close_detector", None, "收尾释放探测器串口与 FX3", True)
         except Exception as exc:  # pragma: no cover
             _record(audit, "close_detector", None, f"失败: {exc}", False)
+        cleanup_error = None
         try:
             _safe_off(ctx, "detector_power", threshold=POWER_OFF_I_DETECTOR_A, wait_s=0.0,
                       retries=DETECTOR_OFF_RETRIES, audit=audit)
-        finally:
+        except Exception as exc:
+            # Fail-closed interlock: never cut the cooler while the detector supply state is unproven.
+            cleanup_error = exc
+            _record(audit, "safe_off_blocked", "cooler_power",
+                    "detector_power 断电校验失败，保持 cooler_power 运行", False)
+        if cleanup_error is None:
             try:
                 _safe_off(ctx, "cooler_power", threshold=POWER_OFF_I_COOLER_A, wait_s=COOLER_OFF_WAIT_S,
                           retries=COOLER_OFF_RETRIES, audit=audit)
             except Exception as exc:
+                cleanup_error = exc
                 _record(audit, "safe_off", "cooler_power", f"失败: {exc}", False)
+        if cleanup_error is not None:
+            ctx.cleanup_error = f"{type(cleanup_error).__name__}: {cleanup_error}"
+            if body_error is None:
+                # A failed power-off must never be reported as a successful purpose run.
+                raise cleanup_error
 
 
 # --------------------------------------------------------------------------- restart points
@@ -1550,7 +1642,13 @@ def execute_purpose(purpose_id, title, run_fn, ctx, *, skip_detector_on_initiall
         }
         summary["power_cycle_audit"] = list(ctx.audit)
         summary["state"] = ctx.state.snapshot()
-        summary.setdefault("status", "error" if error else "ok")
+        cleanup_error = getattr(ctx, "cleanup_error", None)
+        if cleanup_error:
+            summary["cleanup_error"] = cleanup_error
+        if error or cleanup_error:
+            summary["status"] = "error"
+        else:
+            summary.setdefault("status", "ok")
         for key, value in (trace_extra or {}).items():
             summary.setdefault(key, value)
         curves = summary.pop("curves_data", None)

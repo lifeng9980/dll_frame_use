@@ -8,6 +8,7 @@ from pathlib import Path
 import json5
 
 from bench import DRIVER_KINDS, POWER_DRIVERS, STEPS
+from powers import DEFAULT_POWER_OFF_MAX_CURRENT_A, validate_power_off_limit
 
 
 VALID_ROLE_MODES = ("managed", "attach", "manual")
@@ -419,6 +420,7 @@ def normalize_station_config(raw_config, base_dir=None, system_id=None):
 
     all_systems = config.pop("_all_systems_preview", None)
     seen_nonshared_across_systems = {}
+    shared_off_limits = {}
     if isinstance(all_systems, dict):
         for sys_name, sys_body in all_systems.items():
             if not isinstance(sys_body, dict):
@@ -443,6 +445,21 @@ def normalize_station_config(raw_config, base_dir=None, system_id=None):
                             f"非共享设备 {dev_id!r} (ch={rcfg.get('channel')}) 同时被 {prev[0]} 与 {sys_name} 绑定，请设置 shared: true"
                         )
                     seen_nonshared_across_systems[ep] = (sys_name, rname)
+                elif _is_power_role(rname, devices[dev_id].get("driver")):
+                    # Every system sharing a physical channel must agree on the strictest off limit;
+                    # omitted fields mean the shared default, never "leave it loose".
+                    channel = rcfg.get("channel")
+                    limit = validate_power_off_limit(
+                        rcfg.get("off_current_max_a", DEFAULT_POWER_OFF_MAX_CURRENT_A),
+                        f"systems.{sys_name}.roles.{rname}.off_current_max_a",
+                    )
+                    previous = shared_off_limits.get((dev_id, channel))
+                    if previous is not None and previous[1] != limit:
+                        raise ValueError(
+                            f"共享电源 {dev_id!r} (ch={channel}) 在 {previous[0]} 与 {sys_name} 中的 "
+                            f"off_current_max_a 不一致 ({previous[1]!r} vs {limit!r})"
+                        )
+                    shared_off_limits[(dev_id, channel)] = (sys_name, limit)
                 sys_seen.add((dev_id, rcfg.get("channel")))
 
     _validate_roles_map(roles, devices, prefix="")
@@ -473,6 +490,12 @@ def _validate_roles_map(roles, devices, prefix=""):
             _finite_positive(role_cfg["expected_current_a"], f"{prefix}roles.{role_name}.expected_current_a", 20.0)
         if "stale_ms" in role_cfg:
             _strict_int(role_cfg["stale_ms"], f"{prefix}roles.{role_name}.stale_ms", 1, 3_600_000)
+        if "off_current_max_a" in role_cfg:
+            # Strict non-negative finite limit; rejects bool/str/nan/inf exactly like the runtime guard.
+            role_cfg["off_current_max_a"] = validate_power_off_limit(
+                role_cfg["off_current_max_a"],
+                f"{prefix}roles.{role_name}.off_current_max_a",
+            )
 
         dev_id = role_cfg.get("device")
         if dev_id is None:

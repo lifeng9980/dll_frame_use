@@ -817,3 +817,319 @@ class Step3StateAndDiagnostics(unittest.TestCase):
             result = json.loads((runs[0] / "result.json").read_text(encoding="utf-8"))
             self.assertEqual(result["failure_category"], "device_config")
             self.assertFalse(result["write_uncertain"])
+
+    def test_write_uncertain_survives_precheck_failure_after_acknowledgement(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._base_config(tmp)
+            station = Station(cfg, lambda _m: None)
+            station.sdk = SimpleNamespace(
+                read_power=lambda *_a: {"enabled": False, "set_voltage": 12.0, "set_current": 2.0,
+                                        "voltage": 0.0, "current": 0.0},
+                apply=lambda *_a: self.fail("register write must not happen before prechecks"),
+                close_camera=lambda: None,
+                close_detector=lambda *_a: None,
+                close=lambda: None,
+            )
+            station.write_uncertain = True
+            station.state = "AWAITING_RETEST_DECISION"
+            with self.assertRaisesRegex(RuntimeError, "输出未开启"):
+                station.run(list(cfg["steps"]), {**cfg["settings"], "frames": 2, "discard": 0},
+                            cfg["profile"], point_id="A", acknowledge_uncertain=True)
+            self.assertTrue(station.write_uncertain)
+            self.assertEqual(station.state, "AWAITING_RETEST_DECISION")
+            runs = sorted((Path(tmp) / "runs").iterdir())
+            result = json.loads((runs[-1] / "result.json").read_text(encoding="utf-8"))
+            self.assertEqual(result["failure_category"], "power_precheck")
+            self.assertTrue(result["write_uncertain"])
+
+    def test_pure_capture_run_rejected_while_write_uncertain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._base_config(tmp)
+            station = Station(cfg, lambda _m: None)
+            station.sdk = SimpleNamespace(
+                read_power=lambda *_a: self.fail("pure capture must fail before hardware I/O"),
+                apply=lambda *_a: self.fail("pure capture must not write registers"),
+                capture=lambda *_a: self.fail("pure capture must not capture"),
+                close_camera=lambda: None,
+                close_detector=lambda *_a: None,
+                close=lambda: None,
+            )
+            station.write_uncertain = True
+            with self.assertRaisesRegex(RuntimeError, "纯采集"):
+                station.run([], {**cfg["settings"], "frames": 2, "discard": 0}, cfg["profile"])
+            self.assertTrue(station.write_uncertain)
+            runs = sorted((Path(tmp) / "runs").iterdir())
+            result = json.loads((runs[-1] / "result.json").read_text(encoding="utf-8"))
+            self.assertEqual(result["failure_category"], "write_uncertain")
+            self.assertTrue(result["write_uncertain"])
+
+    def test_preview_rejected_while_write_uncertain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._base_config(tmp)
+            station = Station(cfg, lambda _m: None)
+            station.sdk = SimpleNamespace(
+                close_camera=lambda: self.fail("preview must not touch the camera"),
+                close_detector=lambda *_a: None,
+                preview=lambda: self.fail("preview must not reach the SDK while uncertain"),
+            )
+            station.write_uncertain = True
+            with self.assertRaisesRegex(RuntimeError, "禁止执行 preview"):
+                station.preview()
+            self.assertTrue(station.write_uncertain)
+
+    def test_release_detector_defaults_to_keeping_uncertain_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._base_config(tmp)
+            station = Station(cfg, lambda _m: None)
+            station.sdk = SimpleNamespace(
+                close_camera=lambda: None,
+                close_detector=lambda *_a: None,
+            )
+            station.write_uncertain = True
+            station.state = "AWAITING_RETEST_DECISION"
+            station.release_detector()
+            self.assertTrue(station.write_uncertain)
+            self.assertEqual(station.state, "AWAITING_RETEST_DECISION")
+            station.release_detector(clear_uncertain=True)
+            self.assertFalse(station.write_uncertain)
+            self.assertEqual(station.state, "READY")
+
+    def test_cooler_off_blocked_by_residual_detector_current(self):
+        cfg = {
+            "devices": {"pwr": {"driver": "it6332a",
+                                "connection": {"type": "serial", "port": "COM9"}}},
+            "roles": {"detector_power": {"device": "pwr", "channel": 1},
+                      "cooler_power": {"device": "pwr", "channel": 2}},
+        }
+        station = Station(cfg, lambda _m: None)
+        written = []
+        station.supply = lambda key: SimpleNamespace(
+            set_output=lambda enabled: written.append((key, enabled)) or {"enabled": enabled},
+            observation=None,
+        )
+        for reading, message in [
+            ({"enabled": False, "current": 0.3}, "电流"),
+            ({"enabled": False}, "电流"),
+            ({"enabled": False, "current": None}, "电流"),
+            ({"enabled": False, "current": True}, "电流"),
+            ({"enabled": False, "current": float("nan")}, "电流"),
+        ]:
+            with self.subTest(reading=reading):
+                station.read_role_with_retry = lambda *_a, **_k: dict(reading)
+                written.clear()
+                with self.assertRaisesRegex(RuntimeError, message):
+                    station.output("cooler_power", False)
+                self.assertEqual(written, [])
+
+        station.read_role_with_retry = lambda *_a, **_k: {"enabled": False, "current": 0.005}
+        station.output("cooler_power", False)
+        self.assertEqual(written, [("cooler_power", False)])
+
+    def test_off_current_limit_rejects_nonfinite_or_negative_values(self):
+        raw = json.loads(Path(DEFAULT_STATION).read_text(encoding="utf-8-sig"))
+        for bad in ("nan", "inf", -0.1, "0.1", True):
+            with self.subTest(bad=bad):
+                cfg = copy.deepcopy(raw)
+                cfg["power_roles"]["detector_power"]["off_current_max_a"] = bad
+                with self.assertRaisesRegex(ValueError, "off_current_max_a"):
+                    normalize_station_config(cfg)
+        cfg = copy.deepcopy(raw)
+        cfg["power_roles"]["detector_power"]["off_current_max_a"] = 0.02
+        normalized = normalize_station_config(cfg)
+        self.assertAlmostEqual(normalized["roles"]["detector_power"]["off_current_max_a"], 0.02)
+
+    def test_detector_power_off_only_clears_uncertain_after_verified_off(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._base_config(tmp)
+            station = Station(cfg, lambda _m: None)
+            readings = {"enabled": False, "set_voltage": 12.0, "set_current": 2.0,
+                        "voltage": 0.0, "current": 0.3}
+            station.supply = lambda key: SimpleNamespace(
+                set_output=lambda enabled: dict(readings))
+            station.write_uncertain = True
+            station.state = "AWAITING_RETEST_DECISION"
+            station.output("detector_power", False)
+            self.assertTrue(station.write_uncertain)
+            self.assertEqual(station.state, "AWAITING_RETEST_DECISION")
+
+            readings["current"] = 0.0
+            station.output("detector_power", False)
+            self.assertFalse(station.write_uncertain)
+            self.assertEqual(station.state, "READY")
+
+    def test_clear_write_uncertain_stays_uncertain_if_ledger_append_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._base_config(tmp)
+            station = Station(cfg, lambda _m: None)
+            self.assertIsNotNone(station.handoff_ledger)
+            station.write_uncertain = True
+            station.state = "AWAITING_RETEST_DECISION"
+            with patch.object(station.handoff_ledger, "append", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    station.clear_write_uncertain(reason="test_ledger_failure")
+            self.assertTrue(station.write_uncertain)
+            self.assertEqual(station.state, "AWAITING_RETEST_DECISION")
+
+    def test_release_detector_clear_uncertain_writes_audit_entry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._base_config(tmp)
+            station = Station(cfg, lambda _m: None)
+            station.sdk = SimpleNamespace(close_camera=lambda: None,
+                                          close_detector=lambda *_a: None)
+            station.write_uncertain = True
+            station.state = "AWAITING_RETEST_DECISION"
+            station.release_detector(clear_uncertain=True)
+            self.assertFalse(station.write_uncertain)
+            self.assertEqual(station.state, "READY")
+            entries = station.handoff_ledger.read_all()
+            self.assertEqual(entries[-1]["checkpoint"], "clear_write_uncertain")
+            self.assertEqual(entries[-1]["reason"], "release_detector")
+            self.assertEqual(entries[-1]["commit_status"], "uncertain_cleared")
+
+    def test_multi_system_shared_off_current_limit_must_match(self):
+        def config(det_limit=0.02, cooler_limit=0.03):
+            def system(det_device, limit):
+                return {
+                    "detector_power": {"device": "it", "channel": 1,
+                                       "off_current_max_a": det_limit},
+                    "cooler_power": {"device": "it", "channel": 2,
+                                     "off_current_max_a": limit},
+                    "detector": {"device": det_device},
+                    "steps": ["voltage"],
+                }
+            return {
+                "schema_version": 1,
+                "hub": {"host": "127.0.0.1", "port": 29200},
+                "devices": [
+                    {"id": "it", "driver": "it6332a",
+                     "visa_resource": "USB0::0x2EC7::0x6332::00000001::INSTR", "shared": True},
+                    {"id": "det_a", "driver": "detector-serial", "port": "COM5"},
+                    {"id": "det_b", "driver": "detector-serial", "port": "COM7"},
+                ],
+                "systems": {
+                    "a": system("det_a", cooler_limit),
+                    "b": system("det_b", cooler_limit),
+                },
+                "default_system": "a",
+            }
+
+        ok = normalize_station_config(config())
+        self.assertAlmostEqual(ok["roles"]["cooler_power"]["off_current_max_a"], 0.03)
+        conflict = config()
+        conflict["systems"]["b"]["cooler_power"]["off_current_max_a"] = 0.05
+        with self.assertRaisesRegex(ValueError, "off_current_max_a"):
+            normalize_station_config(conflict)
+        # An omitted limit means the shared default and conflicts with an explicit 0.02.
+        loose = config()
+        loose["systems"]["a"]["cooler_power"]["off_current_max_a"] = 0.02
+        loose["systems"]["b"]["cooler_power"].pop("off_current_max_a")
+        with self.assertRaisesRegex(ValueError, "off_current_max_a"):
+            normalize_station_config(loose)
+
+    def test_manual_detector_power_off_attestation_unblocks_cooler_off(self):
+        cfg = {
+            "devices": {"pwr": {"driver": "it6332a",
+                                "connection": {"type": "serial", "port": "COM9"}}},
+            "roles": {"detector_power": {"device": None, "mode": "manual"},
+                      "cooler_power": {"device": "pwr", "channel": 2}},
+        }
+        station = Station(cfg, lambda _m: None)
+        writes = []
+        real_supply = station.supply
+
+        def supply(role):
+            if role == "cooler_power":
+                return SimpleNamespace(
+                    set_output=lambda enabled: writes.append((role, bool(enabled))) or {"enabled": bool(enabled)})
+            return real_supply(role)
+
+        station.supply = supply
+        with self.assertRaisesRegex(RuntimeError, "manual"):
+            station.output("cooler_power", False)
+        self.assertEqual(writes, [])
+        with self.assertRaisesRegex(PermissionError, "manual"):
+            station.confirm_manual_power_off("cooler_power", manual_confirmed=True)
+
+        reading = station.confirm_manual_power_off("detector_power", manual_confirmed=True)
+        self.assertIs(reading["enabled"], False)
+        self.assertEqual(reading["current"], 0.0)
+        self.assertEqual(reading["voltage"], 0.0)
+        observation = real_supply("detector_power").observation
+        self.assertEqual(observation.source, "manual")
+        self.assertIs(observation.last_reading["enabled"], False)
+
+        station.output("cooler_power", False)
+        self.assertEqual(writes, [("cooler_power", False)])
+
+    def test_confirm_manual_power_off_rejects_contradictory_evidence(self):
+        cfg = {
+            "devices": {"pwr": {"driver": "it6332a",
+                                "connection": {"type": "serial", "port": "COM9"}}},
+            "roles": {"detector_power": {"device": None, "mode": "manual"},
+                      "cooler_power": {"device": "pwr", "channel": 2}},
+        }
+        station = Station(cfg, lambda _m: None)
+        for ack, message in [
+            ({"confirmed": True, "operator": "Alice", "enabled": True}, "enabled"),
+            ({"confirmed": True, "operator": "Alice", "current": 0.5}, "current"),
+            ({"confirmed": True, "operator": "Alice", "current": float("nan")}, "current"),
+            ({"confirmed": True, "operator": "Alice", "current": -0.1}, "current"),
+            ({"confirmed": True, "operator": "Alice", "voltage": 12.0}, "voltage"),
+            ({"confirmed": True, "operator": "Alice", "voltage": float("nan")}, "voltage"),
+            ({"confirmed": True, "operator": "Alice", "set_voltage": 5.0}, "set_voltage"),
+        ]:
+            with self.subTest(ack=ack):
+                with self.assertRaisesRegex(ValueError, message):
+                    station.confirm_manual_power_off(
+                        "detector_power", manual_confirm_cb=lambda *_a, ack=ack: ack)
+        self.assertIsNone(station.supply("detector_power").observation.last_reading)
+
+        bound = Station({
+            "devices": {"pwr": {"driver": "it6332a",
+                                "connection": {"type": "serial", "port": "COM9"}}},
+            "roles": {"detector_power": {"device": "pwr", "channel": 1, "mode": "manual"},
+                      "cooler_power": {"device": "pwr", "channel": 2}},
+        }, lambda _m: None)
+        with self.assertRaisesRegex(PermissionError, "绑定物理电源"):
+            bound.confirm_manual_power_off("detector_power", manual_confirmed=True)
+
+    def test_manual_off_button_records_attestation_and_unblocks_cooler(self):
+        app = W.QApplication.instance() or W.QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = load_station(DEFAULT_STATION)
+            cfg["output_dir"] = str(Path(tmp) / "runs")
+            cfg["roles"]["detector_power"] = {"device": None, "mode": "manual",
+                                               "label": "探测器供电"}
+            window = Window(cfg)
+            try:
+                window.poll.stop()
+                on_btn, off_btn = window.power_buttons["detector_power"]
+                self.assertEqual(off_btn.text(), "确认已断电")
+                self.assertFalse(on_btn.isEnabled())
+                self.assertTrue(off_btn.isEnabled())
+                window.submit = lambda command, result: result(command())
+                with patch.object(W.QInputDialog, "getText", return_value=("Alice", True)):
+                    off_btn.click()
+                observation = window.station.supply("detector_power").observation
+                self.assertEqual(observation.source, "manual")
+                self.assertIs(observation.last_reading["enabled"], False)
+                self.assertEqual(observation.last_reading["current"], 0.0)
+                self.assertIn("输出关闭", window.power_labels["detector_power"].text())
+
+                real_supply = window.station.supply
+                writes = []
+
+                def supply(role):
+                    if role == "cooler_power":
+                        return SimpleNamespace(
+                            set_output=lambda enabled: writes.append((role, bool(enabled))) or {
+                                "enabled": bool(enabled), "set_voltage": 12.0,
+                                "set_current": 2.0, "voltage": 0.0, "current": 0.0})
+                    return real_supply(role)
+
+                window.station.supply = supply
+                window.station.output("cooler_power", False)
+                self.assertEqual(writes, [("cooler_power", False)])
+            finally:
+                window.close()
+                app.processEvents()

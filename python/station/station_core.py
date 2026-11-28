@@ -42,7 +42,13 @@ from ownership import (
     validate_symmetric_power_handoff,
 )
 from ports import DirectInstrumentPort, HubInstrumentPort
-from powers import PowerRoleBinding, expect_rating
+from powers import (
+    DEFAULT_POWER_OFF_MAX_CURRENT_A,
+    PowerRoleBinding,
+    check_power_off_reading,
+    expect_rating,
+    validate_power_off_limit,
+)
 
 
 DEFAULT_STATION = Path(__file__).resolve().parents[2] / "station.json"
@@ -310,6 +316,8 @@ class Station:
         det_mode = self._role_mode("detector_power")
         det_cfg = roles["detector_power"] or {}
         if det_mode == "manual" and det_cfg.get("device") is None:
+            # No physical readback instrument is bound: trust only a fresh manual attestation that
+            # the operator observed ``enabled is False`` (there is no measured current to verify).
             obs = self.supply("detector_power").observation
             if obs.last_reading is not None and obs.is_fresh() and obs.last_reading.get("enabled") is False:
                 return
@@ -319,8 +327,13 @@ class Station:
             max_retries=1,
             source="attach" if det_mode == "attach" else None,
         )
-        if det_state.get("enabled"):
-            raise RuntimeError("detector_power 仍处于上电状态，禁止关断 cooler_power")
+        limit = validate_power_off_limit(
+            det_cfg.get("off_current_max_a", DEFAULT_POWER_OFF_MAX_CURRENT_A))
+        passed, reason, _current = check_power_off_reading(det_state, limit)
+        if not passed:
+            if reason == "enabled_output":
+                raise RuntimeError("detector_power 仍处于上电状态，禁止关断 cooler_power")
+            raise RuntimeError("detector_power 断电核验未通过：实测电流超限或无效，禁止关断 cooler_power")
 
     def telemetry(self):
         result = {}
@@ -370,8 +383,13 @@ class Station:
             if role_name == "detector_power":
                 if enabled:
                     self.detector_ready_after = time.monotonic() + self.config.get("detector_boot_wait_sec", 0)
-                elif state is not None and state.get("enabled") is False:
-                    self.clear_write_uncertain(reason="verified_power_off")
+                else:
+                    role_cfg = (self.config.get("roles") or {}).get("detector_power") or {}
+                    limit = validate_power_off_limit(
+                        role_cfg.get("off_current_max_a", DEFAULT_POWER_OFF_MAX_CURRENT_A))
+                    passed, _reason, _current = check_power_off_reading(state, limit)
+                    if passed:
+                        self.clear_write_uncertain(reason="verified_power_off")
             return {role_name: state}
 
     def close_detector_connections(self):
@@ -393,10 +411,8 @@ class Station:
             if self.state in ("RUNNING", "HANDOFF_PENDING", "TEARDOWN", "CLOSED") or self._in_native_recipe:
                 raise RuntimeError(f"当前状态 {self.state} 禁止清除 write_uncertain")
             was_uncertain = self.write_uncertain
-            self.write_uncertain = False
-            if self.state == "AWAITING_RETEST_DECISION":
-                self.state = "READY"
             if was_uncertain and self.handoff_ledger is not None:
+                # Ledger first: a failed audit append must fail closed and keep write_uncertain set.
                 self.handoff_ledger.append({
                     "system_id": self.config.get("system_id"),
                     "run_id": None,
@@ -416,14 +432,17 @@ class Station:
                     "reason": reason,
                     "commit_status": "uncertain_cleared",
                 })
-
-    def release_detector(self, *, clear_uncertain=True):
-        self.invalidate_detector_state()
-        if clear_uncertain:
             self.write_uncertain = False
             if self.state == "AWAITING_RETEST_DECISION":
                 self.state = "READY"
-        self.close_detector_connections()
+
+    def release_detector(self, *, clear_uncertain=False):
+        with self._op_lock:
+            self.invalidate_detector_state()
+            if clear_uncertain:
+                # Unified, audited transition: the ledger append happens before any state change.
+                self.clear_write_uncertain(reason="release_detector")
+            self.close_detector_connections()
 
     def require_capture_power(self):
         if not self.config.get("capture_requires_detector_power", False):
@@ -842,6 +861,47 @@ class Station:
         expect_rating(reading, exp_v, exp_a)
         return self.supply(role_name).record_manual_attestation(reading, str(ack.get("operator") or "operator"))
 
+    def confirm_manual_power_off(self, role_name="detector_power", *, operator=None,
+                                 manual_confirm_cb=None, manual_confirmed=False):
+        """Record an operator-attested OFF for an unbound ``manual`` power role.
+
+        Only an unbound manual role may be attested this way: when a physical supply is bound the
+        station requires measured readback, and contradictory operator evidence is rejected.
+        """
+        with self._op_lock:
+            if self.state in ("RUNNING", "HANDOFF_PENDING", "TEARDOWN", "CLOSED") or self._in_native_recipe:
+                raise RuntimeError(f"当前状态 {self.state} 禁止人工确认电源断电")
+            if self._role_mode(role_name) != "manual":
+                raise PermissionError(f"角色 {role_name} 不是 manual 模式，禁止人工断电确认")
+            role_cfg = (self.config.get("roles") or {}).get(role_name) or {}
+            if role_cfg.get("device") is not None:
+                raise PermissionError(
+                    f"角色 {role_name} 已绑定物理电源，禁止人工断电确认，请以实测电流核验")
+            ack = self._confirm_manual(role_name, "confirm_power_off", {"role": role_name},
+                                       manual_confirm_cb, manual_confirmed)
+            if "enabled" in ack and ack["enabled"] is not False:
+                raise ValueError("contradictory manual OFF confirmation: enabled must be False")
+            limit = validate_power_off_limit(
+                role_cfg.get("off_current_max_a", DEFAULT_POWER_OFF_MAX_CURRENT_A))
+            if "current" in ack:
+                passed, _reason, current_a = check_power_off_reading(
+                    {"enabled": False, "current": ack["current"]}, limit)
+                if not passed or current_a is None or current_a < 0.0:
+                    raise ValueError(
+                        "contradictory manual OFF confirmation: current must be finite, "
+                        f"non-negative and <= {limit} A")
+            for field_name in ("voltage", "set_voltage"):
+                if field_name in ack:
+                    value = _finite_number(ack[field_name], f"{role_name}.{field_name}", min_val=0.0)
+                    if value > 0.1:
+                        raise ValueError(
+                            f"contradictory manual OFF confirmation: {field_name} must be 0, got {value}")
+            reading = {"enabled": False, "voltage": 0.0, "current": 0.0,
+                       "set_voltage": 0.0, "set_current": 0.0}
+            attested_operator = str(operator or ack.get("operator") or "operator")
+            self.supply(role_name).record_manual_attestation(reading, attested_operator)
+            return dict(reading)
+
     def run(self, steps, settings, profile_path, *, point_id=None, run_id=None,
             blackbody_target=None, read_dmm=False, max_capture_retries=1,
             acknowledge_uncertain=False, archive_raw=True,
@@ -908,6 +968,11 @@ class Station:
             (attempt / "detector.json").write_text(
                 json.dumps(profile, indent=2, ensure_ascii=False), encoding="utf-8"
             )
+            wire = [(step, commands(step, settings, profile)) for step in steps]
+            if not wire and self.write_uncertain:
+                # Fail-closed: a pure-capture run cannot prove the register state is known again.
+                report["failure_category"] = "write_uncertain"
+                raise RuntimeError("上一次寄存器写入状态未知，纯采集运行被拒绝，请先完整初始化或核验并清除")
             active_hub_leases = []
             hub_port = None
             for role_name, role_cfg in self.power_roles().items():
@@ -941,7 +1006,6 @@ class Station:
                     if hub_port.has_lease("dmm", dmm_dev, None):
                         active_hub_leases.append(("dmm", dmm_dev, None))
 
-            wire = [(step, commands(step, settings, profile)) for step in steps]
             if wire:
                 if "detector" not in (self.config.get("roles") or {}):
                     report["failure_category"] = "device_config"
@@ -971,8 +1035,6 @@ class Station:
                             f"{', '.join(missing_steps) or '全部步骤'}，write_uncertain 保持为 True"
                         )
                     self.applied.clear()
-                    self.write_uncertain = False
-                    report["write_uncertain"] = False
                 if self.config.get("raw_source") and not self.config.get("allow_simulated_capture"):
                     report["failure_category"] = "raw_replay_readonly"
                     raise RuntimeError("RAW 回放模式只提供采集和复算")
@@ -1101,6 +1163,7 @@ class Station:
             if wire:
                 report["command_ok"] = True
                 self.write_uncertain = False
+                report["write_uncertain"] = False
 
             try:
                 if (self.config.get("capture_requires_detector_power") and not wire
@@ -1246,6 +1309,8 @@ class Station:
         with self._op_lock:
             if self.state in ("RUNNING", "HANDOFF_PENDING", "TEARDOWN", "CLOSED") or self._in_native_recipe:
                 raise RuntimeError(f"当前状态 {self.state} 禁止执行 preview()")
+            if self.write_uncertain:
+                raise RuntimeError("上一次寄存器写入状态未知，禁止执行 preview()")
             self.require_capture_power()
             if self.pending_discard:
                 self.bench().start_camera()
