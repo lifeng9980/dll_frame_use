@@ -560,6 +560,425 @@ p01（室温）/p02（关断）需要目视与 RMS 人工复核：
 - **统一读取**：`common.resolve_latest(purpose_dir)`（manifest → 目录存在性 → 旧根镜像兼容）与 `latest_summary_path()`；GUI 的 `latest_summary_path` 直接复用；套件/单目的结果里的 `_artifacts_dir` 始终是该 attempt。
 - **人工判定**：写同 attempt 的独立 `manual_review.json`（`attempt_id` / 判定 / 操作者 / `reviewed_utc` / 历史），**不**改写 `summary.json`/`report.md`/payload，**不**移动 `latest.json`；读取时由 `common.load_manual_review()` 组合展示。历史 `manual_reviews.json` 聚合文件仅用于历史种子兼容。
 
+## 4.22 F03 首片：租约退役与安全收尾归口
+
+**两条独立证据**：硬件 OFF（按 `off_current_max_a` 核验的读回）与软件租约退役是两个事实，
+`power_off_action()` 现在分别记录（`verified`/`verified_by` 与 `lease_retired`），不再由退役推断 OFF。
+
+- `_safe_off()`（`purposes/execution.py`）：读回已 OFF 且残余电流可信、但 `power_lease_held(role)`
+  为真时**仍然执行** `power_off_action`，先退役租约；`lease_retired` 分支不再伪造 `passed=True`，
+  而是要求退役后的读回通过阈值，否则继续重试/失败（制冷机保持阻断）。
+- `Station.power_off_action()`：
+  * 持租约 → 退役（Hub 侧调度并执行 OFF），随后用本端读回核验；证据 `verified_by="hub_retire+readback"`。
+  * 无租约且需要写（`force` 或读回 ON）→ 走 `_output_locked` 写，写完若本次写过程中被
+    `ensure_lease` 取得租约，则**立即退役**并记录 `lease_acquired_by_off=True`，不遗留新租约。
+- `Station.safe_shutdown()`：移除整段 `_op_lock`，改为入口短锁 + `_control_scope("执行安全收尾")`
+  覆盖收尾；`close_detector_connections()` 的异常被记录为 `close_detector: …` 而**不再跳过电源处理**；
+  探测器关断失败/不确定仍阻断制冷机，其余独立角色 best-effort（原逻辑保留）。
+- `_output_locked()`：探测器角色关断前的 `release_detector` 改为 best-effort（仅 OFF 方向），
+  通信关闭失败不得跳过可证实安全的电源关断；ON 方向仍失败即止。
+
+**红绿**（真实 `BenchHub` + 真实 `Station`；见 `test_station_layers.SharedLeaseRetirement`、
+`SafeShutdownLockBoundary`）：修复前——已 OFF＋可信残余电流＋持租约时租约**未退役**、无租约 `force`
+关断后**遗留新租约**、关闭通信异常**跳过全部电源处理**、`safe_shutdown` 关闭阻塞时
+`execution_state` 被卡 **20.03 s**；修复后四条全绿，制冷机仅在探测器 OFF 已证实且租约已退役后关断。
+
+**联合复核再修正（F03 首片内）**：
+- `power_off_action()` 的 `threshold` 默认取角色 `off_current_max_a`（`validate_power_off_limit` 归一），
+  因此 `already_off` / `lease_retired` / `output_off` **每条路径**都必须过同一电流判据；显式阈值语义保留。
+  失败信息带实测电流，绝不再把仍拉流的轨道计入 `shutdown`。
+- 租约身份可追踪：`ports.current_lease_id()`（direct 端口为 `None`）。共享写失败时只退役**本次新取得**
+  的那个租约（`lease_retired_after_failed_off`），写/退役前失败则不动既有租约；退役响应丢失（超时/503）
+  一律视为"结果不确定"并抛错，不 sleep 掩盖 Hub pending；`cleanup_pending` 单独记录。
+- `_safe_off()`：动作抛错时**重试动作本身**，绝不把后续读回当作成功；重试用尽后错误信息同时带动作异常与
+  最后一次读回。审计保留 `safe_off_cmd` 失败记录。
+- 实测/回归：新增 3 例丢响应（写成功丢响应、退役响应丢失、退役请求未送达）与 3 例
+  `ShutdownOffCurrentCriterion`（0.15 A > 0.02 A 不算关断、合格关断、显式阈值覆盖）；修复前分别表现为
+  `RuntimeError not raised`、`租约未退役`、`遗留新租约`。
+
+**丢响应三态与"未知即失败"（F03 首片第二轮修正）**：
+- `_safe_off()`：一旦某次动作抛错，`action_error` 会**强制后续每次尝试都执行动作**；纯读回（本地无租约、
+  轨道读回 OFF）不得把未知的 acquire/retire 解析成成功。动作重试成功并核验通过时记
+  `safe_off_recovered`，重试用尽仍失败则报错（`关断未通过电流门槛 … 动作异常`）。
+- `power_off_action()`：退役必须拿到**肯定确认**（`{"released": true}`），`None`/缺失一律视为未确认并抛错；
+  关断失败后的租约回收若也失败，抛出同时包含**两条错误**的 `RuntimeError`（不再 `except: pass`）。
+- Hub 完成语义：`/lease/release` 在 `pending` 存在时返回 `{"released":true,"cleanup_pending":true}` 并在
+  `dispatch` 等清理 Future（超时→503）；客户端据此区分"已受理/清理进行中/超时/失败"，
+  `hub_cleanup_pending` 单独留证，不盲等、不提前报成功。
+- 回归：`SharedLeaseRetirement.test_lost_acquire_response_cannot_be_resolved_by_a_later_readback`
+  （Hub 真实 acquire 后丢回包 → 客户端无本地租约、Hub 仍持租约；修复前 `RuntimeError not raised`，
+  修复后 fail closed 且审计含 `safe_off_cmd`）。
+
+**telemetry 过期链路关闭（F02/F03 末片）**：`Station._release_stale_detector_link(snapshot)` 取代锁内
+`release_detector` 调用——① owner 忙（其它线程持有测量/直接动作）时直接跳过，**保留真实读回**，权限冲突
+不再写成读回错误；② 先取既有 `_control_scope` 预约，再在预约内**重新读回**（快照不是证据），轨道已 ON 或
+状态进入 RUNNING/HANDOFF_PENDING/TEARDOWN/CLOSED 时不做关闭；③ 关闭本身在锁外，`execution_state`/
+`request_stop` 保持可达，外线程写被 owner 拒绝。红绿：`TelemetryStaleLinkClose` 3 例——修复前分别表现为
+"陈旧 OFF 快照跨过新一轮 ON 仍 `close_camera`"、"owner 忙时 `detector_power` 变成错误字符串"、
+"`execution_state` 被关闭阻塞 10.0 s"。
+
+**末片补充（同片）**：
+- 只有**显式** `enabled is False` 的样本才可能触发关闭；复读缺 `enabled`/异常属 unknown，保留原采样并记
+  `[warn] 陈旧探测器链路释放失败（保留读回）`，不把 unknown 当 OFF。
+- 触发条件携带**角色世代**（`(mode, epoch, shutdown_owner)`）：样本与关闭之间发生真实 `degrade_role`
+  移交时世代不等，直接放弃该陈旧观测（`test_real_handoff_between_sample_and_close_prevents_a_stale_close`
+  用真实 handoff 断言）。
+- owner 冲突改为**结构化判定**（`_measure_owner` / `PermissionError` / 竞争后复查），不再用中文字符串匹配。
+- `read_dmm()` / `read_blackbody()`：状态锁只做读门禁，仪器读在锁外；句柄生命期由
+  `Bench._device_lock(device_id)`（`close_device` 同锁）与 Hub 侧串行保证；读不取 owner。
+  红绿：`ReadQueryLockBoundary` 3 例——修复前 `execution_state` 被卡 10.0/10.016 s，且监控读在测量
+  期间保持可用、owner 不变。
+
+**读查询去锁已撤回（复核并发实证）**：`read_dmm`/`read_blackbody` 恢复为锁内执行。原因：
+`DirectInstrumentPort` 绑定 `self.bench`（**迟绑定**），`Bench.close()` 只枚举**快照**中的句柄，读在锁外
+可能在关闭枚举之后新开句柄或重建 Bench；`_device_lock(device_id)` 只保护单个句柄的生命期。要安全去锁
+需为 `close`/`release_all_handles`/handoff 引入统一的句柄生命期预约（不新增框架），当前不做。
+实测：仪器读阻塞时 `execution_state` 被卡 **10.0–10.016 s**（DMM/黑体同机制），已列入剩余长锁。
+
+**F04 首片：owner 覆盖归档与发布**：`execute_purpose` 的 `finally` 先调用新增的
+`_publish_purpose_result(...)`（构建 summary → 写 attempt → 发布指针），**最后**才
+`end_measurement(token)`；归档失败/取消/异常同样在 `finally` 释放。回归
+`PurposeExecutionOwnership`：归档屏障期间 `execution_state().owner` 仍非空、迟到 `request_stop()` 返回
+False、外线程 `begin_measurement` 被拒；归档抛 `OSError` 后 owner 与 `ctx.execution_token` 均释放。
+修复前归档期间 owner 已被释放（"unexpectedly None"）。
+
+**F04 纵切（P07 先行）：state.json 作为每个状态域唯一可变提交事实**
+- `StateFile.commit(patch, purpose_id=…, record=…)`：一次 `os.replace` 同时发布 DUT 工作参数、同一
+  attempt/payload 引用与每目的 `published.<purpose>` 索引（含 `attempt_id`/`measurement_id`/`status`/
+  `dut_id`/`committed_utc`），并打 `state_schema: 2` 标记（旧文件按 legacy 读，首次提交即升级）。
+- `execute_purpose` 顺序固定为 **归档(不发布) → state 提交 → latest locator**：`write_artifacts(publish=False)`
+  只写不可覆盖 attempt；`StateFile.commit` 成功后才 `artifacts.publish_latest(...)`。提交失败则状态与
+  latest 都不前进，异常上抛（不吞错）。
+- 失败/取消/`cleanup_error`/归档异常/提交写失败**一律不写共享状态**：已移除 `last_<purpose>_status` 的
+  无条件 `state.save()`；`published.<purpose>.status` 就是唯一状态标记。
+- P07 只**提议**提交：body 返回 `state_commit={"patch":…, "record":…}`，不再直接 `state.update/save`；
+  候选 payload 仍写入 `state/<name>_<measurement_id>.npz`（独立、不可覆盖）。
+- 故障矩阵：`PurposeStateCommitFact` 7 例——成功同一次提交可见（patch+索引+同 attempt）、body 异常、
+  取消（候选 payload 保留但不发布）、`cleanup_error`、归档异常、提交异常（latest 不前进、attempt 保留）、
+  legacy state 读取并一次升级。
+
+**F04 提交事实（本轮收口）**：`resolve_committed()` 为新域唯一读者（空索引也拒绝回落旧指针；attempt 必须
+是 `purpose_dir/attempts/<attempt_id>`，summary 的 purpose/attempt/DUT 身份必须与记录一致）；`StateFile.commit`
+为单一临界区（重读→revision 校验→构造→替换→内存更新；文件被删同样冲突），进程内按路径串行，跨进程仍单写者。
+普通发布不再写每目的 `latest.json`；`latest_summary_path(state_path=…)` 与 GUI 读同一提交事实，旧指针仅
+legacy 兼容。P07 载荷**仍**在 `out_dir/state/`（随 attempt + CRC/NPY 引用列为本纵切最后一步）。
+**队列（不触碰当前 P07）**：F06 重测归口——`retest_purpose` 绕过 `purpose_preflight`（live/replay 与
+live 无权威 DUT 两组已复现：正式入口拒绝、重测返回 ok 并完整上下电），迁移时复用同一预检（含分析离线策略）、
+零状态发布与硬件动作，见 `审查意见/11-29/F06-P01-P13-依赖矩阵.md §9`。
+
+**P07 载荷随 attempt（本纵切最后一片）**：`write_artifacts(..., npz_payloads={name: payload})` 让一个 attempt
+同时容纳多份 NPZ，并逐份走现有 streaming NPY/CRC 校验；P07 只**提议** `npz_payloads` 与 `state_commit.paths`，
+执行器在归档校验通过后才把 `attempts/<id>/<name>.npz` 写入提交 patch/记录（同时把 `summary.cache` 指向该
+路径），payload 不再写共享 `out_dir/state/`。`resolve_committed` 现要求 `attempt_id` 是单个 `attempt_NNN`
+段，并对 attempt 与 summary 做 resolved containment（覆盖 `..` 与 symlink/junction）；坏载荷/提交失败保留上一
+提交与读者，诊断 attempt 全部保留。回归：`test_attempt_id_with_path_segments_is_rejected`、
+`test_illegal_attempt_named_record_is_rejected`、`test_bad_payload_at_commit_time_keeps_the_previous_cache`、
+`test_p07_writes_measurement_scoped_immutable_caches`（载荷在 attempt、`state/` 不再产生）。
+
+**P07→P08/P10/P11 消费验收（本片）**：真实 P07 提交（`op_npz`/`v1_frames_npz` 均在 attempt）→ 新 Context
+走正式入口：P08/P10 命中 `source=state_npz`、`capture_calls=0`、`op_measurement_id` 与 P07 提交一致；P11 单独
+上下文最后运行（其当前会移除 frames 引用），消费同一份归档 frames。坏载荷/提交失败后，P08 仍读到上一份有效
+缓存与同一 measurement id。证据簇收紧：`write_artifacts` 返回**已验证** `payload_paths` 映射（含重名拒绝），
+执行器只接受该映射中的引用（不再用 `is_file()` 自证）；持久 summary 保留两个可解析引用。
+
+**P08/P11 写者迁移（本片）**：`state_commit` 改为**通用 refs**（`{state_key: 归档名}` + 可选
+`summary_keys`），执行器不再硬编码 `op_npz`/`v1_frames_npz` 列表；引用只能取自 `write_artifacts` 返回的
+已验证 `payload_paths`。
+- P08：NUC 载荷 `kb_nuc2.npz` 随本次 attempt 归档并校验，提交后才写 `kb_npz`/`kb_k_mean`（失败不覆盖旧缓存）。
+- P11：消费后**保留** `v1_frames_npz` 引用（有效性由 `op_measurement_id` 身份决定，不由"用过即失效"决定），
+  同一证据可重复复算；指标/最少帧数/物理条件未改。
+- 验收：新增 `test_p07_to_consumers_through_the_official_preflight`（`run_purpose` → `purpose_preflight`
+  分类，非手设 verdict）：P08/P10/P11 均 `source=state_npz`、`capture_calls=0`，P11 命中同一归档 frames；
+  坏载荷仅在 P07 作用域注入（不污染消费者自身保存），失败后 P08 仍读上一份缓存与同一 measurement id。
+
+**预检驱动的消费验收 + P03–P06 参数写者（本片）**：
+- `test_p07_to_consumers_preflight_hil_classifies_offline_with_no_hardware`：`--target hil`（非 `sim-fpa`，
+  预检真实分类）经 `run_purpose` 判定三个消费者 `offline_analysis=True`，并断言 `output_order` 为空、
+  `blackbody_calls`/`init_calls`/`capture_calls` 均为 0；P11 同一已验证 frames 引用连续两次复算成功。
+- `test_p08_bad_npz_and_state_failure_keep_the_previous_evidence`：P08 第二次坏 NPZ、以及 state 替换失败，
+  分别保留旧 `published.p08`/`kb_npz`/字节证据与读者索引（专用定向，不复用通用矩阵）。
+- P03/P04/P05/P06 参数写者改为**body 候选**：`state_commit.patch`（`Tint3/Gpol3/high_temp_c`、
+  `Gpol0/Gpol1/Tint_gpol`、`half_well_dn/tint_scan_knees`、`Tint0/Tint1`）随统一 commit 发布，失败/取消不发布。
+  其他副作用（曲线/复核/retest）留后续片。
+
+**F04/F06 重测入口归口（本片）**：`retest_purpose` 先跑与正式运行**同一个** `purpose_preflight`——live+replay、
+live 无权威 DUT 两类拒绝都发生在任何状态写/硬件动作之前（零采集、零上下电、零黑体、零 `state.json`）。
+进入/退出不再直接 `save`：重测审计（`restart_point`/`retest_of`/`restart_applied`）进入 attempt 的 summary trace；
+`restart_point`/`restart_history`/`last_restart` 作为 `state_commit_extra.patch` 与 run_fn 自己的候选合并后**只由**
+同一次状态提交发布（run_fn 的 refs/字段不被覆盖）。离线分析 verdict 下不重放黑体/GPOL/timing/上下电，仅记
+`restart_skipped_offline` 审计。`PurposeContext` 的 DUT 变更改为**暂存**（`dut_state_pending`），随合法提交写入，
+拒绝路径零写；换件策略未改。
+
+**预检 verdict 刷新 + fast 隔离（本片）**：`purpose_preflight` 每次调用先重置
+`offline_analysis/offline_analysis_status`，同一 Context 先离线再转维护/重测不会继承旧 verdict（回归：
+`test_preflight_refreshes_the_offline_verdict_on_a_reused_context`，p13 返回 None 且 flag 归 False）。
+`last_restart` 的 `status`/`finished_utc` 改为在**提交时刻**定稿（构建期只留 rest 字段）。fast 隔离（§11.1）：
+`counts_as_live_measurement = (class=="live" and not fast)` + `meta.diagnostic_only`；live+fast 运行由发布门禁
+判为诊断（不提交 state、不写可复用 cache/工作参数，attempt 仍可查看）；严格现场复算/重采拒绝 `--fast`
+（`BlackbodyPreflightError`），既有 sim/HIL fast 链与来源契约保留。DUT 换件参数隔离留下一片。
+
+**快测质量证据（本片）**：`build_operating_point_meta` 在 **meta 顶层**记录 `fast_mode` 与
+`quality_level`（`formal` / `diagnostic_fast`）；`load_operating_point` 新增质量门禁
+（`_cache_quality_problem`）：`fast_mode=True` 的缓存只允许 fast 消费者读取，正式消费者返回
+`cache_quality_rejected`（reason 含 "fast"）；缺少该字段的历史档按"身份可验证的 legacy"接受并置
+`status["legacy_unknown_quality"]=True`（不自动回退现场补采）。回归：
+`test_fast_cache_is_rejected_for_a_formal_consumer`（正式拒绝 + 快测链自身可读）。
+严格质量规则（stage gate）：`_cache_quality_problem` 仅在 **strict live**（`target=live` 且非 fast）下强制——
+`fast_mode` 必须是真布尔（字符串/整数→拒绝），`True`→拒绝，**缺失→拒绝（质量不可证明）**，
+`fast_mode=False` 但 `quality_level=diagnostic_fast`→拒绝；HIL/仿真/快测链保持原行为，历史文件不改写、
+不自动补采。回归 `test_strict_live_quality_matrix_rejects_unproven_and_contradictory_caches`：
+P08/P10/P11 × {formal 接受, fast_true / unknown / string_bool / contradictory 拒绝} 全部零设备 I/O。
+端到端回归：`test_live_fast_run_does_not_replace_a_formal_p07_cache`（真实 live 非离线 fake bench）——
+正式 P07 先发布并记录 `published.p07`，随后 fast P07 为诊断：`diagnostic_only=True`、
+`counts_as_live_measurement=False`、`published=False`、**state 与旧 NPZ 字节均不变**、诊断 attempt 可查看。
+DUT 换件参数隔离、严格消费端对"质量未知旧档"的时序验证留下一片。
+
+**DUT 换件参数隔离（修订）**：`DUT_MEASURED_KEYS` 是全量清单，`DUT_INHERITED_PARAM_KEYS` 是**屏蔽/删除**子集
+（归档引用 `op_npz/v1_frames_npz/op_measurement_id/kb_npz` 属证据，保留可读）。**无主 legacy**（state 无 `dut_id`）
+同样视为不可继承；提交成功后同一 Context 立即 `unmask()` 并清空 `dut_drop_on_commit`/`dut_state_pending`，
+因此连续第二次提交不会删掉刚发布的新参数；失败/替换异常保留旧字节。回归改为真实入口：
+`test_dut_change_isolates_measured_parameters`（`--dut-id DUT-B` + 真实 `p07.run`，断言实际 capture 参数
+`integration_us=1000/gpol_v=1.0/frame_hz=25`、磁盘 `dut_id`/`Tint_op`、旧键被清除、重开不继承、同 Context 二次提交
+不删新值）、`test_same_dut_keeps_measured_parameters`、`test_dut_swap_with_a_failing_commit_keeps_the_old_evidence_bytes`。
+
+原说明：**DUT 换件参数隔离（本片）**：`DUT_MEASURED_KEYS` 统一声明"属于某一只样件"的实测字段（P04/P06 的
+`Gpol*/Tint*`、P05 `half_well_dn/tint_scan_knees`、P07 工作点与 `op_npz/v1_frames_npz/op_measurement_id`、
+P08 `kb_npz/kb_k_mean`、P03 `high_temp_c`）；可配置的工位/profile 输入（`blackbody_c`、几何、epoch）不在其中。
+Context 构造时若权威身份与 `state.dut_id` 不同：`StateFile.mask()` 让本次运行（含预检与硬件前）读不到旧参数，
+`dut_drop_on_commit` 在同一 `StateFile.commit` 里**显式删除**（因为 commit 会 `update(on_disk)`，只删内存会复活）；
+同时把权威 `dut_id` 写入同一提交（首次登记也记录）。拒绝/失败/取消/归档或替换失败不改旧状态字节；同一 DUT 保留
+参数；state-only 离线历史仍可读。回归：`test_dut_change_isolates_measured_parameters`（默认参数 + 旧键清除 +
+重开 StateFile 不继承）、`test_same_dut_keeps_measured_parameters`、`test_dut_change_refusal_and_failure_leave_old_state_and_evidence_bytes`。
+
+## 4.23 F04 联合验证记录（11-29 阶段）
+
+**差分来源**（`审查意见/11-29/`，按序 `git apply`，未提交）：
+- `F07-testfix-app-tests.patch` — sha256 `c89bfeb1…213e3d`（10288 B），测试修正；
+- `F05-G1-app-archive-roundtrip.patch` — sha256 `6f78e6b1…6cdd4e`（5612 B），新增
+  `test_bench.ArchiveRoundTripAgainstReplay`（App 产 RAW16 归档 → 同包 replay 读取）。
+
+**G1 命中真实 replay（核对结论）**：producer 是 `Station.run(archive_raw=True)` 写出的
+`frames.raw`+`frames.csv`（attempt 目录实测仅 `detector.json/frames.csv/frames.raw/result.json`）；
+consumer 用同一 SDK 包以 `raw_source=<该 attempt>` 打开 `IR_RAW_REPLAY` 后端读取，像素与帧数逐值相等，
+CSV 由 App 生成、测试不重写。
+
+**F04 已完成**：单一状态提交事实（`StateFile.commit`：DUT 参数 + attempt/payload 引用 + 每目的索引，
+单一临界区 + revision 冲突守卫）；归档→提交→读者一致（`resolve_committed` 严格 containment/身份、普通发布
+不再写 per-purpose latest）；P07/P08/P11/P03–P06 写者迁移；重测与正式运行共用预检、审计入 attempt；
+fast 隔离（`counts_as_live_measurement`/`diagnostic_only`、快测不发布、严格 live 质量门禁）；
+DUT 换件参数隔离（无主 legacy 同样不可继承、swap 后解除 mask、失败保旧字节）。
+
+**后续 gate（按计划未做）**：保电恢复（reuse/Recover 语义与步骤游标）、Power Epoch 与 ownership epoch 区分、
+RAW32、温箱/环境设备、`read_dmm`/`read_blackbody` 长锁（实测 10 s）、GUI 历史文件视图与跨 profile 失效。
+SDK 侧由 SDK Pi 刷新开发安装幅，联合验收以双库同一 Build ID 对齐。
+
+**S04/S07 保电复测首片：健康 Reacquire**（ADR-02 / codex-1 §9）：
+- 证据来源改为**成功完整受控初始化**产生：`_initialize_detector_locked` 成功后记录
+  `_init_evidence{config_hash, profile_hash, detector_device, steps, dut_id}`（DUT 由本次 run 通过
+  `note_session_dut()` 盖章；`timing/gpol` 等局部写不创建证据）；`close_detector_connections`、
+  detector 断电、`_mark_write_uncertain`、`degrade_role` handoff 均使证据失效。健康检查不再按每次
+  `begin_measurement` 绑定配置。
+- 判据（修订）：`RUNNING` **仅对 measuring
+  owner 线程**放行（外线程/teardown 拒绝）；无隔离、无 `write_uncertain`、`applied` 覆盖配置步骤、启动窗口已过、
+  **探测器句柄仍开**、**会话配置 hash 未变**、两路读回 `enabled is True`（严格 bool，拒 `"true"`）、
+  `current` 为**非 bool 的有限数值**（拒 inf/nan/True）、模式属 `managed/attach/manual`、共享 roles 必须仍持 Hub 租约。
+  证据还在完整初始化内绑定 **共享租约世代**（`power_lease_id(role)`；健康要求当前 lease id 与初始化时一致，
+  租约换代即视为新会话，不把"当前有租约"或 ownership epoch 当连续性），以及 **handle 世代**（`bench.handle_epoch()`，缺失则退化为实例 `id`）与 **DUT**
+  （`initialize_detector(..., dut_id=…)`，由 `LiveProvider`/ctx 传入；**无公开重标入口**）；
+  必需两路 `detector_power`/`cooler_power` 必须出现在**实时 `power_roles()`** 结果里（配置键不算）；
+  还需 `sdk` 存在且 `handles` 可读、探测器句柄世代一致、配置 hash 与 profile hash 与那次初始化一致、
+  `expected_dut_id` 与证据一致、**必需两路角色 `detector_power`/`cooler_power` 均已配置**、共享 rail 既持本地租约
+  又经 `hub_port().verify_leases_active(...)` 由 Hub 确认。任一不可证 → `healthy=False` + `reason`。
+  **不用** `skip_detector_on_initially`/布尔开关/`ownership_epoch` 作为证据。
+- 健康检查**先于 `provider.prepare()`**（SimProvider.prepare 可能写限值），并在 `execution` 里追加"同一 DUT"
+  （`state.dut_id` vs 本次）与配置/profile 一致性；不匹配即拒绝且无任何 provider 写动作。
+- `run_with_power_cycle(healthy_reacquire=True)` / `retest_purpose(..., healthy_reacquire=True)`：先记录
+  `reacquire_health` 证据，拒绝即抛错（走受控 Recover/正常上下电）；通过则**不 OFF/ON、不 close/reopen、
+  不重复全量初始化**，只重建明示测量条件（`apply_restart_point` 的 gpol/timing），审计含 `reacquire_skip_init`。
+- 三类入口边界：Recompute（离线 verdict，无硬件）、健康 Reacquire（本文，需全部证据）、Recover（
+  `healthy_reacquire=False` 的受控路径，保留原 `reuse_power_state` 语义）；已知 `write_uncertain`/读回失败/
+  失租/隔离一律不得进入普通测量，沿用既有联锁，不降阈值、不自动越权关电。
+- 回归：`HealthSessionEvidence`（真实 Station，11 例）：健康判据、未知拒绝、失效点、替换句柄/缺一路 rail/DUT 不可改标、
+  **拒绝零副作用**（丢世代 → 抛错、归档 error、state 字节不变、owner=None、无电源/寄存器写）、
+  **owner 取消**（真实 capture 屏障 + `request_stop` → `PurposeCancelledError`、归档 cancelled、旧 state 字节不变、
+  owner=None、`_init_evidence=None`、零 OFF/ON）、
+  **真实 Station + LiveProvider → `retest_purpose` → `ctx.capture` 贯穿**（fake 帧源，无 OFF/ON、无 close、
+  无重复 init、`set_power_output` 零次）；正文旧述、`RestartReplay`
+  （健康复用无 OFF/ON/close/init、只重放 gpol/timing；未知立即拒绝且零条件重放）。
+- 未做（另片）：P07 20°C 检查点级恢复、物理 Power Epoch 与 ownership epoch 分离。
+
+**P07 20°C 单点健康重采（S07，已实现）**
+- `RestartPoint.temperature_c`：在 `__post_init__` 统一校验并随 `to_dict/from_dict` 往返：只接受
+  `float 20.0`（拒 bool/NaN/inf/整数/字符串/其它温度）、必须 `require_power_cycle=False`、
+  `blackbody_c` 若显式给出必须等于 20.0、不接受额外 `settings`。`None` 表示完整运行。
+- `retest_purpose` 单点模式下先做正式 `purpose_preflight`，再用 `resolve_committed` + 工作点 loader 验证前序：
+  记录必须来自本状态域（`state_commit`）；**测量身份必须跨 record/state/summary/NPZ 四处一致**（不得从被校验的 NPZ
+  自证），NPZ 路径 resolve 必须落在所验证 attempt 内；summary 为成功且非 partial、**NPZ 真实存在且通过
+  meta/几何/测量身份校验**、
+  三温点齐全、profile/DUT 与本次一致；声明的 `gpol_v/integration_us/frame_hz` 必须与归档条件一致。不满足即拒绝。
+- 单点参数通过**本次调用的** `ctx.single_point_request`（温度 + 已验证前序记录）传给复用的 P07 采集逻辑，
+  并在 `retest_purpose` 的 `finally` 中清除；发布门禁改用本次调用的显式 `archive_only=True`，不再读 ctx 残留状态。
+  P07 只跑 20 °C 一次（set → 等稳 → 采集），采集条件**取自冻结快照**（非当前 `Tint0/Gpol0`）；**不调用**
+  `apply_restart_point`；单点 NPZ 必须含 `frames`+maps+meta（缺帧即拒绝）；下一次正常 P07 仍是 35→27.5→20
+  且正常发布（回归已用真实全量 P07 验证采集 3 点、发布推进 `published.p07`）。
+- 单点运行按 `diagnostic_only` 处理：**不产生 `StateFile.commit`**（无 retest patch、无 DUT 推进、无 revision），
+  `published.p07` 与旧完整 NPZ 字节不变；新证据写入**新的 attempt**（`p07_single20_<mid>.npz` 仅含 v1 点）。
+- summary 暴露 `partial / completed_points=[20.0] / source_full_attempt / source_measurement_id / conditions / point`
+  （含实际温稳与采集条件）。P08/P10/P11 继续走旧完整引用，不新增 partial 索引、不改三消费者。
+
+## 4.23 F04 联合验证记录（11-29 阶段）
+
+**差分来源**（`审查意见/11-29/`，按序 `git apply`，未提交）：
+- `F07-testfix-app-tests.patch` — sha256 `c89bfeb1…213e3d`（10288 B），测试修正；
+- `F05-G1-app-archive-roundtrip.patch` — sha256 `6f78e6b1…6cdd4e`（5612 B），新增
+  `test_bench.ArchiveRoundTripAgainstReplay`（App 产 RAW16 归档 → 同包 replay 读取）。
+
+**G1 命中真实 replay（核对结论）**：producer 是 `Station.run(archive_raw=True)` 写出的
+`frames.raw`+`frames.csv`（attempt 目录实测仅 `detector.json/frames.csv/frames.raw/result.json`）；
+consumer 用同一 SDK 包以 `raw_source=<该 attempt>` 打开 `IR_RAW_REPLAY` 后端读取，像素与帧数逐值相等，
+CSV 由 App 生成、测试不重写。
+
+**F04 已完成**：单一状态提交事实（`StateFile.commit`：DUT 参数 + attempt/payload 引用 + 每目的索引，
+单一临界区 + revision 冲突守卫）；归档→提交→读者一致（`resolve_committed` 严格 containment/身份、普通发布
+不再写 per-purpose latest）；P07/P08/P11/P03–P06 写者迁移；重测与正式运行共用预检、审计入 attempt；
+fast 隔离（`counts_as_live_measurement`/`diagnostic_only`、快测不发布、严格 live 质量门禁）；
+DUT 换件参数隔离（无主 legacy 同样不可继承、swap 后解除 mask、失败保旧字节）。
+
+**后续 gate（按计划未做）**：保电恢复（reuse/Recover 语义与步骤游标）、Power Epoch 与 ownership epoch 区分、
+RAW32、温箱/环境设备、`read_dmm`/`read_blackbody` 长锁（实测 10 s）、GUI 历史文件视图与跨 profile 失效。
+SDK 侧由 SDK Pi 刷新开发安装幅，联合验收以双库同一 Build ID 对齐。
+
+**S04/S07 保电复测首片：健康 Reacquire**（ADR-02 / codex-1 §9）：
+- 证据来源改为**成功完整受控初始化**产生：`_initialize_detector_locked` 成功后记录
+  `_init_evidence{config_hash, profile_hash, detector_device, steps, dut_id}`（DUT 由本次 run 通过
+  `note_session_dut()` 盖章；`timing/gpol` 等局部写不创建证据）；`close_detector_connections`、
+  detector 断电、`_mark_write_uncertain`、`degrade_role` handoff 均使证据失效。健康检查不再按每次
+  `begin_measurement` 绑定配置。
+- 判据（修订）：`RUNNING` **仅对 measuring
+  owner 线程**放行（外线程/teardown 拒绝）；无隔离、无 `write_uncertain`、`applied` 覆盖配置步骤、启动窗口已过、
+  **探测器句柄仍开**、**会话配置 hash 未变**、两路读回 `enabled is True`（严格 bool，拒 `"true"`）、
+  `current` 为**非 bool 的有限数值**（拒 inf/nan/True）、模式属 `managed/attach/manual`、共享 roles 必须仍持 Hub 租约。
+  证据还在完整初始化内绑定 **共享租约世代**（`power_lease_id(role)`；健康要求当前 lease id 与初始化时一致，
+  租约换代即视为新会话，不把"当前有租约"或 ownership epoch 当连续性），以及 **handle 世代**（`bench.handle_epoch()`，缺失则退化为实例 `id`）与 **DUT**
+  （`initialize_detector(..., dut_id=…)`，由 `LiveProvider`/ctx 传入；**无公开重标入口**）；
+  必需两路 `detector_power`/`cooler_power` 必须出现在**实时 `power_roles()`** 结果里（配置键不算）；
+  还需 `sdk` 存在且 `handles` 可读、探测器句柄世代一致、配置 hash 与 profile hash 与那次初始化一致、
+  `expected_dut_id` 与证据一致、**必需两路角色 `detector_power`/`cooler_power` 均已配置**、共享 rail 既持本地租约
+  又经 `hub_port().verify_leases_active(...)` 由 Hub 确认。任一不可证 → `healthy=False` + `reason`。
+  **不用** `skip_detector_on_initially`/布尔开关/`ownership_epoch` 作为证据。
+- 健康检查**先于 `provider.prepare()`**（SimProvider.prepare 可能写限值），并在 `execution` 里追加"同一 DUT"
+  （`state.dut_id` vs 本次）与配置/profile 一致性；不匹配即拒绝且无任何 provider 写动作。
+- `run_with_power_cycle(healthy_reacquire=True)` / `retest_purpose(..., healthy_reacquire=True)`：先记录
+  `reacquire_health` 证据，拒绝即抛错（走受控 Recover/正常上下电）；通过则**不 OFF/ON、不 close/reopen、
+  不重复全量初始化**，只重建明示测量条件（`apply_restart_point` 的 gpol/timing），审计含 `reacquire_skip_init`。
+- 三类入口边界：Recompute（离线 verdict，无硬件）、健康 Reacquire（本文，需全部证据）、Recover（
+  `healthy_reacquire=False` 的受控路径，保留原 `reuse_power_state` 语义）；已知 `write_uncertain`/读回失败/
+  失租/隔离一律不得进入普通测量，沿用既有联锁，不降阈值、不自动越权关电。
+- 回归：`HealthSessionEvidence`（真实 Station，11 例）：健康判据、未知拒绝、失效点、替换句柄/缺一路 rail/DUT 不可改标、
+  **拒绝零副作用**（丢世代 → 抛错、归档 error、state 字节不变、owner=None、无电源/寄存器写）、
+  **owner 取消**（真实 capture 屏障 + `request_stop` → `PurposeCancelledError`、归档 cancelled、旧 state 字节不变、
+  owner=None、`_init_evidence=None`、零 OFF/ON）、
+  **真实 Station + LiveProvider → `retest_purpose` → `ctx.capture` 贯穿**（fake 帧源，无 OFF/ON、无 close、
+  无重复 init、`set_power_output` 零次）；正文旧述、`RestartReplay`
+  （健康复用无 OFF/ON/close/init、只重放 gpol/timing；未知立即拒绝且零条件重放）。
+- 未做（另片）：P07 20°C 检查点级恢复、物理 Power Epoch 与 ownership epoch 分离。
+
+**P07 20°C 测点游标：只读设计盘点（不改生产语义）**
+
+现状盘点：
+- `RestartPoint(purpose_id, step_name, reason, blackbody_c, gpol_v, integration_us, frame_hz,
+  settings, require_power_cycle)` 只描述"前置条件"；`apply_restart_point` 重放黑体/GPOL/timing，
+  **不驱动 P07 的温度游标**（P07 body 固定按 `v2=35 → vm=27.5 → v1=20` 全扫）。
+- 归档产物：P07 一次 attempt 内含 `operating_point_<mid>.npz` + `v1_frames_u16_<mid>.npz`（meta 绑定
+  `measurement_id`、几何、DUT 与角色所有权世代），提交索引 `published.p07` 指向该 attempt。
+- 消费者边界：P08/P10 读 `v1_mean/v2_mean/vm_mean`（要求三点齐全）；P11 读 `v1_frames_npz`（100 帧证据）。
+
+单点恢复的最小设计（待批）：`RestartPoint` 增加 `temperature_c`（仅 P07 识别），P07 在**新 attempt**
+内只跑该温度点并写 `points.json` 标注 `partial=true, completed_points=[20.0]`；提交索引新增
+`published.p07.partial=true`，**不覆盖**已发布的完整工作点（`full` 记录保留在 `published.p07_full`）；
+P08/P10/P11 的 loader 校验 `partial` → 默认拒绝（除非显式 `--allow-partial-operating-point`，本期不做）。
+拒绝借用 `ownership_epoch` 作供电周期；物理 Power Epoch 另片。
+
+**双错误诊断承诺收窄**：`power_off_action` 的关断失败与租约回收失败现在写进同一条消息（
+`… 关断失败: <OFF 错误>; 回收租约失败: <回收错误>`），因为 `safe_shutdown`/`_safe_off` 只持久化
+`str(err)`；回归 `SharedLeaseRetirement.test_failed_off_and_failed_recycle_keep_both_error_texts`
+断言两条文本都出现在消息里。
+
+**已知遗留（不本片修）**：`telemetry()` 仍在 `_op_lock` 内调用 `release_detector()`（探测器读回 OFF 时），
+实测关闭阻塞时把 `execution_state` 卡住 **10.016 s**。归属：F02/F03 后续小片（把"检测到探测器已 OFF
+→ 释放陈旧句柄"移出锁或改为事件化），不改 handoff 流程。
+
+## 4.21 S01 续片：电源动作与连接关闭的锁边界
+
+**同一原则，不加第二把锁**：`Station._op_lock` 只做短登记；电源读回、输出、依赖证明与仪器关闭在
+**owner 独占段**执行（`_control_scope` 登记唯一 owner 线程）。为避免"锁不再兜底"后出现交接竞态，
+`degrade_role()` 显式拒绝：只要有 owner（测量或一次直接硬件动作）就 `PermissionError`，不再依赖状态锁。
+
+**本片改动**（`station_core.py`）：
+- `_output_locked()`：状态/隔离/模式门禁留在短锁；`_require_detector_power_off_for_cooler_off()`、
+  `_require_power_on("cooler_power")`、`release_detector()` 与 `set_output()` 移到锁外的 owner 段；
+  写后的 `detector_ready_after` / OFF 电流核验仍在短锁。
+- `power_off_action()`：整体包进 `_control_scope`（直接调用因此也持 owner，外线程立即被拒）；
+  门禁与证据快照在短锁，依赖读回 / 租约退役 / 输出 / OFF 复核在锁外；**不使用 `_finish_control`**，
+  因此已接受的 stop 不会中断有序关断（由上层提交点消费）。内部写改走 `_output_locked`，避免
+  `output()` 的提交把安全关断变成取消异常。
+- `release_detector()` / `close_detector_connections()`：句柄快照在短锁，`close_camera`/`close_detector`
+  在锁外执行（仍受 owner 线程约束）。
+- `degrade_role()`：新增 owner 占用拒绝（state 门禁之外）。
+
+**验证**：`test_station_layers.PowerActionLockBoundary`（5 例，真实 Station + 阻塞假 Bench）
+覆盖：电源写阻塞时 `execution_state`/`request_stop` 仍 <0.3 s 且外线程写立即被拒；关断中接受的 stop
+不使关断失败、探测器真的 OFF 且 stop 保留给提交点；第二个关断被拒、后端只有一次物理写；owner 存在时
+交接被拒且动作结束后对称安全态仍可正常交接；句柄关闭阻塞时状态读取不被拖住。修复前 `execution_state`
+被电源写/句柄关闭各阻塞 10.0 s。
+
+**仍持状态锁的 I/O（下一批）**：`safe_shutdown()`（整体，含 Hub `release_role_leases`）、
+`read_dmm()`/`read_blackbody()`（仪器读）、`request_stop()` 内原生 `IR_RequestStop`（契约即时返回，
+保留以维持 teardown 竞态保证）。`safe_shutdown` 需要与 F03（已 OFF 仍持租约的退役、OFF 异常归口）
+一起设计收尾期 I/O 段，本片未动。
+
+**联合复核修正（同一片）**：直接入口必须"先预约、后副作用"。
+- `close_detector_connections()`：先 `_require_owner_thread`（外线程立即 `PermissionError`，无副作用），
+  再 `_control_scope("释放探测器连接")` 覆盖**整个关闭**——直接入口（GUI/CLI 收尾）因此自己就是独占
+  owner，外线程既不能 `begin_measurement` 也不能写；嵌套调用（purpose teardown、`safe_shutdown`、
+  `degrade_role` 的探测器交接、`Station.run`）复用外层预约。关闭不调用 `_finish_control`，已接受的
+  stop 不会中断关闭。
+- `release_detector()`：同样先拒外线程，再在短锁内 `invalidate_detector_state()`，最后关闭句柄；
+  被拒调用**不产生任何副作用**（`applied`/`pending_discard`/`detector_ready_after`/句柄均不动）。
+- `degrade_role()` 仍保留外层状态锁与自己的一次性门禁（HANDOFF_PENDING 下完成交接时，
+  `_control_scope` 以 `require_operable=False` 登记 owner，不改变交接状态语义）。
+
+修复前实测（真实 Station + 阻塞假 Bench）：阻塞关闭期间外线程 `begin_measurement('foreign probe')`
+**返回 token**；外线程 `release_detector()` 先清空 `applied` 再被拒。修复后两者均被拒且无副作用，
+`execution_state` 在关闭阻塞期间仍 <0.3 s 可达。
+
+**归属不变**：已 OFF 但持有租约时不退役（`_safe_off` 只在读回 ON/残流超限/读回异常时调
+`power_off_action`）、OFF 异常与租约退役的统一，仍属 F03；本片保留原行为。
+
+## 4.20 S01 取消与长 I/O（F02 首批：寄存器写切片）
+
+**规则**：`Station._op_lock` 只做短登记（owner/状态/标志）；寄存器写、电源读回、启动等待与仪器关闭
+不得在持锁状态执行。硬件互斥由 **owner 预约**承担：每条写路径都在 `_control_scope(...)` 内登记唯一
+owner 线程，外来线程直接被拒，因此「读回—校验—写入」仍是不可交错的组，无需第二把 Station 级 I/O 锁。
+`request_stop()` 因此始终能抢到状态锁并把停止送达后端。
+
+**本批改动**（`station_core.py`）：新增 `_detector_write_target()`（短锁取 control/write_uncertain/角色
+目标）；`_set_gpol_locked` / `_apply_timing_locked` / `_initialize_detector_locked` 的设备写移出 `_op_lock`；
+`_require_detector_write_ready()` 在读回后、启动等待后、写前同时消费 `cancel_event` 与 owner 停止旗标；
+初始化在每个步骤边界消费停止旗标，部分写入后停止仍置 `write_uncertain` 并进入
+`AWAITING_RETEST_DECISION`；`_mark_write_uncertain()` 仍在短锁内。
+
+**验证**：`test_station_layers.BlockingIoCancelLatency`（6 例，真实 Station + 阻塞假 Bench）
+覆盖 GPOL 阻塞、启动等待、读回屏障后禁止开写、步骤边界停止、第二写者被独占拒绝、写失败保持
+write_uncertain。修复前 `request_stop()` 被状态锁阻塞 10.0–11.1 s 且读回屏障释放后仍发出
+`set_detector_gpol`；修复后停止预算 <0.3 s 且后端无该写入。
+
+**仍持状态锁的已知长 I/O（下一批候选，本批未改）**：`_output_locked`（电源读回 + 输出 + 探测器
+连接关闭）、`power_off_action`（依赖读回 + 租约退役 + 输出 + OFF 复核）、`safe_shutdown`（整体）、
+`close_detector_connections`（句柄关闭）、`read_dmm`/`read_blackbody`（仪器读），以及 `request_stop`
+内的原生 `IR_RequestStop`（契约上即时返回，保留以维持 teardown 竞态保证）。修改这些路径需要同时
+设计收尾期 I/O 段，避免 `_op_lock`↔I/O 锁的 ABBA。
+
 ## 4.19 执行生命周期收口（CLEAN 第三小片 / §21 收尾）
 
 **模块边界**：`purposes/execution.py`（`490` 行）拥有受控上下电、取消等待与显式重测点；`purposes/common.py` 由 `2319` 行降至 `1923` 行。
@@ -611,9 +1030,9 @@ p01（室温）/p02（关断）需要目视与 RMS 人工复核：
 
 ## 4.14 测量缓存的数据身份（APP-D 第一小批）
 
-**权威输入**：`dut_id`（state → config → 探测器 `serial`；`sim-fpa` 回落 `"sim-fpa"`）、DUT 型号（profile `detector.id[/revision]`）、采集来源类（`sim-fpa=simulation` / `hil` / `live` / `raw_source=replay`）、黑体来源（`real/manual/simulated`）、实测黑体读数（p07 每点 `wait_blackbody` 的 `mean_c/actual_c`）、几何（拍摄 shape 或工位 `geometry`）、统计口径（`population` + `sample_std`）、电源周期（ownership epoch 快照，记录用）。
+**权威输入**包括 `dut_id`（state → config → 探测器 `serial`，`sim-fpa` 回落为 `"sim-fpa"`）、DUT 型号（profile `detector.id[/revision]`）、采集来源（`sim-fpa=simulation` / `hil` / `live` / `raw_source=replay`）、黑体来源（`real/manual/simulated`）、实测黑体读数（P07 每点 `wait_blackbody` 的 `mean_c/actual_c`）、几何（拍摄 shape 或工位 `geometry`）与统计口径（`population` + `sample_std`）。
 
-**缓存 meta_json 新增必填项**：`dut_id`、`dut_model`、`acquisition_source`、`blackbody_source`、`blackbody_actual_c{v1,v2,vm}`、`statistics_mode`、`sample_std`；`geometry`/`power_epoch` 记录并在工位声明目标几何 / 调用方传入期望电源周期时强制比对。
+**缓存 meta_json 新增必填项**包括 `dut_id`、`dut_model`、`acquisition_source`、`blackbody_source`、`blackbody_actual_c{v1,v2,vm}`、`statistics_mode` 和 `sample_std`。若工位声明目标 `geometry`，加载缓存时会比对。
 
 | 复用判定 | 结果 |
 |---|---|
@@ -622,7 +1041,7 @@ p01（室温）/p02（关断）需要目视与 RMS 人工复核：
 | 跨来源（如 `hil`/`simulation` 缓存用于 `live`）或黑体来源不同 | 拒绝 |
 | 实测温度与目标集不一致 | 拒绝（`blackbody_actual_c.*`） |
 | 旧记录缺 `dut_id`/`acquisition_source`/`blackbody_actual_c`/`statistics_mode` 等证据 | 显式失效（逐项列出缺失），**不**推断为 live、**不**静默补采 |
-| 工位声明 `geometry` 且与缓存不符 / `power_epoch` 期望不符 | 拒绝 |
+| 工位声明 `geometry` 且与缓存不符 | 拒绝 |
 | 有效离线复算 | 通过，且**零硬件 I/O**（不建 SDK 句柄、无电源/采集/关断动作） |
 
 - 写入端：`live`/`hil` 的 p07 若无 `dut_id` 或缺实测黑体读数 → **拒绝写缓存**并给出明确错误；`sim-fpa` 用 `"sim-fpa"` 与设定值等价。
@@ -631,7 +1050,8 @@ p01（室温）/p02（关断）需要目视与 RMS 人工复核：
 - **离线优先（APP-D2）**：分析目的（p08/p10/p11）**默认只做离线复算**；归档缺失/失效时在上下电前拒绝，即使工位有真实/人工黑体也一样。只有显式 `--allow-live-recapture`（测试策略授权）才允许现场补采。一旦 preflight 判定为离线（`ctx.offline_analysis`），运行期若证据不可用（未命中已校验记忆）→ `require_offline_evidence` 直接拒绝，不现场采集。**P08 与 P10/P11 完全同契约**（有效缓存 → 纯离线、无上下电；缺/坏缓存 → 上下电前拒绝；只有同一 `--allow-live-recapture` 才走其原有 V1/V2 现场采集）；`execute_purpose` 对 `analysis` 目的在有效缓存时**跳过整个 power cycle**。
 - **口径说明**：
   - `BLACKBODY_ACTUAL_TOL_C = 1.0 °C` 是**复用策略的粗门禁**（防止把另一温度的归档拿来复用），**不是**测量要求；真正的测量判据仍是 `wait_blackbody` 的稳定窗口（Excel：≤35 °C 尾 15 点 <0.002 °C；>35 °C <0.0004·T，见 §`evaluate_blackbody_stability`）。
-  - `power_epoch` 是**记录字段**（capture 时的 ownership epoch），不代表“实际电源周期”，也未被当作断电/上电证据；本批线上 P10/P11 默认不比较它，仅在调用方显式传入期望时比对。
+  - 新归档以 `ownership_epoch` 记录采集时的角色控制权世代，供追溯使用。旧归档中的 `power_epoch` 保存的是同一种历史信息，离线复算继续按原有 DUT 与采集条件校验。两种字段都不参与缓存资格判定。
+  - 记录实际供电周期需要受控的探测器 OFF 回读和随后确认的 ON 回读。Hub 退役租约只证明所有权变化。手动接管、外部动作和进程重启后的供电连续性目前不可证。
   - DUT 登记：运行前由 `state.dut_id`（优先）或工位 `config.dut_id` / 探测器设备 `serial` 提供；**state 是本次运行的权威输入**，缓存校验不会用其他来源覆盖它。运营层面换样件必须更新 state，否则旧 state 会让同一身份被复用（GUI/CLI 登记入口列入下一批，本批不做硬件探测）。
 - 下一小批（未做）：`latest.json` 只指向唯一 attempt、人工复核独立追溯、提交失败保留上一有效指针；DUT 登记 GUI/CLI。
 

@@ -166,10 +166,13 @@ def run(ctx):
         )
     else:
         summary["zero_delta_alarm"] = False
-    nuc_path = common.write_state_npz(ctx, "kb_nuc2", {"k_map": k_map, "b_map": b_map, "nuc_v1": nuc_v1})
-    summary["cache"] = {"kb_npz": str(nuc_path)}
-    ctx.state.update({"kb_npz": str(nuc_path), "kb_k_mean": summary["k_mean"]})
-    ctx.state.save()
+    # F04: the NUC payload belongs to this run's immutable attempt; the executor archives + verifies
+    # it and only then commits ``kb_npz`` (a failed run therefore never replaces the previous cache).
+    nuc_name = "kb_nuc2.npz"
+    summary["npz_payloads"] = {nuc_name: {"k_map": k_map, "b_map": b_map, "nuc_v1": nuc_v1}}
+    summary["state_commit"] = {"refs": {"kb_npz": nuc_name},
+                               "patch": {"kb_k_mean": summary["k_mean"]},
+                               "record": {"purpose": "p08", "kb_k_mean": summary["k_mean"]}}
     return summary
 
 

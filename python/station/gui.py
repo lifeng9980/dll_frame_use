@@ -42,18 +42,19 @@ def real_bench_target(target):
     return str(target) in ("live", "hil")
 
 
-def latest_summary_path(artifacts):
-    """``summary.json`` to open: the exact attempt, or the atomic ``latest.json`` pointer.
+def latest_summary_path(artifacts, state_file=None):
+    """``summary.json`` to open for a purpose root (F04: the state commit is the publication fact).
 
-    A purpose root resolves through ``purposes.common.resolve_latest`` (manifest first, legacy root
-    mirror only for compatibility); an attempt dir always resolves to its own summary.
+    With ``state_file`` the attempt comes from the committed ``published.<purpose>`` index, so GUI and
+    business readers cannot disagree with the published state.  A legacy domain (no commit index)
+    still resolves through ``latest.json``; an attempt dir always resolves to its own summary.
     """
     if not artifacts:
         return None
     path = Path(str(artifacts))
     if path.name.startswith("attempt_") and path.parent.name == "attempts":
         return path / "summary.json"
-    return purpose_common.latest_summary_path(path)
+    return purpose_common.latest_summary_path(path, state_path=state_file)
 
 
 def build_purpose_argv(purpose_ids, *, target="sim-fpa", out_dir="runs/purposes",
@@ -669,7 +670,8 @@ class Window(W.QMainWindow):
         if purposes and purposes[-1].get("artifacts"):
             # Resolve through ``latest.json`` (purpose dir) or the exact completed attempt dir, so the
             # operator always inspects the attempt the manifest points at — never a stale root view.
-            candidate = latest_summary_path(purposes[-1]["artifacts"])
+            candidate = latest_summary_path(purposes[-1]["artifacts"],
+                                            state_file=suite.get("state_file"))
             if candidate is not None and candidate.is_file():
                 self.focus_purpose_summary(candidate)
         self._refresh_control_states()

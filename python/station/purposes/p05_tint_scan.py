@@ -52,9 +52,9 @@ def run(ctx):
         plateau_by_gpol[str(gpol)] = plateau
     plateau = max(v for v in plateau_by_gpol.values() if v is not None)
     half_well = round(plateau / 2.0, 3)
-    ctx.state.update({"half_well_dn": half_well, "tint_scan_knees": knee_by_gpol})
-    ctx.state.save()
+    # F04: proposed only; committed with the attempt (see p03).
     return {
+        "state_commit": {"patch": {"half_well_dn": half_well, "tint_scan_knees": knee_by_gpol}, "record": {"purpose": "p05"}},
         "status": "ok",
         "blackbody_stability": bb,
         "gpol0": gpol0,

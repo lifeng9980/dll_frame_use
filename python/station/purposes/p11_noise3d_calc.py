@@ -110,13 +110,10 @@ def run(ctx):
     hist = {"hist_interval": int(criteria.hist_interval),
             "component_count": len(COMPONENT_KEYS),
             "frames": int(frames.shape[0]), "shape": list(frames.shape[1:])}
-    # The archived frames are immutable evidence owned by p07: preserve the file, only clear the
-    # state pointer so a later purpose cannot reuse this measurement by accident.
-    preserved = []
-    if frames_path:
-        preserved.append(str(frames_path))
-        ctx.state.set("v1_frames_npz", None)
-        ctx.state.save()
+    # F04: the archived frames are immutable evidence owned by p07 and bound to a verified
+    # ``op_measurement_id``.  Consuming them must not invalidate them: keep the reference so the same
+    # evidence can be recomputed repeatedly (validity is decided by identity, not by use).
+    preserved = [str(frames_path)] if frames_path else []
     return {
         "status": "ok",
         "source": source,

@@ -27,7 +27,8 @@ from uuid import uuid4
 import numpy as np
 
 from bench import Bench, DETECTOR_STEPS, DRIVER_KINDS, POWER_DRIVERS, STEPS, commands, read_profile
-from sdk_binding import canonical_sha256, is_cancelled_error, traceability_metadata
+from sdk_binding import (canonical_sha256, is_cancelled_error, station_config_fingerprint,
+                        traceability_metadata)
 from config_loader import (  # noqa: F401
     VALID_ROLE_MODES,
     _is_power_role,
@@ -167,6 +168,10 @@ class Station:
         self.sdk = None
         self.supplies = {}
         self.applied = {}
+        #: Evidence of the last **successful complete** controlled initialisation of this session
+        #: (config/profile/detector link/DUT).  Cleared by close, power-off, write_uncertain and
+        #: handoff; partial timing/gpol writes never create it.
+        self._init_evidence = None
         self.pending_discard = 0
         self.detector_ready_after = 0.0
         self.state = "READY"
@@ -357,6 +362,41 @@ class Station:
                 last_error = error
         raise RuntimeError(f"{role_name} 回读失败或已陈旧：{last_error}") from last_error
 
+    def power_lease_id(self, role_name):
+        """Current Hub lease id for a shared rail (``None`` for direct rails / no lease)."""
+        own = self.ownership.get(role_name)
+        device_id = getattr(own, "device_id", None) if own is not None else None
+        if device_id is None:
+            return None
+        device_cfg = (self.config.get("devices") or {}).get(device_id) or {}
+        if not device_cfg.get("shared"):
+            return None
+        channel = getattr(own, "channel", None) if own is not None else None
+        try:
+            return self._port_for_cfg(device_cfg).current_lease_id("power", device_id, channel)
+        except Exception:
+            return None
+
+    def power_lease_held(self, role_name):
+        """Whether this client still holds a Hub write lease for ``role_name`` (F03).
+
+        Kept separate from the physical reading: an already-OFF rail can still hold software
+        authority, and that authority must be retired before a dependent rail may be touched.
+        Direct (non-shared) ports have no leases and answer ``False``.
+        """
+        own = self.ownership.get(role_name)
+        device_id = getattr(own, "device_id", None) if own is not None else None
+        if device_id is None:
+            return False
+        device_cfg = (self.config.get("devices") or {}).get(device_id) or {}
+        if not device_cfg.get("shared"):
+            return False
+        channel = getattr(own, "channel", None) if own is not None else None
+        try:
+            return bool(self._port_for_cfg(device_cfg).has_lease("power", device_id, channel))
+        except Exception:
+            return False
+
     def _require_detector_power_off_for_cooler_off(self):
         roles = self.config.get("roles") or {}
         if "detector_power" not in roles:
@@ -408,13 +448,78 @@ class Station:
                         result[key] = self.supply(key).read(
                             source="attach" if mode == "attach" else None
                         )
-                        if key == "detector_power" and not result[key]["enabled"]:
-                            with self._op_lock:
-                                if self.state not in ("RUNNING", "HANDOFF_PENDING", "TEARDOWN", "CLOSED") and not self._in_native_recipe:
-                                    self.release_detector(clear_uncertain=False)
+                        if (key == "detector_power" and isinstance(result[key], dict)
+                                and result[key].get("enabled") is False):
+                            # Only an explicit OFF sample is a candidate; a missing field or a failed
+                            # read is *unknown* and must never close a link.  Housekeeping failures
+                            # are logged, never turned into a read failure (the sample stands).
+                            try:
+                                self._release_stale_detector_link(self._detector_role_generation())
+                            except Exception as housekeeping_error:
+                                self.log("[warn] 陈旧探测器链路释放失败（保留读回）: "
+                                         f"{housekeeping_error}")
             except Exception as error:
                 result[key] = str(error)
         return result
+
+    def _detector_role_generation(self):
+        """Detector role generation ``(mode, epoch, shutdown_owner)`` for stale-close decisions."""
+        with self._op_lock:
+            own = self.ownership.get("detector")
+            if own is None:
+                return None
+            return {"mode": own.mode, "epoch": own.ownership_epoch,
+                    "shutdown_owner": own.shutdown_owner}
+
+    def _release_stale_detector_link(self, observed):
+        """Close a stale detector link after an explicit OFF sample -- owner-scoped and re-checked.
+
+        ``observed`` is the *generation* the sample was taken under (mode/epoch/shutdown owner), not
+        the sample itself: a handoff between the sample and this call changes it, and the stale
+        observation must not tear down the new owner's link.  Freshness is decided by a live re-read
+        **inside** the reservation -- only an explicit ``enabled is False`` may close (a missing
+        ``enabled`` or a read failure is unknown, never OFF).  No new lock: the reservation is the
+        existing owner scope, and a busy owner means "skip the housekeeping", not a telemetry error.
+        """
+        owner = self._measure_owner
+        if owner is not None and owner["thread"] != threading.get_ident():
+            return False
+        with self._op_lock:
+            if (self.state in ("RUNNING", "HANDOFF_PENDING", "TEARDOWN", "CLOSED")
+                    or self._in_native_recipe):
+                return False
+        try:
+            with self._control_scope("释放陈旧探测器连接"):
+                with self._op_lock:
+                    if (self.state in ("RUNNING", "HANDOFF_PENDING", "TEARDOWN", "CLOSED")
+                            or self._in_native_recipe):
+                        return False
+                    if self._detector_role_generation_unlocked() != observed:
+                        return False          # handoff/mode change since the sample: not ours
+                    mode = self._role_mode("detector_power")
+                current = self.supply("detector_power").read(
+                    source="attach" if mode == "attach" else None)
+                if not isinstance(current, dict) or current.get("enabled") is not False:
+                    return False              # ON or unknown: never close on an inferred OFF
+                with self._op_lock:
+                    if self._detector_role_generation_unlocked() != observed:
+                        return False          # generation moved while reading: drop the observation
+                self.release_detector(clear_uncertain=False)
+                return True
+        except PermissionError:
+            return False                      # another thread owns the station now
+        except RuntimeError:
+            current_owner = self._measure_owner
+            if current_owner is not None and current_owner["thread"] != threading.get_ident():
+                return False                  # a foreign reservation won the race
+            raise
+
+    def _detector_role_generation_unlocked(self):
+        own = self.ownership.get("detector")
+        if own is None:
+            return None
+        return {"mode": own.mode, "epoch": own.ownership_epoch,
+                "shutdown_owner": own.shutdown_owner}
 
     def output(self, role_name, enabled):
         # Rejected before the state lock so an intruder never queues behind a slow owner write.
@@ -436,16 +541,31 @@ class Station:
                     raise RuntimeError(f"角色 {role_name} 处于故障隔离态 ({own.isolated_reason})，禁止控制输出")
                 if own.mode != "managed" or not own.write_authority:
                     raise PermissionError(f"角色 {role_name} 当前处于 {own.mode} 模式，禁止写入电源输出")
-            if role_name == "cooler_power" and not enabled:
-                self._require_detector_power_off_for_cooler_off()
-            if role_name == "detector_power" and enabled:
-                # Symmetric ON gate: never energize the detector without credible cooler evidence
-                # (managed/attach readback or a *fresh* manual attestation -- no bypass).
-                self._require_power_on("cooler_power")
-            if role_name == "detector_power":
+        # Owner-exclusive device section (the caller holds the reservation via ``_control_scope``):
+        # the dependency readbacks and the rail write run without the state lock, so a cancel and a
+        # state read stay reachable while the supply answers slowly.  No second lock is used --
+        # exclusion is the owner token, and ``degrade_role`` refuses while an owner exists.
+        if role_name == "cooler_power" and not enabled:
+            self._require_detector_power_off_for_cooler_off()
+        if role_name == "detector_power" and enabled:
+            # Symmetric ON gate: never energize the detector without credible cooler evidence
+            # (managed/attach readback or a *fresh* manual attestation -- no bypass).
+            self._require_power_on("cooler_power")
+        if role_name == "detector_power":
+            try:
                 self.release_detector(clear_uncertain=False)
-            state = self.supply(role_name).set_output(enabled)
+            except Exception as err:
+                if enabled:
+                    raise
+                # A failed link close must never skip the provably safe power OFF: the rail write
+                # below is the safety action, the link close is housekeeping.
+                self.log(f"[warn] 关断前释放探测器连接失败（继续执行电源关断）: {err}")
+        state = self.supply(role_name).set_output(enabled)
+        with self._op_lock:
             if role_name == "detector_power":
+                if not enabled:
+                    # A physical power cycle ends the session the evidence described.
+                    self._init_evidence = None
                 if enabled:
                     self.detector_ready_after = time.monotonic() + self.config.get("detector_boot_wait_sec", 0)
                 else:
@@ -455,19 +575,56 @@ class Station:
                     passed, _reason, _current = check_power_off_reading(state, limit)
                     if passed:
                         self.clear_write_uncertain(reason="verified_power_off")
-            return {role_name: state}
+        return {role_name: state}
 
     def close_detector_connections(self):
+        """Release camera + detector links under a real reservation (never a bare state check).
+
+        Closing the link invalidates the initialisation evidence: a later "healthy reuse" would
+        otherwise assume a session that no longer exists.
+
+        A *direct* call (GUI/CLI teardown outside a run) must itself own the station for the whole
+        close: checking the owner thread alone would let a foreign thread reserve the station (and
+        start a write) while the close is still in flight.  Nested calls (purpose teardown,
+        ``safe_shutdown``, ``degrade_role`` handoff, ``Station.run``) reuse the outer reservation.
+
+        No ``_finish_control`` here: a stop accepted during the close must not abort it; the stop is
+        consumed by the run's commit point instead.  The state lock only guards the short handle
+        snapshot, so ``execution_state`` / ``request_stop`` stay reachable during a slow close.
+        """
+        # Foreign-thread rejection first (PermissionError, no side effect); then reserve so a direct
+        # call is itself the exclusive owner for the whole close.
+        self._require_owner_thread("释放探测器连接")
+        with self._control_scope("释放探测器连接"):
+            with self._op_lock:
+                self._init_evidence = None
+            self._close_detector_in_scope()
+
+    def _close_detector_in_scope(self):
+        """Caller must already own the station (direct or nested ``_control_scope``)."""
         with self._op_lock:
-            # Handle ownership: only the run owner may release links during a measurement.
+            # Handle ownership: the reservation above makes this the run owner's own close.
             self._require_owner_thread("释放探测器连接")
-            if self.sdk:
-                det_role = (self.config.get("roles") or {}).get("detector")
-                det_id = det_role.get("device") if det_role else None
-                try:
-                    self.sdk.close_camera()
-                finally:
-                    self.sdk.close_detector(det_id)
+            if self.state == "CLOSED":
+                raise RuntimeError("工位已关闭，禁止释放探测器连接")
+            sdk, det_id = self._detector_handles()
+        # The instrument close is device I/O: it runs after the short state check (still inside the
+        # caller's owner reservation), so a slow/hung close cannot block cancel or state reads.
+        self._close_detector_handles(sdk, det_id)
+
+    def _detector_handles(self):
+        if not self.sdk:
+            return None, None
+        det_role = (self.config.get("roles") or {}).get("detector")
+        return self.sdk, (det_role.get("device") if det_role else None)
+
+    def _close_detector_handles(self, sdk, det_id):
+        if sdk is None:
+            return
+        try:
+            sdk.close_camera()
+        finally:
+            sdk.close_detector(det_id)
 
     def invalidate_detector_state(self):
         self.applied.clear()
@@ -509,12 +666,209 @@ class Station:
                 self.state = "READY"
 
     def release_detector(self, *, clear_uncertain=False):
+        """Reserve *first*, then invalidate: a refused caller must have no side effect at all."""
+        self._require_owner_thread("释放探测器连接")
+        with self._control_scope("释放探测器连接"):
+            with self._op_lock:
+                self._require_owner_thread("释放探测器连接")
+                self.invalidate_detector_state()
+                if clear_uncertain:
+                    # Unified, audited transition: the ledger append happens before any state change.
+                    self.clear_write_uncertain(reason="release_detector")
+            self._close_detector_in_scope()
+
+    def software_off_authorized(self, *roles):
+        """Whether this client may perform an automatic software OFF on exactly ``roles``.
+
+        Structured, short-lock, owner-checked evidence (no config guessing): every named role must be
+        bound to a device, be a software shutdown owner with current write authority, be non-isolated,
+        and sit on a *direct* (non-shared) endpoint.  The caller must be the measurement owner, so a
+        late handoff can never be overridden.  Anything unproven -> ``authorized: False`` with reasons
+        (the caller then keeps ``write_uncertain`` and only audits).
+        """
+        reasons = []
         with self._op_lock:
-            self.invalidate_detector_state()
-            if clear_uncertain:
-                # Unified, audited transition: the ledger append happens before any state change.
-                self.clear_write_uncertain(reason="release_detector")
-            self.close_detector_connections()
+            owner = self._measure_owner
+            if owner is None or owner.get("thread") != threading.get_ident():
+                return {"authorized": False, "roles": list(roles),
+                        "reasons": ["当前线程不是测量 owner，禁止自动关断"]}
+            role_cfg_all = self.config.get("roles") or {}
+            for role in roles:
+                if role not in self.power_roles():
+                    reasons.append(f"{role} 不是有效的电源角色")
+                    continue
+                own = self.ownership.get(role)
+                device_id = getattr(own, "device_id", None) if own is not None else None
+                if own is None or device_id is None:
+                    reasons.append(f"{role} 未绑定物理设备")
+                    continue
+                bound = role_cfg_all.get(role) or {}
+                if (str(bound.get("device")) != str(device_id)
+                        or bound.get("channel") != getattr(own, "channel", None)):
+                    reasons.append(f"{role} 的所有权绑定与当前角色配置不一致")
+                    continue
+                if device_id not in (self.config.get("devices") or {}):
+                    # A stale/typo device id must never be treated as a direct rail.
+                    reasons.append(f"{role} 的供电设备 {device_id!r} 不存在")
+                    continue
+                if own.isolated:
+                    reasons.append(f"{role} 处于故障隔离状态")
+                if own.mode != "managed" or not own.write_authority:
+                    reasons.append(f"{role} 模式/写权限不允许自动关断 ({own.mode})")
+                if own.shutdown_owner != "software":
+                    reasons.append(f"{role} 的关断权不属软件 ({own.shutdown_owner})")
+                device_cfg = (self.config.get("devices") or {}).get(own.device_id) or {}
+                if device_cfg.get("shared"):
+                    reasons.append(f"{role} 走共享通道（{own.device_id}），需 Hub 授权")
+        return {"authorized": not reasons, "roles": list(roles), "reasons": reasons}
+
+    def power_session_health(self, *, steps=None, expected_profile_hash=None,
+                             expected_dut_id=None):
+        """Evidence for a **healthy power-preserving session** (S04/S07 first slice).
+
+        Healthy only when every fact is provable *now*, from live evidence:
+
+        * the lifecycle state allows a measurement -- ``RUNNING`` is accepted **for the measuring
+          owner thread only** (that is the phase a retest runs in); a foreign thread or a
+          teardown/handoff/paused state is refused;
+        * no isolated role and no ``write_uncertain``;
+        * the detector register set was written completely in this session, the boot window elapsed,
+          and the detector handle is still open;
+        * every configured power role reads back a **strict boolean** ``enabled is True`` with a
+          **finite numeric** current, in a supported mode, and (for shared rails) this client still
+          holds its Hub lease;
+        * the station configuration is the same one the session started with.
+
+        Ownership epochs / booleans are never used as proof of health or of a physical power cycle;
+        anything unknown is refused with a reason so the caller uses the controlled Recover path.
+        """
+        checks = {"reason": None}
+        try:
+            with self._op_lock:
+                state = self.state
+                owner = self._measure_owner
+                isolated = [own.role for own in self.ownership.values() if own.isolated]
+                uncertain = bool(self.write_uncertain)
+                evidence = dict(self._init_evidence or {})
+                remaining = self.detector_ready_after - time.monotonic()
+            checks.update({"state": state, "isolated": isolated, "write_uncertain": uncertain,
+                           "boot_remaining_s": remaining,
+                           "init_evidence": {k: evidence.get(k) for k in
+                                             ("config_hash", "profile_hash", "detector_device",
+                                              "steps", "dut_id")},
+                           "owner": None if owner is None else {"phase": owner.get("phase"),
+                                                                "thread": owner.get("thread")}})
+
+            def unhealthy(reason):
+                return {"healthy": False, "reason": reason, "checks": checks}
+
+            if state == "RUNNING":
+                if owner is None or owner.get("thread") != threading.get_ident():
+                    return unhealthy("RUNNING 但当前线程不是测量 owner，不能证明健康会话")
+                if owner.get("phase") != "measuring":
+                    return unhealthy(f"测量 owner 已进入 {owner.get('phase')} 阶段，拒绝普通测量")
+            elif state in self._HW_BLOCKED_STATES:
+                return unhealthy(f"工位状态 {state} 不允许普通测量")
+            if isolated:
+                return unhealthy(f"存在故障隔离角色 {isolated}")
+            if uncertain:
+                return unhealthy("上次寄存器写入状态未知 (write_uncertain)")
+            if not evidence:
+                return unhealthy("本次会话没有成功完整受控初始化的证据")
+            steps = tuple(steps or self.config.get("steps") or ())
+            if steps and not set(steps) <= set(evidence.get("steps") or ()):
+                return unhealthy("初始化证据不覆盖当前配置的步骤")
+            if remaining > 0:
+                return unhealthy(f"探测器启动窗口尚未结束（剩 {remaining:.1f}s）")
+            if evidence.get("config_hash") != station_config_fingerprint(self.config):
+                return unhealthy("工位配置与那次完整初始化时不一致，不能复用该会话")
+            if expected_profile_hash is not None                     and evidence.get("profile_hash") != expected_profile_hash:
+                return unhealthy("探测器 profile 与那次完整初始化时不一致，不能复用该会话")
+            if evidence.get("dut_id") is None:
+                return unhealthy("初始化证据没有绑定 DUT，健康复用按未知处理")
+            if expected_dut_id is not None and str(evidence.get("dut_id")) != str(expected_dut_id):
+                return unhealthy(f"会话的 DUT 证据 {evidence.get('dut_id')!r} 与本次 "
+                                 f"{expected_dut_id!r} 不一致")
+
+            sdk, det_id = self._detector_handles()
+            if sdk is None:
+                return unhealthy("没有可证明存活的探测器链接（sdk 未打开）")
+            handles = getattr(sdk, "handles", None)
+            if not isinstance(handles, dict):
+                return unhealthy("探测器句柄状态不可证（无法读取 handles）")
+            target = evidence.get("detector_device") or det_id
+            if target is not None and target not in handles:
+                return unhealthy("探测器链路已关闭，健康会话不可复用")
+            recorded_token = evidence.get("handle_token")
+            if not recorded_token:
+                return unhealthy("初始化证据没有绑定探测器句柄实例，健康不可证")
+            epoch_fn = getattr(sdk, "handle_epoch", None)
+            current_token = (str(epoch_fn(target)) if callable(epoch_fn)
+                             else f"id:{id(handles.get(target))}")
+            if current_token != recorded_token:
+                return unhealthy("探测器句柄已被替换（世代不一致），健康会话不可复用")
+
+            configured = self.config.get("roles") or {}
+            bound_roles = set(self.power_roles())
+            missing = [role for role in ("detector_power", "cooler_power")
+                       if role not in configured or role not in bound_roles]
+            if missing:
+                # A configured key is not a rail: both roles must be *readable* right now.
+                return unhealthy(f"必需的两路供电角色不可读回 {missing}，无法证明两路保电")
+
+            roles = {}
+            for role in self.power_roles():
+                mode = self._role_mode(role)
+                if mode not in ("managed", "attach", "manual"):
+                    return unhealthy(f"{role} 模式 {mode} 不支持健康复用")
+                try:
+                    reading = self.read_role_with_retry(role, max_retries=1)
+                except Exception as err:
+                    return unhealthy(f"{role} 读回失败，无法证明保电状态: {err}")
+                if not isinstance(reading, dict):
+                    return unhealthy(f"{role} 读回不是对象: {reading!r}")
+                enabled = reading.get("enabled")
+                current = reading.get("current")
+                roles[role] = {"enabled": enabled, "current": current, "mode": mode}
+                if enabled is not True:
+                    return unhealthy(f"{role} 读回 enabled={enabled!r} 不是严格 True")
+                if type(current) is bool or not isinstance(current, (int, float)):
+                    return unhealthy(f"{role} 电流读回非数值: {current!r}")
+                if not math.isfinite(float(current)):
+                    return unhealthy(f"{role} 电流读回非有限数值: {current!r}")
+            checks["power"] = roles
+
+            # Shared rails: the client lease must be held *and* the Hub must confirm it is active.
+            owned = {role: (self.ownership.get(role).device_id
+                            if self.ownership.get(role) is not None else None)
+                     for role in roles}
+            active = []
+            for role, device_id in owned.items():
+                if device_id is None:
+                    return unhealthy(f"{role} 未绑定物理设备，健康无法证明")
+                device_cfg = (self.config.get("devices") or {}).get(device_id) or {}
+                if not device_cfg.get("shared"):
+                    continue
+                channel = getattr(self.ownership.get(role), "channel", None)
+                if not self.power_lease_held(role):
+                    return unhealthy(f"{role} 共享租约已失（本地缓存无租约）")
+                recorded_lease = (evidence.get("leases") or {}).get(role)
+                current_lease = self.power_lease_id(role)
+                if recorded_lease is None or current_lease != recorded_lease:
+                    # A new lease is a new session generation, not continuity of the old one.
+                    return unhealthy(f"{role} 租约世代与初始化时不一致 "
+                                     f"({current_lease!r} != {recorded_lease!r})")
+                active.append(("power", device_id, channel))
+            if active:
+                port = self.hub_port()
+                try:
+                    port.verify_leases_active(active)
+                except Exception as err:
+                    return unhealthy(f"Hub 未确认共享租约仍有效: {err}")
+                checks["hub_leases"] = active
+            return {"healthy": True, "reason": None, "checks": checks}
+        except Exception as err:  # never claim health on an unexpected error
+            return {"healthy": False, "reason": f"健康检查异常: {err}", "checks": checks}
 
     def require_capture_power(self):
         if not self.config.get("capture_requires_detector_power", False):
@@ -868,8 +1222,15 @@ class Station:
         ``set_gpol`` / ``apply_timing`` / ``initialize_detector`` all share this interlock so a
         serial register can never be written while the detector rail is OFF or still booting.  The
         boot wait is cancellable so an operator cancel is honoured before the write happens.
+
+        Two cancel sources are consumed here, after the readback **and** after the boot wait: the
+        caller-provided ``cancel_event`` (purpose level) and the station owner's stop flag, which
+        ``path request_stop()`` sets **without** a ``cancel_event``.  Consuming the owner flag is
+        what keeps the promise "an accepted stop never starts a register write" even when the
+        blocked call was a power readback rather than the write itself.
         """
         _check_cancel(cancel_event)
+        self.raise_if_cancelled()
         roles = self.config.get("roles") or {}
         if "detector_power" in roles:
             role_cfg = roles["detector_power"] or {}
@@ -898,16 +1259,19 @@ class Station:
                     raise RuntimeError(f"detector_power 输出未开启，禁止{action}")
         # Check again after the readback, even when the boot deadline has already elapsed.
         _check_cancel(cancel_event)
+        self.raise_if_cancelled()
         remaining = self.detector_ready_after - time.monotonic()
         if remaining > 0:
             self.log(f"等待探测器上电启动 {remaining:.1f} 秒")
             _wait_or_cancel(remaining, cancel_event)
         # ... and after the boot wait, immediately before the caller writes a register.
         _check_cancel(cancel_event)
+        self.raise_if_cancelled()
 
     def _mark_write_uncertain(self):
         """Fail closed: an ambiguous detector write needs an operator retest decision."""
         self.write_uncertain = True
+        self._init_evidence = None
         self.state = "AWAITING_RETEST_DECISION"
 
     def _power_on_state(self, role_name):
@@ -949,19 +1313,19 @@ class Station:
         return state
 
     def initialize_detector(self, steps, settings, profile_data, *, acknowledge_uncertain=False,
-                            log_fn=None, cancel_event=None):
+                            log_fn=None, cancel_event=None, dut_id=None):
         """Write the full detector step list atomically and fail closed on any write error."""
         log = log_fn or self.log
         self._require_owner_thread("执行探测器初始化")
         with self._control_scope("探测器初始化") as (created, token):
             result = self._initialize_detector_locked(
                 steps, settings, profile_data, acknowledge_uncertain=acknowledge_uncertain,
-                log=log, cancel_event=cancel_event)
+                log=log, cancel_event=cancel_event, dut_id=dut_id)
             self._finish_control(created, token)
             return result
 
     def _initialize_detector_locked(self, steps, settings, profile_data, *, acknowledge_uncertain,
-                                    log, cancel_event):
+                                    log, cancel_event, dut_id=None):
         with self._op_lock:
             self._require_control("执行探测器初始化")
             det_id, det_cfg = self._require_detector_writable("执行探测器初始化")
@@ -980,28 +1344,68 @@ class Station:
                         "acknowledge_uncertain=True 只接受完整初始化步骤恢复；缺失 "
                         f"{', '.join(missing_steps) or '全部步骤'}，write_uncertain 保持为 True")
                 self.applied.clear()
-            self._require_detector_write_ready(cancel_event, "执行探测器初始化")
-            self._require_power_on("cooler_power")
-            written = []
-            for index, step in enumerate(provided_steps):
-                if cancel_event is not None and cancel_event.is_set():
-                    if index > 0 or written:
-                        # A partially written step list leaves the register state unknown.
+        written = []
+        # One owner-exclusive device section: the step list stays an atomic *sequence* (no other
+        # writer can interleave) while no state lock is held across the serial writes, so a cancel
+        # stays registrable and is honoured at the commit point below.
+        self._require_detector_write_ready(cancel_event, "执行探测器初始化")
+        self._require_power_on("cooler_power")
+        for index, step in enumerate(provided_steps):
+            # Consume both cancel sources at every step boundary: a stop accepted while the
+            # previous step was in flight must block the next serial write.  A partially written
+            # list keeps ``write_uncertain`` (the register state is no longer known).
+            if cancel_event is not None and cancel_event.is_set():
+                if index > 0 or written:
+                    with self._op_lock:
                         self._mark_write_uncertain()
-                    raise PurposeCancelledError("操作员已取消当前目的")
-                wire = commands(step, dict(settings or {}), profile_data)
-                try:
-                    self.bench().apply(wire, log, det_id, det_cfg)
-                except Exception:
+                raise PurposeCancelledError("操作员已取消当前目的")
+            try:
+                self.raise_if_cancelled()
+            except PurposeCancelledError:
+                if index > 0 or written:
+                    with self._op_lock:
+                        self._mark_write_uncertain()
+                raise
+            wire = commands(step, dict(settings or {}), profile_data)
+            try:
+                self.bench().apply(wire, log, det_id, det_cfg)
+            except Exception:
+                with self._op_lock:
                     self.applied.pop(step, None)
                     self._mark_write_uncertain()
-                    raise
+                raise
+            with self._op_lock:
                 self.applied[step] = [[code, payload.hex()] for code, payload in wire]
-                written.append(step)
+            written.append(step)
+        with self._op_lock:
             self.write_uncertain = False
             if self.state == "AWAITING_RETEST_DECISION":
                 self.state = "READY"
-            return written
+            # Evidence is only produced by a *complete* successful initialisation.
+            complete = not required_steps or set(required_steps) <= set(written)
+            if complete:
+                handles = getattr(self.sdk, "handles", None)
+                handle_token = None
+                if isinstance(handles, dict) and det_id in handles:
+                    epoch_fn = getattr(self.sdk, "handle_epoch", None)
+                    handle_token = (str(epoch_fn(det_id)) if callable(epoch_fn)
+                                    else f"id:{id(handles[det_id])}")
+                leases = {}
+                for role in self.power_roles():
+                    lease_id = self.power_lease_id(role)
+                    if lease_id is not None:
+                        leases[role] = lease_id
+                self._init_evidence = {
+                    "leases": leases,
+                    "config_hash": station_config_fingerprint(self.config),
+                    "profile_hash": canonical_sha256(profile_data) if profile_data else None,
+                    "detector_device": det_id,
+                    "handle_token": handle_token,
+                    "steps": sorted(written),
+                    "dut_id": str(dut_id) if dut_id is not None else None,
+                    "created_monotonic": time.monotonic(),
+                }
+        return written
 
     def set_gpol(self, gpol_v, *, cancel_event=None):
         """Apply the detector GPOL bias through the single guarded write path."""
@@ -1012,19 +1416,35 @@ class Station:
             self._finish_control(created, token)
             return result
 
-    def _set_gpol_locked(self, value, cancel_event):
+    def _detector_write_target(self, action):
+        """Short state-lock snapshot of what a register write needs before touching the device.
+
+        S01/F02: the register write, the power readback and the boot wait must not hold
+        ``_op_lock`` -- ``request_stop()`` takes the same lock, so a cancel would queue behind a
+        blocking serial call.  Exclusion is provided by the *owner reservation* instead: every
+        write path runs inside ``_control_scope(...)``, which registers exactly one owner thread
+        (a second thread is refused), so the read-check-write group stays serial without a lock.
+
+        Cancel consumption happens at the device boundary (``_require_detector_write_ready``) and
+        again immediately before each write, via both the purpose ``cancel_event`` and the
+        station owner's stop flag.
+        """
         with self._op_lock:
-            self._require_control("写入 GPOL")
+            self._require_control(action)
             if self.write_uncertain:
-                raise RuntimeError("上一次寄存器写入状态未知，禁止写入 GPOL")
-            det_id, det_cfg = self._require_detector_writable("写入 GPOL")
-            self._require_detector_write_ready(cancel_event, "写入 GPOL")
-            try:
-                result = self.bench().set_detector_gpol(det_id, det_cfg, float(value))
-            except Exception:
+                raise RuntimeError(f"上一次寄存器写入状态未知，禁止{action}")
+            return self._require_detector_writable(action)
+
+    def _set_gpol_locked(self, value, cancel_event):
+        det_id, det_cfg = self._detector_write_target("写入 GPOL")
+        # Owner-exclusive, lock-free device section: power proof + boot wait + serial write.
+        self._require_detector_write_ready(cancel_event, "写入 GPOL")
+        try:
+            return self.bench().set_detector_gpol(det_id, det_cfg, float(value))
+        except Exception:
+            with self._op_lock:
                 self._mark_write_uncertain()
-                raise
-            return result
+            raise
 
     def apply_timing(self, settings, profile_data, *, log_fn=None, cancel_event=None):
         """Write the integration/frame timing frame once through the guarded write path."""
@@ -1037,19 +1457,19 @@ class Station:
             return result
 
     def _apply_timing_locked(self, settings, profile_data, *, log, cancel_event):
-        with self._op_lock:
-            self._require_control("写入 timing")
-            if self.write_uncertain:
-                raise RuntimeError("上一次寄存器写入状态未知，禁止写入 timing")
-            det_id, det_cfg = self._require_detector_writable("写入 timing")
-            self._require_detector_write_ready(cancel_event, "写入 timing")
-            wire = commands("timing", dict(settings or {}), profile_data)
-            try:
-                self.bench().apply(wire, log, det_id, det_cfg)
-            except Exception:
+        det_id, det_cfg = self._detector_write_target("写入 timing")
+        # Interlock before payload encoding so an OFF/booting rail is refused before anything else.
+        self._require_detector_write_ready(cancel_event, "写入 timing")
+        wire = commands("timing", dict(settings or {}), profile_data)
+        self.raise_if_cancelled()
+        try:
+            self.bench().apply(wire, log, det_id, det_cfg)
+        except Exception:
+            with self._op_lock:
                 self.applied.pop("timing", None)
                 self._mark_write_uncertain()
-                raise
+            raise
+        with self._op_lock:
             self.applied["timing"] = [[code, payload.hex()] for code, payload in wire]
             return self.applied["timing"]
 
@@ -1105,6 +1525,12 @@ class Station:
             return self._port_for_cfg(bb_cfg).read_blackbody(bb_id, bb_cfg)
 
     def read_dmm(self):
+        # NOTE (F04 follow-up): the read stays inside the state lock on purpose.  ``DirectInstrumentPort``
+        # binds ``self.bench`` late and ``Bench.close()`` enumerates a *snapshot* of handles, so a read
+        # that released the gate could open a new handle after that enumeration (or recreate the Bench
+        # after close).  Releasing the lock therefore needs a handle-lifetime reservation for
+        # close / release_all_handles / handoff -- not a read-specific hack.  Tracked as a remaining
+        # long lock (measured: a stuck read blocks ``execution_state`` for the whole device timeout).
         with self._op_lock:
             self._require_read("读取 DMM")
             self._require_readable("dmm", "读取 DMM")
@@ -1225,6 +1651,12 @@ class Station:
         with self._op_lock:
             if self.state == "RUNNING" or self._in_native_recipe:
                 raise RuntimeError("运行中（含原生配方执行期间）禁止切换或退化模式")
+            owner = self._measure_owner
+            if owner is not None:
+                # The state lock no longer spans device I/O, so a handoff must be refused by the
+                # owner reservation itself: never revoke authority while a write/OFF is in flight.
+                raise PermissionError(
+                    f"工位正被 {owner['label']} 占用（线程 {owner['thread']}），禁止交接角色")
             if self.state not in ("PAUSED", "AWAITING_RETEST_DECISION"):
                 raise RuntimeError(f"当前状态 {self.state} 不允许退化，须先停稳并进入 PAUSED 或故障检查点")
             if role_name not in self.ownership:
@@ -1245,6 +1677,7 @@ class Station:
                 raise PermissionError("角色退化须由操作员明确确认当前状态与收尾责任 (handoff_confirmed=True)")
             saved_state = self.state
             self.state = "HANDOFF_PENDING"
+            self._init_evidence = None
 
         try:
             roles_cfg = self.config.get("roles") or {}
@@ -1445,59 +1878,137 @@ class Station:
         detector OFF -- an unproven OFF or a stale/failed readback raises here, leaving the cooler
         untouched (no attach/manual bypass).  Returned evidence is what the caller audits:
 
-        ``{"role", "shared", "action", "verified", "verified_by"}`` where ``action`` is
-        ``output_off`` / ``already_off`` / ``lease_retired`` / ``skipped`` and ``verified`` is the
-        strict OFF check when this station performed (and could read back) the write.
+        ``{"role", "shared", "action", "verified", "verified_by", "lease_retired"}`` where
+        ``action`` is ``output_off`` / ``already_off`` / ``lease_retired`` / ``skipped``.
+
+        ``threshold`` defaults to the role's configured ``off_current_max_a``: **every** action --
+        including ``already_off`` and ``lease_retired`` -- must pass the strict OFF current check
+        before it may be reported as a shutdown.  Retirement (software authority) and physical OFF
+        are separate facts; the caller gets both and may not infer one from the other.
         """
         self._require_owner_thread(f"关断 {role_name}")
-        with self._op_lock:
-            self._require_control(f"关断 {role_name}")
-            own = self.ownership.get(role_name)
-            if own is not None and own.isolated:
-                raise RuntimeError(f"{role_name} 处于故障隔离状态，状态未知，禁止关断")
-            if own is not None and own.shutdown_owner != "software":
-                return {"role": role_name, "shared": False, "action": "skipped",
-                        "reason": f"shutdown_owner={own.shutdown_owner}", "verified": None}
+        with self._control_scope(f"关断 {role_name}"):
+            # Deliberately **no** ``_finish_control``: a stop accepted during a safety OFF must not
+            # abort the ordered power-off (it is consumed later by the run's commit point).
+            with self._op_lock:
+                self._require_control(f"关断 {role_name}")
+                own = self.ownership.get(role_name)
+                if own is not None and own.isolated:
+                    raise RuntimeError(f"{role_name} 处于故障隔离状态，状态未知，禁止关断")
+                if own is not None and own.shutdown_owner != "software":
+                    return {"role": role_name, "shared": False, "action": "skipped",
+                            "reason": f"shutdown_owner={own.shutdown_owner}", "verified": None}
+                device_id = getattr(own, "device_id", None) if own is not None else None
+                device_cfg = (self.config.get("devices") or {}).get(device_id) or {}
+                shared = bool(device_cfg.get("shared"))
+                channel = getattr(own, "channel", None) if own is not None else None
+                if threshold is None:
+                    # Unified criterion: the same configured OFF-current limit the local paths use.
+                    threshold = validate_power_off_limit(
+                        (self.config.get("roles") or {}).get(role_name, {}).get(
+                            "off_current_max_a", DEFAULT_POWER_OFF_MAX_CURRENT_A))
+            # Owner-exclusive device section: dependency proof, lease retirement, rail write and the
+            # OFF readback all happen without the state lock (cancel/state reads stay reachable).
             if role_name == "cooler_power":
                 self._require_detector_power_off_for_cooler_off()
-            device_id = getattr(own, "device_id", None) if own is not None else None
-            device_cfg = (self.config.get("devices") or {}).get(device_id) or {}
-            shared = bool(device_cfg.get("shared"))
-            channel = getattr(own, "channel", None) if own is not None else None
 
-        evidence = {"role": role_name, "shared": shared, "action": None, "verified": None,
-                    "verified_by": None}
-        if shared and device_id is not None:
-            port = self.hub_port()
-            if port.has_lease("power", device_id, channel):
-                # Lease authority: the Hub performs *and verifies* the physical OFF when the lease is
-                # retired (its own detector-OFF dependency is enforced hub-side).  The station must
-                # not write the rail behind the lease it is about to release.
-                port.release_role_leases(role_name, device_id, channel, handoff_to="software")
-                evidence.update(action="lease_retired", verified_by="hub")
-                return evidence
-            if force or self.supply(role_name).read().get("enabled"):
-                self.output(role_name, False)
-                evidence["action"] = "output_off"
-                if threshold is not None:
-                    evidence["verified"] = _off_check(self.supply(role_name).read(), threshold)
-                    evidence["verified_by"] = "station"
-                    if not evidence["verified"]["passed"]:
-                        # Fail-closed: an unverified OFF is not a success and must not be reported
-                        # as one (and must not be used as proof for the cooler).
+            evidence = {"role": role_name, "shared": shared, "action": None, "verified": None,
+                        "verified_by": None, "lease_retired": False}
+
+            def _verified(reading, source):
+                check = _off_check(reading, threshold)
+                evidence["verified"] = check
+                evidence["verified_by"] = source
+                if not check["passed"]:
+                    # Fail closed: an unverified OFF is never a success and never proof for a
+                    # dependent rail (a still-drawing rail is reported with its measurement).
+                    raise RuntimeError(
+                        f"{role_name} 关断未通过电流门槛: "
+                        f"{json.dumps(check, ensure_ascii=False)}")
+                return check
+
+            if shared and device_id is not None:
+                port = self.hub_port()
+                prior_lease = port.current_lease_id("power", device_id, channel)
+                if prior_lease is not None:
+                    # Lease authority: the Hub schedules *and* performs the physical OFF on
+                    # retirement (its own detector-OFF dependency is enforced hub-side).  The
+                    # station must not write the rail behind the lease it is about to release.
+                    try:
+                        reply = port.release_role_leases(role_name, device_id, channel,
+                                                         handoff_to="software")
+                    except Exception as err:
+                        # The lease may or may not be gone and the rail may or may not be off:
+                        # never report this as a completed shutdown.
                         raise RuntimeError(
-                            f"{role_name} 关断未通过电流门槛: "
-                            f"{json.dumps(evidence['verified'], ensure_ascii=False)}")
-            else:
-                evidence["action"] = "already_off"
-            return evidence
+                            f"{role_name} 租约退役结果不确定: {err}") from err
+                    if not isinstance(reply, dict) or reply.get("released") is not True:
+                        # No positive acknowledgement -> no positive evidence (never invent one).
+                        raise RuntimeError(
+                            f"{role_name} 租约退役未获确认: {reply!r}")
+                    evidence.update(action="lease_retired", lease_retired=True,
+                                    hub_cleanup_pending=bool(reply.get("cleanup_pending")))
+                    _verified(self.supply(role_name).read(), "hub_retire+readback")
+                    return evidence
+                wrote = False
+                try:
+                    if force or self.supply(role_name).read().get("enabled"):
+                        # ``_output_locked`` directly: we already own the reservation, and a stop
+                        # accepted during the safety OFF must not be consumed here.
+                        self._output_locked(role_name, False)
+                        wrote = True
+                        evidence["action"] = "output_off"
+                    else:
+                        evidence["action"] = "already_off"
+                except Exception as off_error:
+                    # A shared write acquires a lease before it writes: whatever it created must be
+                    # retired here, otherwise a failed OFF silently keeps software authority.
+                    acquired = port.current_lease_id("power", device_id, channel)
+                    if acquired is not None and acquired != prior_lease:
+                        try:
+                            reply = port.release_role_leases(role_name, device_id, channel,
+                                                             handoff_to="software")
+                        except Exception as recycle_error:
+                            # Both the OFF and the rollback failed: the message carries BOTH texts so
+                            # the persisted audit/diagnostic keeps the original OFF error too.
+                            raise RuntimeError(
+                                f"{role_name} 关断失败: {off_error}; "
+                                f"回收租约失败: {recycle_error}") from recycle_error
+                        if not isinstance(reply, dict) or reply.get("released") is not True:
+                            raise RuntimeError(
+                                f"{role_name} 关断失败: {off_error}; "
+                                f"回收租约未获确认: {reply!r}")
+                        evidence["lease_retired"] = True
+                        evidence["lease_retired_after_failed_off"] = True
+                        raise RuntimeError(
+                            f"{role_name} 关断未确认（写响应丢失）；已回收本次取得的租约")
+                    raise
+                acquired = port.current_lease_id("power", device_id, channel)
+                if acquired is not None and acquired != prior_lease:
+                    # Normal path: retire the lease this OFF acquired, and treat a lost retirement
+                    # reply as "unproven", never as success.
+                    try:
+                        reply = port.release_role_leases(role_name, device_id, channel,
+                                                         handoff_to="software")
+                    except Exception as err:
+                        raise RuntimeError(
+                            f"{role_name} 关断租约退役结果不确定: {err}") from err
+                    if not isinstance(reply, dict) or reply.get("released") is not True:
+                        raise RuntimeError(f"{role_name} 关断租约退役未获确认: {reply!r}")
+                    evidence["lease_retired"] = True
+                    evidence["hub_cleanup_pending"] = bool(reply.get("cleanup_pending"))
+                _verified(self.supply(role_name).read(),
+                          "hub_write+readback" if wrote else "readback")
+                return evidence
 
-        if force or self.supply(role_name).read().get("enabled"):
-            self.output(role_name, False)
-            evidence["action"] = "output_off"
-        else:
+            if force or self.supply(role_name).read().get("enabled"):
+                self._output_locked(role_name, False)
+                evidence["action"] = "output_off"
+                _verified(self.supply(role_name).read(), "station")
+                return evidence
             evidence["action"] = "already_off"
-        return evidence
+            _verified(self.supply(role_name).read(), "readback")
+            return evidence
 
     def safe_shutdown(self, standby_c=25.0):
         """Shut down only hardware still owned by software (detector_power -> cooler_power -> blackbody)."""
@@ -1505,12 +2016,19 @@ class Station:
         with self._op_lock:
             if self.state in ("HANDOFF_PENDING", "CLOSED") or self._in_native_recipe:
                 raise RuntimeError(f"当前状态 {self.state} 禁止执行安全收尾")
+        # The shutdown itself runs as one owner-scoped device section: the state lock only guarded
+        # the entry check, so ``execution_state`` / ``request_stop`` stay reachable while a rail or
+        # a handle close answers slowly.
+        with self._control_scope("执行安全收尾"):
             errors = []
             shutdown_roles = []
             skipped_roles = []
             # Set when the detector stop action fails: the cooler must then be skipped in this call.
             detector_blocked = None
-            self.close_detector_connections()
+            try:
+                self.close_detector_connections()
+            except Exception as err:  # a comm-close failure must never skip the power handling
+                errors.append(f"close_detector: {err}")
 
             ordered_power = [
                 name for name in ("detector_power", "cooler_power") if name in self.power_roles()

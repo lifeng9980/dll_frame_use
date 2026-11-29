@@ -28,9 +28,8 @@ def run(ctx):
     gpol0 = float(row["gpol_v"])
     gpol1 = round(gpol0 - 0.15, 3)
     reached = abs(float(row["mean_dn"]) - target_dn) <= tolerance_dn
-    ctx.state.update({"Gpol0": gpol0, "Gpol1": gpol1, "Tint_gpol": integration_us})
-    ctx.state.save()
     return {
+        "state_commit": {"patch": {"Gpol0": gpol0, "Gpol1": gpol1, "Tint_gpol": integration_us}, "record": {"purpose": "p04"}},
         "status": "ok",
         "blackbody_c": target_c,
         "blackbody_stability": bb,

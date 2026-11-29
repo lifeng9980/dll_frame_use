@@ -16,6 +16,7 @@ import ast
 import csv
 import json
 import os
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 import zipfile
@@ -150,7 +151,7 @@ def _write_curves_csv(out_dir, curves):
 
 
 def write_artifacts(out_dir, stem, summary, *, curves=None, notes=None, npz_payload=None,
-                    publish=True):
+                    npz_payloads=None, publish=True):
     """Write one immutable ``attempts/attempt_NNN`` dir and publish it as ``latest``.
 
     ``attempts/<id>/`` is the **only** measurement evidence.  The latest view is a single atomic
@@ -173,6 +174,17 @@ def write_artifacts(out_dir, stem, summary, *, curves=None, notes=None, npz_payl
         payloads.append(("curves_csv", "curves.csv"))
     if npz_payload is not None:
         payloads.append(("npz", npz_name))
+    extra_npz = [(str(name), dict(payload or {})) for name, payload in (npz_payloads or {}).items()]
+    seen_names = {name for _key, name in payloads}
+    for name, _payload in extra_npz:
+        if "/" in name or "\\" in name or name in (".", ".."):
+            raise ValueError(f"npz payload 名称非法: {name!r}")
+        if name in seen_names:
+            # A duplicate name would silently overwrite another payload and make the archive index
+            # lie about what was verified.
+            raise ValueError(f"npz payload 名称重复: {name!r}")
+        seen_names.add(name)
+        payloads.append(("npz", name))
 
     written = {
         "attempt_id": attempt_id,
@@ -189,6 +201,12 @@ def write_artifacts(out_dir, stem, summary, *, curves=None, notes=None, npz_payl
         _write_curves_csv(attempt_dir, curves)
     if npz_payload is not None:
         save_npz_atomic(attempt_dir / npz_name, npz_payload)
+    npz_keys = {}
+    if npz_payload is not None:
+        npz_keys[npz_name] = sorted(npz_payload.keys())
+    for name, payload in extra_npz:
+        save_npz_atomic(attempt_dir / name, payload)
+        npz_keys[name] = sorted(payload.keys())
     summary_text = json.dumps(summary, indent=2, ensure_ascii=False, default=_json_default)
     report_text = render_summary_report(summary, stem=stem)
     _atomic_write_text(attempt_dir / "summary.json", summary_text)
@@ -196,13 +214,34 @@ def write_artifacts(out_dir, stem, summary, *, curves=None, notes=None, npz_payl
 
     # Substantive verification before any pointer change: a written-but-broken attempt must never
     # become ``latest`` (npz = zip CRC/member check by streaming, csv/md readable).
-    npz_keys = sorted((npz_payload or {}).keys()) if npz_payload is not None else []
     _verify_attempt_readable(attempt_dir, attempt_id, payloads, npz_expected_keys=npz_keys)
+    written["payload_keys"] = [key for key, _name in payloads]
+    # Authoritative, already verified name -> path map for this attempt (callers must use this
+    # instead of re-deriving paths with ``is_file()``).
+    written["payload_paths"] = {name: str(attempt_dir / name) for _key, name in payloads}
     written["latest_json"] = str(out_dir / "latest.json")
     written["published"] = bool(publish)
     if publish:
         _write_latest_manifest(out_dir, attempt_dir, attempt_id, summary, payloads)
     return written
+
+
+def publish_latest(out_dir, attempt_dir, attempt_id, payload_keys=None):
+    """Advance the ``latest.json`` locator for an already archived, already committed attempt.
+
+    Kept separate from :func:`write_artifacts` so the application can publish in the F04 order
+    ``archive -> state commit -> locator``: a state commit failure never moves the locator.
+    """
+    out_dir = Path(out_dir)
+    attempt_dir = Path(attempt_dir)
+    summary_path = attempt_dir / "summary.json"
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    payloads = [(key, Path(rel).name) for key, rel in (summary.get("artifacts") or {}).items()
+                if key in ("curves_csv", "npz")] if payload_keys else \
+        [(key, Path(rel).name) for key, rel in (summary.get("artifacts") or {}).items()
+         if key in ("curves_csv", "npz")]
+    _write_latest_manifest(out_dir, attempt_dir, attempt_id, summary, payloads)
+    return out_dir / "latest.json"
 
 
 def _verify_readable_text(path, *, limit=65536):
@@ -292,6 +331,8 @@ def _verify_npz_streaming(path, expected_keys):
 
 
 def _verify_attempt_readable(attempt_dir, attempt_id, payloads, *, npz_expected_keys=()):
+    """Verify every archived payload.  ``npz_expected_keys`` is either one key list (single npz) or
+    a ``{file name: keys}`` mapping (one verified key set per archived NPZ)."""
     """Re-read the attempt before it may become ``latest`` (complete + substantively readable)."""
     attempt_dir = Path(attempt_dir)
     summary_path = attempt_dir / "summary.json"
@@ -310,7 +351,11 @@ def _verify_attempt_readable(attempt_dir, attempt_id, payloads, *, npz_expected_
         if not path.is_file() or path.stat().st_size <= 0:
             raise RuntimeError(f"attempt 归档不完整（{name} 缺失）: {path}")
         if key == "npz":
-            _verify_npz_streaming(path, npz_expected_keys)
+            if isinstance(npz_expected_keys, dict):
+                expected = npz_expected_keys.get(name, ())
+            else:
+                expected = npz_expected_keys
+            _verify_npz_streaming(path, expected)
         elif key == "curves_csv":
             _verify_readable_text(path)
 
@@ -408,9 +453,30 @@ def _contained_relative(purpose_dir, value, *, allow_absolute):
     return resolved
 
 
+_ATTEMPT_ID_RE = re.compile(r"^attempt_[0-9]{3,}$")
+
+
+def _is_legal_attempt_id(value):
+    """One plain ``attempt_NNN`` segment: no separators, no dot segments, no absolutes."""
+    if not isinstance(value, str) or not value:
+        return False
+    if "/" in value or "\\" in value or value in (".", ".."):
+        return False
+    return bool(_ATTEMPT_ID_RE.match(value))
+
+
+def _resolved_under(path, root):
+    """``path`` resolves inside ``root`` (covers ``..`` segments and symlink/junction targets)."""
+    try:
+        Path(path).resolve().relative_to(Path(root).resolve())
+    except (ValueError, OSError):
+        return False
+    return True
+
+
 def _validated_attempt_dir(purpose_dir, manifest, attempt_id):
     """Schema-2 identity check: ``attempts/<attempt_id>`` under this purpose dir, summary inside."""
-    if not isinstance(attempt_id, str) or not attempt_id.strip():
+    if not _is_legal_attempt_id(attempt_id):
         return None
     purpose_dir = Path(purpose_dir)
     attempt_dir = purpose_dir / "attempts" / attempt_id
@@ -484,8 +550,94 @@ def _read_summary_dict(path):
     return payload if isinstance(payload, dict) else {}
 
 
-def latest_summary_path(purpose_dir):
-    """``summary.json`` the latest manifest points at (legacy root mirror fallback)."""
+def read_state_commit(state_path):
+    """Return ``(published_index, schema)`` for a state file (``({}, 1)`` when absent/legacy)."""
+    if state_path is None:
+        return {}, 1
+    path = Path(state_path)
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}, 1
+    payload = json.loads(text)
+    if not isinstance(payload, dict):
+        raise RuntimeError(f"状态文件格式无效（顶层不是对象）: {path}")
+    published = payload.get("published")
+    if published is not None and not isinstance(published, dict):
+        raise RuntimeError(f"状态文件 published 索引无效: {path}")
+    return dict(published or {}), int(payload.get("state_schema") or 1)
+
+
+def resolve_committed(state_path, purpose_id, *, purpose_dir=None):
+    """Locate the attempt from the **state commit index** (the single publication fact).
+
+    New domain (``state_schema >= 2``) never falls back to a legacy pointer -- not even when the
+    ``published`` index is empty -- because a stale ``latest.json`` may belong to another domain.
+    The attempt must stay inside *this* purpose's ``attempts/<attempt_id>`` (a record pointing at
+    another purpose/output domain is rejected), and the archived summary must agree on purpose,
+    attempt id and DUT identity.
+
+    Returns ``(attempt_dir, summary_path, record, source)``.
+    """
+    records, schema = read_state_commit(state_path)
+    if schema < 2:
+        attempt_dir, summary_path, _manifest, source = resolve_latest(Path(purpose_dir or "."))
+        return attempt_dir, summary_path, {}, f"legacy_{source}"
+    record = records.get(str(purpose_id))
+    if record is None:
+        raise RuntimeError(
+            f"状态域 {state_path} 没有目的 {purpose_id} 的提交记录（不回退到旧 latest 指针）")
+    attempt_id = record.get("attempt_id")
+    if not _is_legal_attempt_id(attempt_id):
+        raise RuntimeError(f"提交记录的 attempt_id 非法（只允许单个 attempt_NNN 段）: {attempt_id!r}")
+    if purpose_dir is None:
+        raise RuntimeError(f"提交记录需要 purpose_dir 做目录 containment 校验: {record!r}")
+    purpose_dir = Path(purpose_dir)
+    expected_dir = (purpose_dir / "attempts" / str(attempt_id))
+    if not _resolved_under(expected_dir, purpose_dir / "attempts"):
+        raise RuntimeError(f"提交记录的 attempt 路径越出本目的目录: {expected_dir}")
+    declared = record.get("attempt_dir")
+    if declared is not None:
+        try:
+            same = Path(str(declared)).resolve() == expected_dir.resolve()
+        except OSError:
+            same = False
+        if not same:
+            raise RuntimeError(
+                f"提交记录指向其它输出域/目的（{declared} != {expected_dir}），拒绝使用")
+    summary_path = expected_dir / "summary.json"
+    if not summary_path.is_file() or not _resolved_under(summary_path, expected_dir):
+        raise RuntimeError(f"提交记录指向的 attempt/summary 不可读或越界: {summary_path}")
+    payload = _read_summary_dict(summary_path)
+    if payload.get("attempt_id") != attempt_id:
+        raise RuntimeError(
+            f"提交记录与 attempt 不一致（{attempt_id} != {payload.get('attempt_id')}）")
+    declared_purpose = payload.get("purpose_id") or (payload.get("meta") or {}).get("purpose_id")
+    if declared_purpose is not None and str(declared_purpose) != str(purpose_id):
+        raise RuntimeError(
+            f"提交记录目的不符（记录 {purpose_id} != attempt {declared_purpose}）")
+    record_dut = record.get("dut_id")
+    summary_dut = payload.get("dut_id") or (payload.get("meta") or {}).get("dut_id")
+    if record_dut is not None and summary_dut is not None and str(record_dut) != str(summary_dut):
+        raise RuntimeError(
+            f"提交记录与 attempt 的 DUT 身份不符（{record_dut} != {summary_dut}）")
+    return expected_dir, summary_path, record, "state_commit"
+
+
+def latest_summary_path(purpose_dir, state_path=None):
+    """``summary.json`` for the published view of one purpose.
+
+    With a ``state_path`` the answer comes from the committed index (new domain) or from the legacy
+    pointer when the domain predates the commit fact.  Without one the legacy pointer is used, so
+    low-level callers keep working unchanged.
+    """
+    if state_path is not None:
+        try:
+            _attempt_dir, summary_path, _record, _source = resolve_committed(
+                state_path, Path(purpose_dir).name, purpose_dir=Path(purpose_dir))
+            return summary_path
+        except RuntimeError:
+            raise
     _attempt_dir, summary_path, _manifest, _source = resolve_latest(purpose_dir)
     return summary_path
 

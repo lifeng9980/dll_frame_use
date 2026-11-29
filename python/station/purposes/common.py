@@ -325,6 +325,11 @@ def purpose_preflight(ctx, purpose_id):
 
     Returns the offline-analysis verdict (``None`` when the run needs the bench lifecycle).
     """
+    # Every preflight call re-derives the verdict: a reused Context (suite, retest, maintenance after
+    # an offline run) must never keep a stale ``offline_analysis`` flag, which would skip the ordered
+    # power-off or the power cycle of a *different* purpose.
+    ctx.offline_analysis = False
+    ctx.offline_analysis_status = None
     target = ctx.options.target
     if target == "sim-fpa":
         return None
@@ -367,6 +372,9 @@ def purpose_preflight(ctx, purpose_id):
                 f"{purpose_id}: 分析目的默认只做离线复算，但归档不可用（{reason}）。"
                 "已拒绝现场补采（不上下电、不采集）；如确需现场重采，请显式使用 "
                 "--allow-live-recapture 由测试策略授权")
+        if ctx.fast:
+            raise BlackbodyPreflightError(
+                f"{purpose_id}: --fast 只用于诊断，不能作为正式现场复算/重采，请以正式参数重跑")
         # Explicitly authorised on-site re-capture: that is a hardware measurement, so the DUT
         # identity must be authoritative (state-only would tag the new part with the old label).
         _require_capture_identity(offline=False)
@@ -417,6 +425,48 @@ def measurement_class(ctx, purpose_id):
 
 # --------------------------------------------------------------------------- state file
 
+_STATE_COMMIT_LOCKS = {}
+_STATE_COMMIT_LOCKS_GUARD = threading.Lock()
+
+
+def _state_commit_lock(path):
+    """Process-level commit lock per state path (cross-process stays single-writer by contract)."""
+    key = str(Path(path).resolve())
+    with _STATE_COMMIT_LOCKS_GUARD:
+        lock = _STATE_COMMIT_LOCKS.get(key)
+        if lock is None:
+            lock = _STATE_COMMIT_LOCKS[key] = threading.RLock()
+        return lock
+
+
+#: Archive references are **evidence**, not parameters: a new part may not inherit the parameters but
+#: may still read the previous attempts (state-only/compat), so they are not masked/dropped.
+#: Fields whose *values* were measured on one specific DUT.  They must never be inherited by a
+#: different part: writers are P03/P04/P05/P06/P07/P08 (below), readers are P07 (Gpol0/Tint0),
+#: P08/P10/P11 (op_npz / frames / kb_npz + conditions) and the GUI cache views.
+#: Configurable station/profile inputs (``blackbody_c``, ``Gpol0`` defaults from profile,
+#: ``detector_profile_hash``, geometry, epochs) are deliberately NOT in this set.
+DUT_MEASURED_KEYS = frozenset({
+    # working point / timing parameters measured by P04/P06/P03
+    "Gpol0", "Gpol1", "Gpol3", "Tint0", "Tint1", "Tint3", "Tint_gpol",
+    # P05 knee / half well
+    "half_well_dn", "tint_scan_knees",
+    # P07 published operating point + payload references
+    "Tint_op", "Gpol_op", "Hz_op", "V1_mean_dn", "V2_mean_dn", "Vm_mean_dn",
+    "op_npz", "op_measurement_id", "v1_frames_npz",
+    # P08 NUC payload
+    "kb_npz", "kb_k_mean",
+    # P03 high-temperature result
+    "high_temp_c",
+})
+
+#: The inheritance-blocking subset: measured parameters and the working-point scalars.  Archive
+#: references (``op_npz``/``v1_frames_npz``/``op_measurement_id``/``kb_npz``) stay readable.
+DUT_INHERITED_PARAM_KEYS = frozenset(DUT_MEASURED_KEYS - {
+    "op_npz", "v1_frames_npz", "op_measurement_id", "kb_npz",
+})
+
+
 class StateFile:
     """Cross-purpose parameter relay (Gpol0/1/3, Tint0/1/3, half_well_dn, npz paths).
 
@@ -429,6 +479,7 @@ class StateFile:
     def __init__(self, path=None, initial=None):
         self.path = Path(path) if path else None
         self.values = dict(initial or {})
+        self._masked = set()
         if self.path is not None:
             try:
                 # Only a *missing* file is the normal first-run case.  Any other failure (EACCES,
@@ -450,7 +501,17 @@ class StateFile:
                 self.values.update(loaded)
 
     def get(self, key, default=None):
+        if key in self._masked:
+            return default
         return self.values.get(key, default)
+
+    def mask(self, keys):
+        """Hide fields from **this run's reads** (e.g. another DUT's measured parameters)."""
+        self._masked.update(str(key) for key in keys)
+
+    def unmask(self, keys=()):
+        self._masked.clear()
+        self._masked.update(str(key) for key in keys)
 
     def set(self, key, value):
         self.values[key] = value
@@ -466,6 +527,59 @@ class StateFile:
             self.path,
             json.dumps(self.values, indent=2, ensure_ascii=False, default=_json_default))
         return self.path
+
+    def commit(self, patch, *, purpose_id, record, drop=()):
+        """Publish one measurement atomically into this state record (F04 single commit fact).
+
+        The **whole** sequence -- re-read, revision verification, record construction, atomic
+        replacement and the in-memory update -- happens inside one per-path critical section.  A
+        check that released the lock before the replace would let two writers both "win" (verified
+        race in review), so there is deliberately no second acquisition here.
+
+        ``actual != expected`` covers both a stale Context and an unexpectedly deleted/missing file
+        (``actual`` is 0 then, and a non-zero expectation must fail).  A raise means nothing was
+        published; cross-process writers stay outside this guarantee (documented single-writer scope).
+        """
+        if self.path is None:
+            return None
+        with _state_commit_lock(self.path):
+            on_disk = {}
+            text = None
+            try:
+                text = self.path.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                text = None
+            except OSError:
+                raise
+            if text is not None:
+                loaded = json.loads(text)
+                if not isinstance(loaded, dict):
+                    raise ValueError(f"StateFile 提交时发现非法顶层: {self.path}")
+                on_disk = loaded
+            expected = int(self.values.get("state_revision") or 0)
+            actual = int(on_disk.get("state_revision") or 0)
+            if actual != expected:
+                raise ValueError(
+                    f"StateFile 提交冲突: 磁盘 revision={actual} 与本次上下文 revision={expected} "
+                    f"不一致（{self.path}）；拒绝覆盖，请重新加载状态")
+            merged = dict(self.values)
+            merged.update(on_disk)
+            # Explicit removal: a deleted field must not come back through ``update(on_disk)``.
+            for key in drop or ():
+                merged.pop(str(key), None)
+            merged.update(patch or {})
+            published = dict(on_disk.get("published") or self.values.get("published") or {})
+            published[str(purpose_id)] = dict(record or {})
+            merged["published"] = published
+            merged["state_schema"] = max(int(self.values.get("state_schema")
+                                             or on_disk.get("state_schema") or 1), 2)
+            merged["state_revision"] = actual + 1
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            _atomic_write_text(
+                self.path,
+                json.dumps(merged, indent=2, ensure_ascii=False, default=_json_default))
+            self.values = merged
+            return self.path
 
     def snapshot(self):
         return dict(self.values)
@@ -517,6 +631,8 @@ class PurposeContext:
         # Last explicitly declared timing overrides, replayed by capture() so ``empty_us`` survives.
         self._timing_overrides = None
         self.profile_data = read_profile(self.config.get("profile"))
+        #: Profile identity used as health evidence (same run/profile only).
+        self.profile_hash = canonical_sha256(self.profile_data) if self.profile_data else None
         self.steps = list(self.config.get("steps") or DETECTOR_STEPS)
         self.settings = dict(self.config.get("settings") or {})
         self.sdk_dir = Path(self.config.get("sdk_dir") or (options.sdk_dir or SDK_RELEASE_BIN))
@@ -537,7 +653,24 @@ class PurposeContext:
         self._bb_driver_max_c = None
         # APP-D2: resolve the DUT identity once per run (explicit registration wins over stale state).
         self.dut_state_conflict = None
+        # Staged DUT identity change (published only by a legal commit).
+        self.dut_state_pending = None
         self.dut_id, self.dut_id_source = self._resolve_dut_identity()
+        # DUT change isolation: if the persisted state belongs to another part, its *measured*
+        # parameters must not be visible to this run (preflight and hardware read the same view).
+        self.dut_stale_measured = False
+        self.dut_drop_on_commit = ()
+        state_dut = self.state.get("dut_id") if hasattr(self.state, "get") else None
+        # A missing ``state.dut_id`` (owner-less legacy state) is *not* evidence that the values
+        # belong to this part, so an authoritative registration also invalidates them.
+        if (self.dut_id is not None
+                and (state_dut is None or str(state_dut) != str(self.dut_id))
+                and getattr(self, "dut_id_source", None) in ("explicit", "config", "serial")):
+            self.dut_stale_measured = True
+            self.dut_drop_on_commit = tuple(sorted(DUT_INHERITED_PARAM_KEYS))
+            self.state.mask(DUT_INHERITED_PARAM_KEYS)
+            self.log(f"[dut] 本次样件 {self.dut_id}（{self.dut_id_source}）与 state.dut_id={state_dut} "
+                     "不一致：本次运行隐藏上一只样件的实测工作参数（不继承），提交时一并清除")
 
     # ---- logging / config helpers
     def log(self, message):
@@ -637,8 +770,9 @@ class PurposeContext:
             if state_id is not None and state_id != value:
                 self.log(f"[dut] 本次身份 {value}（{source}）覆盖旧 state.dut_id={state_id}；"
                          "旧缓存将因身份不符被拒绝")
-                self.state.set("dut_id", value)
-                self.state.save()
+                # Stash the identity change: it is published only by a legal commit, so a refused run
+                # (preflight/DUT gate) writes nothing to the shared state.
+                self.dut_state_pending = {"dut_id": value}
                 self.dut_state_conflict = {"previous": state_id, "adopted": value, "source": source}
             return value, source
         if self.options.target == "sim-fpa":
@@ -708,8 +842,8 @@ class PurposeContext:
             raise ValueError(f"工位 geometry 必须为正整数，当前为 {geometry!r}")
         return [height, width]
 
-    def power_epoch_snapshot(self):
-        """Ownership epochs at capture time (traceability only; the validator never infers)."""
+    def ownership_epoch_snapshot(self):
+        """Role ownership epochs at capture time, for traceability."""
         ownership = getattr(self.station, "ownership", None) or {}
         snapshot = {}
         for role, own in ownership.items():
@@ -730,7 +864,9 @@ class PurposeContext:
     def initialize(self):
         self.check_cancelled()
         self._timing_overrides = None
-        self.provider.initialize(self)
+        # The DUT identity is bound **inside** the one complete controlled initialisation; there is
+        # deliberately no public "re-stamp" call, so evidence cannot be relabelled afterwards.
+        self.provider.initialize(self, dut_id=getattr(self, "dut_id", None))
 
     def set_gpol(self, gpol_v):
         """Re-apply the detector GPOL bias (provider override or the single guarded Station path)."""
@@ -1024,54 +1160,170 @@ class PurposeContext:
         return Path(self.options.out_dir) / purpose_id
 
     def write(self, purpose_id, title, summary, *, curves=None, notes=None, npz_payload=None,
-              publish=True):
+              npz_payloads=None, publish=True):
         return write_artifacts(self.out_dir(purpose_id), purpose_id, summary, curves=curves,
-                               notes=notes, npz_payload=npz_payload, publish=publish)
+                               notes=notes, npz_payload=npz_payload,
+                               npz_payloads=npz_payloads, publish=publish)
 
 # --------------------------------------------------------------------------- retest / restart
+def summary_meta_config(payload):
+    """Station config hash recorded in an archived attempt summary (evidence, not inference)."""
+    meta = (payload or {}).get("meta") or {}
+    return meta.get("station_config_hash")
+
+
 def retest_purpose(ctx, purpose_id, title, run_fn, restart_point, *, retest_of=None, notes=None,
-                   skip_detector_on_initially=False, power_off_only=False):
-    """Re-run a purpose from an explicit :class:`RestartPoint` and record the traceability."""
+                   skip_detector_on_initially=False, power_off_only=False,
+                   healthy_reacquire=False):
+    """Re-run a purpose from an explicit :class:`RestartPoint` and record the traceability (F06).
+
+    The retest entry is **not** a second business entry: it runs the same ``purpose_preflight`` as a
+    normal run *before* any state write or hardware action, so a live/replay or unregistered-DUT
+    retest is refused exactly like the formal entry (no power cycle, no shared-state write).  The
+    restart audit travels in the attempt trace; the reusable restart fields are published only by the
+    one state commit of a formally successful run, merged with the purpose's own candidate patch.
+    """
     rp = _as_restart_point(restart_point)
     if rp.purpose_id != purpose_id:
         raise ValueError(f"RestartPoint.purpose_id {rp.purpose_id!r} 与重测目的 {purpose_id!r} 不一致")
     retest_of = str(retest_of or purpose_id)
+    # Same gate as a formal run: zero hardware / zero shared write on refusal.
+    purpose_preflight(ctx, purpose_id)
+    checkpoint = getattr(rp, "temperature_c", None)
+    prior_record = {}
+    if checkpoint is not None:
+        if purpose_id != "p07":
+            raise ValueError(f"单点检查点恢复只支持 p07，实际为 {purpose_id!r}")
+        from purposes import artifacts as _artifacts_reader
+        record = {}
+        try:
+            records = _artifacts_reader.read_state_commit(ctx.state.path)[0]
+        except Exception as err:
+            raise RuntimeError(f"无法读取已发布的工作点证据: {err}") from err
+        record = dict(records.get("p07") or {})
+        if not record.get("attempt_id"):
+            raise RuntimeError("没有已发布的完整 P07 工作点证据，拒绝单点恢复（不做全扫回退）")
+        attempt_dir, summary_path, record, source = _artifacts_reader.resolve_committed(
+            ctx.state.path, "p07", purpose_dir=ctx.out_dir("p07"))
+        if source != "state_commit":
+            raise RuntimeError("已发布的工作点不是本状态域的提交证据，拒绝单点恢复")
+        payload = json.loads(Path(summary_path).read_text(encoding="utf-8"))
+        if payload.get("status") not in ("ok", "skipped") or payload.get("partial"):
+            raise RuntimeError("已发布的工作点不是一次成功的完整测量，拒绝单点恢复")
+        prior_record = {**record, "attempt_id": record.get("attempt_id"),
+                        "summary_path": str(summary_path),
+                        "station_config_hash": record.get("station_config_hash")
+                        or summary_meta_config(payload)}
+        # Real payload validation: read the archived meta first, then re-run the shared loader with
+        # the *recorded* conditions so a forged/missing NPZ cannot pass.
+        # The measurement identity must agree across the frozen sources (record / state / summary /
+        # archive) -- never be taken from the very NPZ being validated.
+        summary_meta = (payload.get("meta") or {}) if isinstance(payload, dict) else {}
+        state_mid = ctx.state.get("op_measurement_id")
+        candidates = {"record": record.get("measurement_id"),
+                      "summary": summary_meta.get("measurement_id")
+                      or payload.get("cache", {}).get("measurement_id"),
+                      "state": state_mid}
+        if any(not value for value in candidates.values()):
+            raise RuntimeError(f"工作点测量身份不完整 {candidates}，拒绝单点恢复")
+        if len({str(value) for value in candidates.values()}) != 1:
+            raise RuntimeError(f"工作点测量身份不一致 {candidates}，拒绝单点恢复")
+        _record_measurement_id = str(candidates["record"])
+        op_path = Path(str(record.get("op_npz") or ""))
+        if not str(record.get("attempt_dir") or "").strip() or                 not op_path.resolve().is_relative_to(Path(str(record["attempt_dir"])).resolve()):
+            raise RuntimeError("工作点 NPZ 不在所验证的 attempt 目录下，拒绝单点恢复")
+        if not op_path.is_file():
+            raise RuntimeError("已发布的工作点 NPZ 不存在，拒绝单点恢复")
+        import numpy as _np
+        try:
+            with _np.load(op_path, allow_pickle=False) as _data:
+                archived_meta, meta_error = _parse_operating_point_meta(_data)
+        except Exception as err:
+            raise RuntimeError(f"已发布的工作点归档不可读（{err}），拒绝单点恢复") from err
+        if meta_error or not isinstance(archived_meta, dict):
+            raise RuntimeError(f"已发布的工作点 meta 不可读（{meta_error}），拒绝单点恢复")
+        for key in ("integration_us", "frame_hz", "gpol_v"):
+            if archived_meta.get(key) is None:
+                raise RuntimeError(f"已发布的工作点缺少采集条件 {key}，拒绝单点恢复")
+        maps, status = load_operating_point(
+            ctx, integration_us=int(archived_meta["integration_us"]),
+            frame_hz=int(archived_meta["frame_hz"]), gpol_v=float(archived_meta["gpol_v"]),
+            keys=("v1_mean", "v2_mean", "vm_mean"),
+            expected_temperatures=OPERATING_POINT_TEMPERATURES_C,
+            expected_measurement_id=_record_measurement_id,
+            expected_geometry=ctx.expected_geometry(),
+            cache_path=record.get("op_npz"))
+        if maps is None or not status.get("accepted"):
+            raise RuntimeError(
+                f"已发布的工作点归档未通过校验（{status.get('reason')}），拒绝单点恢复")
+        meta = status.get("meta") or archived_meta
+        if str(meta.get("measurement_id")) != _record_measurement_id:
+            raise RuntimeError("工作点归档的测量身份与记录不一致，拒绝单点恢复")
+        conditions = {"gpol_v": float(archived_meta["gpol_v"]),
+                      "integration_us": int(archived_meta["integration_us"]),
+                      "frame_hz": int(archived_meta["frame_hz"])}
+        for key in ("gpol_v", "integration_us", "frame_hz"):
+            declared = getattr(rp, key, None)
+            if declared is not None and (
+                    float(declared) != float(conditions[key]) if key == "gpol_v"
+                    else int(declared) != int(conditions[key])):
+                raise ValueError(
+                    f"RestartPoint.{key}={declared!r} 与已发布工作点 {conditions[key]!r} 不一致")
+        prior_record["conditions"] = conditions
     trace = {"restart_point": rp.to_dict(), "retest_of": retest_of, "restart_applied": []}
     _record(ctx.audit, "retest_start", rp.step_name,
             f"retest_of={retest_of}; purpose={purpose_id}; reason={rp.reason}", True)
-    ctx.state.set("restart_point", rp.to_dict())
-    ctx.state.set("retest_of", retest_of)
+
+    def body(_ctx=None):
+        if checkpoint is not None:
+            trace["restart_applied"] = []
+            _record(ctx.audit, "restart_checkpoint", rp.step_name,
+                    json.dumps({"temperature_c": checkpoint, "prior": prior_record.get("attempt_id")},
+                               ensure_ascii=False), True)
+            result = run_fn(ctx, checkpoint=checkpoint, prior=prior_record)
+            return result if isinstance(result, dict) else {}
+        elif getattr(ctx, "offline_analysis", False):
+            # Pure recompute verdict: never replay blackbody / GPOL / timing or power-cycle.  The
+            # audit keeps the declared restart point so the evidence stays explainable.
+            _record(ctx.audit, "restart_skipped_offline", rp.step_name,
+                    json.dumps({"restart_point": rp.to_dict()}, ensure_ascii=False,
+                               default=_json_default), True)
+        else:
+            trace["restart_applied"] = apply_restart_point(ctx, rp)
+            _record(ctx.audit, "restart_preconditions", rp.step_name,
+                    json.dumps([item["action"] for item in trace["restart_applied"]]), True)
+        result = run_fn(ctx)
+        # The audit is published with the commit, so refresh the applied list after the body.
+        retest_patch["last_restart"]["applied"] = [item["action"]
+                                                   for item in trace["restart_applied"]]
+        return result if isinstance(result, dict) else {}
+
     history = list(ctx.state.get("restart_history") or [])
     history.append({"purpose_id": purpose_id, "retest_of": retest_of, "restart_point": rp.to_dict(),
                     "requested_utc": utc_now()})
-    ctx.state.set("restart_history", history[-RESTART_HISTORY_LIMIT:])
-    ctx.state.save()
-
-    def body(_ctx=None):
-        trace["restart_applied"] = apply_restart_point(ctx, rp)
-        _record(ctx.audit, "restart_preconditions", rp.step_name,
-                json.dumps([item["action"] for item in trace["restart_applied"]]), True)
-        result = run_fn(ctx)
-        return result if isinstance(result, dict) else {}
-
-    summary = None
-    try:
-        summary = execute_purpose(purpose_id, title, body, ctx,
-                                  skip_detector_on_initially=skip_detector_on_initially,
-                                  power_off_only=power_off_only,
-                                  reuse_power_state=not rp.require_power_cycle,
-                                  trace_extra=trace)
-        return summary
-    finally:
-        ctx.state.set("last_restart", {
+    retest_patch = {
+        "restart_point": rp.to_dict(),
+        "retest_of": retest_of,
+        "restart_history": history[-RESTART_HISTORY_LIMIT:],
+        "last_restart": {
             "purpose_id": purpose_id,
             "retest_of": retest_of,
             "restart_point": rp.to_dict(),
             "applied": [item["action"] for item in trace["restart_applied"]],
-            "status": (summary or {}).get("status", "error"),
             "finished_utc": utc_now(),
-        })
-        ctx.state.save()
+        },
+    }
+    return execute_purpose(purpose_id, title, body, ctx,
+                           skip_detector_on_initially=skip_detector_on_initially,
+                           power_off_only=power_off_only,
+                           reuse_power_state=not rp.require_power_cycle,
+                           healthy_reacquire=bool(healthy_reacquire or checkpoint is not None),
+                           trace_extra=trace,
+                           archive_only=checkpoint is not None,
+                           state_commit_extra=None if checkpoint is not None else
+                           {"patch": retest_patch,
+                            "record": {"retest_of": retest_of, "restart_point": rp.to_dict()}})
+
 
 # --------------------------------------------------------------------------- manual review
 
@@ -1220,7 +1472,12 @@ def options_from_args(args):
         target=args.target,
         profile=args.profile,
         out_dir=Path(args.out_dir),
-        state_file=Path(args.state_file) if args.state_file else None,
+        # One explicit default domain per ``--out-dir`` (suite, single-purpose CLI and GUI agree);
+        # an explicit ``--state-file`` always wins and is read/written as the same domain.
+        # One explicit default domain per ``--out-dir`` (single-purpose CLI, suite and GUI agree);
+        # an explicit ``--state-file`` always wins and is the same read/write domain.
+        state_file=Path(args.state_file) if args.state_file
+        else (Path(args.out_dir) / "state.json"),
         use_hub=bool(args.use_hub),
         control_port=int(args.control_port),
         fast=bool(args.fast),
@@ -1314,7 +1571,8 @@ def build_context(argv=None, *, station=None, provider=None, station_factory=Non
 
 def execute_purpose(purpose_id, title, run_fn, ctx, *, skip_detector_on_initially=False,
                     power_off_only=False, notes=None, reuse_power_state=False, trace_extra=None,
-                    power_off_on_exit=None):
+                    power_off_on_exit=None, state_commit_extra=None, healthy_reacquire=False,
+                    archive_only=False):
     ctx.state.set("last_purpose", purpose_id)
     started = utc_now()
     body_result = {}
@@ -1341,7 +1599,8 @@ def execute_purpose(purpose_id, title, run_fn, ctx, *, skip_detector_on_initiall
             body_result = run_with_power_cycle(
                 ctx, lambda: run_fn(ctx), skip_detector_on_initially=skip_detector_on_initially,
                 power_off_only=power_off_only, cooler_wait_s=ctx.options.power_wait_s,
-                reuse_power_state=reuse_power_state, power_off_on_exit=power_off_on_exit)
+                reuse_power_state=reuse_power_state, power_off_on_exit=power_off_on_exit,
+                healthy_reacquire=healthy_reacquire)
         if body_result is None:
             body_result = {}
     except PurposeCancelledError as exc:
@@ -1360,91 +1619,188 @@ def execute_purpose(purpose_id, title, run_fn, ctx, *, skip_detector_on_initiall
             cancel_error = exc
         raise
     finally:
-        if token is not None:
-            # Released on every path (success / failure / cancel); never masks the run result.
-            try:
-                ctx.station.end_measurement(token)
-            except Exception as release_error:  # pragma: no cover - release must never raise
-                ctx.log(f"[warn] 释放执行所有权失败: {release_error}")
-            finally:
-                ctx.execution_token = None
-        summary = dict(body_result or {})
-        trace = traceability_metadata(ctx.config, sample_std=CAPTURE_SAMPLE_STD,
-                                      profile=ctx.profile_data, sdk_dir=ctx.sdk_dir)
-        bb_class = measurement_class(ctx, purpose_id)
-        summary["meta"] = {
-            "purpose_id": purpose_id,
-            "title": title,
-            "target": ctx.options.target,
-            "blackbody_dependency": purpose_blackbody_dependency(purpose_id),
-            "blackbody_source": ctx.blackbody_source_label(),
-            "dut_id": getattr(ctx, "dut_id", None),
-            "dut_id_source": getattr(ctx, "dut_id_source", None),
-            "dut_state_conflict": getattr(ctx, "dut_state_conflict", None),
-            "measurement_class": bb_class,
-            "counts_as_live_measurement": bb_class == "live",
-            "offline_analysis": bool(getattr(ctx, "offline_analysis", False)),
-            "profile": ctx.options.profile,
-            "fast_mode": ctx.fast,
-            "use_hub": ctx.options.use_hub,
-            "started_utc": started,
-            "finished_utc": utc_now(),
-            "sdk_dir": str(ctx.sdk_dir),
-            "state_file": str(ctx.state.path) if ctx.state.path else None,
-            "python": sys.version.split()[0],
-            "sdk_station_version": trace["sdk_station_version"],
-            "sdk_analysis_version": trace["sdk_analysis_version"],
-            "sdk_version_error": trace["sdk_version_error"],
-            "sdk_library_dir": trace["sdk_dir"],
-            "station_config_hash": trace["station_config_hash"],
-            "detector_profile_hash": trace["detector_profile_hash"],
-            "statistics_mode": trace["statistics_mode"],
-        }
-        summary["power_cycle_audit"] = list(ctx.audit)
-        summary["state"] = ctx.state.snapshot()
-        cleanup_error = getattr(ctx, "cleanup_error", None)
-        if cancelled:
-            summary["cancelled"] = True
-        if cleanup_error:
-            # A failed safe-off always escalates a cancelled run to a hard error.
-            summary["cleanup_error"] = cleanup_error
-            summary["status"] = "error"
-            if cancel_error is not None:
-                cancel_error.cleanup_error = cleanup_error
-                cancel_error.summary = summary
-        elif cancelled:
-            summary["status"] = "cancelled"
-            if cancel_error is not None:
-                cancel_error.cleanup_error = None
-                cancel_error.summary = summary
-        elif error:
-            summary["status"] = "error"
-        else:
-            summary.setdefault("status", "ok")
-        for key, value in (trace_extra or {}).items():
-            summary.setdefault(key, value)
-        curves = summary.pop("curves_data", None)
-        npz_payload = summary.pop("npz_payload", None)
-        ctx.state.set(f"last_{purpose_id}_status", summary["status"])
-        ctx.state.save()
-        # Publication eligibility: cancelled/failed/uncertain runs keep their diagnostic attempt but
-        # never advance the latest pointer (the previous valid measurement stays addressable).
-        publish = (summary.get("status") in ("ok", "skipped")
-                   and not summary.get("cleanup_error")
-                   and not summary.get("error"))
-        # The immutable summary records only the *eligibility* decided by the run status; whether it
-        # really became ``latest`` is decided by the atomic pointer write and lives in the manifest
-        # (a failed pointer write must never leave a "published: true" claim in the evidence).
-        summary["publication_eligible"] = bool(publish)
-        written = ctx.write(purpose_id, title, summary, curves=curves, notes=notes,
-                            npz_payload=npz_payload, publish=publish)
-        summary["published"] = bool(written.get("published"))
-        # ``_artifacts_dir`` is the immutable attempt (evidence); ``_latest_dir`` is the
-        # operator/GUI view that every re-run refreshes atomically.
-        summary["_artifacts_dir"] = written.get("attempt_dir") or str(ctx.out_dir(purpose_id))
-        summary["_latest_dir"] = str(ctx.out_dir(purpose_id))
-        ctx.last_summary = summary
+        # F04: the owner is held through the **whole** diagnostic archive and the final publication;
+        # it is released last, on every path (success / failure / cancel), so a concurrent writer
+        # can never start between "measurement finished" and "evidence written".
+        try:
+            summary = _publish_purpose_result(ctx, purpose_id, title, body_result, cancelled,
+                                              cancel_error, error, notes, trace_extra=trace_extra,
+                                              started=started,
+                                              state_commit_extra=state_commit_extra,
+                                              archive_only=archive_only)
+        finally:
+            if token is not None:
+                try:
+                    ctx.station.end_measurement(token)
+                except Exception as release_error:  # pragma: no cover - release must never raise
+                    ctx.log(f"[warn] 释放执行所有权失败: {release_error}")
+                finally:
+                    ctx.execution_token = None
     return ctx.last_summary
+
+def _publish_purpose_result(ctx, purpose_id, title, body_result, cancelled, cancel_error, error,
+                            notes, *, trace_extra=None, started=None, state_commit_extra=None,
+                            archive_only=False):
+    """Build, archive and publish one purpose result (called with the owner still held)."""
+    summary = dict(body_result or {})
+    trace = traceability_metadata(ctx.config, sample_std=CAPTURE_SAMPLE_STD,
+                                  profile=ctx.profile_data, sdk_dir=ctx.sdk_dir)
+    bb_class = measurement_class(ctx, purpose_id)
+    summary["meta"] = {
+        "purpose_id": purpose_id,
+        "title": title,
+        "target": ctx.options.target,
+        "blackbody_dependency": purpose_blackbody_dependency(purpose_id),
+        "blackbody_source": ctx.blackbody_source_label(),
+        "dut_id": getattr(ctx, "dut_id", None),
+        "dut_id_source": getattr(ctx, "dut_id_source", None),
+        "dut_state_conflict": getattr(ctx, "dut_state_conflict", None),
+        "measurement_class": bb_class,
+        # A fast run is diagnostic only: never a live measurement, never a reusable cache.
+        "counts_as_live_measurement": bb_class == "live" and not ctx.fast,
+        "diagnostic_only": bool(ctx.fast and bb_class == "live"),
+        "offline_analysis": bool(getattr(ctx, "offline_analysis", False)),
+        "profile": ctx.options.profile,
+        "fast_mode": ctx.fast,
+        "use_hub": ctx.options.use_hub,
+        "started_utc": started,
+        "finished_utc": utc_now(),
+        "sdk_dir": str(ctx.sdk_dir),
+        "state_file": str(ctx.state.path) if ctx.state.path else None,
+        "python": sys.version.split()[0],
+        "sdk_station_version": trace["sdk_station_version"],
+        "sdk_analysis_version": trace["sdk_analysis_version"],
+        "sdk_version_error": trace["sdk_version_error"],
+        "sdk_library_dir": trace["sdk_dir"],
+        "station_config_hash": trace["station_config_hash"],
+        "detector_profile_hash": trace["detector_profile_hash"],
+        "statistics_mode": trace["statistics_mode"],
+    }
+    summary["power_cycle_audit"] = list(ctx.audit)
+    summary["state"] = ctx.state.snapshot()
+    cleanup_error = getattr(ctx, "cleanup_error", None)
+    if cancelled:
+        summary["cancelled"] = True
+    if cleanup_error:
+        # A failed safe-off always escalates a cancelled run to a hard error.
+        summary["cleanup_error"] = cleanup_error
+        summary["status"] = "error"
+        if cancel_error is not None:
+            cancel_error.cleanup_error = cleanup_error
+            cancel_error.summary = summary
+    elif cancelled:
+        summary["status"] = "cancelled"
+        if cancel_error is not None:
+            cancel_error.cleanup_error = None
+            cancel_error.summary = summary
+    elif error:
+        summary["status"] = "error"
+    else:
+        summary.setdefault("status", "ok")
+    for key, value in (trace_extra or {}).items():
+        summary.setdefault(key, value)
+    curves = summary.pop("curves_data", None)
+    npz_payload = summary.pop("npz_payload", None)
+    # NOTE: no unconditional ``state.save()`` here -- the only write to the shared state record is
+    # ``StateFile.commit`` below, and only for a run that is actually published.
+    # Publication eligibility: cancelled/failed/uncertain runs keep their diagnostic attempt but
+    # never advance the latest pointer (the previous valid measurement stays addressable).
+    # A live/hil fast run is a diagnostic sample: it is archived (viewable) but must never replace a
+    # formal reusable cache or working parameter, so it never commits state.
+    diagnostic_only = bool(
+        (ctx.fast and measurement_class(ctx, purpose_id) == "live"
+         and not getattr(ctx, "offline_analysis", False))
+        or archive_only)
+    publish = (summary.get("status") in ("ok", "skipped")
+               and not summary.get("cleanup_error")
+               and not summary.get("error")
+               and not diagnostic_only)
+    if diagnostic_only:
+        summary["diagnostic_only"] = True
+        summary["cache_eligible"] = False
+    # The immutable summary records only the *eligibility* decided by the run status; whether it
+    # really became ``latest`` is decided by the atomic pointer write and lives in the manifest
+    # (a failed pointer write must never leave a "published: true" claim in the evidence).
+    summary["publication_eligible"] = bool(publish)
+    state_commit = summary.pop("state_commit", None) or {}
+    # Merge the caller's own commit candidate (e.g. retest audit) without clobbering the purpose's
+    # refs/summary_keys: only patch/record are merged, purpose keys win on its own field names.
+    extra_commit = state_commit_extra or {}
+    if extra_commit:
+        merged_patch = dict(extra_commit.get("patch") or {})
+        merged_patch.update(state_commit.get("patch") or {})
+        merged_record = dict(extra_commit.get("record") or {})
+        merged_record.update(state_commit.get("record") or {})
+        state_commit = {**state_commit, "patch": merged_patch, "record": merged_record}
+    npz_payloads = summary.pop("npz_payloads", None) or {}
+    # 1) immutable attempt only: the archive never publishes by itself.  Every NPZ is streamed and
+    #    verified (NPY header/CRC) inside the attempt before it may be referenced by the commit.
+    written = ctx.write(purpose_id, title, summary, curves=curves, notes=notes,
+                        npz_payload=npz_payload, npz_payloads=npz_payloads, publish=False)
+    summary["published"] = False
+    if publish:
+        record = dict(state_commit.get("record") or {})
+        # Reference only the archived (and already verified) payloads.
+        verified = dict(written.get("payload_paths") or {})
+        summary_keys = dict(state_commit.get("summary_keys") or {})
+        # Generic refs: a purpose declares ``refs = {state_key: archived_name}`` (+ optional
+        # ``summary_keys``); no hardcoded op_npz/v1_frames_npz list has to grow per purpose.
+        for patch_key, name in (state_commit.get("refs") or {}).items():
+            if not name:
+                continue
+            # Only a payload the writer archived **and verified** may be referenced; anything else is
+            # an unarchived/unverified reference and refuses the commit.
+            referenced = verified.get(name)
+            if not referenced:
+                raise RuntimeError(f"提交引用了未归档/未校验的 payload: {name!r}")
+            path = Path(referenced)
+            (state_commit.setdefault("patch", {}))[patch_key] = str(path)
+            record[patch_key] = str(path)
+            # The run summary reports the archived location (the only place the payload lives now).
+            summary.setdefault("cache", {})[summary_keys.get(patch_key, patch_key)] = str(path)
+        # A retest audit is finalised with the run's real terminal status and commit instant.
+        last_restart = (state_commit.get("patch") or {}).get("last_restart")
+        if isinstance(last_restart, dict):
+            last_restart["status"] = summary.get("status")
+            last_restart["finished_utc"] = utc_now()
+        drop_keys = tuple(getattr(ctx, "dut_drop_on_commit", ()) or ())
+        if getattr(ctx, "dut_id", None) is not None and getattr(ctx, "dut_id_source", None) in (
+                "explicit", "config", "serial"):
+            # A formal run always records the authoritative identity it ran under (first registration
+            # included), so a legacy owner-less state can never be mistaken for this part.
+            (state_commit.setdefault("patch", {}))["dut_id"] = ctx.dut_id
+        pending_dut = getattr(ctx, "dut_state_pending", None)
+        if pending_dut:
+            # The identity change travels with the same commit fact as the rest of the result.
+            (state_commit.setdefault("patch", {})).update(pending_dut)
+        # Immutable evidence pointers (always present, whatever the purpose declares).
+        record.setdefault("attempt_id", written.get("attempt_id"))
+        record.setdefault("attempt_dir", written.get("attempt_dir"))
+        record.setdefault("summary_json", written.get("summary_json"))
+        record.setdefault("dut_id", getattr(ctx, "dut_id", None))
+        record.setdefault("status", summary.get("status"))
+        record.setdefault("committed_utc", utc_now())
+        # 2) the commit fact: DUT parameters + payload refs + per-purpose index, one atomic replace.
+        #    A failure here leaves the previous reusable state and the latest locator untouched.
+        ctx.state.commit(state_commit.get("patch") or {},
+                         purpose_id=purpose_id, record=record, drop=drop_keys)
+        # No per-purpose ``latest.json`` write on an ordinary publish: the committed state index is
+        # the one publication fact.  A legacy directory may keep an old pointer (compatibility read).
+        summary["published"] = True
+        summary["state_committed"] = True
+        # The atomic swap is complete: this context now reads the committed values, and a following
+        # commit in the same context must not drop them again.
+        ctx.state.unmask()
+        ctx.dut_stale_measured = False
+        ctx.dut_drop_on_commit = ()
+        ctx.dut_state_pending = None
+    # ``_artifacts_dir`` is the immutable attempt (evidence); ``_latest_dir`` is the
+    # operator/GUI view that every re-run refreshes atomically.
+    summary["_artifacts_dir"] = written.get("attempt_dir") or str(ctx.out_dir(purpose_id))
+    summary["_latest_dir"] = str(ctx.out_dir(purpose_id))
+    ctx.last_summary = summary
+    return summary
+
 
 def run_purpose(purpose_id, title, run_fn, argv=None, *, skip_detector_on_initially=False,
                 power_off_only=False, notes=None, cancel_event=None, **context_kwargs):
@@ -1553,7 +1909,7 @@ def operating_point_conditions(ctx, *, integration_us, frame_hz, gpol_v):
 
 def build_operating_point_meta(ctx, *, integration_us, frame_hz, gpol_v, temperatures_c=None,
                                measurement_id=None, blackbody_actual_c=None, geometry=None,
-                               power_epoch=None):
+                               require_all_temperatures=True):
     """Metadata scalar embedded in ``operating_point.npz`` / ``v1_frames_u16.npz`` meta_json.
 
     The cache carries the full reuse contract: DUT identity, acquisition/blackbody provenance,
@@ -1576,7 +1932,7 @@ def build_operating_point_meta(ctx, *, integration_us, frame_hz, gpol_v, tempera
             raise RuntimeError("无法写入测量缓存：缺少各温度点的实测黑体读数 blackbody_actual_c")
         blackbody_actual_c = dict(temperatures)
     actuals = {}
-    for key in ("v1", "v2", "vm"):
+    for key in (("v1", "v2", "vm") if require_all_temperatures else tuple(temperatures)):
         number = finite_number((blackbody_actual_c or {}).get(key))
         if number is None:
             raise ValueError(f"blackbody_actual_c.{key} 必须为有限数值，"
@@ -1590,13 +1946,16 @@ def build_operating_point_meta(ctx, *, integration_us, frame_hz, gpol_v, tempera
         "blackbody_source": ctx.blackbody_source_label(),
         "blackbody_actual_c": actuals,
         "dut_id_source": getattr(ctx, "dut_id_source", None),
+        # Explicit quality evidence: a fast sample is a diagnostic, never a formal reusable cache.
+        "fast_mode": bool(ctx.fast),
+        "quality_level": "diagnostic_fast" if ctx.fast else "formal",
     })
     resolved_geometry = geometry if geometry is not None else ctx.expected_geometry()
     if resolved_geometry is not None:
         meta["geometry"] = [int(resolved_geometry[0]), int(resolved_geometry[1])]
-    epochs = power_epoch if power_epoch is not None else ctx.power_epoch_snapshot()
+    epochs = ctx.ownership_epoch_snapshot()
     if epochs:
-        meta["power_epoch"] = dict(epochs)
+        meta["ownership_epoch"] = epochs
     return meta
 
 def _parse_operating_point_meta(data):
@@ -1623,6 +1982,41 @@ def _parse_operating_point_meta(data):
         return None, f"meta_json 顶层必须为 JSON 对象，实际为 {type(meta).__name__}"
     return meta, None
 
+def _cache_quality_problem(ctx, meta):
+    """Reusable-cache quality gate (fast isolation).
+
+    A **strict live** run (``target=live``, non-fast) must be able to prove that the archive is a
+    formal measurement, so the quality fields are validated by shape *and* consistency:
+
+    * ``fast_mode`` must be a real ``bool``; a string/int is malformed, not "unknown".
+    * ``fast_mode is True`` -> a diagnostic sample, never evidence for a formal run.
+    * ``fast_mode`` missing -> quality cannot be proven -> refused for strict live (a legacy archive is
+      still readable by diagnostic/HIL/simulation paths, and no file is rewritten or re-captured).
+    * when ``fast_mode is False`` a ``quality_level`` that says ``diagnostic_fast`` is contradictory.
+
+    HIL / simulation / fast consumers keep their existing (permissive) behaviour; only strict live is
+    gated here so diagnostic chains and legacy compatibility are preserved.
+    """
+    if not isinstance(meta, dict):
+        return "meta 非法"
+    fast = meta.get("fast_mode")
+    quality = meta.get("quality_level")
+    if fast is not None and type(fast) is not bool:
+        return f"fast_mode 必须为布尔值，实际为 {fast!r}"
+    if quality is not None and quality not in ("formal", "diagnostic_fast"):
+        return f"quality_level 非法: {quality!r}"
+    strict = (getattr(ctx.options, "target", None) == "live") and not ctx.fast
+    if not strict:
+        return ""
+    if fast is True:
+        return "缓存来自快测诊断样本（fast_mode=True），正式 live 复算拒绝使用"
+    if fast is None:
+        return "缓存缺少可验证的质量证据（fast_mode 缺失），拒绝用于正式 live 复算"
+    if quality == "diagnostic_fast":
+        return "质量字段矛盾：fast_mode=False 但 quality_level=diagnostic_fast"
+    return ""
+
+
 def _meta_condition_problem(key, meta, current):
     """Return a mismatch description for one condition key, or ``""`` when it matches."""
     if not isinstance(meta, dict) or key not in meta:
@@ -1648,7 +2042,7 @@ def _meta_condition_problem(key, meta, current):
     return ""
 
 def _validate_meta(meta, expected, *, expected_temperatures=None, expected_measurement_id=None,
-                   expected_geometry=None, expected_power_epoch=None):
+                   expected_geometry=None):
     """Full strict-metadata check; returns a mismatch description (``""`` when valid)."""
     problems = []
     # DUT identity is required evidence: a cache whose part cannot be proven must not be reused.
@@ -1734,15 +2128,6 @@ def _validate_meta(meta, expected, *, expected_temperatures=None, expected_measu
             elif expected_geometry is not None and [height, width] != list(expected_geometry):
                 problems.append(f"geometry 缓存={[height, width]!r} "
                                 f"当前={list(expected_geometry)!r}")
-    if expected_power_epoch is not None:
-        cached_epoch = meta.get("power_epoch")
-        if not isinstance(cached_epoch, dict):
-            problems.append(f"power_epoch 缺失（本流程要求绑定电源周期）: {cached_epoch!r}")
-        else:
-            for role, epoch in expected_power_epoch.items():
-                if cached_epoch.get(role) != epoch:
-                    problems.append(f"power_epoch.{role} 缓存={cached_epoch.get(role)!r} "
-                                    f"当前={epoch!r}")
     return "; ".join(problems)
 
 def _validate_arrays(data, keys, ndim, expected_dtypes=None):
@@ -1786,8 +2171,7 @@ def _validate_arrays(data, keys, ndim, expected_dtypes=None):
 
 def load_operating_point(ctx, *, integration_us, frame_hz, gpol_v, keys=("v1_mean", "v2_mean"),
                          ndim=2, expected_temperatures=None, expected_measurement_id=None,
-                         cache_path=None, expected_dtypes=None, expected_geometry=None,
-                         expected_power_epoch=None):
+                         cache_path=None, expected_dtypes=None, expected_geometry=None):
     """Load a ``state/*.npz`` cache only when its metadata *and* payload are fully valid.
 
     Returns ``(maps, status)``; ``maps`` is ``None`` whenever the cache is absent, unreadable, has
@@ -1813,7 +2197,7 @@ def load_operating_point(ctx, *, integration_us, frame_hz, gpol_v, keys=("v1_mea
         path, integration_us=integration_us, frame_hz=frame_hz, gpol_v=gpol_v, keys=keys,
         ndim=ndim, expected_temperatures=expected_temperatures,
         expected_measurement_id=expected_measurement_id, expected_dtypes=expected_dtypes,
-        expected_geometry=expected_geometry, expected_power_epoch=expected_power_epoch)
+        expected_geometry=expected_geometry)
     memo = ctx.__dict__.setdefault("_operating_point_memo", {})
     if memo_key in memo:
         maps, cached_status = memo[memo_key]
@@ -1828,11 +2212,18 @@ def load_operating_point(ctx, *, integration_us, frame_hz, gpol_v, keys=("v1_mea
             if meta_error:
                 status["reason"] = f"meta_json_invalid:{meta_error}"
                 return None, status
+            quality_problem = _cache_quality_problem(ctx, meta)
+            if quality_problem:
+                status["reason"] = f"cache_quality_rejected:{quality_problem}"
+                return None, status
+            if isinstance(meta, dict) and "fast_mode" not in meta:
+                # Legacy archive with verifiable identity: accepted, but flagged so the caller can
+                # document that its quality was not explicitly recorded at capture time.
+                status["legacy_unknown_quality"] = True
             problem = _validate_meta(meta, expected,
                                      expected_temperatures=expected_temperatures,
                                      expected_measurement_id=expected_measurement_id,
-                                     expected_geometry=expected_geometry,
-                                     expected_power_epoch=expected_power_epoch)
+                                     expected_geometry=expected_geometry)
             if problem:
                 status["reason"] = f"metadata_mismatch:{problem}"
                 return None, status
@@ -1871,7 +2262,7 @@ def load_operating_point(ctx, *, integration_us, frame_hz, gpol_v, keys=("v1_mea
 
 def _operating_point_memo_key(path, *, integration_us, frame_hz, gpol_v, keys, ndim,
                               expected_temperatures, expected_measurement_id, expected_dtypes,
-                              expected_geometry=None, expected_power_epoch=None):
+                              expected_geometry=None):
     """Identity of one cache validation: file inode/mtime + every condition that is enforced."""
     try:
         stat = Path(path).stat()
@@ -1886,14 +2277,12 @@ def _operating_point_memo_key(path, *, integration_us, frame_hz, gpol_v, keys, n
     return (str(path), identity, int(integration_us), int(frame_hz), float(gpol_v), tuple(keys),
             int(ndim), temperatures,
             None if expected_measurement_id is None else str(expected_measurement_id), dtypes,
-            None if expected_geometry is None else tuple(int(v) for v in expected_geometry),
-            None if expected_power_epoch is None else tuple(sorted(expected_power_epoch.items())))
+            None if expected_geometry is None else tuple(int(v) for v in expected_geometry))
 
 def validate_operating_point_cache(ctx, *, purpose_id, integration_us, frame_hz, gpol_v,
                                   keys=("v1_mean", "v2_mean"), ndim=2,
                                   expected_temperatures=None, expected_measurement_id=None,
-                                  cache_path=None, expected_dtypes=None, expected_geometry=None,
-                                  expected_power_epoch=None):
+                                  cache_path=None, expected_dtypes=None, expected_geometry=None):
     """Load + validate a cached npz, logging a clear warning and falling back on rejection."""
     maps, status = load_operating_point(ctx, integration_us=integration_us, frame_hz=frame_hz,
                                        gpol_v=gpol_v, keys=keys, ndim=ndim,
@@ -1901,8 +2290,7 @@ def validate_operating_point_cache(ctx, *, purpose_id, integration_us, frame_hz,
                                        expected_measurement_id=expected_measurement_id,
                                        cache_path=cache_path,
                                        expected_dtypes=expected_dtypes,
-                                       expected_geometry=expected_geometry,
-                                       expected_power_epoch=expected_power_epoch)
+                                       expected_geometry=expected_geometry)
     if maps is None:
         reason = status.get("reason") or "unknown"
         status["cache_rejected_reason"] = reason

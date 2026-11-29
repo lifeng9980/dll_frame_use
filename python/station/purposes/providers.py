@@ -227,7 +227,7 @@ class SimProvider:
         return value
 
     # detector knobs
-    def initialize(self, ctx):
+    def initialize(self, ctx, dut_id=None):
         if self.use_server:
             ctx.log("[sim] detector initialisation over COM16 (6 steps / 25 commands)")
             dev_id, dev_cfg = ctx.detector_device()
@@ -323,9 +323,10 @@ class LiveProvider:
 
     name = "live"
 
-    def initialize(self, ctx):
+    def initialize(self, ctx, dut_id=None):
         ctx.log("[live] detector initialisation (6 steps)")
-        ctx.station.initialize_detector(ctx.steps, ctx.settings, ctx.profile_data, log_fn=ctx.log,
+        ctx.station.initialize_detector(ctx.steps, ctx.settings, ctx.profile_data,
+                                        dut_id=dut_id, log_fn=ctx.log,
                                         cancel_event=ctx.cancel_event)
         ctx.state.set("detector_initialized", True)
 

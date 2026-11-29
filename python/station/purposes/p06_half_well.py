@@ -33,9 +33,8 @@ def run(ctx):
         tint_state[key] = int(chosen["integration_us"])
         if not chosen["reached"]:
             tint_state[key + "_reached"] = False
-    ctx.state.update(tint_state)
-    ctx.state.save()
     return {
+        "state_commit": {"patch": dict(tint_state), "record": {"purpose": "p06"}},
         "status": "ok",
         "blackbody_stability": bb,
         "half_well_dn": half_well,

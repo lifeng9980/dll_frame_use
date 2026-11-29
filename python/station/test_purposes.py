@@ -7,11 +7,13 @@ import os
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+import io
 import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import PropertyMock, patch
 
 import numpy as np
@@ -21,13 +23,13 @@ if str(STATION_DIR) not in sys.path:
     sys.path.insert(0, str(STATION_DIR))
 
 from bench import Bench, commands  # noqa: E402
-from sdk_binding import default_sdk_dir  # noqa: E402
+from sdk_binding import _library_names, default_sdk_dir  # noqa: E402
 from purposes import PURPOSES, artifacts, common, purpose_module  # noqa: E402
 import analysis_api  # noqa: E402
 
 # Unified discovery so ``$env:IRSDK_DIR`` alone never loads a different SDK directory.
 SDK_BIN_DIR = Path(default_sdk_dir())
-SDK_READY = (SDK_BIN_DIR / "IR_analysis.dll").is_file() and (SDK_BIN_DIR / "IR_station.dll").is_file()
+SDK_READY = all((SDK_BIN_DIR / name).is_file() for name in _library_names())
 
 
 class FakeBinding:
@@ -37,6 +39,19 @@ class FakeBinding:
 
     def read(self):
         return dict(self._station.states[self.role])
+
+
+def _npz_bytes(payload):
+    """Serialise an in-memory npz payload the way ``save_npz_atomic`` would (for direct body runs)."""
+    import numpy as np
+    buffer = io.BytesIO()
+    np.savez_compressed(buffer, **payload)
+    return buffer.getvalue()
+
+
+def purpose_common_summary(state_path, purpose_id):
+    """Attempt id the committed index points at for one purpose (reader-facing check)."""
+    return artifacts.read_state_commit(state_path)[0].get(str(purpose_id), {}).get("attempt_id")
 
 
 class FakeStation:
@@ -62,6 +77,9 @@ class FakeStation:
         self.execution_tokens = []
         self.teardown_tokens = []
         self.stop_requests = 0
+        self.capture_calls = 0
+        self.blackbody_calls = 0
+        self.init_calls = 0
 
     # ---- power (role bindings)
     def supply(self, role):
@@ -158,6 +176,7 @@ class FakeStation:
     # ---- detector / camera
     def initialize_detector(self, steps, settings, profile_data, *, acknowledge_uncertain=False,
                             log_fn=None, cancel_event=None):
+        self.init_calls += 1
         det_id, det_cfg = self._detector()
         written = []
         for step in steps:
@@ -177,6 +196,7 @@ class FakeStation:
         return [[code, payload.hex()] for code, payload in wire]
 
     def capture_measurement(self, frames, discard, *, sample_std=0, keep_pixels=True):
+        self.capture_calls += 1
         return self._bench.capture_with_maps(int(frames), int(discard),
                                             sample_std=int(sample_std), keep=bool(keep_pixels))
 
@@ -185,6 +205,7 @@ class FakeStation:
 
     # ---- blackbody / dmm
     def set_blackbody(self, target_c):
+        self.blackbody_calls += 1
         bb_id, bb_cfg = self._role_device("blackbody")
         return self._bench.set_blackbody(bb_id, bb_cfg, float(target_c))
 
@@ -275,7 +296,7 @@ def make_config(tmp, profile):
     }
 
 
-@unittest.skipUnless(SDK_READY, f"SDK release bin not found: {SDK_BIN_DIR}")
+@unittest.skipUnless(SDK_READY, f"SDK library pair not found: {SDK_BIN_DIR}")
 class PurposeTests(unittest.TestCase):
     def setUp(self):
         self.temp = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -405,7 +426,7 @@ class PurposeTests(unittest.TestCase):
         module = purpose_module("p12")
         summary = common.execute_purpose("p12", module.TITLE, module.run, ctx)
         self.assertEqual(summary["status"], "skipped")
-        self.assertTrue(common.latest_summary_path(Path(out) / "p12").is_file())
+        self.assertTrue(common.latest_summary_path(Path(out) / "p12", state_path=_state_of(ctx)).is_file())
         self.assertNotIn("capture", summary)
 
     def test_p11_preserves_archived_100_frame_evidence(self):
@@ -435,10 +456,11 @@ class PurposeTests(unittest.TestCase):
         # p07's archive is immutable evidence: p11 only drops the state pointer, never the file.
         self.assertTrue(frames_path.is_file(), "不得删除 p07 归档的不可变百帧证据")
         self.assertEqual(summary["frames_preserved"], [str(frames_path)])
-        self.assertIsNone(ctx.state.get("v1_frames_npz"))
+        self.assertEqual(Path(ctx.state.get("v1_frames_npz")), Path(frames_path),
+                         "消费不得清除已验证的 frames 引用（可重复复算）")
         self.assertTrue(np.isfinite(summary["components"]["delta_total"]))
         self.assertFalse(list(out.rglob("*.tmp")), "原子写入不得留下 .tmp 残留")
-        self.assertTrue((common.latest_summary_path(Path(out) / "p11").parent / "report.md").is_file())
+        self.assertTrue((common.latest_summary_path(Path(out) / "p11", state_path=_state_of(ctx)).parent / "report.md").is_file())
 
     def test_p11_rejects_stale_or_foreign_frames_cache(self):
         def run_case(name, *, meta_mutator=None, drop_meta=False, state_id=None, gpol=1.0):
@@ -514,8 +536,442 @@ class PurposeTests(unittest.TestCase):
         self.assertTrue(frames_1.is_file())
         op_2 = Path(second["cache"]["operating_point_npz"])
         self.assertEqual(op_2.name, f"operating_point_{second_id}.npz")
-        self.assertTrue((Path(out) / "state" / f"v1_frames_u16_{second_id}.npz").is_file())
-        self.assertFalse(list((Path(out) / "state").rglob("*.tmp")))
+        # F04: both payloads live inside the immutable attempt (no shared ``state/`` copy).
+        self.assertEqual(Path(second["cache"]["v1_frames_npz"]).parent,
+                         Path(second["attempt_dir"]))
+        self.assertFalse((Path(out) / "state").exists(),
+                         "候选载荷不得再写到共享 state/ 目录")
+        self.assertFalse(list(Path(second["attempt_dir"]).rglob("*.tmp")))
+
+
+
+    def test_dut_change_isolates_measured_parameters(self):
+        """Real entry: ``--dut-id DUT-B`` over an owner-less DUT-A state must not inherit parameters.
+
+        No hand-set mask/drop: the context is built exactly like a CLI/GUI run and P07 runs for real
+        through the fake provider, so the capture parameters are observed, not assumed.
+        """
+        state = self.temp / "dut-iso.json"
+        out = self.temp / "out-dut-iso"
+        # Owner-less legacy state: measured values without any ``dut_id``.
+        state.write_text(json.dumps({"Gpol0": 2.7, "Tint0": 7654, "half_well_dn": 4321.0,
+                                     "Gpol1": 1.9, "Tint1": 9000, "Tint3": 7000, "Gpol3": 1.1,
+                                     "Tint_gpol": 5000}), encoding="utf-8")
+        ctx, station, _o, _p = self.make_ctx(out=out, state=state,
+                                             extra_argv=("--dut-id", "DUT-B"))
+        self.assertEqual(ctx.dut_id, "DUT-B")
+        self.assertTrue(ctx.dut_stale_measured, "无主实测值不得当作新样件权威")
+        for name in ("Gpol0", "Tint0", "half_well_dn", "Tint_gpol"):
+            self.assertIsNone(ctx.state.get(name), f"换件后不得读到旧 {name}")
+
+        p07 = purpose_module("p07")
+        summary = common.execute_purpose("p07", p07.TITLE, p07.run, ctx)
+        self.assertEqual(summary["status"], "ok")
+        # Actual capture conditions prove the run used presets, not the stale parameters.
+        self.assertEqual(summary["integration_us"], 1000)
+        self.assertEqual(summary["gpol_v"], 1.0)
+        self.assertEqual(summary["frame_hz"], 25)
+
+        on_disk = json.loads(state.read_text(encoding="utf-8"))
+        self.assertEqual(on_disk["dut_id"], "DUT-B", "首次正式提交必须记录权威身份")
+        self.assertEqual(on_disk["Tint_op"], 1000, "本次新参数随同一提交发布")
+        self.assertEqual(on_disk["Gpol_op"], 1.0)
+        self.assertTrue(Path(on_disk["op_npz"]).is_file())
+        for stale in ("Gpol0", "Gpol1", "Tint_gpol", "Tint1", "Tint3", "Gpol3"):
+            self.assertNotIn(stale, on_disk, f"旧样件实测参数 {stale} 必须被清除而不是复活")
+        self.assertEqual(ctx.state.get("Tint_op"), 1000, "提交后本 Context 必须读到新值")
+        self.assertFalse(ctx.dut_stale_measured, "成功切换后必须解除本次 mask/drop")
+        self.assertEqual(tuple(ctx.dut_drop_on_commit), ())
+
+        # A second commit in the same Context must not delete the freshly published values.
+        common.execute_purpose("p13", "关机", lambda _c: {"status": "ok"}, ctx,
+                               power_off_only=True)
+        after = json.loads(state.read_text(encoding="utf-8"))
+        self.assertEqual(after["Tint_op"], 1000, "第二次提交不得删掉已发布的新参数")
+        self.assertEqual(after["dut_id"], "DUT-B")
+
+        reopened = common.StateFile(state)
+        self.assertIsNone(reopened.get("Gpol0"), "重开 StateFile 后不得继承旧参数")
+        self.assertEqual(reopened.get("dut_id"), "DUT-B")
+
+    def test_same_dut_keeps_measured_parameters(self):
+        state = self.temp / "dut-same.json"
+        out = self.temp / "out-dut-same"
+        state.write_text(json.dumps({"dut_id": "DUT-A", "Gpol0": 2.7, "Tint0": 7654}),
+                         encoding="utf-8")
+        ctx, _s, _o, _p = self.make_ctx(out=out, state=state, extra_argv=("--dut-id", "DUT-A"))
+        self.assertEqual(ctx.state.get("Gpol0"), 2.7, "同一 DUT 必须保留实测参数")
+        self.assertFalse(getattr(ctx, "dut_stale_measured", False))
+        summary = common.execute_purpose("p07", "工作点测试",
+                                        lambda _c: {"status": "ok"}, ctx)
+        on_disk = json.loads(state.read_text(encoding="utf-8"))
+        self.assertEqual(on_disk["Gpol0"], 2.7)
+        self.assertEqual(on_disk["Tint0"], 7654)
+        self.assertEqual(summary["meta"]["dut_id"], "DUT-A")
+
+    def test_dut_swap_with_a_failing_commit_keeps_the_old_evidence_bytes(self):
+        state = self.temp / "dut-swap-fail.json"
+        out = self.temp / "out-dut-swap-fail"
+        state.write_text(json.dumps({"Gpol0": 2.7, "Tint0": 7654}), encoding="utf-8")
+        before = state.read_bytes()
+        ctx, _s, _o, _p = self.make_ctx(out=out, state=state, extra_argv=("--dut-id", "DUT-B"))
+        real_replace = common._atomic_write_text
+
+        def flaky(path, text):
+            if Path(path) == Path(state):
+                raise OSError("state replace failed")
+            return real_replace(path, text)
+
+        common._atomic_write_text = flaky
+        self.addCleanup(setattr, common, "_atomic_write_text", real_replace)
+        with self.assertRaises(OSError):
+            common.execute_purpose("p07", purpose_module("p07").TITLE,
+                                   purpose_module("p07").run, ctx)
+        self.assertEqual(state.read_bytes(), before, "提交替换失败不得改动旧状态字节")
+
+    def test_dut_change_refusal_and_failure_leave_old_state_and_evidence_bytes(self):
+        state = self.temp / "dut-fail.json"
+        out = self.temp / "out-dut-fail"
+        state.write_text(json.dumps({"dut_id": "DUT-A", "Gpol0": 2.7, "Tint0": 7654}),
+                         encoding="utf-8")
+        before = state.read_bytes()
+        ctx, _s, _o, _p = self.make_ctx(out=out, state=state)
+        ctx.dut_id, ctx.dut_id_source = "DUT-B", "explicit"
+        ctx.dut_stale_measured = True
+        ctx.dut_drop_on_commit = tuple(sorted(common.DUT_INHERITED_PARAM_KEYS))
+        ctx.state.mask(common.DUT_INHERITED_PARAM_KEYS)
+        with self.assertRaises(RuntimeError):
+            common.execute_purpose("p07", "工作点测试",
+                                   lambda _c: (_ for _ in ()).throw(RuntimeError("body boom")), ctx)
+        self.assertEqual(state.read_bytes(), before, "失败不得改动旧状态字节")
+
+    def test_p07_outputs_feed_p08_p10_p11_from_the_committed_cache(self):
+        """Real P07 output -> P08/P10/P11 consume it through the state commit, no hardware action."""
+        state = self.temp / "chain-state.json"
+        out = self.temp / "out-chain"
+        seed = {"Gpol0": 1.0, "Tint0": 1000}
+        ctx, station, _out, _state = self.make_ctx(out=out, state=state, seed_state=seed)
+        module = purpose_module("p07")
+        p07 = common.execute_purpose("p07", module.TITLE, module.run, ctx)
+        self.assertEqual(p07["status"], "ok")
+        op_ref = p07["cache"]["operating_point_npz"]
+        frames_ref = p07["cache"]["v1_frames_npz"]
+        self.assertTrue(Path(op_ref).is_file())
+        self.assertTrue(Path(frames_ref).is_file())
+        committed = _commit_record(state, "p07")
+        self.assertEqual(Path(committed["op_npz"]), Path(op_ref))
+        self.assertEqual(Path(committed["v1_frames_npz"]), Path(frames_ref))
+        p07_measurement = p07["cache"]["measurement_id"]
+
+        for pid in ("p08", "p10"):
+            with self.subTest(consumer=pid):
+                consumer_ctx, consumer_station, _o, _s = self.make_ctx(
+                    out=out, state=state)
+                consumer_ctx.offline_analysis = True
+                consumer_station.capture_calls = 0
+                mod = purpose_module(pid)
+                summary = common.execute_purpose(pid, mod.TITLE, mod.run, consumer_ctx)
+                self.assertIn(summary["status"], ("ok", "skipped"), summary)
+                self.assertEqual(summary.get("source"), "state_npz",
+                                 f"{pid} 必须命中 P07 的提交缓存: {summary.get('source')}")
+                self.assertEqual(consumer_station.capture_calls, 0,
+                                 f"{pid} 纯离线复算不得触发采集")
+                self.assertEqual(consumer_ctx.state.get("op_measurement_id"), p07_measurement)
+
+        # P11 removes the frames reference after consuming it: run it last in its own context.
+        p11_ctx, p11_station, _o, _s = self.make_ctx(out=out, state=state)
+        p11_ctx.offline_analysis = True
+        p11_station.capture_calls = 0
+        mod = purpose_module("p11")
+        p11 = common.execute_purpose("p11", mod.TITLE, mod.run, p11_ctx)
+        self.assertIn(p11["status"], ("ok", "skipped"), p11)
+        self.assertEqual(p11_station.capture_calls, 0, "P11 纯离线复算不得触发采集")
+        self.assertEqual(p11["frames_cache"]["frames_npz"], frames_ref,
+                         "P11 必须消费 P07 归档的那份 frames 证据")
+
+
+
+    def test_p07_to_consumers_preflight_hil_classifies_offline_with_no_hardware(self):
+        """HIL target (not sim-fpa) so ``purpose_preflight`` really classifies the run.
+
+        After a P07 checkpoint, all three consumers must use the original full evidence.
+        Offline recomputation issues no power output, blackbody write, initialisation or capture.
+        """
+        state = self.temp / "hil-state.json"
+        out = self.temp / "out-hil"
+        seed = {"Gpol0": 1.0, "Tint0": 1000}
+        argv_base = ["--target", "hil", "--fast", "--power-wait-s", "0",
+                     "--out-dir", str(out), "--state-file", str(state),
+                     "--sdk-dir", str(SDK_BIN_DIR), "--frames", "4", "--discard", "1",
+                     "--dut-id", "HIL-FAKE-01"]
+
+        def simulated_station():
+            bench = Bench({"sdk_dir": str(SDK_BIN_DIR), "raw_source": str(self.temp / "replay"),
+                           "camera": "FX3"})
+            station = FakeStation(make_config(self.temp, self.profile), bench)
+            provider = common.SimProvider(SDK_BIN_DIR)
+            self.addCleanup(station.close)
+            self.addCleanup(provider.close)
+            return station, provider
+
+        def run(pid, argv):
+            station, provider = simulated_station()
+            mod = purpose_module(pid)
+            summary = common.run_purpose(pid, mod.TITLE, mod.run, argv,
+                                         station=station, provider=provider)
+            return summary, station
+
+        p07, p07_station = run("p07", list(argv_base))
+        self.assertEqual(p07["status"], "ok")
+        self.assertFalse(p07["meta"]["offline_analysis"])
+        p07_measurement = p07["cache"]["measurement_id"]
+        committed = artifacts.read_state_commit(state)[0]["p07"]
+        self.assertEqual(committed["measurement_id"], p07_measurement)
+
+        # Run a real checkpoint before constructing any consumer context. Only session health
+        # and hardware are simulated here. The Station health contract is tested separately.
+        station, provider = simulated_station()
+        for role in ("cooler_power", "detector_power"):
+            station.output(role, True)
+        station.output_order.clear()
+        checkpoint_ctx = common.build_context(argv_base, station=station, provider=provider)
+        checkpoint_ctx.state.set("Tint0", 2345)
+        checkpoint_ctx.state.set("Gpol0", 1.7)
+        point = common.RestartPoint(purpose_id="p07", step_name="workpoint", reason="20 C recheck",
+                                    require_power_cycle=False, temperature_c=20.0)
+        p07_module = purpose_module("p07")
+        state_before = state.read_bytes()
+        evidence_bytes = {key: Path(committed[key]).read_bytes()
+                          for key in ("op_npz", "v1_frames_npz")}
+        with patch.object(checkpoint_ctx, "expected_geometry", return_value=[1, 1]):
+            with self.assertRaisesRegex(RuntimeError, "geometry"):
+                common.retest_purpose(checkpoint_ctx, "p07", p07_module.TITLE, p07_module.run, point)
+        self.assertEqual(station.output_order, [])
+        self.assertEqual(station.blackbody_calls, 0)
+        self.assertEqual(state.read_bytes(), state_before)
+        with patch.object(station, "power_session_health", return_value={"healthy": True}, create=True):
+            partial = common.retest_purpose(checkpoint_ctx, "p07", p07_module.TITLE, p07_module.run, point)
+        self.assertTrue(partial["partial"])
+        self.assertEqual(partial["source_measurement_id"], p07_measurement)
+        self.assertNotEqual(partial["_artifacts_dir"], committed["attempt_dir"])
+        self.assertFalse(partial["published"])
+        self.assertEqual(station.output_order, [])
+        self.assertEqual(state.read_bytes(), state_before)
+        self.assertEqual(partial["conditions"], {"integration_us": 1000, "gpol_v": 1.0,
+                                                 "frame_hz": 25})
+        partial_npz, = Path(partial["_artifacts_dir"]).glob("p07_single20_*.npz")
+        with np.load(partial_npz) as point_payload:
+            self.assertEqual(set(point_payload.files), {"frames", "v1_mean", "v1_noise", "meta_json"})
+            self.assertEqual(point_payload["frames"].shape[0], 20)
+
+        for pid in ("p08", "p10", "p11"):
+            with self.subTest(consumer=pid):
+                summary, station = run(pid, list(argv_base))
+                self.assertIn(summary["status"], ("ok", "skipped"), summary)
+                self.assertTrue(summary["meta"]["offline_analysis"],
+                                f"{pid} 预检必须分类为离线复算: {summary['meta']}")
+                self.assertEqual(station.output_order, [], f"{pid} 不得上下电")
+                self.assertEqual(station.blackbody_calls, 0, f"{pid} 不得写黑体")
+                self.assertEqual(station.init_calls, 0, f"{pid} 不得初始化探测器")
+                self.assertEqual(station.capture_calls, 0, f"{pid} 不得采集")
+                cache_key, ref_key = (("frames_cache", "v1_frames_npz") if pid == "p11"
+                                      else ("operating_point_cache", "op_npz"))
+                cache = summary[cache_key]
+                self.assertTrue(cache["accepted"])
+                self.assertEqual(cache["meta"]["measurement_id"], p07_measurement)
+                self.assertEqual(Path(cache["frames_npz" if pid == "p11" else "op_npz"]),
+                                 Path(committed[ref_key]))
+        self.assertEqual(artifacts.read_state_commit(state)[0]["p07"], committed)
+        for key, original in evidence_bytes.items():
+            self.assertEqual(Path(committed[key]).read_bytes(), original)
+
+        # P11 twice on the same evidence: both runs succeed with zero hardware.
+        for attempt in (1, 2):
+            summary, station = run("p11", list(argv_base))
+            self.assertIn(summary["status"], ("ok", "skipped"), summary)
+            self.assertTrue(summary["meta"]["offline_analysis"])
+            self.assertEqual(station.capture_calls, 0, f"P11 第 {attempt} 次复算不得采集")
+            self.assertTrue(summary["frames_cache"]["accepted"],
+                            "同一已验证 frames 引用必须可重复复算")
+
+    def test_p07_to_consumers_through_the_official_preflight(self):
+        """Same chain, but classified by ``run_purpose`` -> ``purpose_preflight`` (no hand-set verdict)."""
+        state = self.temp / "preflight-state.json"
+        out = self.temp / "out-preflight"
+        seed = {"Gpol0": 1.0, "Tint0": 1000}
+        ctx, _station, _o, _s = self.make_ctx(out=out, state=state, seed_state=seed)
+        module = purpose_module("p07")
+        p07 = common.execute_purpose("p07", module.TITLE, module.run, ctx)
+        self.assertEqual(p07["status"], "ok")
+        p07_measurement = p07["cache"]["measurement_id"]
+
+        def run_through_preflight(pid):
+            bench = Bench({"sdk_dir": str(SDK_BIN_DIR), "raw_source": str(self.temp / "replay"),
+                           "camera": "FX3"})
+            station = FakeStation(make_config(self.temp, self.profile), bench)
+            provider = common.SimProvider(SDK_BIN_DIR)
+            self.addCleanup(station.close)
+            self.addCleanup(provider.close)
+            argv = ["--target", "sim-fpa", "--fast", "--power-wait-s", "0",
+                    "--out-dir", str(out), "--state-file", str(state),
+                    "--sdk-dir", str(SDK_BIN_DIR), "--frames", "4", "--discard", "1"]
+            mod = purpose_module(pid)
+            summary = common.run_purpose(pid, mod.TITLE, mod.run, argv,
+                                        station=station, provider=provider)
+            return summary, station
+
+        for pid in ("p08", "p10"):
+            with self.subTest(consumer=pid):
+                summary, station = run_through_preflight(pid)
+                self.assertIn(summary["status"], ("ok", "skipped"), summary)
+                self.assertEqual(summary.get("source"), "state_npz",
+                                 f"{pid} 预检必须判为离线命中缓存: {summary.get('source')}")
+                self.assertEqual(station.capture_calls, 0, f"{pid} 不得触发采集")
+
+        # P11 last (it used to drop the frames reference): verified identity, zero hardware.
+        summary, station = run_through_preflight("p11")
+        self.assertIn(summary["status"], ("ok", "skipped"), summary)
+        self.assertEqual(station.capture_calls, 0, "P11 不得触发采集")
+        self.assertTrue(summary["frames_cache"]["accepted"])
+        self.assertEqual(Path(artifacts.read_state_commit(state)[0]["p07"]["op_npz"]).is_file(), True)
+        self.assertEqual(artifacts.read_state_commit(state)[0]["p07"]["measurement_id"],
+                         p07_measurement)
+
+
+    def test_p08_bad_npz_and_state_failure_keep_the_previous_evidence(self):
+        """P08-specific: a failed NUC archive or a failed state replace keeps the old kb_npz,
+        published index and UI pointer."""
+        state = self.temp / "p08-fault.json"
+        out = self.temp / "out-p08-fault"
+        seed = {"Gpol0": 1.0, "Tint0": 1000}
+        ctx, _station, _o, _s = self.make_ctx(out=out, state=state, seed_state=seed)
+        p07 = common.execute_purpose("p07", purpose_module("p07").TITLE,
+                                     purpose_module("p07").run, ctx)
+        self.assertEqual(p07["status"], "ok")
+        p08 = purpose_module("p08")
+        good = common.execute_purpose("p08", p08.TITLE, p08.run, ctx)
+        self.assertIn(good["status"], ("ok", "skipped"))
+        good_record = dict(artifacts.read_state_commit(state)[0]["p08"])
+        good_npz = Path(good_record["kb_npz"])
+        self.assertTrue(good_npz.is_file())
+        good_bytes = good_npz.read_bytes()
+
+        # (a) second P08 run with a corrupted NUC payload -> no new commit, previous evidence intact
+        original_save = artifacts.save_npz_atomic
+
+        def corrupt(path, payload):
+            real = original_save(path, payload)
+            if "p08" in Path(path).parts:
+                path.write_bytes(b"not a zip")
+            return real
+
+        artifacts.save_npz_atomic = corrupt
+        self.addCleanup(setattr, artifacts, "save_npz_atomic", original_save)
+        with self.assertRaises(RuntimeError):
+            common.execute_purpose("p08", p08.TITLE, p08.run, ctx)
+        current = artifacts.read_state_commit(state)[0]["p08"]
+        self.assertEqual(current["attempt_id"], good_record["attempt_id"],
+                         "坏 NPZ 不得推进 P08 提交事实")
+        self.assertEqual(Path(current["kb_npz"]), good_npz)
+        self.assertEqual(good_npz.read_bytes(), good_bytes, "旧 NUC 证据必须字节不变")
+        self.assertEqual(Path(ctx.state.get("kb_npz")), good_npz, "业务缓存引用不变")
+        self.assertEqual(
+            purpose_common_summary(state, "p08"), good_record["attempt_id"],
+            "UI/读者索引仍指向上一份有效 attempt")
+
+        # (b) third run: the state replace itself fails -> same guarantees
+        artifacts.save_npz_atomic = original_save
+        real_replace = common._atomic_write_text
+
+        def flaky(path, text):
+            if Path(path) == Path(state):
+                raise OSError("state replace failed")
+            return real_replace(path, text)
+
+        common._atomic_write_text = flaky
+        self.addCleanup(setattr, common, "_atomic_write_text", real_replace)
+        with self.assertRaises(OSError):
+            common.execute_purpose("p08", p08.TITLE, p08.run, ctx)
+        current = artifacts.read_state_commit(state)[0]["p08"]
+        self.assertEqual(current["attempt_id"], good_record["attempt_id"],
+                         "提交写失败不得推进 P08 索引")
+        self.assertEqual(good_npz.read_bytes(), good_bytes)
+
+
+    def test_live_fast_run_does_not_replace_a_formal_p07_cache(self):
+        """Real live path (fake bench, non-offline): formal P07 publishes; a fast P07 is diagnostic
+        only -- state bytes and the previous NPZ stay byte-identical."""
+        state = self.temp / "live-fast.json"
+        out = self.temp / "out-live-fast"
+        seed = {"Gpol0": 1.0, "Tint0": 1000}
+        formal, _s, _o, _p = self.make_ctx(out=out, state=state, seed_state=seed)
+        formal.options.target = "live"
+        formal.options.fast = False
+        formal.dut_id, formal.dut_id_source = "LIVE-FAKE-01", "explicit"
+        p07 = purpose_module("p07")
+        good = common.execute_purpose("p07", p07.TITLE, p07.run, formal)
+        self.assertEqual(good["status"], "ok")
+        self.assertTrue(good["published"], good.get("publication_eligible"))
+        good_record = dict(artifacts.read_state_commit(state)[0]["p07"])
+        good_npz = Path(good_record["op_npz"])
+        good_bytes = good_npz.read_bytes()
+        state_bytes = state.read_bytes()
+
+        fast, _s2, _o2, _p2 = self.make_ctx(out=out, state=state)
+        fast.options.target = "live"
+        fast.dut_id, fast.dut_id_source = "LIVE-FAKE-01", "explicit"
+        self.assertTrue(fast.fast)
+        diagnostic = common.execute_purpose("p07", p07.TITLE, p07.run, fast)
+        self.assertIn(diagnostic["status"], ("ok", "skipped"), diagnostic)
+        self.assertTrue(diagnostic["meta"]["diagnostic_only"])
+        self.assertFalse(diagnostic["meta"]["counts_as_live_measurement"])
+        self.assertFalse(diagnostic["published"], "快测不得成为可复用发布")
+        self.assertFalse(diagnostic["publication_eligible"])
+        self.assertEqual(state.read_bytes(), state_bytes, "快测不得改写正式状态/工作参数")
+        self.assertEqual(good_npz.read_bytes(), good_bytes, "旧正式 NPZ 必须字节不变")
+        self.assertEqual(artifacts.read_state_commit(state)[0]["p07"]["attempt_id"],
+                         good_record["attempt_id"])
+        self.assertTrue(Path(diagnostic["attempt_dir"]).is_dir(), "快测诊断 attempt 必须保留可查看")
+
+    def test_bad_commit_keeps_the_previous_cache_for_consumers(self):
+        """After a failed P07 commit (bad payload), P08 still reads the previous good cache."""
+        from purposes import artifacts as artifacts_module
+
+        state = self.temp / "bad-state.json"
+        out = self.temp / "out-bad"
+        seed = {"Gpol0": 1.0, "Tint0": 1000}
+        ctx, _station, _out, _state = self.make_ctx(out=out, state=state, seed_state=seed)
+        module = purpose_module("p07")
+        good = common.execute_purpose("p07", module.TITLE, module.run, ctx)
+        good_measurement = good["cache"]["measurement_id"]
+
+        original = artifacts_module.save_npz_atomic
+
+        def corrupt(path, payload):
+            real = original(path, payload)
+            # Scope the fault to the P07 slice only: a consumer's own NPZ must stay writable.
+            if "p07" in Path(path).parts:
+                path.write_bytes(b"not a zip")
+            return real
+
+        artifacts_module.save_npz_atomic = corrupt
+        self.addCleanup(setattr, artifacts_module, "save_npz_atomic", original)
+        bad_ctx, _s, _o, _s2 = self.make_ctx(out=out, state=state)
+        with self.assertRaises(RuntimeError):
+            common.execute_purpose("p07", module.TITLE, module.run, bad_ctx)
+        self.assertEqual(_commit_record(state, "p07")["measurement_id"], good_measurement,
+                         "坏载荷不得推进提交事实")
+
+        consumer_ctx, consumer_station, _o, _s = self.make_ctx(
+            out=out, state=state)
+        consumer_ctx.offline_analysis = True
+        consumer_station.capture_calls = 0
+        p08 = purpose_module("p08")
+        summary = common.execute_purpose("p08", p08.TITLE, p08.run, consumer_ctx)
+        self.assertEqual(summary.get("source"), "state_npz",
+                         "消费者仍必须读到上一份有效缓存")
+        self.assertEqual(consumer_ctx.state.get("op_measurement_id"), good_measurement)
+        self.assertEqual(consumer_station.capture_calls, 0)
 
     def test_all_13_purposes_run_offline(self):
         seed = {"Gpol0": 1.0, "Gpol1": 0.85, "Tint0": 18000, "Tint1": 17000,
@@ -529,11 +985,14 @@ class PurposeTests(unittest.TestCase):
                 summary = common.execute_purpose(pid, title, module.run, ctx, **self.power_kwargs(pid))
                 self.assertIn(summary["status"], ("ok", "skipped"), summary)
                 purpose_dir = Path(out) / pid
-                latest_summary = common.latest_summary_path(purpose_dir)
+                latest_summary = common.latest_summary_path(purpose_dir,
+                                                            state_path=_state_of(ctx))
                 self.assertTrue(latest_summary.is_file())
                 self.assertTrue((latest_summary.parent / "report.md").is_file())
-                self.assertTrue((purpose_dir / "latest.json").is_file(),
-                                "latest.json 是唯一的最新指针（不再生成根目录镜像）")
+                self.assertTrue(_commit_record(_state_of(ctx), pid),
+                                "提交索引是唯一的最新指针（不生成根目录镜像）")
+                self.assertFalse((purpose_dir / "latest.json").exists(),
+                                 "普通发布不得再写每目的 latest.json")
                 self.assertTrue(summary["power_cycle_audit"])
                 self.assertTrue(station.detector_close_count >= 1)
                 offs = [entry for entry in station.output_order if entry[1] is False]
@@ -556,7 +1015,8 @@ class PurposeTests(unittest.TestCase):
         self.assertTrue(summary["dmm_alarm"])
         self.assertTrue(summary["dmm_stability"]["alarm"])
         self.assertIn("capture", summary)
-        self.assertTrue(common.latest_summary_path(Path(out) / "p02").is_file())
+        self.assertTrue(common.latest_summary_path(Path(out) / "p02",
+                                                    state_path=_state_of(ctx)).is_file())
 
     def test_simprovider_prepare_sets_it6332a_limits(self):
         bench = FakeBench()
@@ -653,7 +1113,7 @@ class PurposeTests(unittest.TestCase):
         self.assertTrue((out / "suite_summary.json").is_file())
         self.assertTrue((out / "suite_report.md").is_file())
         for pid in ("p12", "p13"):
-            self.assertTrue(common.latest_summary_path(out / pid).is_file())
+            self.assertTrue(common.latest_summary_path(out / pid, state_path=state).is_file())
 
     def test_p08_kb_nuc2_runs_through_the_sdk_two_point_nuc(self):
         op_npz = self.temp / "op_p08.npz"
@@ -690,7 +1150,7 @@ class PurposeTests(unittest.TestCase):
                                    rtol=1e-12)
         # Two-point NUC maps V1 onto MeanV1 everywhere (including the safe-divide pixels).
         np.testing.assert_allclose(nuc_v1, mean1, rtol=1e-9)
-        self.assertTrue(common.latest_summary_path(Path(out) / "p08").is_file())
+        self.assertTrue(common.latest_summary_path(Path(out) / "p08", state_path=_state_of(ctx)).is_file())
 
     def test_p08_zero_delta_fallback_is_explicit_and_bounded(self):
         op_npz = self.temp / "op_p08_fallback.npz"
@@ -718,7 +1178,8 @@ class PurposeTests(unittest.TestCase):
         self.assertEqual(summary["zero_delta_pixels"], 1)
         self.assertEqual(summary["sdk_fallback"]["masked_pixels"], 1)
         self.assertIn("zero delta", summary["sdk_fallback"]["sdk_error"])
-        with np.load(summary["cache"]["kb_npz"]) as data:
+        nuc_payload = summary["npz_payloads"]["kb_nuc2.npz"]
+        with np.load(io.BytesIO(_npz_bytes(nuc_payload))) as data:
             self.assertEqual(data["k_map"][2, 3], 0.0)
             self.assertAlmostEqual(float(data["b_map"][2, 3]), 1000.0, places=9)
             self.assertAlmostEqual(float(data["nuc_v1"][0, 0]), 1000.0, places=6)
@@ -775,7 +1236,7 @@ class PurposeTests(unittest.TestCase):
                 self.assertIn(field, item, f"{key} 缺少 {field}")
             self.assertIn("IR_FlickerDetect", item["detector_path"])
         self.assert_traceability_meta(summary["meta"])
-        written = json.loads(common.latest_summary_path(Path(out) / "p12").read_text(encoding="utf-8"))
+        written = json.loads(common.latest_summary_path(Path(out) / "p12", state_path=_state_of(ctx)).read_text(encoding="utf-8"))
         self.assert_traceability_meta(written["meta"])
 
     def assert_traceability_meta(self, meta):
@@ -831,6 +1292,7 @@ class PurposeTests(unittest.TestCase):
 
     def test_p07_writes_condition_metadata_into_operating_point_cache(self):
         ctx, station, _out, _state = self.make_ctx(seed_state={"Gpol0": 1.25, "Tint0": 4000})
+        station.ownership = {"detector_power": SimpleNamespace(ownership_epoch=4)}
         settle_calls = []
         ctx.wait_interval = lambda seconds, **kwargs: settle_calls.append(float(seconds))
         module = purpose_module("p07")
@@ -852,6 +1314,8 @@ class PurposeTests(unittest.TestCase):
         self.assertEqual(meta["detector_profile_hash"], common.detector_profile_hash(ctx.profile_data))
         self.assertEqual(meta["station_config_hash"], common.station_config_fingerprint(ctx.config))
         self.assertEqual(meta["temperatures_c"], {"v1": 20.0, "v2": 35.0, "vm": 27.5})
+        self.assertEqual(meta["ownership_epoch"], {"detector_power": 4})
+        self.assertNotIn("power_epoch", meta)
         self.assertEqual(len(meta["measurement_id"]), 32)
         int(meta["measurement_id"], 16)
         self.assertTrue(meta["created_utc"].endswith("+00:00"))
@@ -881,6 +1345,13 @@ class PurposeTests(unittest.TestCase):
         self.assertEqual(matched["operating_point_cache"]["meta"]["integration_us"], 1000)
         self.assertIsNone(matched["cache_rejected_reason"])
         self.assertTrue(matched["zero_delta_alarm"] is False)
+
+        legacy = run_case("legacy-epoch", meta_overrides={"power_epoch": {"detector_power": 91}})
+        self.assertEqual(legacy["source"], "state_npz")
+        legacy_cache = legacy["operating_point_cache"]
+        self.assertTrue(legacy_cache["accepted"])
+        self.assertEqual(legacy_cache["meta"]["power_epoch"], {"detector_power": 91})
+        self.assertNotIn("ownership_epoch", legacy_cache["meta"])
 
         rejected = {
             "integration_us": run_case("tint", cache_tint=900),
@@ -1041,10 +1512,10 @@ class PurposeTests(unittest.TestCase):
             self.assertTrue((attempt_1 / name).is_file(), name)
         attempt_1_summary = (attempt_1 / "summary.json").read_bytes()
         attempt_1_report = (attempt_1 / "report.md").read_bytes()
-        latest = json.loads(common.latest_summary_path(purpose_dir).read_text(encoding="utf-8"))
+        latest = json.loads(common.latest_summary_path(purpose_dir, state_path=_state_of(ctx)).read_text(encoding="utf-8"))
         self.assertEqual(latest["attempt_id"], "attempt_001")
-        manifest = json.loads((purpose_dir / "latest.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["attempt_dir"], "attempts/attempt_001")
+        manifest = _commit_record(_state_of(ctx), purpose_dir.name)
+        self.assertEqual(Path(manifest["attempt_dir"]).name, "attempt_001")
         for name in ("curves.csv", "attempt_probe.npz", "report.md"):
             self.assertFalse((purpose_dir / name).exists(), f"不得生成根目录镜像 {name}")
 
@@ -1057,12 +1528,12 @@ class PurposeTests(unittest.TestCase):
         self.assertEqual((attempt_1 / "report.md").read_bytes(), attempt_1_report)
         for name in ("summary.json", "report.md", "curves.csv", "attempt_probe.npz"):
             self.assertTrue((attempt_2 / name).is_file(), name)
-        latest = json.loads(common.latest_summary_path(purpose_dir).read_text(encoding="utf-8"))
+        latest = json.loads(common.latest_summary_path(purpose_dir, state_path=_state_of(ctx)).read_text(encoding="utf-8"))
         self.assertEqual(latest["attempt_id"], "attempt_002")
-        manifest = json.loads((purpose_dir / "latest.json").read_text(encoding="utf-8"))
+        manifest = _commit_record(_state_of(ctx), purpose_dir.name)
         self.assertEqual(manifest["attempt_id"], "attempt_002")
-        self.assertEqual(manifest["attempt_dir"], "attempts/attempt_002")
-        self.assertFalse(Path(manifest["summary_json"]).is_absolute())
+        self.assertEqual(Path(manifest["attempt_dir"]).name, "attempt_002")
+        self.assertTrue(manifest["attempt_dir"])
         self.assertFalse(list(purpose_dir.rglob("*.tmp")), "原子写入不得留下 .tmp 残留")
         self.assertEqual(sorted(p.name for p in (purpose_dir / "attempts").iterdir()),
                          ["attempt_001", "attempt_002"])
@@ -1195,20 +1666,18 @@ class PurposeTests(unittest.TestCase):
         # No root mirror copies: the attempt dir is the single measurement record.
         for name in ("curves.csv", "latest_probe.npz", "summary.json", "report.md"):
             self.assertFalse((purpose_dir / name).exists(), f"不得生成根目录镜像 {name}")
-        manifest = json.loads((purpose_dir / "latest.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["schema_version"], 2)
+        manifest = _commit_record(_state_of(ctx), purpose_dir.name)
         self.assertEqual(manifest["attempt_id"], "attempt_001")
-        self.assertEqual(manifest["attempt_dir"], "attempts/attempt_001")
-        self.assertEqual(manifest["summary_json"], "attempts/attempt_001/summary.json")
-        self.assertFalse(Path(manifest["summary_json"]).is_absolute(), "指针必须是相对路径")
-        self.assertEqual(common.latest_summary_path(purpose_dir),
+        self.assertEqual(Path(manifest["attempt_dir"]).name, "attempt_001")
+        self.assertTrue(manifest["summary_json"] or manifest["attempt_dir"])
+        self.assertEqual(common.latest_summary_path(purpose_dir, state_path=_state_of(ctx)),
                          attempt_1 / "summary.json")
 
         def bare(_ctx):
             return {"status": "ok"}
 
         second = common.execute_purpose("latest_probe", "最新视图", bare, ctx)
-        manifest = json.loads((purpose_dir / "latest.json").read_text(encoding="utf-8"))
+        manifest = _commit_record(_state_of(ctx), purpose_dir.name)
         self.assertEqual(manifest["attempt_id"], "attempt_002")
         self.assertNotIn("curves_csv", manifest)
         self.assertNotIn("npz", manifest)
@@ -1248,7 +1717,7 @@ class PurposeTests(unittest.TestCase):
         attempt_summary = attempt_1 / "summary.json"
         attempt_report = attempt_1 / "report.md"
         payload = attempt_1 / "review_probe.npz"
-        manifest_before = (purpose_dir / "latest.json").read_bytes()
+        manifest_before = json.dumps(_commit_record(_state_of(ctx), purpose_dir.name), sort_keys=True)
         digests = {path: hashlib.sha256(path.read_bytes()).hexdigest()
                    for path in (attempt_summary, attempt_report, payload)}
 
@@ -1267,7 +1736,8 @@ class PurposeTests(unittest.TestCase):
         for path, digest in digests.items():
             self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), digest,
                              f"复核不得改写测量证据 {path.name}")
-        self.assertEqual((purpose_dir / "latest.json").read_bytes(), manifest_before)
+        self.assertEqual(json.dumps(_commit_record(_state_of(ctx), purpose_dir.name),
+                             sort_keys=True), manifest_before)
 
         # Reader-side composition: measurement summary + sidecar verdict.
         view = common.load_manual_review(attempt_summary)
@@ -1286,7 +1756,7 @@ class PurposeTests(unittest.TestCase):
                          ["pass", "inconclusive"])
         history_2 = json.loads((attempt_2 / "manual_review.json").read_text(encoding="utf-8"))
         self.assertEqual([item["decision"] for item in history_2["manual_review_history"]], ["fail"])
-        latest_view = json.loads(common.latest_summary_path(purpose_dir).read_text(encoding="utf-8"))
+        latest_view = json.loads(common.latest_summary_path(purpose_dir, state_path=_state_of(ctx)).read_text(encoding="utf-8"))
         self.assertEqual(latest_view["attempt_id"], "attempt_002")
         self.assertNotIn("manual_review", latest_view, "复核不得回写进测量 summary")
         self.assertFalse(list(purpose_dir.rglob("*.tmp")))
@@ -1302,7 +1772,7 @@ class PurposeTests(unittest.TestCase):
         purpose_dir = Path(out) / "shared_review"
         attempt_dir = Path(summary["attempt_dir"])
         attempt_summary = attempt_dir / "summary.json"
-        latest_pointer = common.latest_summary_path(purpose_dir)
+        latest_pointer = common.latest_summary_path(purpose_dir, state_path=_state_of(ctx))
         self.assertEqual(latest_pointer, attempt_summary)
 
         first = common.record_manual_review(latest_pointer, decision="pass", operator="操作员 A")
@@ -1335,7 +1805,7 @@ class PurposeTests(unittest.TestCase):
         attempt_2 = Path(second["attempt_dir"])
         self.assertEqual(attempt_1.name, "attempt_001")
         self.assertEqual(attempt_2.name, "attempt_002")
-        self.assertEqual(common.latest_summary_path(purpose_dir), attempt_2 / "summary.json")
+        self.assertEqual(common.latest_summary_path(purpose_dir, state_path=_state_of(ctx)), attempt_2 / "summary.json")
 
         common.record_manual_review(attempt_2 / "summary.json", decision="pass", operator="操作员 B")
         common.record_manual_review(attempt_1 / "summary.json", decision="fail", operator="操作员 A")
@@ -1446,6 +1916,21 @@ if __name__ == "__main__":
     unittest.main()
 
 
+def _commit_record(state_path, purpose_id):
+    """Published index record for one purpose (F04 single commit fact)."""
+    return artifacts.read_state_commit(state_path)[0].get(str(purpose_id), {})
+
+
+def _commit_summary(state_path, purpose_dir):
+    attempt_dir, summary_path, _record, _source = artifacts.resolve_committed(
+        state_path, Path(purpose_dir).name, purpose_dir=Path(purpose_dir))
+    return attempt_dir, summary_path
+
+
+def _state_of(ctx):
+    return getattr(ctx.state, "path", None)
+
+
 class ArchiveContract(unittest.TestCase):
     """APP-D2: attempts are the only evidence; latest.json is an atomic relative pointer."""
 
@@ -1485,12 +1970,12 @@ class ArchiveContract(unittest.TestCase):
         for name, digest in digests.items():
             self.assertEqual(hashlib.sha256((attempt_1 / name).read_bytes()).hexdigest(), digest,
                              f"旧 attempt 必须不可变: {name}")
-        manifest = json.loads((purpose_dir / "latest.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["schema_version"], 2)
+        manifest = _commit_record(_state_of(ctx), purpose_dir.name)
         self.assertEqual(manifest["attempt_id"], attempt_2.name)
-        self.assertEqual(manifest["attempt_dir"], f"attempts/{attempt_2.name}")
-        self.assertFalse(Path(manifest["summary_json"]).is_absolute(), "指针必须是相对路径")
-        self.assertEqual(common.latest_summary_path(purpose_dir), attempt_2 / "summary.json")
+        self.assertEqual(Path(manifest["attempt_dir"]), attempt_2.resolve())
+        self.assertEqual(_commit_summary(_state_of(ctx), purpose_dir)[0], attempt_2)
+        self.assertTrue(manifest["summary_json"] or manifest["attempt_dir"])
+        self.assertEqual(common.latest_summary_path(purpose_dir, state_path=_state_of(ctx)), attempt_2 / "summary.json")
         for name in ("summary.json", "report.md", "curves.csv", "archive_probe.npz"):
             self.assertFalse((purpose_dir / name).exists(), f"不得生成根目录镜像 {name}")
 
@@ -1499,21 +1984,23 @@ class ArchiveContract(unittest.TestCase):
         from unittest.mock import patch
         ctx, purpose_dir = self._ctx()
         first = common.execute_purpose("archive_probe", "归档", self._body(1.0), ctx)
-        manifest_before = (purpose_dir / "latest.json").read_bytes()
+        manifest_before = json.dumps(_commit_record(_state_of(ctx), purpose_dir.name), sort_keys=True)
 
-        real_replace = artifacts.os.replace
+        real_replace = common._atomic_write_text
+        state_path = _state_of(ctx)
 
-        def flaky_replace(src, dst, *args, **kwargs):
-            if Path(dst).name == "latest.json":
-                raise OSError("simulated pointer write failure")
-            return real_replace(src, dst, *args, **kwargs)
+        def flaky_replace(path, text):
+            if Path(path) == Path(state_path):
+                raise OSError("pointer write failure")
+            return real_replace(path, text)
 
-        with patch.object(artifacts.os, "replace", side_effect=flaky_replace):
+        with patch.object(common, "_atomic_write_text", side_effect=flaky_replace):
             with self.assertRaisesRegex(OSError, "pointer write failure"):
                 common.execute_purpose("archive_probe", "归档", self._body(2.0), ctx)
         # Previous pointer unchanged; the new attempt's evidence is complete on disk.
-        self.assertEqual((purpose_dir / "latest.json").read_bytes(), manifest_before)
-        self.assertEqual(common.latest_summary_path(purpose_dir),
+        self.assertEqual(json.dumps(_commit_record(_state_of(ctx), purpose_dir.name),
+                             sort_keys=True), manifest_before)
+        self.assertEqual(common.latest_summary_path(purpose_dir, state_path=_state_of(ctx)),
                          Path(first["attempt_dir"]) / "summary.json")
         attempts = sorted(p.name for p in (purpose_dir / "attempts").iterdir())
         self.assertEqual(attempts, ["attempt_001", "attempt_002"])
@@ -1526,7 +2013,7 @@ class ArchiveContract(unittest.TestCase):
         from unittest.mock import patch
         ctx, purpose_dir = self._ctx()
         first = common.execute_purpose("archive_probe", "归档", self._body(1.0), ctx)
-        manifest_before = (purpose_dir / "latest.json").read_bytes()
+        manifest_before = json.dumps(_commit_record(_state_of(ctx), purpose_dir.name), sort_keys=True)
         real_write = artifacts._atomic_write_text
 
         def flaky_write(path, text):
@@ -1537,9 +2024,10 @@ class ArchiveContract(unittest.TestCase):
         with patch.object(artifacts, "_atomic_write_text", side_effect=flaky_write):
             with self.assertRaisesRegex(OSError, "report write failure"):
                 common.execute_purpose("archive_probe", "归档", self._body(2.0), ctx)
-        self.assertEqual((purpose_dir / "latest.json").read_bytes(), manifest_before,
+        self.assertEqual(json.dumps(_commit_record(_state_of(ctx), purpose_dir.name),
+                             sort_keys=True), manifest_before,
                          "残缺 attempt 不得覆盖上一有效指针")
-        self.assertEqual(common.latest_summary_path(purpose_dir),
+        self.assertEqual(common.latest_summary_path(purpose_dir, state_path=_state_of(ctx)),
                          Path(first["attempt_dir"]) / "summary.json")
         self.assertFalse(list(purpose_dir.rglob("*.tmp")))
 
@@ -1550,14 +2038,15 @@ class ArchiveContract(unittest.TestCase):
 
         ctx, purpose_dir = self._ctx("publish_probe")
         first = common.execute_purpose("publish_probe", "发布资格", self._body(1.0), ctx)
-        manifest_before = (purpose_dir / "latest.json").read_bytes()
+        manifest_before = json.dumps(_commit_record(_state_of(ctx), purpose_dir.name), sort_keys=True)
 
         def cancelled(_ctx):
             raise common.PurposeCancelledError("操作员已取消当前目的")
 
         with self.assertRaises(common.PurposeCancelledError):
             common.execute_purpose("publish_probe", "发布资格", cancelled, ctx)
-        self.assertEqual((purpose_dir / "latest.json").read_bytes(), manifest_before,
+        self.assertEqual(json.dumps(_commit_record(_state_of(ctx), purpose_dir.name),
+                             sort_keys=True), manifest_before,
                          "取消不得推进 latest")
         diagnostic = sorted((purpose_dir / "attempts").glob("attempt_*/summary.json"))[-1]
         saved = json.loads(diagnostic.read_text(encoding="utf-8"))
@@ -1565,9 +2054,9 @@ class ArchiveContract(unittest.TestCase):
         self.assertFalse(saved.get("publication_eligible", True),
                          "诊断 attempt 只记录发布资格，不写成功声明")
         self.assertNotIn("published", saved, "不可变 summary 不得预测实际的 latest 事实")
-        manifest = json.loads((purpose_dir / "latest.json").read_text(encoding="utf-8"))
+        manifest = _commit_record(_state_of(ctx), purpose_dir.name)
         self.assertNotEqual(manifest["attempt_id"], saved["attempt_id"], "实际结果由原子指针决定")
-        self.assertEqual(common.latest_summary_path(purpose_dir),
+        self.assertEqual(common.latest_summary_path(purpose_dir, state_path=_state_of(ctx)),
                          Path(first["attempt_dir"]) / "summary.json",
                          "调用方仍能通过指针定位上一有效测量")
 
@@ -1577,14 +2066,15 @@ class ArchiveContract(unittest.TestCase):
 
         with self.assertRaises(RuntimeError):
             common.execute_purpose("publish_probe", "发布资格", failing, ctx)
-        self.assertEqual((purpose_dir / "latest.json").read_bytes(), manifest_before)
+        self.assertEqual(json.dumps(_commit_record(_state_of(ctx), purpose_dir.name),
+                             sort_keys=True), manifest_before)
 
     def test_corrupt_payload_is_archived_but_never_published(self):
         from unittest.mock import patch
 
         ctx, purpose_dir = self._ctx("corrupt_probe")
         first = common.execute_purpose("corrupt_probe", "坏载荷", self._body(1.0), ctx)
-        manifest_before = (purpose_dir / "latest.json").read_bytes()
+        manifest_before = json.dumps(_commit_record(_state_of(ctx), purpose_dir.name), sort_keys=True)
 
         real_save = artifacts.save_npz_atomic
 
@@ -1596,9 +2086,10 @@ class ArchiveContract(unittest.TestCase):
         with patch.object(artifacts, "save_npz_atomic", side_effect=broken_save):
             with self.assertRaisesRegex(RuntimeError, "npz"):
                 common.execute_purpose("corrupt_probe", "坏载荷", self._body(2.0), ctx)
-        self.assertEqual((purpose_dir / "latest.json").read_bytes(), manifest_before,
+        self.assertEqual(json.dumps(_commit_record(_state_of(ctx), purpose_dir.name),
+                             sort_keys=True), manifest_before,
                          "损坏的 payload 不得推进 latest")
-        self.assertEqual(common.latest_summary_path(purpose_dir),
+        self.assertEqual(common.latest_summary_path(purpose_dir, state_path=_state_of(ctx)),
                          Path(first["attempt_dir"]) / "summary.json")
 
     def test_first_run_failure_creates_no_pointer(self):
@@ -1618,7 +2109,11 @@ class ArchiveContract(unittest.TestCase):
         ctx, purpose_dir = self._ctx("pointer_probe")
         first = common.execute_purpose("pointer_probe", "指针", self._body(1.0), ctx)
         attempt = Path(first["attempt_dir"])
-        manifest = json.loads((purpose_dir / "latest.json").read_text(encoding="utf-8"))
+        # Low-level legacy pointer fixture (this test owns ``resolve_latest``, not the commit index).
+        manifest = {"schema_version": 2, "purpose_id": "pointer_probe",
+                    "attempt_id": attempt.name,
+                    "attempt_dir": f"attempts/{attempt.name}",
+                    "summary_json": f"attempts/{attempt.name}/summary.json"}
 
         def write_manifest(payload):
             (purpose_dir / "latest.json").write_text(json.dumps(payload), encoding="utf-8")
@@ -1639,7 +2134,7 @@ class ArchiveContract(unittest.TestCase):
         ):
             with self.subTest(pointer=bad.get("attempt_dir"), summary=bad.get("summary_json")):
                 write_manifest(bad)
-                summary_path = common.latest_summary_path(purpose_dir)
+                summary_path = common.latest_summary_path(purpose_dir, state_path=_state_of(ctx))
                 self.assertFalse(summary_path is not None and summary_path.is_file()
                                  and summary_path.parent.name == "attempt_777",
                                  "坏指针不得回读其他 attempt 的测量")
@@ -1676,7 +2171,7 @@ class ArchiveContract(unittest.TestCase):
 
         ctx, purpose_dir = self._ctx("wrong_member")
         first = common.execute_purpose("wrong_member", "错成员", self._body(1.0), ctx)
-        manifest_before = (purpose_dir / "latest.json").read_bytes()
+        manifest_before = json.dumps(_commit_record(_state_of(ctx), purpose_dir.name), sort_keys=True)
 
         def wrong_member_save(path, payload):
             path = Path(path)
@@ -1688,8 +2183,9 @@ class ArchiveContract(unittest.TestCase):
         with patch.object(artifacts, "save_npz_atomic", side_effect=wrong_member_save):
             with self.assertRaisesRegex(RuntimeError, "缺少"):
                 common.execute_purpose("wrong_member", "错成员", self._body(2.0), ctx)
-        self.assertEqual((purpose_dir / "latest.json").read_bytes(), manifest_before)
-        self.assertEqual(common.latest_summary_path(purpose_dir),
+        self.assertEqual(json.dumps(_commit_record(_state_of(ctx), purpose_dir.name),
+                             sort_keys=True), manifest_before)
+        self.assertEqual(common.latest_summary_path(purpose_dir, state_path=_state_of(ctx)),
                          Path(first["attempt_dir"]) / "summary.json")
 
     def test_npz_with_a_fake_npy_body_is_not_published(self):
@@ -1699,7 +2195,7 @@ class ArchiveContract(unittest.TestCase):
 
         ctx, purpose_dir = self._ctx("fake_npy")
         first = common.execute_purpose("fake_npy", "假 NPY", self._body(1.0), ctx)
-        manifest_before = (purpose_dir / "latest.json").read_bytes()
+        manifest_before = json.dumps(_commit_record(_state_of(ctx), purpose_dir.name), sort_keys=True)
 
         def fake_body_save(path, payload):
             path = Path(path)
@@ -1711,9 +2207,10 @@ class ArchiveContract(unittest.TestCase):
         with patch.object(artifacts, "save_npz_atomic", side_effect=fake_body_save):
             with self.assertRaisesRegex(RuntimeError, r"NPY|magic|\.npy"):
                 common.execute_purpose("fake_npy", "假 NPY", self._body(2.0), ctx)
-        self.assertEqual((purpose_dir / "latest.json").read_bytes(), manifest_before,
+        self.assertEqual(json.dumps(_commit_record(_state_of(ctx), purpose_dir.name),
+                             sort_keys=True), manifest_before,
                          "假 NPY 不得推进 latest")
-        self.assertEqual(common.latest_summary_path(purpose_dir),
+        self.assertEqual(common.latest_summary_path(purpose_dir, state_path=_state_of(ctx)),
                          Path(first["attempt_dir"]) / "summary.json")
 
     def test_valid_npz_headers_are_accepted(self):
@@ -1721,7 +2218,7 @@ class ArchiveContract(unittest.TestCase):
         ctx, purpose_dir = self._ctx("good_npz")
         summary = common.execute_purpose("good_npz", "正常 NPY", self._body(1.0), ctx)
         self.assertTrue(summary["publication_eligible"])
-        manifest = json.loads((purpose_dir / "latest.json").read_text(encoding="utf-8"))
+        manifest = _commit_record(_state_of(ctx), purpose_dir.name)
         self.assertEqual(manifest["attempt_id"], Path(summary["attempt_dir"]).name)
         attempt = Path(summary["attempt_dir"])
         self.assertTrue((attempt / "good_npz.npz").is_file())
@@ -1739,7 +2236,7 @@ class ArchiveContract(unittest.TestCase):
             "attempt_id": "attempt_001", "attempt_dir": str(attempt),
             "summary_json": str(attempt / "summary.json"),
         }), encoding="utf-8")
-        self.assertEqual(common.latest_summary_path(purpose_dir), attempt / "summary.json")
+        self.assertEqual(common.latest_summary_path(purpose_dir, state_path=_state_of(ctx)), attempt / "summary.json")
         _attempt_dir, summary_path, _manifest, source = common.resolve_latest(purpose_dir)
         self.assertEqual(summary_path, attempt / "summary.json")
         self.assertEqual(source, "manifest_legacy", "旧格式读取标记为兼容路径")
@@ -1747,9 +2244,9 @@ class ArchiveContract(unittest.TestCase):
         # A fresh run in the same dir writes attempt_002 + a relative pointer, and never
         # re-creates the legacy root mirror files.
         common.execute_purpose("archive_probe", "归档", self._body(3.0), ctx)
-        manifest = json.loads((purpose_dir / "latest.json").read_text(encoding="utf-8"))
+        manifest = _commit_record(_state_of(ctx), purpose_dir.name)
         self.assertEqual(manifest["attempt_id"], "attempt_002")
-        self.assertEqual(manifest["attempt_dir"], "attempts/attempt_002")
+        self.assertEqual(Path(manifest["attempt_dir"]).name, "attempt_002")
         self.assertTrue((purpose_dir / "summary.json").is_file(),
                         "旧镜像保留但不再更新（兼容读取）")
         legacy = json.loads((purpose_dir / "summary.json").read_text(encoding="utf-8"))

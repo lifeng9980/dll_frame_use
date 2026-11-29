@@ -128,6 +128,7 @@ def _safe_off(ctx, role, *, threshold, wait_s, retries, audit, cancellable=True)
     residual-current threshold and the retry policy.
     """
     check = None
+    action_error = None
     for _attempt in range(1, int(retries) + 2):
         force_off = False
         try:
@@ -138,25 +139,40 @@ def _safe_off(ctx, role, *, threshold, wait_s, retries, audit, cancellable=True)
             reading = {}
             force_off = True
         residual = _residual_current(reading)
-        if force_off or reading.get("enabled") or residual is None or abs(residual) > float(threshold):
+        # F03: a rail can read OFF (credible residual) and still hold software authority.  The lease
+        # must be retired too, otherwise the dependent rail is blocked by our own stale authority.
+        lease_held = bool(getattr(ctx.station, "power_lease_held", lambda _r: False)(role))
+        # An earlier attempt that raised leaves an *unproven* acquire/retire state: the next attempt
+        # must perform the action again.  A pure readback (locally no lease, rail reads OFF) can
+        # never resolve it -- the Hub may still hold a lease this client lost track of.
+        if (force_off or reading.get("enabled") or residual is None
+                or abs(residual) > float(threshold) or lease_held or action_error is not None):
             try:
                 action = ctx.station.power_off_action(role, force=True, threshold=threshold)
             except Exception as exc:
-                # An ambiguous OFF command must not abort the remaining retries/readback.
+                # An OFF action that raised is *unproven*: a rail that later reads 0 A must not turn
+                # the failure into a success.  Retry the **action** (never accept a readback-only
+                # pass), and propagate the error when no retry is left.
                 _record(audit, "safe_off_cmd", role, f"断电命令失败: {exc}", False)
-                action = {}
+                action_error = str(exc) or type(exc).__name__
+                check = None
+                continue
             else:
                 if action.get("action") == "lease_retired":
-                    # The Hub acknowledged the retirement (it verifies the physical OFF first), so a
-                    # local read is no longer available and no longer needed.
+                    # Two independent facts: the lease was retired (software authority gone) and the
+                    # physical OFF still has to pass its own current threshold.  Never synthesize a
+                    # "passed" OFF proof from the retirement alone.
                     verified = action.get("verified") or {
-                        "phase": "off", "passed": True, "verified_by": action.get("verified_by"),
-                        "threshold_a": float(threshold)}
+                        "phase": "off", "passed": False, "verified_by": action.get("verified_by"),
+                        "threshold_a": float(threshold), "reason": "no_off_readback_after_retire"}
                     _record(audit, "safe_off", role,
-                            json.dumps({**verified, "action": action["action"]}, ensure_ascii=False,
+                            json.dumps({**verified, "action": action["action"],
+                                        "lease_retired": True}, ensure_ascii=False,
                                        default=_json_default), bool(verified.get("passed")))
                     if verified.get("passed"):
                         return verified
+                    action_error = action_error or "lease_retired_without_verified_off"
+                    check = None
                     continue
             if wait_s:
                 _wait_step(ctx, wait_s, cancellable=cancellable)
@@ -168,8 +184,16 @@ def _safe_off(ctx, role, *, threshold, wait_s, retries, audit, cancellable=True)
             continue
         _record(audit, "safe_off", role, json.dumps(check, ensure_ascii=False), check["passed"])
         if check["passed"]:
+            if action_error is not None:
+                # The action only succeeded after an earlier failure: keep the trace, but this
+                # attempt really did perform (and verify) the OFF.
+                _record(audit, "safe_off_recovered", role,
+                        json.dumps({"previous_error": action_error}, ensure_ascii=False),
+                        True)
             return check
     detail = json.dumps(check, ensure_ascii=False) if check is not None else "无有效断电回读"
+    if action_error is not None:
+        detail = f"{detail}; 动作异常: {action_error}"
     raise RuntimeError(f"{role} 关断未通过电流门槛: {detail}")
 
 
@@ -226,8 +250,72 @@ def _verify_reuse_power(ctx, *, skip_detector_on_initially=False):
     return True
 
 
+def _strict_off(ctx, audit):
+    """Existing strict detector->cooler OFF (fail-closed). Returns ``cleanup_error`` or ``None``."""
+    try:
+        _safe_off(ctx, "detector_power", threshold=POWER_OFF_I_DETECTOR_A, wait_s=0.0,
+                  retries=DETECTOR_OFF_RETRIES, audit=audit, cancellable=False)
+    except Exception as exc:
+        _record(audit, "safe_off_blocked", "cooler_power",
+                "detector_power 断电校验失败，保持 cooler_power 运行", False)
+        return exc
+    try:
+        _safe_off(ctx, "cooler_power", threshold=POWER_OFF_I_COOLER_A, wait_s=COOLER_OFF_WAIT_S,
+                  retries=COOLER_OFF_RETRIES, audit=audit, cancellable=False)
+    except Exception as exc:
+        _record(audit, "safe_off", "cooler_power", f"失败: {exc}", False)
+        return exc
+    return None
+
+
+def _write_uncertain_evidence(ctx):
+    """Structured Station evidence: this session produced an unresolved register write."""
+    try:
+        return bool(getattr(ctx.station, "write_uncertain", False))
+    except Exception:
+        return False
+
+
+def _authorized_direct_dual_rails(ctx):
+    """Ask the Station (single authority) whether this client may OFF the two target rails."""
+    checker = getattr(ctx.station, "software_off_authorized", None)
+    if not callable(checker):
+        return False
+    try:
+        verdict = checker("detector_power", "cooler_power")
+    except Exception:
+        return False
+    return bool(isinstance(verdict, dict) and verdict.get("authorized"))
+
+
+def _propagate_cleanup(ctx, cleanup_error, body_error):
+    """Single place that turns a failed safe-off into the propagated error (both OFF paths)."""
+    if cleanup_error is None:
+        return
+    ctx.cleanup_error = f"{type(cleanup_error).__name__}: {cleanup_error}"
+    try:
+        cleanup_error.cleanup_error = ctx.cleanup_error
+    except AttributeError:  # pragma: no cover - exotic exception types
+        pass
+    if body_error is None:
+        # A failed power-off must never be reported as a successful purpose run.
+        raise cleanup_error
+    if isinstance(body_error, PurposeCancelledError):
+        # Cleanup failure ALWAYS has precedence over cancellation.
+        escalated = RuntimeError(
+            "目的已取消，但安全断电失败（电源状态未证实）: " + ctx.cleanup_error)
+        escalated.cleanup_error = ctx.cleanup_error
+        escalated.cancelled = True
+        raise escalated from cleanup_error
+    try:
+        body_error.cleanup_error = ctx.cleanup_error
+    except AttributeError:  # pragma: no cover - exotic exception types
+        pass
+
+
 def run_with_power_cycle(ctx, body, *, skip_detector_on_initially=False, power_off_only=False,
-                         cooler_wait_s=None, reuse_power_state=False, power_off_on_exit=None):
+                         cooler_wait_s=None, reuse_power_state=False, power_off_on_exit=None,
+                         healthy_reacquire=False):
     """Strict lifecycle: pre-off -> safe on -> init -> body -> finally safe off (detector before cooler).
 
     ``reuse_power_state=True`` is used by :func:`retest_purpose` for a ``RestartPoint`` that declares
@@ -249,6 +337,8 @@ def run_with_power_cycle(ctx, body, *, skip_detector_on_initially=False, power_o
     # the single exemption for ``write_uncertain``: an unresolved register write must not block an
     # ordered power-off, and the exemption does not extend to any runtime write.
     ctx.station.assert_controllable("purpose", check_write_uncertain=not power_off_only)
+    if healthy_reacquire and (power_off_only or not reuse_power_state):
+        raise ValueError("healthy_reacquire 只能用于保电重测（reuse_power_state=True）")
     ctx.cleanup_error = None
     body_error = None
     lifecycle_entered = False
@@ -257,19 +347,50 @@ def run_with_power_cycle(ctx, body, *, skip_detector_on_initially=False, power_o
         power_off_on_exit = not reuse_power_state
     power_off_on_exit = bool(power_off_on_exit)
     try:
-        # From here on every failure must still end with the strict safe-off.
-        lifecycle_entered = True
-        prepare = getattr(ctx.provider, "prepare", None)
-        if callable(prepare):
-            prepare(ctx)
-        ctx.close_detector()
-        _record(audit, "close_detector", None, "释放探测器串口与 FX3", True)
+        if healthy_reacquire:
+            # Same-run evidence the Station cannot know: DUT identity and detector profile must be the
+            # committed ones (no borrowing of an ownership epoch).  Checked before any provider write.
+            state_dut = ctx.state.get("dut_id")
+            if getattr(ctx, "dut_id", None) is not None and state_dut is not None                     and str(state_dut) != str(ctx.dut_id):
+                raise RuntimeError(
+                    f"无法证明健康保电会话（state.dut_id={state_dut} 与本次 {ctx.dut_id} 不一致），"
+                    "拒绝 Reacquire；请走受控恢复/正常上下电路径")
+            health = ctx.station.power_session_health(
+                expected_profile_hash=getattr(ctx, "profile_hash", None),
+                expected_dut_id=getattr(ctx, "dut_id", None))
+            _record(audit, "reacquire_health", None,
+                    json.dumps(health, ensure_ascii=False, default=_json_default),
+                    bool(health.get("healthy")))
+            if not health.get("healthy"):
+                raise RuntimeError(
+                    f"无法证明健康保电会话（{health.get('reason')}），拒绝 Reacquire；"
+                    "请走受控恢复/正常上下电路径")
+            # Only now does the run take over the teardown obligation; a refused precheck above has no
+            # hardware side effect at all (no close, no OFF).
+            lifecycle_entered = True
+        else:
+            # The normal lifecycle owns the strict safe-off from this point (unchanged semantics).
+            lifecycle_entered = True
+        if not healthy_reacquire:
+            # A healthy reacquire must not touch instrument configuration (prepare may write limits).
+            prepare = getattr(ctx.provider, "prepare", None)
+            if callable(prepare):
+                prepare(ctx)
+        if healthy_reacquire:
+            # Proven healthy before any provider write: keep power/links, rebuild conditions only.
+            _record(audit, "reacquire_conditions", None, "只重建明示测量条件，保持供电与连接", True)
+        else:
+            ctx.close_detector()
+            _record(audit, "close_detector", None, "释放探测器串口与 FX3", True)
         if reuse_power_state:
             _record(audit, "reuse_power_state", None, "保持当前供电，按 RestartPoint 重放前置条件", True)
             # Never cycle OFF/ON on entry: only prove the reused state is really ON.
             _verify_reuse_power(ctx, skip_detector_on_initially=skip_detector_on_initially)
             ctx.check_cancelled()
-            if not skip_detector_on_initially:
+            if healthy_reacquire:
+                # The session is already healthy and fully initialised: no re-init here.
+                _record(audit, "reacquire_skip_init", None, "复用现有初始化证据，不重复全量初始化", True)
+            elif not skip_detector_on_initially:
                 ctx.initialize()
         else:
             ctx.check_cancelled()
@@ -293,8 +414,17 @@ def run_with_power_cycle(ctx, body, *, skip_detector_on_initially=False, power_o
                         _wait_or_cancel(getattr(ctx, "cancel_event", None), wait_s)
                     ctx.check_cancelled()
                     ctx.initialize()
+                    note_dut = getattr(ctx.station, "note_session_dut", None)
+                    if callable(note_dut):
+                        note_dut(getattr(ctx, "dut_id", None))
         ctx.check_cancelled()
         result = body()
+        # A swallowed hardware failure must not become a successful measurement: an unresolved
+        # register write is refused *before* the commit (diagnostics are still archived).
+        if getattr(ctx.station, "write_uncertain", False):
+            raise RuntimeError(
+                "本次测量产生了未确认的寄存器写入 (write_uncertain)，拒绝提交成功结果；"
+                "诊断已保留，请按受控恢复流程处理")
         # Atomic success commitment (Station short lock): a stop accepted anywhere up to this
         # instant cancels the run instead of archiving ok; a later stop is refused.
         ctx.commit_measurement()
@@ -314,51 +444,25 @@ def run_with_power_cycle(ctx, body, *, skip_detector_on_initially=False, power_o
                     _record(audit, "close_detector", None, "收尾释放探测器串口与 FX3", True)
                 except Exception as exc:  # pragma: no cover
                     _record(audit, "close_detector", None, f"失败: {exc}", False)
-                try:
-                    # Never cancellable: a pending cancel must not skip the strict safe-off.
-                    _safe_off(ctx, "detector_power", threshold=POWER_OFF_I_DETECTOR_A, wait_s=0.0,
-                              retries=DETECTOR_OFF_RETRIES, audit=audit, cancellable=False)
-                except Exception as exc:
-                    # Fail-closed interlock: never cut the cooler while the detector supply state is unproven.
-                    cleanup_error = exc
-                    _record(audit, "safe_off_blocked", "cooler_power",
-                            "detector_power 断电校验失败，保持 cooler_power 运行", False)
-                if cleanup_error is None:
-                    try:
-                        _safe_off(ctx, "cooler_power", threshold=POWER_OFF_I_COOLER_A, wait_s=COOLER_OFF_WAIT_S,
-                                  retries=COOLER_OFF_RETRIES, audit=audit, cancellable=False)
-                    except Exception as exc:
-                        cleanup_error = exc
-                        _record(audit, "safe_off", "cooler_power", f"失败: {exc}", False)
-                if cleanup_error is not None:
-                    ctx.cleanup_error = f"{type(cleanup_error).__name__}: {cleanup_error}"
-                    # Tag the safe-off failure onto the exception we are about to propagate (also
-                    # when the body itself succeeded) so the suite/GUI never suppress the alert.
-                    try:
-                        cleanup_error.cleanup_error = ctx.cleanup_error
-                    except AttributeError:  # pragma: no cover - exotic exception types
-                        pass
-                    if body_error is None:
-                        # A failed power-off must never be reported as a successful purpose run.
-                        raise cleanup_error
-                    if isinstance(body_error, PurposeCancelledError):
-                        # Cleanup failure ALWAYS has precedence over cancellation: the rails are NOT
-                        # proven off, so this can never be reported as a quiet operator cancel.
-                        escalated = RuntimeError(
-                            "目的已取消，但安全断电失败（电源状态未证实）: " + ctx.cleanup_error)
-                        escalated.cleanup_error = ctx.cleanup_error
-                        escalated.cancelled = True
-                        raise escalated from cleanup_error
-                    # Attach the failed safe-off to the ORIGINAL body exception (diagnostic context
-                    # preserved) so the suite/GUI never suppress a "安全断电失败" alert.
-                    try:
-                        body_error.cleanup_error = ctx.cleanup_error
-                    except AttributeError:  # pragma: no cover - exotic exception types
-                        pass
+                # Never cancellable: a pending cancel must not skip the strict safe-off.
+                cleanup_error = _strict_off(ctx, audit)
+                _propagate_cleanup(ctx, cleanup_error, body_error)
             else:
-                # Power-preserving exit: no OFF command may be issued here.
-                _record(audit, "preserve_power_on_exit", None,
-                        "保持 detector_power / cooler_power 上电，不执行上下电收尾", True)
+                recover_off = (healthy_reacquire and _write_uncertain_evidence(ctx))
+                if recover_off and not _authorized_direct_dual_rails(ctx):
+                    # Unknown authority (shared/manual/attach): never re-acquire leases or guess OFF.
+                    _record(audit, "recover_off_skipped", None,
+                            "写状态不确定，但供电通道非软件管理直连双轨：只记录审计并要求人工恢复", False)
+                    recover_off = False
+                if recover_off:
+                    _record(audit, "recover_off_after_write_uncertain", None,
+                            "保电重采产生写不确定：复用既有 detector→cooler 安全 OFF（不上电）", True)
+                    cleanup_error = _strict_off(ctx, audit)
+                    _propagate_cleanup(ctx, cleanup_error, body_error)
+                else:
+                    # Power-preserving exit: no OFF command may be issued here.
+                    _record(audit, "preserve_power_on_exit", None,
+                            "保持 detector_power / cooler_power 上电，不执行上下电收尾", True)
                 if body_error is not None:
                     # Only a failed body closes the detector link; a clean exit keeps it healthy.
                     try:
@@ -387,6 +491,9 @@ class RestartPoint:
     require_power_cycle: bool = True
     notes: str | None = None
     settings: dict = field(default_factory=dict)
+    #: Optional single-point checkpoint (currently only 20.0 °C for P07).  ``None`` = full run.
+    temperature_c: float | None = None
+
     created_utc: str = field(default_factory=utc_now)
 
     def __post_init__(self):
@@ -415,6 +522,24 @@ class RestartPoint:
             self.settings = {}
         if not isinstance(self.settings, dict):
             raise ValueError("RestartPoint.settings 必须为对象")
+        checkpoint = self.temperature_c
+        if checkpoint is None:
+            return
+        if self.purpose_id != "p07":
+            raise ValueError(f"单点检查点恢复只支持 p07，实际为 {self.purpose_id!r}")
+        if isinstance(checkpoint, bool) or not isinstance(checkpoint, float):
+            raise ValueError(f"检查点温度必须为 float，实际为 {checkpoint!r}")
+        if not math.isfinite(checkpoint):
+            raise ValueError(f"检查点温度必须为有限数值，实际为 {checkpoint!r}")
+        if checkpoint != 20.0:
+            raise ValueError(f"p07 只支持 20.0 °C 检查点恢复，实际请求 {checkpoint!r}")
+        if self.require_power_cycle:
+            raise ValueError("20 °C 检查点恢复必须是保电重测（require_power_cycle=False）")
+        if self.blackbody_c is not None and self.blackbody_c != checkpoint:
+            raise ValueError(
+                f"显式 blackbody_c={self.blackbody_c!r} 与检查点 {checkpoint} 矛盾")
+        if self.settings:
+            raise ValueError("20 °C 检查点恢复不接受额外 settings（测点条件由 P07 统一设置）")
         if self.notes is not None and not isinstance(self.notes, str):
             raise ValueError("RestartPoint.notes 必须为字符串或 None")
         if not isinstance(self.created_utc, str) or not self.created_utc.strip():
@@ -432,6 +557,7 @@ class RestartPoint:
             "require_power_cycle": self.require_power_cycle,
             "notes": self.notes,
             "settings": dict(self.settings),
+            "temperature_c": self.temperature_c,
             "created_utc": self.created_utc,
         }
 
@@ -440,7 +566,8 @@ class RestartPoint:
         if not isinstance(raw, dict):
             raise ValueError("RestartPoint 必须为对象")
         known = {"purpose_id", "step_name", "reason", "blackbody_c", "gpol_v", "integration_us",
-                 "frame_hz", "require_power_cycle", "notes", "settings", "created_utc"}
+                 "frame_hz", "require_power_cycle", "notes", "settings", "temperature_c",
+                 "created_utc"}
         unknown = sorted(set(raw) - known)
         if unknown:
             raise ValueError(f"RestartPoint 存在未知字段: {', '.join(unknown)}")

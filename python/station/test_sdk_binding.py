@@ -34,7 +34,7 @@ from bench import Bench  # noqa: E402
 # Explicit ``IR_SDK_BIN_DIR`` wins, otherwise the same discovery the app uses
 # (IR_SDK_LIB_DIR -> IRSDK_DIR -> IR_SDK_ROOT -> sibling dev checkout).
 SDK_BIN_DIR = Path(os.environ.get("IR_SDK_BIN_DIR") or sdk.default_sdk_dir())
-SDK_READY = (SDK_BIN_DIR / "IR_station.dll").is_file() and (SDK_BIN_DIR / "IR_analysis.dll").is_file()
+SDK_READY = sdk._directory_has_libraries(SDK_BIN_DIR)
 
 SDK_ENV_VARS = ("IRSDK_DIR", "IR_SDK_ROOT", "IR_SDK_BIN_DIR", "IR_SDK_LIB_DIR")
 USE_ROOT = STATION_DIR.parents[1]
@@ -49,12 +49,18 @@ def _patched_sdk_env(**values):
 
 
 def _fake_sdk_prefix(root):
-    """Create a disposable SDK prefix layout: <root>/bin/{IR_station,IR_analysis}.dll."""
+    """Create a disposable SDK prefix layout: ``<root>/bin`` (Windows) or ``<root>/lib``."""
     prefix = Path(root)
-    (prefix / "bin").mkdir(parents=True, exist_ok=True)
-    for name in ("IR_station.dll", "IR_analysis.dll"):
-        (prefix / "bin" / name).write_bytes(b"")
+    library_dir = prefix / _platform_library_subdir()
+    library_dir.mkdir(parents=True, exist_ok=True)
+    for name in sdk._library_names():
+        (library_dir / name).write_bytes(b"")
     return prefix
+
+
+def _platform_library_subdir():
+    """``bin`` on Windows, ``lib`` elsewhere - the install-prefix layout of the SDK."""
+    return "bin" if os.name == "nt" else "lib"
 
 
 def _fake_installed_cmake_package(prefix):
@@ -428,7 +434,7 @@ class OfficialBindingTests(unittest.TestCase):
 
     def test_irsdk_dir_prefix_and_cmake_layouts_are_discovered(self):
         prefix = _fake_sdk_prefix(self.enterContext(tempfile.TemporaryDirectory()))
-        expected_library_dir = (prefix / "bin").resolve()
+        expected_library_dir = (prefix / _platform_library_subdir()).resolve()
         bindings = (prefix / "bindings" / "python").resolve()
 
         def assert_resolves_to_prefix():
@@ -458,11 +464,12 @@ class OfficialBindingTests(unittest.TestCase):
         archive = _fake_archive_cmake_package(self.enterContext(tempfile.TemporaryDirectory()))
         archive_bindings = (archive / "bindings" / "python").resolve()
         with _patched_sdk_env(IRSDK_DIR=str(archive / "cmake")):
-            self.assertEqual(Path(sdk.default_sdk_dir()).resolve(), (archive / "bin").resolve())
+            self.assertEqual(Path(sdk.default_sdk_dir()).resolve(),
+                             (archive / _platform_library_subdir()).resolve())
             self.assertEqual([Path(path).resolve() for path in sdk.irsdk_search_paths()],
                              [archive_bindings])
             self.assertEqual(Path(sdk._requested_library_dir(archive / "cmake")).resolve(),
-                             (archive / "bin").resolve())
+                             (archive / _platform_library_subdir()).resolve())
 
         # 4) IR_SDK_ROOT is honoured the same way
         with _patched_sdk_env(IR_SDK_ROOT=str(prefix)):

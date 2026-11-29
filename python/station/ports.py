@@ -72,6 +72,10 @@ class DirectInstrumentPort:
     def set_power_output(self, device_id, device_cfg, channel, enabled, **_ignored):
         return self._bench_fn().set_power_output(device_id, device_cfg, channel, enabled)
 
+    def current_lease_id(self, _resource_type, _device_id, _channel=None):
+        """Direct ports own the endpoint in-process: there is no Hub lease to track."""
+        return None
+
     def read_dmm(self, device_id, device_cfg):
         return self._bench_fn().read_dmm(device_id, device_cfg)
 
@@ -229,6 +233,16 @@ class HubInstrumentPort:
     def has_lease(self, resource_type: str, device_id: str, channel: int | None = None) -> bool:
         with self._lock:
             return (resource_type, device_id, channel) in self._leases
+
+    def current_lease_id(self, resource_type, device_id, channel=None):
+        """Lease identity currently held for this endpoint (``None`` when none).
+
+        Needed to tell "the lease we already had" apart from "the lease a failed write acquired",
+        so a failure path retires exactly the one it created and never someone else's.
+        """
+        with self._lock:
+            lease = self._leases.get((resource_type, device_id, channel))
+            return lease["lease_id"] if lease else None
 
     def has_active_leases(self) -> bool:
         """True when this client still holds Hub leases (an isolated local release would orphan)."""

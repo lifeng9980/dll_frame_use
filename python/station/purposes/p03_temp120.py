@@ -42,9 +42,8 @@ def run(ctx):
             "capture": result.to_summary(),
         }
         curves.append({**result.to_summary(), "phase": f"picture_{int(target_dn)}"})
-    ctx.state.update({"Tint3": tint3, "Gpol3": gpol3, "high_temp_c": target_c})
-    ctx.state.save()
     return {
+        "state_commit": {"patch": {"Tint3": tint3, "Gpol3": gpol3, "high_temp_c": target_c}, "record": {"purpose": "p03"}},
         "status": "ok",
         "high_temp_c": target_c,
         "blackbody_set": bb_set,

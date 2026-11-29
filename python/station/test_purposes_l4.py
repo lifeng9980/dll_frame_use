@@ -27,12 +27,12 @@ if str(STATION_DIR) not in sys.path:
 from bench import Bench, commands  # noqa: E402
 from purposes import artifacts, common, providers, purpose_module  # noqa: E402
 from station_core import Station  # noqa: E402
-from sdk_binding import default_sdk_dir  # noqa: E402
+from sdk_binding import _library_names, default_sdk_dir  # noqa: E402
 
 # Unified discovery so ``$env:IRSDK_DIR`` alone never loads a different SDK directory.
 SDK_BIN_DIR = Path(default_sdk_dir())
 _MISSING = object()  # 'drop this metadata key' sentinel
-SDK_READY = (SDK_BIN_DIR / "IR_analysis.dll").is_file() and (SDK_BIN_DIR / "IR_station.dll").is_file()
+SDK_READY = all((SDK_BIN_DIR / name).is_file() for name in _library_names())
 
 
 class FakeBinding:
@@ -67,6 +67,33 @@ class FakeStation:
     # ---- power (role bindings)
     def supply(self, role):
         return FakeBinding(self, role)
+
+    def note_session_dut(self, dut_id):
+        self.session_dut_id = dut_id
+
+    # ---- S04/S07 health evidence (mirrors Station.power_session_health; the real contract is
+    # exercised against a real Station in test_station_layers).
+    def power_session_health(self, *, steps=None, expected_profile_hash=None,
+                             expected_dut_id=None):
+        reason = None
+        if getattr(self, "state", "READY") in ("PAUSED", "AWAITING_RETEST_DECISION", "TEARDOWN",
+                                               "CLOSED", "HANDOFF_PENDING", "RUNNING"):
+            reason = f"工位状态 {self.state} 不允许普通测量"
+        elif getattr(self, "write_uncertain", False):
+            reason = "上次寄存器写入状态未知 (write_uncertain)"
+        elif not getattr(self, "applied", None):
+            reason = "本次会话语义中没有完整的初始化证据"
+        elif expected_dut_id is not None and getattr(self, "session_dut_id", expected_dut_id) != expected_dut_id:
+            reason = "会话 DUT 与本次不一致"
+        else:
+            for name, state in self.states.items():
+                if not state.get("enabled"):
+                    reason = f"{name} 读回未开启，不能视为健康保电"
+                    break
+                if state.get("current") is None:
+                    reason = f"{name} 电流读回无效"
+                    break
+        return {"healthy": reason is None, "reason": reason, "checks": {}}
 
     def output(self, role, enabled):
         state = self.states[role]
@@ -158,7 +185,7 @@ class FakeStation:
 
     # ---- detector / camera (delegate to the bench, like Station's guarded ops)
     def initialize_detector(self, steps, settings, profile_data, *, acknowledge_uncertain=False,
-                            log_fn=None, cancel_event=None):
+                            log_fn=None, cancel_event=None, dut_id=None):
         det_id, det_cfg = self._detector()
         written = []
         for step in steps:
@@ -212,7 +239,7 @@ class RecordingProvider:
         self.captures = 0
         self.fail_capture = False
 
-    def initialize(self, ctx):
+    def initialize(self, ctx, dut_id=None):
         self.calls.append(("initialize",))
 
     def set_blackbody(self, ctx, target_c):
@@ -302,22 +329,28 @@ def _power_on(station):
         station.states[role].update(enabled=True, voltage=12.0, current=current)
 
 
-def _context(case, *, provider, argv_extra=()):
+def _context(case, *, provider, argv_extra=(), target="sim-fpa", replay=False):
     temp = Path(case.enterContext(tempfile.TemporaryDirectory()))
     profile = temp / "profile.jsonc"
     profile.write_text('{"schema_version":1,"detector":{"id":"test"}}', encoding="utf-8")
-    bench = Bench({"sdk_dir": str(SDK_BIN_DIR), "raw_source": str(temp / "replay"), "camera": "FX3"})
+    bench_cfg = {"sdk_dir": str(SDK_BIN_DIR), "camera": "FX3"}
+    if replay:
+        bench_cfg["raw_source"] = str(temp / "replay")
+    bench = Bench(bench_cfg)
     station = FakeStation(make_config(temp, profile), bench)
     case.addCleanup(station.close)
-    argv = ["--target", "sim-fpa", "--fast", "--power-wait-s", "0", "--out-dir", str(temp / "out"),
+    # ``FORMAL`` asks for a formal (non-fast) run: fast is diagnostic-only.
+    fast_flag = [] if "FORMAL" in argv_extra else ["--fast"]
+    extra = [item for item in argv_extra if item != "FORMAL"]
+    argv = ["--target", target, *fast_flag, "--power-wait-s", "0", "--out-dir", str(temp / "out"),
             "--state-file", str(temp / "state.json"), "--sdk-dir", str(SDK_BIN_DIR),
-            "--frames", "2", "--discard", "0", *argv_extra]
+            "--frames", "2", "--discard", "0", *extra]
     ctx = common.build_context(argv, station=station, provider=provider, log=lambda _m: None)
     ctx.temp = temp
     return ctx
 
 
-@unittest.skipUnless(SDK_READY, f"SDK release bin not found: {SDK_BIN_DIR}")
+@unittest.skipUnless(SDK_READY, f"SDK library pair not found: {SDK_BIN_DIR}")
 class RestartReplay(unittest.TestCase):
     def _run(self, ctx, *, raise_inside=False):
         def run_fn(current):
@@ -376,7 +409,93 @@ class RestartReplay(unittest.TestCase):
         self.assertEqual(state["retest_of"], "p01#7")
         self.assertEqual(state["restart_history"][-1]["retest_of"], "p01#7")
         self.assertEqual(state["last_restart"]["applied"], ["blackbody", "gpol", "timing"])
-        self.assertEqual(state["last_restart"]["status"], "ok")
+        self.assertEqual(state["last_restart"]["restart_point"]["step_name"], "capture")
+
+
+    def test_healthy_reacquire_keeps_power_and_skips_reinit(self):
+        """S04/S07 first slice: a provably healthy session is reused -- no OFF/ON, no close/reopen,
+        no full re-init; only the explicitly declared measurement conditions are rebuilt."""
+        provider = RecordingProvider()
+        ctx = _context(self, provider=provider)
+        _power_on(ctx.station)
+        # Prove the session: both rails ON with finite current and a complete init evidence set.
+        ctx.station.applied = {step: [["00", "aa"]] for step in ("voltage", "clock", "config",
+                                                                 "timing", "sample", "phase")}
+        ctx.station.detector_ready_after = 0.0
+        point = common.RestartPoint(purpose_id="p02", step_name="capture", reason="保电复测",
+                                    blackbody_c=None, gpol_v=1.25,
+                                    integration_us=900, frame_hz=50,
+                                    require_power_cycle=False)
+
+        health = ctx.station.power_session_health()
+        self.assertTrue(health["healthy"], health)
+
+        summary = common.retest_purpose(ctx, "p02", "关断测试",
+                                        lambda _c: {"status": "ok", "measured": True},
+                                        point, retest_of="p02#11",
+                                        healthy_reacquire=True)
+        actions = [entry["action"] for entry in summary["power_cycle_audit"]]
+        self.assertIn("reacquire_health", actions)
+        self.assertIn("reacquire_skip_init", actions)
+        self.assertNotIn("close_detector", actions, "健康复用不得关闭/重开连接")
+        self.assertNotIn("safe_on", actions, "健康复用不得上下电")
+        self.assertNotIn("safe_off", actions)
+        # Only the declared measurement conditions are replayed (no blackbody, no init, no capture).
+        calls = [call for call in provider.calls
+                 if call[0] in ("set_blackbody", "set_gpol", "apply_timing", "initialize")]
+        self.assertEqual([c[0] for c in calls], ["set_gpol", "apply_timing"],
+                         f"只允许重建明示条件: {calls}")
+        self.assertEqual(provider.captures, 0)
+
+    def test_unknown_health_is_refused_with_evidence(self):
+        """Default deny: write_uncertain / isolated / missing init evidence / unreadable rail."""
+        cases = {
+            "write_uncertain": lambda st: setattr(st, "write_uncertain", True),
+            "no_init_evidence": lambda st: setattr(st, "applied", {}),
+            "blocked_state": lambda st: setattr(st, "state", "PAUSED"),
+        }
+        for name, breaker in cases.items():
+            with self.subTest(case=name):
+                provider = RecordingProvider()
+                ctx = _context(self, provider=provider)
+                _power_on(ctx.station)
+                ctx.station.applied = {step: [] for step in ("voltage", "clock", "config",
+                                                            "timing", "sample", "phase")}
+                ctx.station.detector_ready_after = 0.0
+                breaker(ctx.station)
+                health = ctx.station.power_session_health()
+                self.assertFalse(health["healthy"], f"{name} 不得判为健康: {health}")
+                self.assertTrue(health["reason"])
+                point = common.RestartPoint(purpose_id="p02", step_name="capture", reason="x",
+                                            blackbody_c=None, gpol_v=1.25,
+                                            integration_us=900, frame_hz=50,
+                                            require_power_cycle=False)
+                with self.assertRaisesRegex(RuntimeError, "健康保电会话"):
+                    common.retest_purpose(ctx, "p02", "关断测试",
+                                          lambda _c: {"status": "ok"}, point,
+                                          healthy_reacquire=True)
+                self.assertEqual([c for c in provider.calls
+                                  if c[0] in ("set_blackbody", "set_gpol", "apply_timing")], [],
+                                 "拒绝时不得重放任何条件")
+
+
+    def test_dut_mismatch_is_refused_before_any_provider_write(self):
+        """健康复用还要求同一 DUT：不匹配时必须在 provider.prepare 之前拒绝。"""
+        provider = RecordingProvider()
+        ctx = _context(self, provider=provider)
+        _power_on(ctx.station)
+        ctx.station.applied = {step: [] for step in ("voltage", "clock", "config", "timing",
+                                                    "sample", "phase")}
+        ctx.station.detector_ready_after = 0.0
+        ctx.dut_id, ctx.dut_id_source = "DUT-B", "explicit"
+        ctx.state.set("dut_id", "DUT-A")
+        point = common.RestartPoint(purpose_id="p02", step_name="capture", reason="x",
+                                    blackbody_c=None, gpol_v=1.25,
+                                    integration_us=900, frame_hz=50, require_power_cycle=False)
+        with self.assertRaisesRegex(RuntimeError, "健康保电会话"):
+            common.retest_purpose(ctx, "p02", "关断测试", lambda _c: {"status": "ok"}, point,
+                                  healthy_reacquire=True)
+        self.assertEqual(provider.calls, [], "拒绝必须先于任何 provider 写动作（含 prepare）")
 
     def test_require_power_cycle_false_keeps_power_but_replays_initialisation(self):
         provider = RecordingProvider()
@@ -475,6 +594,169 @@ class RestartReplay(unittest.TestCase):
         self.assertFalse(ctx.station.states["cooler_power"]["enabled"])
         self.assertEqual(summary["status"], "ok")
 
+
+
+
+    def test_strict_live_quality_matrix_rejects_unproven_and_contradictory_caches(self):
+        """Stage gate: formal P08/P10/P11 on the same cache — only trustworthy quality evidence is
+        accepted; fast / unknown / malformed / contradictory shapes are refused with zero device I/O."""
+        shapes = {
+            "formal": {"fast_mode": False, "quality_level": "formal", "expect": True},
+            "fast_true": {"fast_mode": True, "quality_level": "diagnostic_fast", "expect": False},
+            "unknown": {"expect": False},
+            "string_bool": {"fast_mode": "true", "quality_level": "diagnostic_fast", "expect": False},
+            "contradictory": {"fast_mode": False, "quality_level": "diagnostic_fast",
+                              "expect": False},
+        }
+        for purpose_id in ("p08", "p10", "p11"):
+            for name, shape in shapes.items():
+                with self.subTest(purpose=purpose_id, shape=name):
+                    ctx = _context(self, provider=RecordingProvider(), argv_extra=("FORMAL",),
+                                   target="live")
+                    station = ctx.station
+                    ctx.dut_id, ctx.dut_id_source = "DUT-LIVE-01", "explicit"
+                    op_npz = Path(ctx.temp) / f"op_{name}_{purpose_id}.npz"
+                    meta = common.build_operating_point_meta(
+                        ctx, integration_us=1000, frame_hz=25, gpol_v=1.0,
+                        blackbody_actual_c=common.OPERATING_POINT_TEMPERATURES_C, geometry=[4, 4])
+                    for field in ("fast_mode", "quality_level"):
+                        meta.pop(field, None)
+                    for key, value in shape.items():
+                        if key != "expect":
+                            meta[key] = value
+                    np.savez(op_npz, v1_mean=np.full((4, 4), 1000.0),
+                             v2_mean=np.full((4, 4), 1100.0),
+                             vm_mean=np.full((4, 4), 1050.0),
+                             v1_noise=np.full((4, 4), 5.0),
+                             meta_json=np.array(json.dumps(meta, sort_keys=True)))
+
+                    maps, status = common.validate_operating_point_cache(
+                        ctx, purpose_id=purpose_id, integration_us=1000, frame_hz=25,
+                        gpol_v=1.0, cache_path=op_npz)
+                    if shape["expect"]:
+                        self.assertIsNotNone(maps, f"{purpose_id}/{name} 应接受: {status!r}")
+                        self.assertTrue(status["accepted"])
+                    else:
+                        self.assertIsNone(maps, f"{purpose_id}/{name} 必须拒绝: {status!r}")
+                        self.assertFalse(status["accepted"])
+                        self.assertIsNotNone(status["cache_rejected_reason"])
+                    self.assertEqual(station.output_order, [], "质量校验不得触发上下电")
+                    self.assertEqual(station.detector_close_count, 0)
+
+    def test_fast_cache_is_rejected_for_a_formal_consumer(self):
+        """Quality gate: a cache whose meta declares ``fast_mode=True`` is diagnostic only."""
+        from unittest.mock import patch as _patch
+
+        def write_cache(owner, name):
+            meta = common.build_operating_point_meta(
+                owner, integration_us=1000, frame_hz=25, gpol_v=1.0,
+                blackbody_actual_c=common.OPERATING_POINT_TEMPERATURES_C, geometry=[4, 4])
+            meta["fast_mode"] = True
+            meta["quality_level"] = "diagnostic_fast"
+            path = Path(owner.temp) / name
+            np.savez(path, v1_mean=np.full((4, 4), 1000.0), v2_mean=np.full((4, 4), 1100.0),
+                     vm_mean=np.full((4, 4), 1050.0),
+                     meta_json=np.array(json.dumps(meta, sort_keys=True)))
+            return path
+
+        # Formal (non-fast) consumer: a diagnostics sample is never evidence.
+        formal = _context(self, provider=RecordingProvider(), argv_extra=("FORMAL",),
+                          target="live")
+        self.assertFalse(formal.fast)
+        formal.dut_id, formal.dut_id_source = "DUT-LIVE-01", "explicit"
+        formal_npz = write_cache(formal, "op_fast_formal.npz")
+        maps, status = common.load_operating_point(
+            formal, integration_us=1000, frame_hz=25, gpol_v=1.0, cache_path=formal_npz)
+        self.assertIsNone(maps, f"正式消费者不得读取快测诊断缓存: {status!r}")
+        self.assertFalse(status["accepted"])
+        self.assertIn("fast", str(status["reason"]))
+
+        # The diagnostic (fast) chain keeps working on its own evidence.
+        fast = _context(self, provider=RecordingProvider())
+        self.assertTrue(fast.fast)
+        fast.dut_id, fast.dut_id_source = "DUT-LIVE-01", "explicit"
+        fast_npz = write_cache(fast, "op_fast_reader.npz")
+        maps_fast, status_fast = common.load_operating_point(
+            fast, integration_us=1000, frame_hz=25, gpol_v=1.0, cache_path=fast_npz)
+        self.assertIsNotNone(maps_fast, status_fast)
+
+    def test_retest_is_refused_by_the_same_preflight_as_a_formal_run(self):
+        """F06 red probes: live+replay and live without an authoritative DUT must be refused by the
+        retest entry exactly like the formal entry -- zero hardware, zero shared-state write."""
+        point = common.RestartPoint(purpose_id="p01", step_name="capture", reason="重测",
+                                    blackbody_c=20.0, gpol_v=1.1,
+                                    integration_us=800, frame_hz=50)
+
+        cases = {
+            "live_replay": ("live", {"replay": True}),
+            "live_no_dut": ("live", {"replay": False}),
+        }
+        for name, (target, flags) in cases.items():
+            with self.subTest(case=name):
+                provider = RecordingProvider()
+                ctx = _context(self, provider=provider, target=target,
+                               replay=flags["replay"])
+                ctx.state.path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "state.json"
+                before = ctx.state.snapshot()
+                with self.assertRaises((common.BlackbodyPreflightError, common.DutIdentityError)):
+                    common.retest_purpose(ctx, "p01", "室温测试", lambda _c: {"status": "ok"}, point)
+                self.assertEqual(provider.captures, 0, f"{name}: 不得采集")
+                self.assertEqual(ctx.station.output_order, [], f"{name}: 不得上下电")
+                self.assertEqual([c for c in provider.calls
+                                  if c[0] in ("set_blackbody", "set_gpol", "apply_timing",
+                                              "initialize")], [],
+                                 f"{name}: 不得重放硬件前置条件")
+                self.assertFalse(Path(ctx.state.path).exists(), f"{name}: 不得写共享状态")
+                self.assertEqual(ctx.state.snapshot(), before)
+
+    def test_successful_retest_publishes_the_restart_with_the_state_commit(self):
+        provider = RecordingProvider()
+        ctx = _context(self, provider=provider)
+        point = common.RestartPoint(purpose_id="p02", step_name="capture", reason="保电重测",
+                                    blackbody_c=20.0, gpol_v=1.1,
+                                    integration_us=800, frame_hz=50)
+        summary = common.retest_purpose(
+            ctx, "p02", "关断测试",
+            lambda _c: {"status": "ok", "state_commit": {"patch": {"Tint0": 4321},
+                                                         "record": {"purpose": "p02"}}},
+            point, retest_of="p02#9")
+        state = json.loads(Path(ctx.state.path).read_text(encoding="utf-8"))
+        self.assertEqual(state["Tint0"], 4321, "run_fn 的候选必须保留")
+        self.assertEqual(state["retest_of"], "p02#9")
+        self.assertEqual(state["last_restart"]["applied"], ["blackbody", "gpol", "timing"])
+        self.assertEqual(state["published"]["p02"]["retest_of"], "p02#9")
+        self.assertIn("restart_point", summary)
+
+    def test_offline_retest_never_replays_hardware_preconditions(self):
+        provider = RecordingProvider()
+        ctx = _context(self, provider=provider)
+
+        # The verdict comes from preflight (recompute classification), not from a hand-set flag:
+        # ``purpose_preflight`` refreshes it on every call.
+        real_preflight = common.purpose_preflight
+
+        def offline_verdict(current, purpose_id):
+            current.offline_analysis = True
+            current.offline_analysis_status = {"ok": True, "reason": "validated_archive"}
+            return current.offline_analysis_status
+
+        with patch.object(common, "purpose_preflight", side_effect=offline_verdict):
+            summary = common.retest_purpose(ctx, "p02", "关断测试", lambda _c: {"status": "ok"},
+                                            common.RestartPoint(
+                                                purpose_id="p02", step_name="capture",
+                                                reason="离线重算", blackbody_c=20.0, gpol_v=1.1,
+                                                integration_us=800, frame_hz=50))
+
+        actions = [entry["action"] for entry in summary["power_cycle_audit"]]
+        self.assertIn("restart_skipped_offline", actions)
+        self.assertNotIn("restart_blackbody_set", actions)
+        self.assertNotIn("restart_gpol", actions)
+        self.assertNotIn("restart_timing", actions)
+        self.assertNotIn("safe_on", actions)
+        self.assertEqual([c for c in provider.calls
+                          if c[0] in ("set_blackbody", "set_gpol", "apply_timing", "initialize")], [],
+                         "离线重测不得重放硬件前置条件")
+
     def test_failure_still_records_the_restart_traceability(self):
         provider = RecordingProvider()
         ctx = _context(self, provider=provider)
@@ -487,9 +769,9 @@ class RestartReplay(unittest.TestCase):
         self.assertEqual(saved["restart_point"]["step_name"], "capture")
         self.assertEqual(saved["retest_of"], "p01#7")
         self.assertEqual(saved["restart_applied"][-1]["action"], "timing")
-        state = json.loads(Path(ctx.state.path).read_text(encoding="utf-8"))
-        self.assertEqual(state["last_restart"]["status"], "error")
-        self.assertEqual(state["restart_point"]["reason"], "RMS 超差重测")
+        # F06: the failed retest keeps its trace in the attempt and publishes no shared state.
+        self.assertFalse(Path(ctx.state.path).exists(),
+                         "失败重测不得写 state.json（审计只入 attempt）")
 
     def test_half_declared_timing_is_rejected_before_any_write(self):
         provider = RecordingProvider()
@@ -946,7 +1228,8 @@ class StationRoutedLiveProvider(unittest.TestCase):
         station = ctx.station
         station.initialize_detector = (
             lambda steps, settings, profile_data, acknowledge_uncertain=False, log_fn=None,
-            cancel_event=None: calls.append(("initialize_detector", list(steps), cancel_event)))
+            cancel_event=None, dut_id=None:
+            calls.append(("initialize_detector", list(steps), cancel_event)))
         station.set_gpol = (
             lambda gpol_v, cancel_event=None: calls.append(("set_gpol", float(gpol_v), cancel_event)))
         station.apply_timing = (
@@ -1161,7 +1444,7 @@ class ZeroCopyProviderCapture(unittest.TestCase):
 
     def test_sim_provider_keep_false_returns_no_pixels(self):
         if not SDK_READY:
-            self.skipTest(f"SDK release bin not found: {SDK_BIN_DIR}")
+            self.skipTest(f"SDK library pair not found: {SDK_BIN_DIR}")
         provider = common.SimProvider(SDK_BIN_DIR)
         try:
             result = provider.capture(None, integration_us=1000, frame_hz=50, gpol_v=1.0,
@@ -1767,7 +2050,7 @@ class CacheIdentityContract(unittest.TestCase):
         station = FakeStation(config, bench)
         self.addCleanup(station.close)
         ctx = common.build_context(
-            ["--target", "live", "--fast", "--power-wait-s", "0", "--allow-live-recapture",
+            ["--target", "live", "--power-wait-s", "0", "--allow-live-recapture",
              "--dut-id", "DUT-TEST-001",
              "--out-dir", str(Path(temp) / "out"), "--sdk-dir", str(SDK_BIN_DIR)],
             station=station, provider=provider, log=lambda _m: None)
@@ -1835,9 +2118,13 @@ class DutRegistration(unittest.TestCase):
         state_file = Path(temp) / "state.json"
         if seed_state:
             state_file.write_text(json.dumps(seed_state), encoding="utf-8")
-        argv = ["--target", target, "--fast", "--power-wait-s", "0",
+        # ``FORMAL`` in ``argv_extra`` asks for a formal (non-fast) recapture run: fast is
+        # diagnostic-only and is refused for an authorised on-site re-capture.
+        fast_flag = [] if "FORMAL" in argv_extra else ["--fast"]
+        extra = [item for item in argv_extra if item != "FORMAL"]
+        argv = ["--target", target, *fast_flag, "--power-wait-s", "0",
                 "--out-dir", str(Path(temp) / "out"), "--state-file", str(state_file),
-                "--sdk-dir", str(SDK_BIN_DIR), *argv_extra]
+                "--sdk-dir", str(SDK_BIN_DIR), *extra]
         ctx = common.build_context(argv, station=station, provider=RecordingProvider(),
                                    log=lambda _m: None)
         self.addCleanup(common.stop_sim_blackbody)
@@ -1860,7 +2147,10 @@ class DutRegistration(unittest.TestCase):
                                   seed_state={"dut_id": "DUT-OLD-001"})
         self.assertEqual(ctx.dut_id, "DUT-NEW-002", "本次登记必须覆盖旧 state")
         self.assertEqual(ctx.dut_id_source, "explicit")
-        self.assertEqual(ctx.state.get("dut_id"), "DUT-NEW-002", "state 必须同步，避免下次静默复用")
+        self.assertEqual(ctx.dut_state_pending["dut_id"], "DUT-NEW-002",
+                         "身份变更暂存，随合法提交发布（拒绝时零写）")
+        self.assertEqual(ctx.state.get("dut_id"), "DUT-OLD-001",
+                         "暂存阶段不得提前改写共享状态")
         self.assertEqual(ctx.dut_state_conflict["previous"], "DUT-OLD-001")
         summary = common.execute_purpose("p13", "停机", purpose_module("p13").run, ctx,
                                          power_off_only=True)
@@ -1883,7 +2173,12 @@ class DutRegistration(unittest.TestCase):
         self.assertEqual(resolved, ("DUT-BENCH-004", "config"))
 
     def test_suite_and_single_purpose_argv_carry_the_registration(self):
-        import gui
+        try:
+            import gui
+        except ModuleNotFoundError as error:
+            if error.name != "PySide6":
+                raise
+            self.skipTest("gui.py needs PySide6; the argv builder itself is Qt-free")
         import purposes.run_all_purposes as run_all
         kind, argv = gui.build_purpose_argv(["p01"], target="live", dut_id="DUT-X9")
         self.assertEqual(kind, "purpose")
@@ -1911,7 +2206,8 @@ class DutRegistration(unittest.TestCase):
             common.purpose_preflight(ctx, "p07")
         recapture, recapture_station = self._ctx(
             Path(self.enterContext(tempfile.TemporaryDirectory())),
-            argv_extra=("--allow-live-recapture",), seed_state={"dut_id": "OLD-DUT"})
+            argv_extra=("--allow-live-recapture", "FORMAL"),
+            seed_state={"dut_id": "OLD-DUT"})
         for purpose_id in ("p08", "p10", "p11"):
             with self.subTest(purpose=purpose_id):
                 with self.assertRaisesRegex(common.DutIdentityError, "持久 state|未登记"):
@@ -2241,7 +2537,7 @@ class BlackbodyContract(unittest.TestCase):
         self.assertFalse(summary["meta"]["counts_as_live_measurement"])
         self.assertTrue(summary["meta"]["offline_analysis"])
 
-    @unittest.skipUnless(SDK_READY, f"SDK release bin not found: {SDK_BIN_DIR}")
+    @unittest.skipUnless(SDK_READY, f"SDK library pair not found: {SDK_BIN_DIR}")
     def test_p10_offline_analysis_consumes_the_validated_archive_only(self):
         temp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         ctx, station = self._fake_ctx(temp, target="live")
@@ -2383,7 +2679,7 @@ class BlackbodyContract(unittest.TestCase):
 
         # Explicit test-strategy authorisation is the only way to allow on-site re-capture.
         allowed = common.build_context(
-            ["--target", "live", "--fast", "--power-wait-s", "0", "--allow-live-recapture",
+            ["--target", "live", "--power-wait-s", "0", "--allow-live-recapture",
              "--dut-id", "DUT-TEST-001",
              "--out-dir", str(Path(temp) / "out_allowed")],
             station=station, provider=RecordingProvider(), log=lambda _m: None)
@@ -2528,7 +2824,7 @@ class BlackbodyContract(unittest.TestCase):
         self.assertEqual(meta["measurement_class"], "hil")
         self.assertEqual(meta["blackbody_source"], "simulated")
 
-    @unittest.skipUnless(SDK_READY, f"SDK release bin not found: {SDK_BIN_DIR}")
+    @unittest.skipUnless(SDK_READY, f"SDK library pair not found: {SDK_BIN_DIR}")
     def test_set_and_read_blackbody_use_a_context_scoped_simulated_device(self):
         import copy
 
@@ -2571,7 +2867,7 @@ class BlackbodyContract(unittest.TestCase):
                                      log=lambda _m: None)
         self.assertEqual(station.output_order, [], "仿真黑体启动失败必须发生在任何电源动作之前")
 
-    @unittest.skipUnless(SDK_READY, f"SDK release bin not found: {SDK_BIN_DIR}")
+    @unittest.skipUnless(SDK_READY, f"SDK library pair not found: {SDK_BIN_DIR}")
     def test_consecutive_purposes_on_a_reused_station_reopen_the_new_simulator(self):
         import socket
 
