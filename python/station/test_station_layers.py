@@ -4013,5 +4013,106 @@ class RunWriteEvidenceProbe(unittest.TestCase):
 
 
 
+class StationRunSharedAttachReadOnly(unittest.TestCase):
+    """F06: shared + ``attach`` roles stay read-only through the *formal* ``Station.run`` path.
+
+    Real BenchHub + loopback fake supply (channels 1/2 of one instance).  The station attaches to
+    rails that another client already owns: it must read them **without** acquiring or releasing any
+    lease, must never write a rail/limit/register, and ``close()`` must leave the other client's
+    lease and the fake rails untouched.
+
+    Coverage note: the capture itself is a framework-testable fake (``_RecordingBench.capture``
+    replacement) - no RAW replay and no instrument is opened by this fixture.
+    """
+
+    def setUp(self):
+        import bench_hub
+
+        self.temp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.bench = _SharedBench({})
+        self.bench.output = {1: True, 2: True}
+        self.bench.current = {1: 0.25, 2: 0.50}
+        device_cfg = {"driver": "it6332a", "shared": True,
+                      "connection": {"type": "tcp", "host": "127.0.0.1", "tcp_port": 1}}
+        self.hub = bench_hub.BenchHub(
+            {"devices": {"pwr": device_cfg}},
+            port=0, token="attach-token", ledger_path=self.temp / "ledger.json",
+            watchdog_interval_s=0.05, bench_factory=lambda _cfg: self.bench)
+        self.hub.start()
+        self.addCleanup(self.hub.close)
+        hub_port = self.hub._server.server_address[1]
+        self.config = {
+            "output_dir": str(self.temp / "attempts"),
+            "profile": str(self.temp / "profile.jsonc"),
+            "capture_requires_detector_power": True,
+            "hub": {"host": "127.0.0.1", "port": hub_port, "token": "attach-token",
+                    "lease_ttl_s": 5.0, "request_timeout_s": 5.0},
+            "roles": {
+                "detector_power": {"device": "pwr", "channel": 1, "mode": "attach"},
+                "cooler_power": {"device": "pwr", "channel": 2, "mode": "attach"},
+            },
+            "devices": {"pwr": device_cfg},
+        }
+        Path(self.config["profile"]).write_text('{"schema_version":1,"detector":{"id":"test"}}',
+                                               encoding="utf-8")
+
+        # Another client owns the rails (a pre-existing lease that our station must not touch).
+        from ports import HubInstrumentPort
+        self.foreign = HubInstrumentPort(f"http://127.0.0.1:{hub_port}", token="attach-token",
+                                         client_id="foreign", lease_ttl_s=5.0, timeout_s=5.0)
+        self.addCleanup(self.foreign.close)
+        self.lease_keys = [("power", "pwr", channel) for channel in (1, 2)]
+        for key in self.lease_keys:
+            self.foreign.ensure_lease(*key, shutdown_owner="software")
+
+    def test_shared_attach_run_is_lease_and_write_free(self):
+        station = station_core.Station(self.config, lambda _message: None)
+        capture_bench = _RecordingBench()
+
+        def fake_capture(frames, discard):
+            capture_bench.calls.append(("capture", frames, discard))
+            return np.full((frames, 4, 4), 7, dtype=np.uint16), [], (7.0, 0.0), 1
+
+        capture_bench.capture = fake_capture
+        station.sdk = capture_bench
+        self.addCleanup(station.close)
+        port = station.hub_port()
+        requests = self.enterContext(patch.object(port, "_request", wraps=port._request))
+        output_writes = self.enterContext(patch.object(
+            self.bench, "set_power_output", wraps=self.bench.set_power_output))
+        original_ids = [self.foreign.current_lease_id(*key) for key in self.lease_keys]
+        self.assertTrue(all(original_ids))
+
+        roles = ("detector_power", "cooler_power")
+        before = [station.supply(role).read()["current"] for role in roles]
+        self.assertEqual(before, [0.25, 0.50])
+        _, report, attempt = station.run([], {"frames": 2, "discard": 0},
+                                         self.config["profile"], archive_raw=False)
+        self.assertEqual([station.supply(role).read()["current"] for role in roles], before)
+        for role in roles:
+            self.assertIsNone(station.power_lease_id(role))
+        station.close()
+
+        self.assertEqual(capture_bench.calls, [("capture", 2, 0), ("close",)])
+        archived = json.loads((attempt / "result.json").read_text(encoding="utf-8"))
+        self.assertEqual(report["status"], "ok")
+        self.assertEqual(archived["status"], "ok")
+        self.assertEqual(archived["valid_frames"], 2)
+        reads = []
+        for request in requests.call_args_list:
+            method, path, body = request.args
+            self.assertEqual((method, path), ("POST", "/power/read"))
+            self.assertEqual(body["device_id"], "pwr")
+            self.assertIsNone(body["lease_id"])
+            reads.append(body["channel"])
+        self.assertEqual(reads, [1, 2, 1, 1, 2])
+        # A real Hub heartbeat verifies both original lease IDs after the station has closed.
+        self.foreign.verify_leases_active(self.lease_keys)
+        self.assertEqual([self.foreign.current_lease_id(*key) for key in self.lease_keys],
+                         original_ids)
+        output_writes.assert_not_called()
+        self.assertEqual(self.bench.output, {1: True, 2: True})
+        self.assertEqual(self.bench.current, {1: 0.25, 2: 0.50})
+
 if __name__ == "__main__":
     unittest.main()
