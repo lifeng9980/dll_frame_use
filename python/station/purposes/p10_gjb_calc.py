@@ -24,11 +24,37 @@ def _expected_temperatures(calc):
     return {"v1": float(calc.t0_c), "v2": float(calc.t1_c), "vm": float(calc.tm_c)}
 
 
+def _analysis_conditions(ctx):
+    return (DEFAULT_FRAME_HZ, float(ctx.state.get("Gpol0", 1.0)),
+            int(ctx.state.get("Tint0", 1000)))
+
+
+def preflight(ctx):
+    """Validate the archived operating point **now** (no hardware, no power cycle).
+
+    A formal live analysis run may only recompute from a valid archive: a missing/stale/corrupt
+    cache is refused up-front instead of power-cycling the bench and silently re-capturing.
+    The loader memo makes the accepted payload the exact one ``run`` consumes.
+    """
+    analysis = common.load_analysis_config(ctx.options.analysis_config)
+    temperatures = _expected_temperatures(analysis.calc_params)
+    frame_hz, gpol, tint = _analysis_conditions(ctx)
+    maps, status = _load_state_maps(ctx, frame_hz=frame_hz, gpol_v=gpol, integration_us=tint,
+                                    expected_temperatures=temperatures)
+    if maps is None:
+        return {"ok": False,
+                "reason": f"运行点缓存不可用: {status.get('cache_rejected_reason') or status.get('reason')}"}
+    return {"ok": True, "source": "state_npz", "op_npz": status.get("op_npz"),
+            "temperatures_c": dict(temperatures),
+            "cache_measurement_class": (status.get("meta") or {}).get("measurement_class")}
+
+
 def _load_state_maps(ctx, *, frame_hz, gpol_v, integration_us, expected_temperatures):
     maps, cache_status = common.validate_operating_point_cache(
         ctx, purpose_id=PURPOSE_ID, integration_us=integration_us, frame_hz=frame_hz,
         gpol_v=gpol_v, keys=("v1_mean", "v2_mean", "vm_mean", "v1_noise"),
-        expected_temperatures=expected_temperatures)
+        expected_temperatures=expected_temperatures,
+        expected_geometry=ctx.expected_geometry())
     if maps is None:
         return None, cache_status
     return {"v1": maps["v1_mean"], "v2": maps["v2_mean"],
@@ -66,6 +92,11 @@ def run(ctx):
                                          expected_temperatures=temperatures)
     source = cache_status["source"]
     if maps is None:
+        # Offline-first: a run already classified as a pure recompute must never capture on-site,
+        # even if the archive vanished between preflight and run.
+        common.require_offline_evidence(
+            ctx, PURPOSE_ID,
+            cache_status.get("cache_rejected_reason") or cache_status.get("reason"))
         maps = _capture_maps(ctx, frame_hz=frame_hz, gpol_v=gpol, integration_us=tint,
                              temperatures=temperatures)
         source = "live_capture"
@@ -88,9 +119,9 @@ def run(ctx):
     gb = analysis_api.evaluate_gb_maps(dll, maps["v1"], maps["v2"], maps["vn"],
                                        calc, analysis.gb_criteria)
     gb.pop("masks", None)
-    bb_role = ctx.role("blackbody")
-    bb_id = bb_role.get("device") if bb_role else None
-    bb_source = (ctx.device(bb_id).get("source") if bb_id else None) or "real"
+    # Provenance comes from the context (configured real/manual/simulated or explicit HIL), never
+    # from a defaulted "real" label.
+    bb_source = ctx.blackbody_source_label()
     gjb_alarm = False
     try:
         gjb = analysis_api.evaluate_gjb_maps(dll, maps["v1"], maps["v2"], maps["vn"], maps["vm"],
@@ -114,6 +145,7 @@ def run(ctx):
     return {
         "status": "ok",
         "source": source,
+        "cache_measurement_class": (cache_status.get("meta") or {}).get("measurement_class"),
         "operating_point_cache": cache_status,
         "cache_rejected_reason": cache_status.get("cache_rejected_reason"),
         "analysis_config": str(ctx.options.analysis_config),

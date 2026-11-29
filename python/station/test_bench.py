@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import bench as bench_module
 from bench import Bench, commands, read_profile
 from sdk_binding import default_sdk_dir
 
@@ -95,6 +96,156 @@ class WireFormat(unittest.TestCase):
                 self.assertNotEqual(p1.ctypes.data, p3.ctypes.data)
             finally:
                 bench.close()
+
+
+
+class _SdkStatusError(RuntimeError):
+    """Official-shaped SDK status error: only ``.status`` is authoritative."""
+
+    def __init__(self, function, status, text):
+        self.function = function
+        self.status = int(status)
+        self.code = self.status
+        self.text = text
+        super().__init__(f"{function} ({self.status}) [x] {text}")
+
+
+class CloseDeviceContract(unittest.TestCase):
+    """``IR_CloseDevice`` five-status decision table (approved 2026-11-29 SDK package)."""
+
+    def _bench(self, *, status=None, failing=False, text="driver refused"):
+        bench = Bench.__new__(Bench)
+        bench.handles = {"dev": "H1"}
+        bench.handle_payloads = {"dev": "PAYLOAD"}
+        bench._op_locks = {}
+        bench.camera = None
+        seen = []
+
+        def call(function, *args):
+            if function != "IR_CloseDevice":
+                raise AssertionError(function)
+            seen.append(args[0])
+            if failing:
+                raise _SdkStatusError(function, status, text)
+            return 0
+
+        bench.call = call
+        return bench, seen
+
+    def test_ok_evicts_the_handle_and_payload(self):
+        bench, seen = self._bench()
+        self.assertTrue(bench.close_device("dev"))
+        self.assertEqual(seen, ["H1"])
+        self.assertNotIn("dev", bench.handles)
+        self.assertNotIn("dev", bench.handle_payloads)
+
+    def test_io_error_consumes_the_handle_but_is_never_success_or_off(self):
+        bench, _seen = self._bench(status=bench_module.CLOSE_DEVICE_IO_ERROR, failing=True)
+        with self.assertRaises(bench_module.DeviceCloseError) as raised:
+            bench.close_device("dev")
+        self.assertEqual(raised.exception.status, bench_module.CLOSE_DEVICE_IO_ERROR)
+        self.assertTrue(raised.exception.evicted)
+        self.assertNotIn("dev", bench.handles, "IO_ERROR 已消费句柄，必须淘汰缓存")
+        self.assertIn("status=6", str(raised.exception))
+
+    def test_invalid_handle_evicts(self):
+        bench, _seen = self._bench(status=bench_module.CLOSE_DEVICE_INVALID_HANDLE, failing=True)
+        with self.assertRaises(bench_module.DeviceCloseError) as raised:
+            bench.close_device("dev")
+        self.assertTrue(raised.exception.evicted)
+        self.assertNotIn("dev", bench.handles)
+
+    def test_busy_and_bad_argument_keep_the_same_handle_for_a_retry(self):
+        for status in (bench_module.CLOSE_DEVICE_BUSY, bench_module.CLOSE_DEVICE_BAD_ARGUMENT):
+            with self.subTest(status=status):
+                bench, seen = self._bench(status=status, failing=True)
+                with self.assertRaises(bench_module.DeviceCloseError) as raised:
+                    bench.close_device("dev")
+                self.assertFalse(raised.exception.evicted)
+                self.assertEqual(bench.handles["dev"], "H1", "必须保留同一 handle")
+                self.assertEqual(bench.handle_payloads["dev"], "PAYLOAD", "必须保留同一 payload")
+                # The retry uses the very same handle.
+                bench.call = lambda function, *args: seen.append(args[0]) or 0
+                self.assertTrue(bench.close_device("dev"))
+                self.assertEqual(seen, ["H1", "H1"])
+                self.assertNotIn("dev", bench.handles)
+
+    def test_legacy_error_without_status_is_conservative(self):
+        bench = Bench.__new__(Bench)
+        bench.handles = {"dev": "H1"}
+        bench.handle_payloads = {"dev": "PAYLOAD"}
+        bench._op_locks = {}
+        bench.camera = None
+
+        def call(_function, _handle):
+            # Old package: plain RuntimeError, the text still looks like a status. Never parsed.
+            raise RuntimeError("IR_CloseDevice (6) [IR_IO_ERROR] legacy driver")
+
+        bench.call = call
+        with self.assertRaises(bench_module.DeviceCloseError) as raised:
+            bench.close_device("dev")
+        self.assertIsNone(raised.exception.status, "无 SdkCallError.status 时不得猜文本")
+        self.assertFalse(raised.exception.evicted)
+        self.assertEqual(bench.handles["dev"], "H1")
+        self.assertEqual(bench.handle_payloads["dev"], "PAYLOAD")
+
+    def test_unknown_status_is_conservative(self):
+        bench, _seen = self._bench(status=7, failing=True)  # IR_TIMEOUT: outside the 5-code contract
+        with self.assertRaises(bench_module.DeviceCloseError) as raised:
+            bench.close_device("dev")
+        self.assertEqual(raised.exception.status, 7)
+        self.assertFalse(raised.exception.evicted)
+        self.assertEqual(bench.handles["dev"], "H1")
+
+    def test_no_cached_handle_is_a_noop(self):
+        bench, seen = self._bench()
+        bench.handles.clear()
+        self.assertFalse(bench.close_device("dev"))
+        self.assertEqual(seen, [])
+
+    def test_bench_close_keeps_going_and_retains_busy_handles(self):
+        bench = Bench.__new__(Bench)
+        bench.handles = {"busy": "B1", "ok": "O1"}
+        bench.handle_payloads = {"busy": "P1", "ok": "P2"}
+        bench._op_locks = {}
+        bench.camera = None
+
+        def call(_function, handle):
+            if handle == "B1":
+                raise _SdkStatusError("IR_CloseDevice", bench_module.CLOSE_DEVICE_BUSY, "reserved")
+            return 0
+
+        bench.call = call
+        with self.assertRaisesRegex(RuntimeError, "status=9"):
+            bench.close()
+        self.assertNotIn("ok", bench.handles)
+        self.assertEqual(bench.handles["busy"], "B1", "BUSY 句柄必须保留待同一 handle 重试")
+        self.assertEqual(bench.handle_payloads["busy"], "P1")
+
+
+class CloseDeviceAgainstInstalledSdk(unittest.TestCase):
+    """Real (new) package: the numeric contract is observable without any hardware."""
+
+    def test_invalid_handle_status_from_the_installed_package(self):
+        import ctypes as c
+        import sdk_binding
+        from sdk_binding import load_sdk
+
+        sdk_dir, _raw = _resolve_sdk_and_raw()
+        if not (Path(sdk_dir) / "IR_station.dll").is_file():
+            self.skipTest("SDK bin not available; set IR_SDK_BIN_DIR")
+        # Support boundary: the 5-status contract needs a package whose bindings raise SdkCallError
+        # (verify-20261129-010208-181 or newer).  An older 1.8.0 package is skipped, never assumed.
+        sdk_error = getattr(sdk_binding, "SdkCallError", None)
+        if sdk_error is None:
+            self.skipTest("installed SDK bindings predate the 5-status close contract")
+        libs = load_sdk(str(sdk_dir))
+        err = c.create_string_buffer(256)
+        status = libs.station.IR_CloseDevice(0, err, len(err))
+        self.assertEqual(status, bench_module.CLOSE_DEVICE_INVALID_HANDLE)
+        raised = sdk_error("IR_CloseDevice", status, "unknown handle")
+        self.assertEqual(raised.status, bench_module.CLOSE_DEVICE_INVALID_HANDLE)
+
 
 
 if __name__ == "__main__":

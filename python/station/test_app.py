@@ -1722,6 +1722,17 @@ class PurposeGuiWiring(unittest.TestCase):
             self.assertEqual([entry for entry in order if entry[0] == "assert"],
                              [("assert", "live purpose")], "虚拟目的不预检实机会话")
 
+            # HIL also drives the real bench: same authoritative Station + preflight + confirmation.
+            window.purpose_target.setCurrentText("hil")
+            with patch.object(W.QMessageBox, "question",
+                              return_value=W.QMessageBox.StandardButton.Yes) as confirm:
+                window.run_selected_purpose()
+            self.assertIs(requests[2]["station"], window.station,
+                          "HIL 不得另开 Station 撞 IR_BUSY")
+            self.assertEqual([entry for entry in order if entry[0] == "assert"],
+                             [("assert", "live purpose"), ("assert", "live purpose")])
+            self.assertIn("HIL", confirm.call_args.args[2])
+
     def test_custom_runner_without_station_parameters_still_works(self):
         with tempfile.TemporaryDirectory() as tmp:
             window = self._window(tmp)
@@ -1891,6 +1902,57 @@ class PurposeGuiWiring(unittest.TestCase):
             self.app.processEvents()
             self.assertTrue(any("句柄" in line for line in lines),
                             "工作线程必须通过 logged.emit 投递日志")
+
+    def test_purpose_dut_registration_travels_with_the_request(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            window = self._window(tmp)
+            requested = {}
+
+            def runner(ids, **kwargs):
+                requested.update(kwargs)
+                return {"status": "ok", "purposes": [{"purpose_id": ids[0], "status": "ok",
+                                                      "artifacts": None}]}
+
+            window.purpose_runner = runner
+            window.purpose_out.setText(str(Path(tmp) / "purposes"))
+            window.purpose_dut.setText(" DUT-GUI-007 ")
+            window.purpose_list.item(0).setCheckState(C.Qt.CheckState.Checked)
+            window.run_selected_purpose()
+            window.future.result(timeout=10)
+            window.tick()
+            self.assertEqual(requested.get("dut_id"), "DUT-GUI-007",
+                             "GUI 登记的被测样件必须随请求下发")
+            self.window = window
+
+            # An empty field adds nothing, so legacy runners keep their call shape.
+            requested.clear()
+            window.purpose_dut.setText("   ")
+            window.future = None
+            window.run_selected_purpose()
+            window.future.result(timeout=10)
+            window.tick()
+            self.assertNotIn("dut_id", requested)
+
+    def test_cancel_routes_the_stop_request_to_the_current_run_owner(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            window = self._window(tmp)
+            delivered = []
+            window.station.request_stop = lambda: delivered.append("stop") or True
+            event = threading.Event()
+            window._purpose_cancel_event = event
+            window.cancel_running_purpose()
+            self.assertTrue(event.is_set(), "取消必须置位 Python 取消事件")
+            self.assertEqual(delivered, ["stop"],
+                             "取消必须送达当前执行所有者（IR_RequestStop），而不是只置位事件")
+            self.assertIn("取消中", window.purpose_status.text())
+
+            # No active run owner: the request is a harmless no-op, never an exception.
+            stopped = []
+            window.station.request_stop = lambda: stopped.append("no-owner") or False
+            window._purpose_cancel_event = threading.Event()
+            window.cancel_running_purpose()
+            self.assertEqual(stopped, ["no-owner"])
+            self.assertNotIn("IR_RequestStop", " ".join(stopped))
 
     def test_tick_alerts_loudly_when_a_cancel_failed_the_safe_power_off(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2416,7 +2478,7 @@ class HilAcceptStep4Hygiene(unittest.TestCase):
             (purpose_dir / "latest.json").write_text("{not json", encoding="utf-8")
             self.assertEqual(latest_summary_path(str(purpose_dir)), purpose_dir / "summary.json")
 
-    def test_gui_review_of_the_resolved_summary_syncs_every_view(self):
+    def test_gui_review_of_the_resolved_summary_writes_an_attempt_sidecar(self):
         ctx_out = Path(self.enterContext(tempfile.TemporaryDirectory()))
         purpose_dir = ctx_out / "p01"
         attempt_dir = purpose_dir / "attempts" / "attempt_001"
@@ -2426,13 +2488,14 @@ class HilAcceptStep4Hygiene(unittest.TestCase):
                    "attempt_dir": str(attempt_dir)}
         text = json.dumps(payload, ensure_ascii=False)
         attempt_summary.write_text(text, encoding="utf-8")
-        (attempt_dir / "report.md").write_text("# p01\n", encoding="utf-8")
-        (purpose_dir / "summary.json").write_text(text, encoding="utf-8")
-        (purpose_dir / "report.md").write_text("# p01\n", encoding="utf-8")
+        (attempt_dir / "report.md").write_text("# p01" + chr(10), encoding="utf-8")
         (purpose_dir / "latest.json").write_text(json.dumps({
-            "attempt_id": "attempt_001", "attempt_dir": str(attempt_dir),
-            "summary_json": str(attempt_summary),
+            "schema_version": 2, "attempt_id": "attempt_001",
+            "attempt_dir": "attempts/attempt_001",
+            "summary_json": "attempts/attempt_001/summary.json",
         }), encoding="utf-8")
+        manifest_before = (purpose_dir / "latest.json").read_bytes()
+        measurement_before = attempt_summary.read_bytes()
 
         from gui import latest_summary_path
         from purposes import common as purpose_common
@@ -2440,10 +2503,138 @@ class HilAcceptStep4Hygiene(unittest.TestCase):
         target = latest_summary_path(str(purpose_dir))
         self.assertEqual(target, attempt_summary)
         result = purpose_common.record_manual_review(target, decision="pass", operator="操作员 A")
-        self.assertTrue(result["latest_synced"])
-        for view in (attempt_summary, purpose_dir / "summary.json"):
-            saved = json.loads(view.read_text(encoding="utf-8"))
-            self.assertEqual(saved["manual_review"]["operator"], "操作员 A")
-        sidecar = json.loads((purpose_dir / "manual_reviews.json").read_text(encoding="utf-8"))
-        self.assertEqual(sidecar["attempts"]["attempt_001"]["manual_review"]["operator"],
-                         "操作员 A")
+        self.assertFalse(result["latest_synced"], "复核不得移动 latest 指针")
+        self.assertEqual(attempt_summary.read_bytes(), measurement_before,
+                         "复核不得改写测量 summary")
+        self.assertEqual((purpose_dir / "latest.json").read_bytes(), manifest_before)
+        sidecar = json.loads((attempt_dir / "manual_review.json").read_text(encoding="utf-8"))
+        self.assertEqual(sidecar["manual_review"]["operator"], "操作员 A")
+        view = purpose_common.load_manual_review(target)
+        self.assertEqual(view["source"], "sidecar")
+        self.assertEqual(view["manual_review"]["decision"], "pass")
+
+
+class CaseAProductPowerReadOnly(unittest.TestCase):
+    """Case A must never switch product rails; the only native write is on the mock plugin."""
+
+    class _FakeProc:
+        def __init__(self, returncode=0, stdout="", stderr=""):
+            self.returncode = returncode
+            self.stdout = stdout
+            self.stderr = stderr
+
+    def _config(self, tmp):
+        return {
+            "sdk_dir": str(Path(tmp) / "sdk"),
+            "roles": {
+                "detector_power": {"device": "dp100_main", "channel": 1},
+                "cooler_power": {"device": "udp6730_main", "channel": 1},
+                "dmm": {"device": "dmm_main"},
+            },
+            "devices": {
+                "dp100_main": {"driver": "external-power",
+                               "connection": {"driver_path": "bridge.dll", "driver_id": "dp100",
+                                              "driver_config": {}}},
+                "udp6730_main": {"driver": "udp6730",
+                                 "connection": {"port": "COM6", "baud_rate": 9600}},
+                "dmm_main": {"driver": "dmm6500",
+                             "connection": {"visa_resource": "USB::FAKE::INSTR"}},
+            },
+        }
+
+    def _replay(self, tmp):
+        replay = Path(tmp) / "replay"
+        replay.mkdir()
+        (replay / "frames.raw").write_bytes(b"\\x00\\x00" * 8)
+        (replay / "frames.csv").write_text(
+            "frame_index,width,height,stride_bytes,pixel_format,bit_depth,endianness,sequence,"
+            "timestamp_ns,time_origin,lost_frames\\n0,2,2,4,RAW16_LE,16,little,1,20000000,1,0\\n",
+            encoding="utf-8")
+        return replay
+
+    def _patches(self, tmp, recipes, runs):
+        import hil_accept_step4 as hil
+
+        class FakeSubprocess:
+            @staticmethod
+            def run(argv, **_kwargs):
+                argv = [str(item) for item in argv]
+                is_run = "--run" in argv
+                recipe_path = Path(argv[argv.index("--recipe") + 1])
+                recipes.append(json.loads(recipe_path.read_text(encoding="utf-8")))
+                runs.append(argv)
+                if is_run:
+                    out = Path(argv[argv.index("--output") + 1])
+                    out.mkdir(parents=True, exist_ok=True)
+                    (out / "result.json").write_text(json.dumps({
+                        "run_status": "COMPLETED", "cleanup_status": 0, "command_ok": True,
+                    }), encoding="utf-8")
+                    return CaseAProductPowerReadOnly._FakeProc(0, "ok")
+                return CaseAProductPowerReadOnly._FakeProc(10, "", "IR_UNSUPPORTED")
+
+        class FakeStation:
+            def __init__(self, _cfg, _log):
+                pass
+
+            def telemetry(self):
+                return {"detector_power": {"enabled": True}, "cooler_power": {"enabled": False}}
+
+            def close(self):
+                pass
+
+        return (patch.object(hil, "subprocess", FakeSubprocess),
+                patch.object(hil, "Station", FakeStation))
+
+    def test_case_a_run_recipe_has_no_power_write_and_rails_are_unchanged(self):
+        import hil_accept_step4 as hil
+        temp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        cfg = self._config(temp)
+        replay = self._replay(temp)
+        recipes, runs = [], []
+        sub_patch, station_patch = self._patches(temp, recipes, runs)
+        with sub_patch, station_patch:
+            result = hil.run_case_a_cli(cfg, Path(temp) / "out", raw_replay=replay)
+
+        run_recipes = [recipe for recipe, argv in zip(recipes, runs) if "--run" in argv]
+        self.assertEqual(len(run_recipes), 1)
+        step_types = [step["type"] for step in run_recipes[0]["steps"]]
+        self.assertNotIn("power_output", step_types, "产品电源禁止 native 写")
+        self.assertNotIn("power_set", step_types, "产品电源禁止 native 写")
+        self.assertEqual(step_types, ["power_read", "power_read", "dmm_read", "capture"])
+        self.assertEqual(result["contract"], "read_only_product_power")
+        self.assertEqual(result["rails_before"], result["rails_after"])
+        self.assertNotIn("power_output", step_types, "产品电源禁止 native 写（含 off_after_run）")
+        self.assertNotIn("power_set", step_types)
+
+    def test_native_power_write_is_accepted_only_against_the_mock_plugin(self):
+        import hil_accept_step4 as hil
+        temp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        cfg = self._config(temp)
+        sdk_dir = Path(cfg["sdk_dir"])
+        (sdk_dir / "plugins").mkdir(parents=True)
+        (sdk_dir / "ir_run_recipe.exe").write_bytes(b"stub")
+        (sdk_dir / "plugins" / "ir_test_power_driver.dll").write_bytes(b"stub")
+        replay = self._replay(temp)
+        recipes, runs = [], []
+        sub_patch, station_patch = self._patches(temp, recipes, runs)
+        with sub_patch, station_patch:
+            result = hil.run_case_a_mock_power_write(cfg, Path(temp) / "out", raw_replay=replay)
+
+        self.assertNotIn("skipped", result)
+        recipe = result["run_recipe"]
+        self.assertEqual([step["type"] for step in recipe["steps"]],
+                         ["power_read", "power_output", "power_read"])
+        self.assertTrue(all(step["device"] == "mock_power" for step in recipe["steps"]))
+        self.assertEqual(set(result["station_schema"]["devices"]), {"mock_power"},
+                         "模拟写验收不得包含任何产品设备")
+        payload = result["station_schema"]["devices"]["mock_power"]["connection"]
+        self.assertTrue(payload["driver_path"].endswith("ir_test_power_driver.dll"))
+        self.assertEqual(payload["driver_id"], "mock_power")
+
+    def test_mock_write_is_skipped_when_the_plugin_is_absent(self):
+        import hil_accept_step4 as hil
+        temp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        cfg = self._config(temp)  # no plugins/ directory at all
+        result = hil.run_case_a_mock_power_write(cfg, Path(temp) / "out",
+                                                 raw_replay=self._replay(temp))
+        self.assertIn("skipped", result)

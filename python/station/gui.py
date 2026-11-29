@@ -37,33 +37,37 @@ def _accepts(handler, name):
         parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values())
 
 
-def latest_summary_path(artifacts):
-    """``summary.json`` to open for a completed attempt dir or a purpose root dir.
+def real_bench_target(target):
+    """``live`` and ``hil`` both drive the real bench (power/serial/FX3)."""
+    return str(target) in ("live", "hil")
 
-    * attempt dir -> the exact ``attempt_dir/summary.json`` this run produced;
-    * purpose dir -> ``latest.json``'s ``summary_json`` pointer (so a review that re-syncs the
-      latest view is seen), falling back to ``root/summary.json`` only when no manifest exists.
+
+def latest_summary_path(artifacts):
+    """``summary.json`` to open: the exact attempt, or the atomic ``latest.json`` pointer.
+
+    A purpose root resolves through ``purposes.common.resolve_latest`` (manifest first, legacy root
+    mirror only for compatibility); an attempt dir always resolves to its own summary.
     """
     if not artifacts:
         return None
     path = Path(str(artifacts))
     if path.name.startswith("attempt_") and path.parent.name == "attempts":
         return path / "summary.json"
-    manifest = purpose_common.latest_manifest(path)
-    summary_json = manifest.get("summary_json")
-    if isinstance(summary_json, str) and summary_json.strip():
-        return Path(summary_json)
-    return path / "summary.json"
+    return purpose_common.latest_summary_path(path)
 
 
-def build_purpose_argv(purpose_ids, *, target="sim-fpa", out_dir="runs/purposes", state_file=None,
-                       frames=0, fast=False, skip=False, profile="FPA"):
+def build_purpose_argv(purpose_ids, *, target="sim-fpa", out_dir="runs/purposes",
+                       state_file=None, frames=0, fast=False, skip=False, profile="FPA",
+                       dut_id=None):
     """Return ``(kind, argv)``: ``kind`` is ``"purpose"`` for one id and ``"suite"`` for many."""
     ids = [str(pid) for pid in purpose_ids]
     if not ids:
         raise ValueError("至少选择一个测试目的")
     base = ["--target", str(target), "--profile", str(profile), "--out-dir", str(out_dir),
             "--frames", str(int(frames))]
+    if dut_id:
+        # APP-D2: the identity registered for THIS run travels with the invocation.
+        base += ["--dut-id", str(dut_id)]
     if state_file:
         base += ["--state-file", str(state_file)]
     if fast:
@@ -77,8 +81,8 @@ def build_purpose_argv(purpose_ids, *, target="sim-fpa", out_dir="runs/purposes"
 
 
 def purpose_runner(purpose_ids, *, target="sim-fpa", out_dir="runs/purposes", state_file=None,
-                   frames=0, fast=False, skip=False, profile="FPA", log=None, cancel_event=None,
-                   station=None):
+                   frames=0, fast=False, skip=False, profile="FPA", dut_id=None, log=None,
+                   cancel_event=None, station=None):
     """Execute purposes against a purpose-scoped ``Station``.
 
     ``station`` (the GUI's authoritative session for ``--station``/``--system``) is published via
@@ -87,7 +91,8 @@ def purpose_runner(purpose_ids, *, target="sim-fpa", out_dir="runs/purposes", st
     it.  ``cancel_event`` is honoured between purposes and inside the cancellable waits: a cancelled
     suite still runs every strict safe power-off.
     """
-    kind, argv = build_purpose_argv(purpose_ids, target=target, out_dir=out_dir, state_file=state_file,
+    kind, argv = build_purpose_argv(purpose_ids, target=target, dut_id=dut_id,
+                                    out_dir=out_dir, state_file=state_file,
                                     frames=frames, fast=fast, skip=skip, profile=profile)
     with purpose_common.cancel_scope(cancel_event), purpose_common.station_scope(station):
         if kind == "suite":
@@ -282,8 +287,17 @@ class Window(W.QMainWindow):
         purpose_layout.addWidget(self.purpose_list)
         purpose_form = W.QFormLayout()
         self.purpose_target = W.QComboBox()
-        self.purpose_target.addItems(["sim-fpa", "live"])
+        self.purpose_target.addItems(["sim-fpa", "live", "hil"])
+        self.purpose_target.setToolTip(
+            "sim-fpa：全虚拟（合成 RAW）；live：真实台架 + 真实/人工黑体；\n"
+            "hil：真实探测器/FX3/电源 + 进程内仿真黑体，整套产物记为 HIL，不计作实机测量。")
         purpose_form.addRow("目标", self.purpose_target)
+        self.purpose_dut = W.QLineEdit("")
+        self.purpose_dut.setPlaceholderText("本次被测样件序列号（同型号换样件必填）")
+        self.purpose_dut.setToolTip(
+            "APP-D2：本次运行登记的被测样件身份，优先于旧 state.dut_id；"
+            "旧样件的运行点缓存会因身份不符被拒绝。")
+        purpose_form.addRow("被测样件", self.purpose_dut)
         self.purpose_out = W.QLineEdit(str(Path("runs/purposes")))
         purpose_form.addRow("输出目录", self.purpose_out)
         self.purpose_state = W.QLineEdit(str(Path("runs/purposes/state.json")))
@@ -552,6 +566,16 @@ class Window(W.QMainWindow):
         if event is None:
             return
         event.set()
+        # Route the stop request to the *current run owner*: the purposes run on the authoritative
+        # Station for live/hil, so its ``IR_RequestStop`` reaches the blocking SDK call.  The owner
+        # keeps handle ownership: cancelling never closes a device.
+        try:
+            delivered = bool(self.station.request_stop())
+        except Exception as exc:  # pragma: no cover - a failed stop must not break the UI
+            self.log(f"[warn] 取消请求未能送达当前执行者: {exc}")
+            delivered = False
+        if delivered:
+            self.log("已向当前执行者发送 IR_RequestStop，等待安全断电收尾")
         self.purpose_status.setText("取消中：等待当前步骤与安全断电收尾…")
         self.log("已请求取消当前测试目的，等待安全断电收尾")
 
@@ -567,18 +591,18 @@ class Window(W.QMainWindow):
         self.station.release_all_handles()
 
     def _purpose_job(self, purpose_ids, cancel_event, request):
-        """Worker-thread body: route live runs onto the authoritative ``Station``."""
+        """Worker-thread body: route real-bench (``live``/``hil``) runs onto the authoritative Station."""
         runner = self.purpose_runner
         target = request.get("target")
         accepts_station = _accepts(runner, "station")
-        station = self.station if (target == "live" and accepts_station) else None
-        if target == "live":
+        station = self.station if (real_bench_target(target) and accepts_station) else None
+        if real_bench_target(target):
             # Station-wide preflight BEFORE any provider/hardware call: a paused, busy, isolated or
             # write_uncertain session must never power-cycle the bench (also for the reused Station).
             assert_operable = getattr(self.station, "assert_operable", None)
             if callable(assert_operable):
                 assert_operable("live purpose")
-        if target == "live" and not accepts_station:
+        if real_bench_target(target) and not accepts_station:
             # A custom runner opens its own Station: drop this session's handles/leases first.
             self._require_safe_gui_handoff()
             self.logged.emit("已释放本工位硬件句柄，交其实机目的会话")
@@ -594,6 +618,19 @@ class Window(W.QMainWindow):
         """Pre-fill the manual-review panel with an archive produced by the purpose run."""
         self.review_summary.setText(str(summary_path))
 
+    def live_confirmation_text(self, target, purpose_ids):
+        """Confirm a real-bench run and state upfront whether its thermal condition can be met."""
+        lines = ["实机目的将独立打开探测器串口/电源/采图卡，并与本工位分时互斥。",
+                 "确认本工位已停止取图且现场安全？"]
+        if target == "hil":
+            lines.append("\n注意：HIL 目标使用进程内仿真黑体，整套产物记为 HIL，"
+                         "不计作实机测量。")
+        elif target == "live" and purpose_common.blackbody_source(self.station.config) not in ("real", "manual"):
+            lines.append("\n注意：工位没有真实/人工黑体（或来源为 simulated/replay）。"
+                         "需黑体的目的（p01–p09、p12）将在任何上下电/串口写之前被拒绝；"
+                         "分析/停机目的（p10/p11/p13）只在归档校验通过时运行。")
+        return "\n".join(lines)
+
     def run_purposes(self, purpose_ids, *, confirm_live=True):
         if not purpose_ids:
             W.QMessageBox.warning(self, "未选择目的", "请先勾选至少一个二类测试目的")
@@ -601,15 +638,18 @@ class Window(W.QMainWindow):
         target = self.purpose_target.currentText()
         out_dir = self.purpose_out.text().strip() or "runs/purposes"
         state_file = self.purpose_state.text().strip() or None
-        if confirm_live and target == "live" and W.QMessageBox.question(
-            self, "确认实机执行",
-            "实机目的将独立打开探测器串口/电源/采图卡，并与本工位分时互斥。\n确认本工位已停止取图且现场安全？"
+        if confirm_live and real_bench_target(target) and W.QMessageBox.question(
+            self, "确认实机执行", self.live_confirmation_text(target, purpose_ids)
         ) != W.QMessageBox.StandardButton.Yes:
             return
         if self.future is not None and not self.preview_job:
             W.QMessageBox.warning(self, "工位忙", "当前仍有操作在运行，请稍后再启动测试目的")
             return
         request = dict(target=target, out_dir=out_dir, state_file=state_file)
+        dut_id = (self.purpose_dut.text() or "").strip()
+        if dut_id:
+            # Only an explicit registration adds the key, so custom/legacy runners keep the shape.
+            request["dut_id"] = dut_id
         cancel_event = threading.Event()
         self.live.setChecked(False)
         self.purpose_status.setText(f"运行中：{', '.join(str(pid) for pid in purpose_ids)}（可取消）")
@@ -660,11 +700,18 @@ class Window(W.QMainWindow):
             payload["summary_path"], decision=payload["decision"], operator=payload["operator"],
             note=payload["note"]), self.show_review)
 
+    def review_view(self, summary_path):
+        """Compose the measurement summary with its independent review sidecar (read-only)."""
+        return purpose_common.load_manual_review(summary_path)
+
     def show_review(self, review):
         record = (review or {}).get("manual_review") or {}
+        history = (review or {}).get("manual_review_history") or []
         self.review_status.setText(
-            f"{record.get('decision', '?')} · {record.get('operator', '?')} · {record.get('reviewed_utc', '?')}")
-        self.log(f"人工判定已写入 {review.get('summary_json', '?')}")
+            f"{record.get('decision', '?')} · {record.get('operator', '?')} · "
+            f"{record.get('reviewed_utc', '?')}（历史 {len(history)} 条）")
+        self.log(f"人工判定已写入 {review.get('manual_review_json', review.get('summary_json', '?'))}"
+                 "（独立 sidecar，未改动测量产物/最新指针）")
         self._refresh_control_states()
 
     def closeEvent(self, event):

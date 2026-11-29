@@ -4,38 +4,114 @@ Design boundaries
 - Pure Python on top of ``Station`` / ``Bench`` / ``analysis_api`` (SDK untouched).
 - No ``.raw`` archiving: synthetic frames live in a temp dir and are removed immediately.
 - Every purpose runs through the strict power-cycle wrapper: off -> on -> init -> purpose -> finally off.
+- No implicit simulation: ``live`` never fabricates a blackbody.  A missing thermal condition is
+  rejected by ``purpose_preflight`` before any power/instrument write; the in-process simulator
+  is reachable only through the explicit ``hil`` target and is reported as HIL (never live).
 """
 from __future__ import annotations
 
 import argparse
-import csv
 from contextlib import contextmanager
 import inspect
 import json
 import math
-import os
-import shutil
-import socket
 import sys
-import tempfile
 import threading
 import time
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
 
 from bench import Bench, DETECTOR_STEPS, PowerReading, commands, read_profile
-from ctypes import byref
-import urllib.error
-import urllib.request
 from config_loader import load_analysis_config, load_station, validate_calc_integration_sync
 from powers import check_power_off_reading
 from sdk_binding import (canonical_sha256, default_sdk_dir, station_config_fingerprint,
-                        traceability_metadata)
+                        statistics_mode, traceability_metadata)
 from station_core import PurposeCancelledError, Station
+
+# --------------------------------------------------------------------------- archive owner
+# The immutable-attempt archive, the atomic ``latest`` pointer and the manual-review sidecar live
+# in ``purposes.artifacts`` (single owner).  These names are re-exported here because the purpose
+# engine and the GUI/tests historically import them from ``purposes.common``; the dependency
+# direction stays ``common -> artifacts`` (artifacts never imports common).
+from purposes.artifacts import (  # noqa: E402  (re-exported owner symbols)
+    MANUAL_REVIEW_HISTORY_LIMIT,
+    REVIEW_DECISIONS,
+    _atomic_write_text,
+    _discard_tmp,
+    _json_default,
+    _write_json_atomic,
+    latest_manifest,
+    latest_summary_path,
+    load_manual_review,
+    record_manual_review,
+    render_report,
+    render_summary_report,
+    resolve_latest,
+    save_npz_atomic,
+    utc_now,
+    write_artifacts,
+)
+
+# --------------------------------------------------------------------------- provider layer
+# The synthetic FPA model, the capture-result DTO and the sim/live providers live in
+# ``purposes.providers`` (single owner); re-exported here for the purpose engine and tests.
+from purposes.providers import (  # noqa: E402  (re-exported provider layer)
+    CAPTURE_SAMPLE_STD,
+    CaptureResult,
+    LiveProvider,
+    SIM_BLACKBODY_DEVICE_ID,
+    SIM_DMM_DIODE_V,
+    SIM_FLICKER_DN,
+    SIM_FLICKER_PIXELS,
+    SIM_K_DN_PER_US,
+    SIM_KNEE_DN,
+    SIM_SIZE,
+    SIM_TEMPORAL_NOISE_DN,
+    SDK_RELEASE_BIN,
+    SimBlackbodyServer,
+    SimProvider,
+    _result_from_maps,
+    _timing_settings,
+    sim_blackbody_device,
+    sim_response_dn,
+    start_sim_blackbody,
+    stop_sim_blackbody,
+    synthesize_frames,
+)
+
+# --------------------------------------------------------------------------- execution lifecycle
+# Controlled power on/off, cancellation and explicit restart points live in
+# ``purposes.execution``; re-exported here for the purpose modules, GUI/CLI and tests.
+from purposes.execution import (  # noqa: E402  (re-exported execution layer)
+    COOLER_OFF_RETRIES,
+    COOLER_OFF_WAIT_S,
+    COOLER_ON_WAIT_S,
+    DETECTOR_OFF_RETRIES,
+    POWER_OFF_I_COOLER_A,
+    POWER_OFF_I_DETECTOR_A,
+    POWER_ON_I_COOLER_A,
+    POWER_ON_I_DETECTOR_A,
+    POWER_ON_RETRIES,
+    RESTART_HISTORY_LIMIT,
+    RestartPoint,
+    _as_restart_point,
+    _record,
+    _residual_current,
+    _safe_off,
+    _safe_on,
+    _verify_reuse_power,
+    _wait_or_cancel,
+    _wait_step,
+    apply_restart_point,
+    check_cancelled,
+    evaluate_power_off,
+    evaluate_power_on,
+    run_with_power_cycle,
+    safe_power_on,
+)
 
 STATION_DIR = Path(__file__).resolve().parents[1]
 USE_ROOT = STATION_DIR.parents[1]
@@ -44,27 +120,17 @@ DEFAULT_SIM_BENCH = USE_ROOT / "config" / "bench.example.jsonc"
 DEFAULT_ANALYSIS = USE_ROOT / "config" / "analysis" / "gjb_tc002a.jsonc"
 # SDK libraries when the station/purpose config does not pin ``sdk_dir``.  Resolution order:
 # IR_SDK_BIN_DIR -> IR_SDK_LIB_DIR -> IRSDK_DIR -> IR_SDK_ROOT -> sibling dev checkout.
-SDK_RELEASE_BIN = Path(default_sdk_dir())
 
 DETECTOR_STEPS = tuple(DETECTOR_STEPS)  # canonical order, re-exported from bench
 
 # σ convention used for every station capture (0 = population N, 1 = sample N-1).
-CAPTURE_SAMPLE_STD = 0
+#: Mode label bound into every cache (must match ``sdk_binding.statistics_mode``).
+CAPTURE_STATISTICS_MODE = statistics_mode(CAPTURE_SAMPLE_STD)
 
 # Operator manual-review verdicts accepted by :func:`record_manual_review`.
 REVIEW_DECISIONS = ("pass", "fail", "inconclusive")
-RESTART_HISTORY_LIMIT = 20
 MANUAL_REVIEW_HISTORY_LIMIT = 50
 
-POWER_ON_I_DETECTOR_A = 0.01
-POWER_ON_I_COOLER_A = 0.1
-POWER_OFF_I_DETECTOR_A = 0.01
-POWER_OFF_I_COOLER_A = 0.1
-COOLER_ON_WAIT_S = 2.0
-COOLER_OFF_WAIT_S = 1.0
-DETECTOR_OFF_RETRIES = 2
-COOLER_OFF_RETRIES = 2
-POWER_ON_RETRIES = 2
 
 BLACKBODY_MIN_POINTS = 30
 BLACKBODY_TAIL_POINTS = 15
@@ -81,23 +147,12 @@ DMM_FAST_POINTS = 6
 DMM_FAST_TAIL = 4
 DIODE_MV_PER_K = 2.0
 
-SIM_SIZE = 64
-SIM_KNEE_DN = 55000.0
-SIM_K_DN_PER_US = 1.54
-SIM_TEMPORAL_NOISE_DN = 9.0
-SIM_FLICKER_DN = 200.0
-SIM_FLICKER_PIXELS = 5
-SIM_DMM_DIODE_V = 1.080
-
-
 _CANCEL_SCOPE = threading.local()
 _STATION_SCOPE = threading.local()
-
 
 def current_cancel_event():
     """Ambient cancellation event published by :func:`cancel_scope` (``None`` outside a suite)."""
     return getattr(_CANCEL_SCOPE, "event", None)
-
 
 @contextmanager
 def cancel_scope(cancel_event):
@@ -109,11 +164,9 @@ def cancel_scope(cancel_event):
     finally:
         _CANCEL_SCOPE.event = previous
 
-
 def current_station():
     """Ambient ``Station`` published by :func:`station_scope` (``None`` outside a scope)."""
     return getattr(_STATION_SCOPE, "station", None)
-
 
 @contextmanager
 def station_scope(station):
@@ -126,43 +179,7 @@ def station_scope(station):
         _STATION_SCOPE.station = previous
 
 
-def _wait_or_cancel(cancel_event, seconds):
-    """Cancellable wait: raise :class:`PurposeCancelledError` as soon as the event is set."""
-    seconds = float(seconds or 0.0)
-    if seconds <= 0:
-        if cancel_event is not None and cancel_event.is_set():
-            raise PurposeCancelledError("操作员已取消当前目的")
-        return
-    if cancel_event is None:
-        time.sleep(seconds)
-        return
-    if cancel_event.wait(seconds):
-        raise PurposeCancelledError("操作员已取消当前目的")
-
-
-def check_cancelled(cancel_event=None):
-    if cancel_event is not None and cancel_event.is_set():
-        raise PurposeCancelledError("操作员已取消当前目的")
-
-
-def utc_now():
-    return datetime.now(timezone.utc).isoformat()
-
-
-def _json_default(value):
-    if isinstance(value, (np.integer,)):
-        return int(value)
-    if isinstance(value, (np.floating,)):
-        return float(value)
-    if isinstance(value, (np.ndarray,)):
-        return value.tolist()
-    if isinstance(value, Path):
-        return str(value)
-    return str(value)
-
-
 # --------------------------------------------------------------------------- criteria
-
 
 def evaluate_blackbody_stability(samples, setpoint_c, *, fast=False, min_points=None,
                                  tail_points=None, rt_tol_c=None, rel_tol=None):
@@ -194,7 +211,6 @@ def evaluate_blackbody_stability(samples, setpoint_c, *, fast=False, min_points=
     result["mean_c"] = sum(values) / len(values)
     result["passed"] = tail_range < tolerance
     return result
-
 
 def evaluate_dmm_stability(samples, *, profile="FPA", fast=False, tail_points=None,
                            tol_k=None, tol_v=None, diode_mv_per_k=None):
@@ -232,26 +248,174 @@ def evaluate_dmm_stability(samples, *, profile="FPA", fast=False, tail_points=No
     return result
 
 
-def evaluate_power_on(reading, threshold_a):
-    current = float(reading.get("current") or 0.0)
-    ok = bool(reading.get("enabled")) and current > float(threshold_a)
-    return {"phase": "on", "enabled": bool(reading.get("enabled")), "current_a": current,
-            "threshold_a": float(threshold_a), "passed": ok}
+# --------------------------------------------------------------------------- blackbody preflight
 
+class BlackbodyPreflightError(RuntimeError):
+    """The run cannot establish its thermal/analysis condition; refuse before any write."""
 
-def evaluate_power_off(reading, threshold_a):
-    """Strict off criterion: explicit ``enabled is False`` AND finite ``abs(current) <= threshold``."""
-    passed, reason, current = check_power_off_reading(reading, threshold_a)
-    return {"phase": "off",
-            "enabled": reading.get("enabled") if isinstance(reading, dict) else None,
-            "current_a": current,
-            "threshold_a": float(threshold_a),
-            "reason": reason,
-            "passed": bool(passed)}
+#: Sources that are never acceptable as a formal live thermal condition.
+NON_LIVE_BLACKBODY_SOURCES = ("simulated", "replay")
 
+def blackbody_missing_message(target):
+    """Operator-facing explanation of the missing-thermal-condition rejection."""
+    return ("当前测试目的需要黑体测量条件，但工位没有可用的真实/人工黑体。"
+            "请接入真实/人工黑体（roles.blackbody，source=real 或 manual）；"
+            "仿真/回放黑体不得用于正式实机测量，请改用显式 HIL 目标 "
+            f"（--target hil，结果记为 HIL 且不计作实机测量）。目标 {target!r} 不会自动降级为仿真")
+
+def purpose_blackbody_dependency(purpose_id):
+    """Declared blackbody dependency of a purpose (see ``purposes.BLACKBODY_DEPENDENCY``)."""
+    from purposes import blackbody_dependency
+    return blackbody_dependency(purpose_id)
+
+def blackbody_source(config):
+    """Configured blackbody provenance: ``real`` / ``manual`` / ``simulated`` / ``replay`` / ``none``.
+
+    A ``blackbody`` role pointing at a device that is absent from ``devices`` resolves to ``none``
+    (dangling reference) so a broken config can never pass the live preflight.
+    """
+    roles = (config or {}).get("roles") or {}
+    role = roles.get("blackbody")
+    if not role:
+        return "none"
+    device_id = role.get("device")
+    if device_id is None:
+        return "manual"
+    device_cfg = ((config or {}).get("devices") or {}).get(device_id)
+    if not isinstance(device_cfg, dict) or not device_cfg:
+        return "none"
+    return str(device_cfg.get("source") or "real")
+
+def _analysis_preflight(ctx, purpose_id):
+    """Delegate the offline-evidence check to the purpose's own ``preflight`` hook.
+
+    The hook must run the *same* validator the purpose will use in ``run`` (the loader memo in
+    :func:`load_operating_point` guarantees one validated result is shared), so a formal analysis
+    run never power-cycles first and never silently re-captures on a broken archive.
+    """
+    from purposes import purpose_module
+    try:
+        module = purpose_module(purpose_id)
+    except KeyError:
+        return {"ok": False, "reason": f"未知目的 {purpose_id!r}"}
+    hook = getattr(module, "preflight", None)
+    if not callable(hook):
+        return {"ok": False, "reason": f"{purpose_id} 未声明离线证据预检"}
+    return dict(hook(ctx) or {})
+
+class BlackbodyPreflightError(RuntimeError):
+    """The run cannot establish its hardware/thermal/analysis condition; refuse before any write."""
+
+class DutIdentityError(BlackbodyPreflightError):
+    """A live/HIL capture has no identity for *this* part (only a stale persisted label)."""
+
+def purpose_preflight(ctx, purpose_id):
+    """Classify the run *before* any power-on, serial or capture write.
+
+    Rules (evaluated in this order):
+
+    * ``sim-fpa``: virtual bench (``raw_source`` is its normal capture path) — no checks.
+    * ``maintenance`` (shutdown): **always** allowed — a safe, ordered power-off must never be
+      blocked by a missing/simulated/replay blackbody or by a replay-only bench config.
+    * ``analysis``: a **validated** archive means a pure recompute (no power cycle, no capture).
+    * replay bench (``raw_source``): a capture would come from a file, so a formal ``live``/``hil``
+      measurement is refused here instead of power-cycling and failing later.
+    * ``hil``: explicit HIL target (in-process simulated blackbody, never counted as live).
+    * ``live``: only ``source=real`` or operator-attested ``manual`` blackbody passes.
+
+    Returns the offline-analysis verdict (``None`` when the run needs the bench lifecycle).
+    """
+    target = ctx.options.target
+    if target == "sim-fpa":
+        return None
+    if target not in TARGETS:
+        raise BlackbodyPreflightError(f"{purpose_id}: 未知目标 {target!r}")
+    dependency = purpose_blackbody_dependency(purpose_id)
+    if dependency == "maintenance":
+        # Checked FIRST: shutdown must stay possible (and ordered) under any bench misconfiguration.
+        return None
+
+    def _require_capture_identity(*, offline: bool):
+        """A hardware capture needs an identity for *this* part; state-only is not enough."""
+        if offline or ctx.dut_identity_is_authoritative():
+            return
+        if ctx.dut_id is None:
+            reason = "本次运行未登记被测样件（--dut-id / config.dut_id / 探测器 serial）"
+        else:
+            reason = (f"被测样件身份 {ctx.dut_id!r} 仅来自持久 state（可能是上一只样件），"
+                      "不能用于现场采集或可复用缓存")
+        raise DutIdentityError(
+            f"{purpose_id}: {reason}。请在本次运行显式登记样件后重试")
+    source = ctx.blackbody_source_label()
+    if dependency == "analysis":
+        # A validated archive is a pure recompute: no power cycle, no capture, no blackbody access.
+        verdict = _analysis_preflight(ctx, purpose_id)
+        if verdict.get("ok"):
+            ctx.offline_analysis = True
+            ctx.offline_analysis_status = verdict
+            return verdict
+        if target == "live" and source in NON_LIVE_BLACKBODY_SOURCES:
+            raise BlackbodyPreflightError(
+                f"{purpose_id}: 工位黑体来源为 {source!r}，不得用于正式实机测量。"
+                "请改用显式 HIL 目标（--target hil）或接入真实/人工黑体")
+        # Offline-first: an analysis purpose never captures on-site unless the test strategy
+        # explicitly authorises it (--allow-live-recapture).  A real/manual blackbody alone is not
+        # authorisation.
+        if not ctx.options.allow_live_recapture:
+            reason = verdict.get("reason") or "证据归档校验未通过"
+            raise BlackbodyPreflightError(
+                f"{purpose_id}: 分析目的默认只做离线复算，但归档不可用（{reason}）。"
+                "已拒绝现场补采（不上下电、不采集）；如确需现场重采，请显式使用 "
+                "--allow-live-recapture 由测试策略授权")
+        # Explicitly authorised on-site re-capture: that is a hardware measurement, so the DUT
+        # identity must be authoritative (state-only would tag the new part with the old label).
+        _require_capture_identity(offline=False)
+    if ctx.config.get("raw_source"):
+        raise BlackbodyPreflightError(
+            f"{purpose_id}: 工位配置了 raw_source（RAW 回放只提供离线采集/复算），"
+            f"不能作为 {target!r} 目标的实机测量/HIL 采集；请改用真实采集工位")
+    _require_capture_identity(offline=False)
+    if target == "hil":
+        return None
+    if source in NON_LIVE_BLACKBODY_SOURCES:
+        raise BlackbodyPreflightError(
+            f"{purpose_id}: 工位黑体来源为 {source!r}，不得用于正式实机测量。"
+            "请改用显式 HIL 目标（--target hil）或接入真实/人工黑体")
+    if source in ("real", "manual"):
+        return None
+    raise BlackbodyPreflightError(f"{purpose_id}: {blackbody_missing_message(target)}")
+
+def require_offline_evidence(ctx, purpose_id, reason=None):
+    """Refuse an on-site capture that a preflight already classified as a pure offline recompute.
+
+    ``purpose_preflight`` sets ``ctx.offline_analysis`` only after the archive validated; if the
+    file disappears or changes before ``run`` reads it again, the purpose must fail loudly instead
+    of quietly capturing on the bench (the memory cache keeps the preflight payload, so this only
+    fires when the archive was never accepted in this context).
+    """
+    if not getattr(ctx, "offline_analysis", False):
+        return
+    detail = f"（{reason}）" if reason else ""
+    raise RuntimeError(
+        f"{purpose_id}: 本次运行已被判定为离线复算，但归档证据不可用{detail}；"
+        "拒绝现场补采（不上下电、不采集）。请修复归档，或经测试策略显式授权 "
+        "--allow-live-recapture 后重跑")
+
+def measurement_class(ctx, purpose_id):
+    """Provenance class recorded in every summary: live/hil/simulation/analysis/maintenance."""
+    target = ctx.options.target
+    if target == "sim-fpa":
+        return "simulation"
+    if target == "hil":
+        return "hil"
+    if getattr(ctx, "offline_analysis", False):
+        return "analysis"
+    dependency = purpose_blackbody_dependency(purpose_id)
+    if dependency == "maintenance":
+        return "maintenance"
+    return "live"
 
 # --------------------------------------------------------------------------- state file
-
 
 class StateFile:
     """Cross-purpose parameter relay (Gpol0/1/3, Tint0/1/3, half_well_dn, npz paths).
@@ -306,567 +470,7 @@ class StateFile:
     def snapshot(self):
         return dict(self.values)
 
-
-# --------------------------------------------------------------------------- artifacts
-
-
-def _md_table(rows, headers):
-    if not rows:
-        return ""
-    out = ["| " + " | ".join(headers) + " |", "|" + "|".join(["---"] * len(headers)) + "|"]
-    for row in rows:
-        out.append("| " + " | ".join(str(row.get(h, "")) for h in headers) + " |")
-    return "\n".join(out)
-
-
-def render_report(title, summary, curves=None, notes=None):
-    lines = [f"# {title}", ""]
-    meta = summary.get("meta", {})
-    lines += ["## 运行信息", ""]
-    for key in ("purpose_id", "target", "profile", "fast_mode", "started_utc", "finished_utc", "sdk_dir"):
-        if key in meta:
-            lines.append(f"- {key}: `{meta[key]}`")
-    if notes:
-        lines += ["", "## 说明", ""] + [f"- {n}" for n in notes]
-    lines += ["", "## 结果", "", "```json",
-              json.dumps({k: v for k, v in summary.items() if k not in ("curves", "meta")},
-                         indent=2, ensure_ascii=False, default=_json_default), "```"]
-    if curves:
-        headers = list(curves[0].keys())
-        lines += ["", "## 曲线数据", "", _md_table(curves, headers)]
-    audit = summary.get("power_cycle_audit") or []
-    if audit:
-        lines += ["", "## 上下电审计", "", _md_table(audit, list(audit[0].keys()))]
-    return "\n".join(lines) + "\n"
-
-
-def _atomic_write_text(path, text):
-    """Write ``text`` atomically (temp sibling + ``os.replace``): never a torn summary.json.
-
-    The temp sibling is removed on *any* failure, so a failed write can never leave a ``*.tmp``
-    file that the packaging/verification hygiene checks would flag.
-    """
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    try:
-        tmp.write_text(text, encoding="utf-8")
-        os.replace(tmp, path)
-    finally:
-        _discard_tmp(tmp)
-    return path
-
-
-def _discard_tmp(path):
-    try:
-        Path(path).unlink()
-    except FileNotFoundError:
-        pass
-    except OSError:
-        pass
-
-
-def _atomic_copy(src, dst):
-    """Copy ``src`` over ``dst`` atomically (temp sibling + ``os.replace``)."""
-    src, dst = Path(src), Path(dst)
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.with_name(dst.name + ".tmp")
-    try:
-        shutil.copyfile(src, tmp)
-        os.replace(tmp, dst)
-    finally:
-        _discard_tmp(tmp)
-    return dst
-
-
-def _next_attempt_dir(purpose_dir):
-    """Create and return the next immutable ``attempts/attempt_NNN`` directory."""
-    attempts_root = Path(purpose_dir) / "attempts"
-    attempts_root.mkdir(parents=True, exist_ok=True)
-    index = 1
-    while True:
-        candidate = attempts_root / f"attempt_{index:03d}"
-        try:
-            candidate.mkdir()
-        except FileExistsError:
-            index += 1
-            continue
-        return candidate
-
-
-def _write_curves_csv(out_dir, curves):
-    fieldnames = []
-    for row in curves:
-        for key in row:
-            if key not in fieldnames:
-                fieldnames.append(key)
-    fieldnames = fieldnames or ["index"]
-    normalized = [{key: row.get(key, "") for key in fieldnames} for row in curves]
-    path = Path(out_dir) / "curves.csv"
-    with path.open("w", newline="", encoding="utf-8") as fh:
-        writer = csv.DictWriter(fh, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(normalized)
-    return path
-
-
-def write_artifacts(out_dir, stem, summary, *, curves=None, notes=None, npz_payload=None):
-    """Write one immutable ``attempts/attempt_NNN`` dir plus the atomic "latest" view.
-
-    Re-runs and retests must never destroy earlier evidence, so every call allocates a fresh
-    attempt directory that keeps ``summary.json`` / ``report.md`` / ``curves.csv`` /
-    ``<stem>.npz`` verbatim.  ``<out_dir>/{summary.json,report.md,curves.csv,<stem>.npz}`` is the
-    operator/GUI "latest" view: stale payload files of a previous attempt are removed so a newer
-    ``summary.json`` can never sit next to an older ``curves.csv``/``<stem>.npz``, and
-    ``<out_dir>/latest.json`` records which attempt the view currently represents.
-    """
-    out_dir = Path(out_dir)
-    attempt_dir = _next_attempt_dir(out_dir)
-    summary["attempt_id"] = attempt_dir.name
-    summary["attempt_dir"] = str(attempt_dir)
-    if notes:
-        # Persisted so a later ``record_manual_review`` can re-render an identical report.md.
-        summary["notes"] = list(notes)
-
-    npz_name = (stem + ".npz") if stem else "cache.npz"
-    payload_names = []
-    if curves is not None:
-        payload_names.append(("curves_csv", "curves.csv"))
-    if npz_payload is not None:
-        payload_names.append(("npz", npz_name))
-    latest_json = out_dir / "latest.json"
-    latest = {key: str(out_dir / name) for key, name in payload_names}
-    latest["summary_json"] = str(out_dir / "summary.json")
-    latest["report_md"] = str(out_dir / "report.md")
-    latest["latest_json"] = str(latest_json)
-    written = {key: str(attempt_dir / name) for key, name in payload_names}
-    written["summary_json"] = str(attempt_dir / "summary.json")
-    written["report_md"] = str(attempt_dir / "report.md")
-    written["attempt_dir"] = str(attempt_dir)
-    written["latest"] = latest
-    summary.setdefault("artifacts", {}).update(written)
-
-    if curves is not None:
-        summary["curves"] = list(curves)
-        _write_curves_csv(attempt_dir, curves)
-    if npz_payload is not None:
-        save_npz_atomic(attempt_dir / npz_name, npz_payload)
-
-    summary_text = json.dumps(summary, indent=2, ensure_ascii=False, default=_json_default)
-    report_text = render_summary_report(summary, stem=stem)
-    _atomic_write_text(attempt_dir / "summary.json", summary_text)
-    _atomic_write_text(attempt_dir / "report.md", report_text)
-
-    # Latest view consistency: drop payload files this attempt did not produce.
-    _drop_stale_latest_payloads(out_dir, stem=stem, curves=curves, npz_payload=npz_payload)
-    for key, _name in payload_names:
-        _atomic_copy(written[key], latest[key])
-    _atomic_write_text(latest["summary_json"], summary_text)
-    _atomic_write_text(latest["report_md"], report_text)
-    # Manifest last: it only ever names an attempt whose files are all on disk.
-    _write_json_atomic(latest_json, {
-        "purpose_id": (summary.get("meta") or {}).get("purpose_id"),
-        "attempt_id": attempt_dir.name,
-        "attempt_dir": str(attempt_dir),
-        "summary_json": written["summary_json"],
-        "report_md": written["report_md"],
-        "curves_csv": written.get("curves_csv"),
-        "npz": written.get("npz"),
-        "latest": dict(latest),
-        "updated_utc": utc_now(),
-    })
-    return written
-
-
-def _drop_stale_latest_payloads(out_dir, *, stem, curves, npz_payload):
-    """Remove latest-view payload files the current attempt did not produce."""
-    stale = []
-    if curves is None:
-        stale.append(Path(out_dir) / "curves.csv")
-    if npz_payload is None:
-        stale.append(Path(out_dir) / ((stem + ".npz") if stem else "cache.npz"))
-    for path in stale:
-        _discard_tmp(path)
-        try:
-            path.unlink()
-        except FileNotFoundError:
-            pass
-
-
-def render_summary_report(summary, *, stem=None, curves=None, notes=None):
-    """Render ``report.md`` from a summary (the single source for both write paths)."""
-    meta = summary.get("meta") or {}
-    title = meta.get("title") or stem or meta.get("purpose_id") or "purpose"
-    if curves is None:
-        curves = summary.get("curves")
-    if notes is None and isinstance(summary.get("notes"), list):
-        notes = summary["notes"]
-    return render_report(title, summary, curves=curves, notes=notes)
-
-
-# --------------------------------------------------------------------------- capture results
-
-
-@dataclass
-class CaptureResult:
-    integration_us: int
-    frame_hz: int
-    gpol_v: float
-    frames: int
-    mean_dn: float
-    temporal_noise_dn: float
-    spatial_rms_dn: float
-    min_dn: float
-    max_dn: float
-    saturated_fraction: float
-    mean_map: np.ndarray = field(repr=False)
-    noise_map: np.ndarray = field(repr=False)
-    pixels: np.ndarray | None = field(default=None, repr=False)
-    started_mono_ns: int = 0
-
-    def to_summary(self):
-        return {
-            "integration_us": self.integration_us,
-            "frame_hz": self.frame_hz,
-            "gpol_v": round(float(self.gpol_v), 6),
-            "frames": self.frames,
-            "mean_dn": round(float(self.mean_dn), 4),
-            "temporal_noise_dn": round(float(self.temporal_noise_dn), 4),
-            "spatial_rms_dn": round(float(self.spatial_rms_dn), 4),
-            "min_dn": round(float(self.min_dn), 4),
-            "max_dn": round(float(self.max_dn), 4),
-            "saturated_fraction": round(float(self.saturated_fraction), 6),
-        }
-
-
-def _result_from_maps(integration_us, frame_hz, gpol_v, frames, mean_map, noise_map, summary, pixels, mono):
-    sat_threshold = 65535.0 * 0.995
-    saturated = float(np.mean(mean_map >= sat_threshold)) if mean_map.size else 0.0
-    return CaptureResult(
-        integration_us=int(integration_us),
-        frame_hz=int(frame_hz),
-        gpol_v=float(gpol_v),
-        frames=int(frames),
-        mean_dn=float(summary[0]),
-        temporal_noise_dn=float(summary[1]),
-        spatial_rms_dn=float(np.sqrt(np.mean((mean_map - float(np.mean(mean_map))) ** 2))) if mean_map.size else 0.0,
-        min_dn=float(np.min(pixels)) if pixels is not None else float(np.min(mean_map)),
-        max_dn=float(np.max(pixels)) if pixels is not None else float(np.max(mean_map)),
-        saturated_fraction=saturated,
-        mean_map=np.asarray(mean_map, dtype=np.float64),
-        noise_map=np.asarray(noise_map, dtype=np.float64),
-        pixels=pixels,
-        started_mono_ns=int(mono),
-    )
-
-
-# --------------------------------------------------------------------------- synthetic model
-
-
-_PRNU_CACHE = {}
-
-
-def _prnu_maps(size):
-    if size not in _PRNU_CACHE:
-        rng = np.random.default_rng(20261127)
-        prnu = 1.0 + 0.03 * rng.standard_normal((size, size))
-        fpn = 200.0 * rng.standard_normal((size, size))
-        flicker = np.zeros(size * size, dtype=bool)
-        flicker[rng.choice(size * size, size=SIM_FLICKER_PIXELS, replace=False)] = True
-        _PRNU_CACHE[size] = (prnu, fpn, flicker.reshape(size, size))
-    return _PRNU_CACHE[size]
-
-
-def sim_response_dn(integration_us, gpol_v, blackbody_c, *, k=SIM_K_DN_PER_US):
-    """Monotonic, integration-linear response with a soft knee above 55000 DN."""
-    bb_factor = 1.0 + max(0.0, float(blackbody_c) - 20.0) / 50.0
-    gpol_factor = 1.0 / max(0.1, float(gpol_v))
-    raw = float(k) * float(integration_us) * bb_factor * gpol_factor
-    if raw > SIM_KNEE_DN:
-        raw = SIM_KNEE_DN + 0.02 * (raw - SIM_KNEE_DN)
-    return raw
-
-
-def synthesize_frames(*, integration_us, gpol_v, blackbody_c, frames, size=SIM_SIZE):
-    prnu, fpn, flicker = _prnu_maps(size)
-    level = sim_response_dn(integration_us, gpol_v, blackbody_c)
-    mean_map = level * prnu + fpn
-    seed = (int(level * 1000) ^ int(float(gpol_v) * 1000) ^ int(integration_us) ^ int(frames)) & 0x7FFFFFFF
-    rng = np.random.default_rng(seed)
-    out = np.empty((int(frames), size, size), dtype=np.float64)
-    for index in range(int(frames)):
-        frame = mean_map + SIM_TEMPORAL_NOISE_DN * rng.standard_normal((size, size))
-        frame[flicker] += SIM_FLICKER_DN
-        out[index] = frame
-    np.clip(out, 0.0, 65535.0, out=out)
-    return out.astype(np.uint16)
-
-
-# --------------------------------------------------------------------------- providers
-
-
-def _timing_settings(ctx, integration_us, frame_hz, settings=None):
-    """ctx.settings + declared overrides + (integration_us, frame_hz), defaulting ``empty_us``.
-
-    ``empty_us`` is derived from the frame rate only when the caller did not declare an explicit
-    override, so a replay point can pin the exact register value the detector must see.
-    """
-    integration_us, frame_hz = int(integration_us), int(frame_hz)
-    overrides = dict(settings or {})
-    merged = dict(ctx.settings)
-    merged.update(overrides)
-    merged.update(integration_us=integration_us, frame_hz=frame_hz)
-    if "empty_us" not in overrides:
-        merged["empty_us"] = max(0, 1_000_000 // frame_hz - integration_us)
-    return merged
-
-
-class SimProvider:
-    """Synthetic FPA target: model -> temp RAW -> real IR_station/IR_analysis C ABI."""
-
-    name = "sim-fpa"
-
-    def __init__(self, sdk_dir=None, *, size=SIM_SIZE, control_port=None, use_server=False):
-        self.sdk_dir = Path(sdk_dir or SDK_RELEASE_BIN)
-        self.size = int(size)
-        self.control_port = int(control_port) if control_port is not None else None
-        self.use_server = bool(use_server)
-        self.blackbody_target_c = 20.0
-        self.blackbody_actual_c = 20.0
-        self.dmm_voltage_v = SIM_DMM_DIODE_V
-        self.dmm_jitter_v = 0.0
-        self._dmm_tick = 0
-        self.gpol_v = 1.0
-        self.integration_us = 1000
-        self.frame_hz = 50
-        self._bench = None
-
-    # ---- virtual-bench plumbing
-    def _station_bench(self, ctx):
-        return ctx.station.bench()
-
-    def _role_device(self, ctx, role_name):
-        role = ctx.role(role_name)
-        dev_id = role.get("device") if role else None
-        if dev_id is None:
-            raise RuntimeError(f"虚拟台架模式需要配置 {role_name} 设备")
-        return dev_id, ctx.device(dev_id)
-
-    def prepare(self, ctx):
-        # Program the IT6332A channel limits before the power-cycle precheck (virtual default is 1.0 A).
-        if not self.use_server:
-            return
-        cool_role = ctx.role("cooler_power") or {}
-        det_role = ctx.role("detector_power") or {}
-        dev_id = det_role.get("device") or cool_role.get("device")
-        if dev_id is None:
-            return
-        bench = self._station_bench(ctx)
-        handle = bench.open_device(dev_id, ctx.device(dev_id))
-        reading = PowerReading()
-        for role, default_channel, default_amps in ((cool_role, 1, 2.0), (det_role, 2, 1.5)):
-            if not role:
-                continue
-            channel = int(role.get("channel") or default_channel)
-            volts = float(role.get("expected_voltage_v", 12.0))
-            amps = float(role.get("expected_current_a", default_amps))
-            bench.call("IR_SetPowerChannel", handle, channel, volts, amps, byref(reading))
-            ctx.log(f"[sim] IR_SetPowerChannel CH{channel} {volts:.2f}V/{amps:.3f}A")
-
-    def _server_state(self):
-        if self.control_port is None:
-            raise RuntimeError("SimProvider(use_server=True) 需要 control_port")
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        request = urllib.request.Request(f"http://127.0.0.1:{self.control_port}/state")
-        try:
-            with opener.open(request, timeout=5) as reply:
-                return json.loads(reply.read().decode("utf-8"))
-        except (urllib.error.URLError, OSError) as err:
-            raise RuntimeError(f"无法读取虚拟台架 /state: {err}") from err
-
-    # blackbody / dmm
-    def set_blackbody(self, ctx, target_c):
-        if self.use_server:
-            dev_id, dev_cfg = self._role_device(ctx, "blackbody")
-            setpoint = self._station_bench(ctx).set_blackbody(dev_id, dev_cfg, float(target_c))
-            self.blackbody_target_c = float(target_c)
-            self.blackbody_actual_c = float(setpoint)
-            ctx.log(f"[sim] IR_SetBlackbody {target_c:.3f} °C -> {self.blackbody_actual_c:.3f}")
-            return {"actual_c": self.blackbody_actual_c, "setpoint_c": self.blackbody_actual_c, "stable": True}
-        self.blackbody_target_c = float(target_c)
-        self.blackbody_actual_c = float(target_c)
-        ctx.log(f"[sim] blackbody setpoint -> {target_c:.3f} °C")
-        return {"actual_c": self.blackbody_actual_c, "setpoint_c": self.blackbody_target_c, "stable": True}
-
-    def read_blackbody(self, ctx):
-        if self.use_server:
-            dev_id, dev_cfg = self._role_device(ctx, "blackbody")
-            return self._station_bench(ctx).read_blackbody(dev_id, dev_cfg)
-        return {"actual_c": self.blackbody_actual_c, "setpoint_c": self.blackbody_target_c, "stable": True}
-
-    def read_dmm(self, ctx):
-        if self.use_server:
-            dev_id, dev_cfg = self._role_device(ctx, "dmm")
-            return float(self._station_bench(ctx).read_dmm(dev_id, dev_cfg))
-        value = float(self.dmm_voltage_v)
-        if self.dmm_jitter_v:
-            value += self.dmm_jitter_v if self._dmm_tick % 2 else -self.dmm_jitter_v
-            self._dmm_tick += 1
-        return value
-
-    # detector knobs
-    def initialize(self, ctx):
-        if self.use_server:
-            ctx.log("[sim] detector initialisation over COM16 (6 steps / 25 commands)")
-            dev_id, dev_cfg = ctx.detector_device()
-            bench = self._station_bench(ctx)
-            for step in ctx.steps:
-                bench.apply(commands(step, ctx.settings, ctx.profile_data), ctx.log, dev_id, dev_cfg)
-            return
-        ctx.log("[sim] detector initialisation skipped (synthetic RAW replay)")
-
-    def set_gpol(self, ctx, gpol_v):
-        self.gpol_v = float(gpol_v)
-        if self.use_server:
-            dev_id, dev_cfg = ctx.detector_device()
-            self._station_bench(ctx).set_detector_gpol(dev_id, dev_cfg, float(gpol_v))
-
-    def apply_timing(self, ctx, integration_us, frame_hz, settings=None):
-        self.integration_us = int(integration_us)
-        self.frame_hz = int(frame_hz)
-        if self.use_server:
-            dev_id, dev_cfg = ctx.detector_device()
-            merged = _timing_settings(ctx, integration_us, frame_hz, settings)
-            self._station_bench(ctx).apply(commands("timing", merged, ctx.profile_data),
-                                           ctx.log, dev_id, dev_cfg)
-
-    def close(self):
-        if self._bench is not None:
-            try:
-                self._bench.close()
-            except Exception:  # pragma: no cover
-                pass
-            self._bench = None
-
-    def capture(self, ctx, *, integration_us, frame_hz, gpol_v, frames, discard, keep=False):
-        if self.use_server:
-            state = self._server_state()
-            detector = state.get("detector") or {}
-            power = state.get("power") or {}
-            outputs = power.get("output") or []
-            if not detector.get("powered"):
-                raise RuntimeError("虚拟台架 state.detector.powered=False，拒绝合成采集")
-            if len(outputs) < 2 or not outputs[1]:
-                raise RuntimeError("虚拟台架 state.power.output[1]=False（探测器通道未上电），拒绝合成采集")
-            self.set_gpol(ctx, gpol_v)
-            overrides = ctx.timing_override_for(integration_us, frame_hz)
-            if overrides:
-                self.apply_timing(ctx, integration_us, frame_hz, settings=overrides)
-            else:
-                self.apply_timing(ctx, integration_us, frame_hz)
-            state = self._server_state()
-            detector = state.get("detector") or {}
-            blackbody = state.get("blackbody") or {}
-            if blackbody.get("actual_c") is not None:
-                self.blackbody_actual_c = float(blackbody["actual_c"])
-            integration_us = int(detector.get("integration_us") or integration_us)
-            gpol_v = float(detector.get("gpol_v") if detector.get("gpol_v") is not None else gpol_v)
-        total = int(frames) + int(discard)
-        data = synthesize_frames(integration_us=integration_us, gpol_v=gpol_v,
-                                 blackbody_c=self.blackbody_actual_c, frames=total, size=self.size)
-        tmp = Path(tempfile.mkdtemp(prefix="ir_purpose_raw_"))
-        try:
-            (tmp / "frames.raw").write_bytes(data.tobytes())
-            with (tmp / "frames.csv").open("w", newline="", encoding="utf-8") as fh:
-                writer = csv.writer(fh)
-                writer.writerow(["frame_index", "width", "height", "stride_bytes", "pixel_format", "bit_depth",
-                                 "endianness", "sequence", "timestamp_ns", "time_origin", "lost_frames"])
-                for index in range(total):
-                    writer.writerow([index, self.size, self.size, self.size * 2, "RAW16_LE", 16, "little",
-                                     index + 1, (index + 1) * 20_000_000, 1, 0])
-            if self._bench is None:
-                self._bench = Bench({"sdk_dir": str(self.sdk_dir), "raw_source": str(tmp), "camera": "FX3"})
-            else:
-                self._bench.config["raw_source"] = str(tmp)
-            pixels, _stamps, mean_map, noise_map, summary, mono = self._bench.capture_with_maps(
-                int(frames), int(discard), sample_std=CAPTURE_SAMPLE_STD, keep=bool(keep))
-        finally:
-            if self._bench is not None:
-                try:
-                    self._bench.close_camera()
-                except Exception:  # pragma: no cover
-                    pass
-            shutil.rmtree(tmp, ignore_errors=True)
-        return _result_from_maps(integration_us, frame_hz, gpol_v, frames, mean_map, noise_map, summary,
-                                 pixels if keep else None, mono)
-
-
-class LiveProvider:
-    """Real bench: detector serial writes + FX3 capture through the single guarded ``Station`` path."""
-
-    name = "live"
-
-    @staticmethod
-    def _station_op(ctx, name):
-        """Unified ``Station`` hardware method, or ``None`` for a legacy test stub.
-
-        Lightweight mock/stub stations in the unit tests only expose ``bench()``; they keep working
-        through the explicit fallback while every production path goes through ``Station``.
-        """
-        return getattr(ctx.station, name, None)
-
-    def initialize(self, ctx):
-        ctx.log("[live] detector initialisation (6 steps)")
-        method = self._station_op(ctx, "initialize_detector")
-        if method is not None:
-            method(ctx.steps, ctx.settings, ctx.profile_data, log_fn=ctx.log,
-                   cancel_event=getattr(ctx, "cancel_event", None))
-        else:
-            det_id, det_cfg = ctx.detector_device()
-            bench = ctx.station.bench()
-            for step in ctx.steps:
-                wire = commands(step, ctx.settings, ctx.profile_data)
-                bench.apply(wire, ctx.log, det_id, det_cfg)
-        ctx.state.set("detector_initialized", True)
-
-    def set_gpol(self, ctx, gpol_v):
-        method = self._station_op(ctx, "set_gpol")
-        if method is not None:
-            return method(float(gpol_v), cancel_event=getattr(ctx, "cancel_event", None))
-        det_id, det_cfg = ctx.detector_device()
-        return ctx.station.bench().set_detector_gpol(det_id, det_cfg, float(gpol_v))
-
-    def apply_timing(self, ctx, integration_us, frame_hz, settings=None):
-        merged = _timing_settings(ctx, integration_us, frame_hz, settings)
-        method = self._station_op(ctx, "apply_timing")
-        if method is not None:
-            return method(merged, ctx.profile_data, log_fn=ctx.log,
-                          cancel_event=getattr(ctx, "cancel_event", None))
-        det_id, det_cfg = ctx.detector_device()
-        wire = commands("timing", merged, ctx.profile_data)
-        return ctx.station.bench().apply(wire, ctx.log, det_id, det_cfg)
-
-    def capture(self, ctx, *, integration_us, frame_hz, gpol_v, frames, discard, keep=False):
-        self.set_gpol(ctx, gpol_v)
-        overrides = ctx.timing_override_for(integration_us, frame_hz)
-        if overrides:
-            self.apply_timing(ctx, integration_us, frame_hz, settings=overrides)
-        else:
-            self.apply_timing(ctx, integration_us, frame_hz)
-        method = self._station_op(ctx, "capture_measurement")
-        if method is not None:
-            result = method(int(frames), int(discard), sample_std=CAPTURE_SAMPLE_STD,
-                            keep_pixels=bool(keep))
-        else:
-            result = ctx.station.bench().capture_with_maps(
-                int(frames), int(discard), sample_std=CAPTURE_SAMPLE_STD, keep=bool(keep))
-        pixels, _stamps, mean_map, noise_map, summary, mono = result
-        return _result_from_maps(integration_us, frame_hz, gpol_v, frames, mean_map, noise_map, summary,
-                                 pixels if keep else None, mono)
-
-
 # --------------------------------------------------------------------------- context
-
 
 @dataclass
 class PurposeOptions:
@@ -885,7 +489,16 @@ class PurposeOptions:
     sim_bench: Path = DEFAULT_SIM_BENCH
     analysis_config: Path = DEFAULT_ANALYSIS
     sdk_dir: Path | None = None
+    #: Explicit authorisation for an analysis purpose to re-capture on-site when its archive is
+    #: missing/invalid.  Default ``False``: a formal offline/analysis entry never touches hardware.
+    allow_live_recapture: bool = False
+    #: DUT identity registered for **this run** (CLI/GUI/suite).  Takes precedence over a stale
+    #: persisted ``state.dut_id``; a bench-level ``config.dut_id``/detector ``serial`` is next.
+    dut_id: str | None = None
 
+#: Execution targets.  ``live`` = real bench + real/manual blackbody only; ``hil`` = real bench +
+#: in-process simulated blackbody (whole run recorded as HIL); ``sim-fpa`` = fully virtual bench.
+TARGETS = ("live", "hil", "sim-fpa")
 
 class PurposeContext:
     def __init__(self, options, station, provider, state, log=None, cancel_event=None,
@@ -908,13 +521,23 @@ class PurposeContext:
         self.settings = dict(self.config.get("settings") or {})
         self.sdk_dir = Path(self.config.get("sdk_dir") or (options.sdk_dir or SDK_RELEASE_BIN))
         self.blackbody_c = float(state.get("blackbody_c", 20.0))
-        # Context-scoped simulated blackbody for a reused Station without a ``blackbody`` role.
-        # ``None`` until first use so a configured bench never opens a loopback socket.
+        # Context-scoped simulated blackbody.  Activated **only** by the explicit ``hil`` target, so
+        # a ``live`` run can never silently measure a simulated temperature condition.
         self._bb_fallback = None
+        self.simulated_blackbody_enabled = False
+        # Set by ``purpose_preflight`` when an analysis purpose runs purely from a validated archive
+        # (no power cycle, no capture).
+        self.offline_analysis = False
+        self.offline_analysis_status = None
+        # Station execution-ownership token for the current run (set by ``execute_purpose``).
+        self.execution_token = None
         self._bb_requested_c = None
         self._bb_effective_c = None
         self._bb_clamped = False
         self._bb_driver_max_c = None
+        # APP-D2: resolve the DUT identity once per run (explicit registration wins over stale state).
+        self.dut_state_conflict = None
+        self.dut_id, self.dut_id_source = self._resolve_dut_identity()
 
     # ---- logging / config helpers
     def log(self, message):
@@ -969,6 +592,132 @@ class PurposeContext:
         return int(default if self.options.discard is None else self.options.discard)
 
     # ---- power / detector lifecycle primitives
+    def execution_owner(self):
+        """Read-only execution-ownership snapshot forwarded from the Station."""
+        return self.station.execution_state()
+
+    def mark_teardown(self):
+        """Mark the run as finalizing: late cancel requests must not disturb the safe power-off."""
+        token = self.execution_token
+        if token is None:
+            return False
+        return bool(self.station.enter_teardown(token))
+
+    def commit_measurement(self):
+        """Atomically commit this run's success (no-op without a station reservation)."""
+        token = self.execution_token
+        if token is None:
+            return False
+        if not self.station.commit_measurement(token):
+            raise RuntimeError("执行所有权已丢失，拒绝归档成功结果")
+        return True
+
+    def _resolve_dut_identity(self):
+        """Resolve the DUT identity for this run and keep the persisted state coherent.
+
+        Precedence (stale persisted state must never silently win):
+        explicit this-run registration (``--dut-id``) -> bench ``config.dut_id`` -> detector
+        device ``serial`` -> persisted ``state.dut_id`` (the only source an offline analysis has)
+        -> ``"sim-fpa"`` for the virtual target.  When the persisted value contradicts a more
+        authoritative one it is replaced (logged, and recorded in the summary), so a later cache
+        write cannot bind to the previous sample.
+        """
+        def _clean(value):
+            return value.strip() if isinstance(value, str) and value.strip() else None
+
+        state_id = _clean(self.state.get("dut_id"))
+        candidates = (
+            ("explicit", _clean(self.options.dut_id)),
+            ("config", _clean(self.config.get("dut_id"))),
+            ("serial", _clean(self.device(self.role("detector").get("device") or "").get("serial"))),
+        )
+        for source, value in candidates:
+            if value is None:
+                continue
+            if state_id is not None and state_id != value:
+                self.log(f"[dut] 本次身份 {value}（{source}）覆盖旧 state.dut_id={state_id}；"
+                         "旧缓存将因身份不符被拒绝")
+                self.state.set("dut_id", value)
+                self.state.save()
+                self.dut_state_conflict = {"previous": state_id, "adopted": value, "source": source}
+            return value, source
+        if self.options.target == "sim-fpa":
+            # A virtual bench must not inherit a real bench's persisted sample identity.
+            if state_id is not None:
+                self.log(f"[dut] sim-fpa 目标忽略持久 state.dut_id={state_id}（虚拟身份为 sim-fpa）")
+            return "sim-fpa", "simulation"
+        if state_id is not None:
+            # Persisted state alone selects *historical* evidence; it never authorises a live
+            # capture or a reusable live cache (see ``dut_identity_is_authoritative``).
+            return state_id, "state"
+        return None, None
+
+    #: Identity sources that prove *this run's* part (not a stale persisted label).
+    AUTHORITATIVE_DUT_SOURCES = ("explicit", "config", "serial", "simulation")
+
+    def dut_identity_is_authoritative(self):
+        """True when the DUT identity comes from this run / the bench, not merely from state.
+
+        Persisted ``state.dut_id`` may select historical offline evidence, but it must never
+        authorise a live/HIL capture nor a reusable live cache (a same-model swap would otherwise
+        be recorded under the previous sample's identity).
+        """
+        return self.dut_id is not None and self.dut_id_source in self.AUTHORITATIVE_DUT_SOURCES
+
+    def dut_identity(self):
+        """Authoritative DUT identity: ``(dut_id, dut_model)`` (see ``_resolve_dut_identity``)."""
+        return self.dut_id, self.dut_model()
+
+    def dut_model(self):
+        """Model mark from the detector profile (``detector.id`` + optional ``revision``)."""
+        detector = (self.profile_data or {}).get("detector") or {}
+        model = detector.get("id")
+        if not isinstance(model, str) or not model.strip():
+            return None
+        revision = detector.get("revision")
+        if isinstance(revision, str) and revision.strip():
+            return f"{model.strip()}/{revision.strip()}"
+        return model.strip()
+
+    def acquisition_source(self):
+        """Provenance class of *this* run: ``live`` / ``hil`` / ``simulation`` / ``replay``."""
+        if self.options.target == "sim-fpa":
+            return "simulation"
+        if self.options.target == "hil":
+            return "hil"
+        if self.config.get("raw_source"):
+            return "replay"
+        return "live"
+
+    def expected_geometry(self):
+        """Target ``[height, width]`` when the bench declares one, else ``None``.
+
+        An *explicitly declared* but invalid geometry is a configuration error: it is raised
+        instead of being silently treated as "no target" (which would skip the comparison).
+        """
+        geometry = self.config.get("geometry")
+        if geometry is None:
+            return None
+        if not isinstance(geometry, (list, tuple)) or len(geometry) != 2:
+            raise ValueError(f"工位 geometry 必须为 [height, width]，当前为 {geometry!r}")
+        try:
+            height, width = int(geometry[0]), int(geometry[1])
+        except (TypeError, ValueError):
+            raise ValueError(f"工位 geometry 必须为两个整数，当前为 {geometry!r}") from None
+        if height <= 0 or width <= 0:
+            raise ValueError(f"工位 geometry 必须为正整数，当前为 {geometry!r}")
+        return [height, width]
+
+    def power_epoch_snapshot(self):
+        """Ownership epochs at capture time (traceability only; the validator never infers)."""
+        ownership = getattr(self.station, "ownership", None) or {}
+        snapshot = {}
+        for role, own in ownership.items():
+            epoch = getattr(own, "ownership_epoch", None)
+            if isinstance(epoch, int):
+                snapshot[role] = epoch
+        return snapshot or None
+
     def power(self, role):
         return self.station.supply(role).read()
 
@@ -983,30 +732,14 @@ class PurposeContext:
         self._timing_overrides = None
         self.provider.initialize(self)
 
-    @staticmethod
-    def _call_station_hw(method, *args, **kwargs):
-        """Call a unified ``Station`` hardware method, dropping kwargs a legacy stub lacks."""
-        try:
-            parameters = inspect.signature(method).parameters
-        except (TypeError, ValueError):  # pragma: no cover - builtins / C callables
-            parameters = {}
-        accepts_extra = any(parameter.kind is inspect.Parameter.VAR_KEYWORD
-                            for parameter in parameters.values())
-        accepted = {} if accepts_extra else {
-            key: value for key, value in kwargs.items() if key in parameters}
-        return method(*args, **accepted)
-
     def set_gpol(self, gpol_v):
         """Re-apply the detector GPOL bias (provider override or the single guarded Station path)."""
         self.check_cancelled()
         provider_set = getattr(self.provider, "set_gpol", None)
         if provider_set is not None:
             return provider_set(self, float(gpol_v))
-        method = getattr(self.station, "set_gpol", None)
-        if method is not None:
-            return self._call_station_hw(method, float(gpol_v), cancel_event=self.cancel_event)
-        det_id, det_cfg = self.detector_device()
-        return self.station.bench().set_detector_gpol(det_id, det_cfg, float(gpol_v))
+        # Single guarded path: a station double must implement the same interface (no bench bypass).
+        return self.station.set_gpol(float(gpol_v), cancel_event=self.cancel_event)
 
     def apply_timing(self, integration_us, frame_hz, settings=None):
         """Re-apply integration/frame timing exactly once.
@@ -1037,13 +770,8 @@ class PurposeContext:
         if self.role("detector").get("device") is None:
             return None
         merged = _timing_settings(self, integration_us, frame_hz, overrides)
-        method = getattr(self.station, "apply_timing", None)
-        if method is not None:
-            return self._call_station_hw(method, merged, self.profile_data, log_fn=self.log,
+        return self.station.apply_timing(merged, self.profile_data, log_fn=self.log,
                                          cancel_event=self.cancel_event)
-        det_id, det_cfg = self.detector_device()
-        return self.station.bench().apply(commands("timing", merged, self.profile_data),
-                                          self.log, det_id, det_cfg)
 
     def timing_override_for(self, integration_us, frame_hz):
         """Declared timing overrides matching this capture (``None`` when none were declared)."""
@@ -1056,20 +784,56 @@ class PurposeContext:
     def has_blackbody_role(self):
         return bool((self.config.get("roles") or {}).get("blackbody"))
 
+    def blackbody_source_label(self):
+        """Where the thermal condition comes from: ``real`` / ``manual`` / ``simulated`` / ``replay``.
+
+        ``simulated``/``replay`` are never a formal live condition: they come either from the
+        explicit ``hil`` target or from a configured device that declares such a ``source``.
+        """
+        if self.simulated_blackbody_enabled:
+            return "simulated"
+        return blackbody_source(self.config)
+
     def blackbody_fallback(self):
         """Return ``(device_id, device_cfg)`` for the context-scoped simulated blackbody.
 
-        A reused authoritative ``Station`` (GUI session) may have been loaded from a config without
-        a ``blackbody`` role (the tracked ``station.json``).  The purpose engine then talks to an
-        in-process simulated blackbody only, without mutating ``station.config``/``ownership``.
+        Only reachable for the explicit ``hil`` target (:meth:`enable_hil_blackbody`): the fallback
+        device is never injected into ``station.config``/``ownership`` of a reused Station, so a
+        GUI session keeps its authoritative roles and ownership epochs untouched.
         """
+        self._require_simulated_blackbody()
         if self._bb_fallback is None:
             self._bb_fallback = sim_blackbody_device()
         return self._bb_fallback
 
-    def prepare_blackbody_fallback(self):
-        """Start the fallback eagerly so a live run fails before any power change."""
-        return self.blackbody_fallback()
+    def enable_hil_blackbody(self):
+        """Bind the in-process simulated blackbody for the explicit ``hil`` target.
+
+        Started eagerly so a broken simulator fails **before** any power change.  HIL always drives
+        the simulator (a configured real blackbody is deliberately not commanded) so the HIL
+        contract stays unambiguous; the whole run is archived as HIL.
+        """
+        if self.has_blackbody_role():
+            self.log("[hil] 工位配置了 blackbody 角色；HIL 目标不使用真实黑体，改用进程内仿真黑体")
+        self.simulated_blackbody_enabled = True
+        self.blackbody_fallback()
+        self.log("[hil] 真实探测器/FX3/电源 + 进程内仿真黑体；产物记为 HIL，不计作实机测量")
+        return True
+
+    def _require_simulated_blackbody(self):
+        if self.simulated_blackbody_enabled:
+            return
+        raise RuntimeError(blackbody_missing_message(self.options.target))
+
+    def _require_live_blackbody(self):
+        """Live/measurement access: only ``real`` or operator-attested ``manual`` is acceptable."""
+        source = self.blackbody_source_label()
+        if source in NON_LIVE_BLACKBODY_SOURCES:
+            raise RuntimeError(
+                f"黑体来源 {source!r} 不能用于 {self.options.target!r} 目标的测量"
+                "（请改用 `--target hil` 显式 HIL，或接入真实/人工黑体）")
+        if source == "none":
+            raise RuntimeError(blackbody_missing_message(self.options.target))
 
     def close_blackbody_fallback(self):
         """Evict the cached fallback device handle so a restarted simulator is really reopened.
@@ -1105,7 +869,8 @@ class PurposeContext:
         driver = bb_dev.get("driver")
         max_c = BLACKBODY_DRIVER_MAX_C.get(driver)
         if max_c is not None and requested > max_c:
-            if self.fast or self.options.target == "sim-fpa" or bb_dev.get("source") == "simulated":
+            if (self.fast or self.simulated_blackbody_enabled
+                    or self.options.target == "sim-fpa" or bb_dev.get("source") == "simulated"):
                 self.log(f"[warn] 黑体驱动 {driver} 软件上限 {max_c:.1f} °C < 目标 {requested:.1f} °C，"
                          f"按上限 {max_c:.1f} °C 控温并记录 clamped=True")
                 return float(max_c), True, float(max_c)
@@ -1125,17 +890,12 @@ class PurposeContext:
         provider_set = getattr(self.provider, "set_blackbody", None)
         if provider_set is not None:
             reading = provider_set(self, effective_c)
+        elif self.simulated_blackbody_enabled:
+            # Explicit HIL target: always the in-process simulator, never a configured instrument.
+            reading = self._fallback_blackbody(effective_c)
         else:
-            bb_role = self.role("blackbody")
-            bb_id = bb_role.get("device")
-            method = getattr(self.station, "set_blackbody", None)
-            if not self.has_blackbody_role():
-                # No blackbody role on the authoritative station: context-scoped simulated device.
-                reading = self._fallback_blackbody(effective_c)
-            elif method is not None:
-                reading = method(effective_c)
-            else:
-                reading = self.station.bench().set_blackbody(bb_id, self.device(bb_id), effective_c)
+            self._require_live_blackbody()
+            reading = self.station.set_blackbody(effective_c)
         if not isinstance(reading, dict):
             val = float(reading if reading is not None else effective_c)
             reading = {"actual_c": val, "setpoint_c": val, "stable": True}
@@ -1154,16 +914,11 @@ class PurposeContext:
         provider_read = getattr(self.provider, "read_blackbody", None)
         if provider_read is not None:
             reading = provider_read(self)
+        elif self.simulated_blackbody_enabled:
+            reading = self._fallback_blackbody()
         else:
-            method = getattr(self.station, "read_blackbody", None)
-            if not self.has_blackbody_role():
-                reading = self._fallback_blackbody()
-            elif method is not None:
-                reading = method()
-            else:
-                bb_role = self.role("blackbody")
-                bb_id = bb_role.get("device")
-                reading = self.station.bench().read_blackbody(bb_id, self.device(bb_id))
+            self._require_live_blackbody()
+            reading = self.station.read_blackbody()
         if isinstance(reading, dict) and reading.get("actual_c") is not None:
             self.blackbody_c = float(reading["actual_c"])
         return reading
@@ -1172,14 +927,10 @@ class PurposeContext:
         provider_read = getattr(self.provider, "read_dmm", None)
         if provider_read is not None:
             return float(provider_read(self))
-        method = getattr(self.station, "read_dmm", None)
-        if method is not None:
-            return float(method())
         dmm_role = self.role("dmm")
-        dmm_id = dmm_role.get("device")
-        if dmm_id is None:
+        if dmm_role.get("device") is None:
             raise RuntimeError("工位配置缺少 dmm 设备，无法读取 DMM")
-        return float(self.station.bench().read_dmm(dmm_id, self.device(dmm_id)))
+        return float(self.station.read_dmm())
 
     def sample_blackbody(self, *, points, interval_s):
         out = []
@@ -1272,405 +1023,12 @@ class PurposeContext:
     def out_dir(self, purpose_id):
         return Path(self.options.out_dir) / purpose_id
 
-    def write(self, purpose_id, title, summary, *, curves=None, notes=None, npz_payload=None):
-        return write_artifacts(self.out_dir(purpose_id), purpose_id, summary, curves=curves, notes=notes,
-                               npz_payload=npz_payload)
+    def write(self, purpose_id, title, summary, *, curves=None, notes=None, npz_payload=None,
+              publish=True):
+        return write_artifacts(self.out_dir(purpose_id), purpose_id, summary, curves=curves,
+                               notes=notes, npz_payload=npz_payload, publish=publish)
 
-
-# --------------------------------------------------------------------------- power cycle
-
-
-def _record(audit, action, role, detail, ok):
-    entry = {"timestamp_utc": utc_now(), "action": action, "role": role, "detail": detail, "ok": bool(ok)}
-    audit.append(entry)
-    return entry
-
-
-def _residual_current(reading):
-    """Measured current magnitude, or ``None`` when the reading cannot prove the channel is off."""
-    value = (reading or {}).get("current")
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        value = float(value)
-    except (TypeError, ValueError):
-        return None
-    return value if math.isfinite(value) else None
-
-
-def _wait_step(ctx, seconds, *, cancellable=True):
-    """Interruptible wait for the power-cycle engine (never interruptible in the safe-off)."""
-    if not seconds:
-        return
-    if not cancellable:
-        time.sleep(float(seconds))
-        return
-    _wait_or_cancel(getattr(ctx, "cancel_event", None), seconds)
-
-
-def _safe_off(ctx, role, *, threshold, wait_s, retries, audit, cancellable=True):
-    check = None
-    for _attempt in range(1, int(retries) + 2):
-        force_off = False
-        try:
-            reading = ctx.power(role)
-        except Exception as exc:
-            _record(audit, "read_before_off", role, f"读取失败: {exc}", False)
-            ctx.log(f"[warn] 读取 {role} 状态失败，仍执行断电: {exc}")
-            reading = {}
-            force_off = True
-        residual = _residual_current(reading)
-        if force_off or reading.get("enabled") or residual is None or abs(residual) > float(threshold):
-            try:
-                ctx.output(role, False)
-            except Exception as exc:
-                # An ambiguous OFF command must not abort the remaining retries/readback.
-                _record(audit, "safe_off_cmd", role, f"断电命令失败: {exc}", False)
-            if wait_s:
-                _wait_step(ctx, wait_s, cancellable=cancellable)
-        try:
-            check = evaluate_power_off(ctx.power(role), threshold)
-        except Exception as exc:
-            _record(audit, "safe_off", role, f"回读失败: {exc}", False)
-            check = None
-            continue
-        _record(audit, "safe_off", role, json.dumps(check, ensure_ascii=False), check["passed"])
-        if check["passed"]:
-            return check
-    detail = json.dumps(check, ensure_ascii=False) if check is not None else "无有效断电回读"
-    raise RuntimeError(f"{role} 关断未通过电流门槛: {detail}")
-
-
-def _safe_on(ctx, role, *, threshold, wait_s, retries, audit, cancellable=True):
-    for _attempt in range(1, int(retries) + 2):
-        ctx.output(role, True)
-        if wait_s:
-            _wait_step(ctx, wait_s, cancellable=cancellable)
-        check = evaluate_power_on(ctx.power(role), threshold)
-        _record(audit, "safe_on", role, json.dumps(check, ensure_ascii=False), check["passed"])
-        if check["passed"]:
-            return check
-    raise RuntimeError(f"{role} 上电未通过电流门槛: {json.dumps(check, ensure_ascii=False)}")
-
-
-safe_power_on = _safe_on
-
-
-def _verify_reuse_power(ctx, *, skip_detector_on_initially=False):
-    """Prove the reused rails are really ON before a ``require_power_cycle=False`` retest.
-
-    This verifies the *live ON state* (plus a finite current when the rail reports one) instead of
-    requiring the initial inrush threshold used by the regular power-on phase: a rail powered for
-    hours legitimately draws far less than the cold-start threshold.
-
-    Mode-appropriate evidence:
-    * unbound ``manual`` rail -> fresh operator attestation (``source == "manual"``, fresh,
-      ``enabled is True``);
-    * ``managed`` / ``attach`` / bound ``manual`` -> live readback with ``enabled is True``.
-    """
-    roles = ctx.config.get("roles") or {}
-    if not roles:  # no role topology configured: nothing to prove
-        return True
-    audit = ctx.audit
-    for role, required in (("cooler_power", True),
-                           ("detector_power", not skip_detector_on_initially)):
-        if not required:
-            continue
-        if role not in roles:
-            raise RuntimeError(
-                f"reuse_power_state 需要 {role} 角色保持上电，工位配置缺少该角色，拒绝保电重测")
-        role_cfg = roles.get(role) or {}
-        role_mode = getattr(ctx.station, "_role_mode", None)
-        mode = role_mode(role) if callable(role_mode) else role_cfg.get("mode", "managed")
-        if mode == "manual" and role_cfg.get("device") is None:
-            observation = ctx.station.supply(role).observation
-            reading = observation.last_reading or {}
-            fresh = observation.source == "manual" and observation.is_fresh()
-            enabled = reading.get("enabled") is True
-            ok = bool(fresh and enabled)
-            _record(audit, "verify_reuse_power", role,
-                    json.dumps({"mode": mode, "source": observation.source, "fresh": bool(fresh),
-                                "reading": reading}, ensure_ascii=False, default=_json_default), ok)
-            if not ok:
-                raise RuntimeError(
-                    f"reuse_power_state 要求 {role} 有新鲜的人工上电确认，"
-                    "当前缺失/已陈旧/为断开，拒绝保电重测")
-            continue
-        reading = ctx.power(role) or {}
-        enabled = reading.get("enabled") is True
-        current = reading.get("current")
-        finite_current = current is None or (
-            not isinstance(current, bool) and isinstance(current, (int, float))
-            and math.isfinite(float(current)))
-        ok = bool(enabled and finite_current)
-        _record(audit, "verify_reuse_power", role,
-                json.dumps({"mode": mode, "enabled": enabled, "current": current,
-                            "reading": reading}, ensure_ascii=False, default=_json_default), ok)
-        if not enabled:
-            raise RuntimeError(
-                f"reuse_power_state 要求 {role} 保持上电，实测 enabled=False，拒绝在未知供电状态下重测")
-        if not finite_current:
-            raise RuntimeError(
-                f"reuse_power_state 要求 {role} 回读电流有效，实测 current={current!r}，拒绝保电重测")
-    return True
-
-
-def run_with_power_cycle(ctx, body, *, skip_detector_on_initially=False, power_off_only=False,
-                         cooler_wait_s=None, reuse_power_state=False, power_off_on_exit=None):
-    """Strict lifecycle: pre-off -> safe on -> init -> body -> finally safe off (detector before cooler).
-
-    ``reuse_power_state=True`` is used by :func:`retest_purpose` for a ``RestartPoint`` that declares
-    ``require_power_cycle=False``: the current power state is kept, but the detector link is closed
-    and the full initialisation sequence is replayed so no register write is assumed reversible.
-
-    ``power_off_on_exit`` defaults to ``not reuse_power_state``: a normal run always cuts both
-    supplies in the ``finally`` block, while a power-preserving retest leaves a healthy, powered
-    and connected detector running.  Pass ``power_off_on_exit=True`` to force the strict safe-off
-    after a reuse run, or ``False`` to keep the supplies up after a regular run.
-    """
-    audit = ctx.audit
-    if reuse_power_state and power_off_only:
-        raise ValueError(
-            "reuse_power_state=True 与 power_off_only=True 互斥：保电重测不能以关断收尾为目标")
-    # Station-wide preflight BEFORE prepare()/close_detector()/any power command: a paused,
-    # running, isolated or write_uncertain session must never touch the bench.
-    assert_operable = getattr(ctx.station, "assert_operable", None)
-    if callable(assert_operable):
-        assert_operable("purpose")
-    ctx.cleanup_error = None
-    body_error = None
-    lifecycle_entered = False
-    cooler_wait_s = COOLER_ON_WAIT_S if cooler_wait_s is None else float(cooler_wait_s)
-    if power_off_on_exit is None:
-        power_off_on_exit = not reuse_power_state
-    power_off_on_exit = bool(power_off_on_exit)
-    try:
-        # From here on every failure must still end with the strict safe-off.
-        lifecycle_entered = True
-        prepare = getattr(ctx.provider, "prepare", None)
-        if callable(prepare):
-            prepare(ctx)
-        ctx.close_detector()
-        _record(audit, "close_detector", None, "释放探测器串口与 FX3", True)
-        if reuse_power_state:
-            _record(audit, "reuse_power_state", None, "保持当前供电，按 RestartPoint 重放前置条件", True)
-            # Never cycle OFF/ON on entry: only prove the reused state is really ON.
-            _verify_reuse_power(ctx, skip_detector_on_initially=skip_detector_on_initially)
-            ctx.check_cancelled()
-            if not skip_detector_on_initially:
-                ctx.initialize()
-        else:
-            ctx.check_cancelled()
-            _safe_off(ctx, "detector_power", threshold=POWER_OFF_I_DETECTOR_A, wait_s=0.0,
-                      retries=DETECTOR_OFF_RETRIES, audit=audit)
-            _safe_off(ctx, "cooler_power", threshold=POWER_OFF_I_COOLER_A, wait_s=COOLER_OFF_WAIT_S,
-                      retries=COOLER_OFF_RETRIES, audit=audit)
-            if not power_off_only:
-                # No rail may be energized after a cancel: check before every ON command.
-                ctx.check_cancelled()
-                _safe_on(ctx, "cooler_power", threshold=POWER_ON_I_COOLER_A, wait_s=cooler_wait_s,
-                         retries=POWER_ON_RETRIES, audit=audit)
-                if not skip_detector_on_initially:
-                    ctx.check_cancelled()
-                    _safe_on(ctx, "detector_power", threshold=POWER_ON_I_DETECTOR_A, wait_s=0.0,
-                             retries=POWER_ON_RETRIES, audit=audit)
-                    ctx.check_cancelled()
-                    wait_s = float(ctx.config.get("detector_boot_wait_sec", 0) or 0)
-                    if wait_s > 0:
-                        _record(audit, "detector_boot_wait", "detector_power", f"等待 {wait_s}s", True)
-                        _wait_or_cancel(getattr(ctx, "cancel_event", None), wait_s)
-                    ctx.check_cancelled()
-                    ctx.initialize()
-        ctx.check_cancelled()
-        return body()
-    except BaseException as exc:
-        body_error = exc
-        raise
-    finally:
-        if lifecycle_entered:
-            cleanup_error = None
-            if power_off_on_exit:
-                try:
-                    ctx.close_detector()
-                    _record(audit, "close_detector", None, "收尾释放探测器串口与 FX3", True)
-                except Exception as exc:  # pragma: no cover
-                    _record(audit, "close_detector", None, f"失败: {exc}", False)
-                try:
-                    # Never cancellable: a pending cancel must not skip the strict safe-off.
-                    _safe_off(ctx, "detector_power", threshold=POWER_OFF_I_DETECTOR_A, wait_s=0.0,
-                              retries=DETECTOR_OFF_RETRIES, audit=audit, cancellable=False)
-                except Exception as exc:
-                    # Fail-closed interlock: never cut the cooler while the detector supply state is unproven.
-                    cleanup_error = exc
-                    _record(audit, "safe_off_blocked", "cooler_power",
-                            "detector_power 断电校验失败，保持 cooler_power 运行", False)
-                if cleanup_error is None:
-                    try:
-                        _safe_off(ctx, "cooler_power", threshold=POWER_OFF_I_COOLER_A, wait_s=COOLER_OFF_WAIT_S,
-                                  retries=COOLER_OFF_RETRIES, audit=audit, cancellable=False)
-                    except Exception as exc:
-                        cleanup_error = exc
-                        _record(audit, "safe_off", "cooler_power", f"失败: {exc}", False)
-                if cleanup_error is not None:
-                    ctx.cleanup_error = f"{type(cleanup_error).__name__}: {cleanup_error}"
-                    # Tag the safe-off failure onto the exception we are about to propagate (also
-                    # when the body itself succeeded) so the suite/GUI never suppress the alert.
-                    try:
-                        cleanup_error.cleanup_error = ctx.cleanup_error
-                    except AttributeError:  # pragma: no cover - exotic exception types
-                        pass
-                    if body_error is None:
-                        # A failed power-off must never be reported as a successful purpose run.
-                        raise cleanup_error
-                    if isinstance(body_error, PurposeCancelledError):
-                        # Cleanup failure ALWAYS has precedence over cancellation: the rails are NOT
-                        # proven off, so this can never be reported as a quiet operator cancel.
-                        escalated = RuntimeError(
-                            "目的已取消，但安全断电失败（电源状态未证实）: " + ctx.cleanup_error)
-                        escalated.cleanup_error = ctx.cleanup_error
-                        escalated.cancelled = True
-                        raise escalated from cleanup_error
-                    # Attach the failed safe-off to the ORIGINAL body exception (diagnostic context
-                    # preserved) so the suite/GUI never suppress a "安全断电失败" alert.
-                    try:
-                        body_error.cleanup_error = ctx.cleanup_error
-                    except AttributeError:  # pragma: no cover - exotic exception types
-                        pass
-            else:
-                # Power-preserving exit: no OFF command may be issued here.
-                _record(audit, "preserve_power_on_exit", None,
-                        "保持 detector_power / cooler_power 上电，不执行上下电收尾", True)
-                if body_error is not None:
-                    # Only a failed body closes the detector link; a clean exit keeps it healthy.
-                    try:
-                        ctx.close_detector()
-                        _record(audit, "close_detector", None, "异常收尾释放探测器串口与 FX3", True)
-                    except Exception as exc:  # pragma: no cover
-                        _record(audit, "close_detector", None, f"失败: {exc}", False)
-
-
-# --------------------------------------------------------------------------- restart points
-
-
-@dataclass
-class RestartPoint:
-    """Explicit description of where a purpose must be re-entered from after a failure.
-
-    A restart point never assumes that hardware state can be rolled back: it declares every
-    precondition (power state, blackbody target, GPOL bias, integration/frame timing) that must be
-    re-applied from scratch before the retest captures anything.
-    """
-
-    purpose_id: str
-    step_name: str
-    reason: str
-    blackbody_c: float | None = None
-    gpol_v: float | None = None
-    integration_us: int | None = None
-    frame_hz: int | None = None
-    require_power_cycle: bool = True
-    notes: str | None = None
-    settings: dict = field(default_factory=dict)
-    created_utc: str = field(default_factory=utc_now)
-
-    def __post_init__(self):
-        for name in ("purpose_id", "step_name", "reason"):
-            value = getattr(self, name)
-            if not isinstance(value, str) or not value.strip():
-                raise ValueError(f"RestartPoint.{name} 必须为非空字符串，当前为 {value!r}")
-        if not isinstance(self.require_power_cycle, bool):
-            raise ValueError(f"RestartPoint.require_power_cycle 必须为布尔值，当前为 {self.require_power_cycle!r}")
-        for name in ("blackbody_c", "gpol_v"):
-            value = getattr(self, name)
-            if value is None:
-                continue
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
-                raise ValueError(f"RestartPoint.{name} 必须为有限数值，当前为 {value!r}")
-            setattr(self, name, float(value))
-        for name in ("integration_us", "frame_hz"):
-            value = getattr(self, name)
-            if value is None:
-                continue
-            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-                raise ValueError(f"RestartPoint.{name} 必须为正整数，当前为 {value!r}")
-        if (self.integration_us is None) != (self.frame_hz is None):
-            raise ValueError("RestartPoint 重放 timing 需要同时声明 integration_us 与 frame_hz")
-        if self.settings is None:
-            self.settings = {}
-        if not isinstance(self.settings, dict):
-            raise ValueError("RestartPoint.settings 必须为对象")
-        if self.notes is not None and not isinstance(self.notes, str):
-            raise ValueError("RestartPoint.notes 必须为字符串或 None")
-        if not isinstance(self.created_utc, str) or not self.created_utc.strip():
-            raise ValueError("RestartPoint.created_utc 必须为 ISO 时间字符串")
-
-    def to_dict(self):
-        return {
-            "purpose_id": self.purpose_id,
-            "step_name": self.step_name,
-            "reason": self.reason,
-            "blackbody_c": self.blackbody_c,
-            "gpol_v": self.gpol_v,
-            "integration_us": self.integration_us,
-            "frame_hz": self.frame_hz,
-            "require_power_cycle": self.require_power_cycle,
-            "notes": self.notes,
-            "settings": dict(self.settings),
-            "created_utc": self.created_utc,
-        }
-
-    @classmethod
-    def from_dict(cls, raw):
-        if not isinstance(raw, dict):
-            raise ValueError("RestartPoint 必须为对象")
-        known = {"purpose_id", "step_name", "reason", "blackbody_c", "gpol_v", "integration_us",
-                 "frame_hz", "require_power_cycle", "notes", "settings", "created_utc"}
-        unknown = sorted(set(raw) - known)
-        if unknown:
-            raise ValueError(f"RestartPoint 存在未知字段: {', '.join(unknown)}")
-        return cls(**raw)
-
-
-def _as_restart_point(value):
-    return value if isinstance(value, RestartPoint) else RestartPoint.from_dict(value)
-
-
-def apply_restart_point(ctx, restart_point, *, blackbody_timeout_s=None):
-    """Re-apply every precondition declared by ``restart_point`` (never assume reversibility)."""
-    rp = _as_restart_point(restart_point)
-    audit = ctx.audit
-    applied = []
-    if rp.blackbody_c is not None:
-        reading = ctx.set_blackbody(float(rp.blackbody_c))
-        _record(audit, "restart_blackbody_set", "blackbody",
-                json.dumps({"target_c": float(rp.blackbody_c), "reading": reading}, ensure_ascii=False,
-                           default=_json_default), True)
-        timeout_s = float(blackbody_timeout_s if blackbody_timeout_s is not None
-                          else ctx.config.get("blackbody_settle_timeout_s", 600.0))
-        stable = ctx.wait_blackbody(float(rp.blackbody_c), timeout_s=timeout_s)
-        passed = bool(stable.get("passed"))
-        _record(audit, "restart_blackbody_stable", "blackbody",
-                json.dumps(stable, ensure_ascii=False, default=_json_default), passed)
-        if not passed:
-            raise RuntimeError(f"重启点黑体 {rp.blackbody_c:.3f} °C 未达稳，拒绝重测采集")
-        applied.append({"action": "blackbody", "target_c": float(rp.blackbody_c),
-                        "actual_c": reading.get("actual_c") if isinstance(reading, dict) else None,
-                        "tolerance_c": stable.get("tolerance_c")})
-    if rp.gpol_v is not None:
-        ctx.set_gpol(float(rp.gpol_v))
-        _record(audit, "restart_gpol", "detector", f"GPOL -> {rp.gpol_v:.4f} V", True)
-        applied.append({"action": "gpol", "gpol_v": float(rp.gpol_v)})
-    if rp.integration_us is not None and rp.frame_hz is not None:
-        ctx.apply_timing(int(rp.integration_us), int(rp.frame_hz), settings=rp.settings)
-        detail = {"integration_us": int(rp.integration_us), "frame_hz": int(rp.frame_hz),
-                  "settings": dict(rp.settings)}
-        _record(audit, "restart_timing", "detector", json.dumps(detail, ensure_ascii=False), True)
-        applied.append({"action": "timing", **detail})
-    elif rp.integration_us is not None or rp.frame_hz is not None:
-        raise ValueError("RestartPoint 重放 timing 需要同时声明 integration_us 与 frame_hz")
-    return applied
-
-
+# --------------------------------------------------------------------------- retest / restart
 def retest_purpose(ctx, purpose_id, title, run_fn, restart_point, *, retest_of=None, notes=None,
                    skip_detector_on_initially=False, power_off_only=False):
     """Re-run a purpose from an explicit :class:`RestartPoint` and record the traceability."""
@@ -1715,265 +1073,9 @@ def retest_purpose(ctx, purpose_id, title, run_fn, restart_point, *, retest_of=N
         })
         ctx.state.save()
 
-
 # --------------------------------------------------------------------------- manual review
 
-
-def _write_json_atomic(path, payload):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    try:
-        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False, default=_json_default),
-                       encoding="utf-8")
-        os.replace(tmp, path)
-    finally:
-        _discard_tmp(tmp)
-    return path
-
-
-def _is_attempt_dir(path):
-    path = Path(path)
-    return path.name.startswith("attempt_") and path.parent.name == "attempts"
-
-
-def latest_manifest(purpose_dir):
-    """Parsed ``latest.json`` of a purpose dir (``{}`` when absent or unreadable)."""
-    manifest_path = Path(purpose_dir) / "latest.json"
-    if not manifest_path.is_file():
-        return {}
-    try:
-        payload = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return payload if isinstance(payload, dict) else {}
-
-
-def latest_summary_path(purpose_dir):
-    """``summary.json`` the ``latest.json`` manifest points at (fallback: ``root/summary.json``)."""
-    purpose_dir = Path(purpose_dir)
-    manifest = latest_manifest(purpose_dir)
-    summary_json = manifest.get("summary_json")
-    if isinstance(summary_json, str) and summary_json.strip():
-        return Path(summary_json)
-    return purpose_dir / "summary.json"
-
-
-def _current_latest_attempt(purpose_dir):
-    """``attempt_id`` the latest view currently represents (``latest.json`` first, then summary)."""
-    purpose_dir = Path(purpose_dir)
-    manifest = latest_manifest(purpose_dir)
-    if manifest.get("attempt_id"):
-        return str(manifest["attempt_id"])
-    summary_path = purpose_dir / "summary.json"
-    if summary_path.is_file():
-        try:
-            payload = json.loads(summary_path.read_text(encoding="utf-8"))
-        except ValueError:
-            return None
-        if isinstance(payload, dict) and payload.get("attempt_id"):
-            return str(payload["attempt_id"])
-    return None
-
-
-def _read_summary_review(path, *, attempt_id, allow_unidentified=False):
-    """``manual_review_history`` of a summary, but only when it provably belongs to ``attempt_id``.
-
-    Seeding from a summary that records a *different* attempt would copy that attempt's verdicts
-    into this one (e.g. the root ``summary.json`` of ``attempt_002`` leaking ``pass`` into
-    ``attempt_001``'s history).  A summary without any ``attempt_id`` may only be used when it is
-    the very file the caller reviewed (``allow_unidentified``).
-    """
-    if path is None:
-        return []
-    path = Path(path)
-    if not path.is_file():
-        return []
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return []
-    if not isinstance(payload, dict):
-        return []
-    recorded_id = payload.get("attempt_id")
-    if recorded_id is None:
-        if not allow_unidentified:
-            return []
-    elif str(recorded_id) != str(attempt_id):
-        return []
-    history = payload.get("manual_review_history")
-    return [item for item in history if isinstance(item, dict)] if isinstance(history, list) else []
-
-
-def _manual_review_layout(summary_path, summary):
-    """Canonical identity of a reviewed summary, whichever view the caller pointed at.
-
-    Works for both ``<out>/<pid>/summary.json`` (latest view) and
-    ``<out>/<pid>/attempts/attempt_NNN/summary.json`` (archived attempt).
-    """
-    path = Path(summary_path)
-    attempt_dir = path.parent if _is_attempt_dir(path) else None
-    if attempt_dir is None and summary.get("attempt_dir"):
-        candidate = Path(str(summary["attempt_dir"]))
-        if candidate.name.startswith("attempt_"):
-            attempt_dir = candidate
-    if attempt_dir is not None:
-        purpose_dir = attempt_dir.parent.parent if attempt_dir.parent.name == "attempts" else path.parent
-    else:
-        purpose_dir = path.parent
-    attempt_id = str(summary.get("attempt_id") or (attempt_dir.name if attempt_dir else "latest"))
-    attempt_summary = None
-    if attempt_dir is not None:
-        candidate = Path(attempt_dir) / "summary.json"
-        attempt_summary = candidate if candidate.is_file() else None
-    return {
-        "purpose_dir": Path(purpose_dir),
-        "attempt_id": attempt_id,
-        "attempt_dir": Path(attempt_dir) if attempt_dir is not None else None,
-        "attempt_summary": attempt_summary,
-        "root_summary": Path(purpose_dir) / "summary.json",
-    }
-
-
-def _load_manual_reviews(purpose_dir):
-    """Load (or initialize) the authoritative ``manual_reviews.json`` sidecar."""
-    sidecar_path = Path(purpose_dir) / "manual_reviews.json"
-    payload = {}
-    if sidecar_path.is_file():
-        try:
-            loaded = json.loads(sidecar_path.read_text(encoding="utf-8"))
-        except ValueError as exc:
-            raise ValueError(
-                f"manual_reviews.json 损坏或格式无效 ({sidecar_path}): {exc}") from exc
-        if not isinstance(loaded, dict):
-            raise ValueError(
-                f"manual_reviews.json 损坏或格式无效 ({sidecar_path}): 顶层必须为 JSON 对象")
-        payload = loaded
-    attempts = payload.get("attempts")
-    payload["attempts"] = attempts if isinstance(attempts, dict) else {}
-    return sidecar_path, payload
-
-
-def _write_summary_and_report(summary_path, summary_text, report_text):
-    """Atomically write a summary and re-render its ``report.md`` when one already exists."""
-    summary_path = Path(summary_path)
-    _atomic_write_text(summary_path, summary_text)
-    report_path = summary_path.with_name("report.md")
-    if report_path.is_file():
-        _atomic_write_text(report_path, report_text)
-        return str(report_path)
-    return None
-
-
-def record_manual_review(summary_path, *, decision, operator, note=None):
-    """Append an operator manual-review verdict and propagate it to every view of the attempt.
-
-    ``manual_reviews.json`` (per attempt id) is the single authoritative, append-only history:
-    reviewing ``<out>/<pid>/summary.json`` and then ``<out>/<pid>/attempts/attempt_NNN/summary.json``
-    (or the other way round) accumulates a shared ``[#1, #2, ...]`` history instead of each view
-    keeping its own baseline.  The resolved attempt summary (+ its report) always receives the
-    verdict, and the purpose-level latest view is rewritten too when that attempt is the current
-    ``latest.json`` target.
-    """
-    if isinstance(decision, str):
-        decision = decision.strip().lower()
-    if decision not in REVIEW_DECISIONS:
-        raise ValueError(f"decision 必须为 {', '.join(REVIEW_DECISIONS)} 之一，当前为 {decision!r}")
-    operator = str(operator or "").strip()
-    if not operator:
-        raise ValueError("operator 不能为空")
-    if note is not None and not isinstance(note, str):
-        raise ValueError("note 必须为字符串或 None")
-    path = Path(summary_path)
-    if not path.is_file():
-        raise FileNotFoundError(f"未找到 summary.json: {path}")
-    summary = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(summary, dict):
-        raise ValueError(f"summary.json 顶层必须为对象: {path}")
-    record = {
-        "purpose_id": (summary.get("meta") or {}).get("purpose_id"),
-        "decision": decision,
-        "operator": operator,
-        "note": note.strip() if isinstance(note, str) and note.strip() else None,
-        "reviewed_utc": utc_now(),
-    }
-
-    layout = _manual_review_layout(path, summary)
-    purpose_dir = layout["purpose_dir"]
-    attempt_id = layout["attempt_id"]
-    sidecar_path, sidecar = _load_manual_reviews(purpose_dir)
-    attempts = sidecar["attempts"]
-    entry = attempts.get(attempt_id)
-    if isinstance(entry, dict) and isinstance(entry.get("manual_review_history"), list):
-        # Authoritative: never re-seed from a summary that may lag behind the sidecar.
-        history = [item for item in entry["manual_review_history"] if isinstance(item, dict)]
-    else:
-        # Seed only from a summary that belongs to *this* attempt: a root summary that mirrors a
-        # different attempt must never leak its verdicts into this attempt's history.
-        history = (_read_summary_review(layout["attempt_summary"], attempt_id=attempt_id)
-                   or _read_summary_review(layout["root_summary"], attempt_id=attempt_id)
-                   or _read_summary_review(path, attempt_id=attempt_id,
-                                           allow_unidentified=True))
-    history.append(dict(record))
-    history = history[-MANUAL_REVIEW_HISTORY_LIMIT:]
-    attempts[attempt_id] = {
-        "purpose_id": (summary.get("meta") or {}).get("purpose_id"),
-        "attempt_dir": str(layout["attempt_dir"]) if layout["attempt_dir"] else summary.get("attempt_dir"),
-        "manual_review": dict(record),
-        "manual_review_history": [dict(item) for item in history],
-        "updated_utc": utc_now(),
-    }
-    sidecar["attempts"] = attempts
-    sidecar["updated_utc"] = utc_now()
-    _write_json_atomic(sidecar_path, sidecar)
-
-    summary["attempt_id"] = summary.get("attempt_id") or attempt_id
-    if layout["attempt_dir"] is not None:
-        summary.setdefault("attempt_dir", str(layout["attempt_dir"]))
-    summary["manual_review"] = dict(record)
-    summary["manual_review_history"] = [dict(item) for item in history]
-    summary_text = json.dumps(summary, indent=2, ensure_ascii=False, default=_json_default)
-    report_text = render_summary_report(summary)
-
-    written = {"summary_json": str(path), "report_md": None}
-    written["report_md"] = _write_summary_and_report(path, summary_text, report_text)
-
-    attempt_summary = layout["attempt_summary"]
-    if attempt_summary is not None and attempt_summary.resolve() != path.resolve():
-        written["attempt_summary_json"] = str(attempt_summary)
-        written["attempt_report_md"] = _write_summary_and_report(
-            attempt_summary, summary_text, report_text)
-    elif attempt_summary is not None:
-        written["attempt_summary_json"] = str(attempt_summary)
-
-    root_summary = layout["root_summary"]
-    latest_synced = False
-    if _current_latest_attempt(purpose_dir) == attempt_id:
-        written["latest_summary_json"] = str(root_summary)
-        if root_summary.resolve() != path.resolve():
-            written["latest_report_md"] = _write_summary_and_report(
-                root_summary, summary_text, report_text)
-        else:
-            written["latest_report_md"] = written["report_md"]
-        latest_synced = True
-
-    return {
-        "summary_json": written["summary_json"],
-        "attempt_id": attempt_id,
-        "attempt_dir": str(layout["attempt_dir"]) if layout["attempt_dir"] else summary.get("attempt_dir"),
-        "purpose_dir": str(purpose_dir),
-        "attempt_summary_json": written.get("attempt_summary_json"),
-        "latest_summary_json": written.get("latest_summary_json"),
-        "manual_review": summary["manual_review"],
-        "manual_review_history": summary["manual_review_history"],
-        "manual_reviews_json": str(sidecar_path),
-        "report_md": written.get("report_md") or written.get("attempt_report_md"),
-        "latest_synced": latest_synced,
-    }
-
-
 # --------------------------------------------------------------------------- scan helpers
-
 
 def _capture_slope_probes(ctx, *, gpol_v, frame_hz, lo_us, hi_us, frames, discard, tolerance_dn):
     """Probe the response polarity (``mean_dn`` vs ``integration_us``) with <=3 captures."""
@@ -1993,7 +1095,6 @@ def _capture_slope_probes(ctx, *, gpol_v, frame_hz, lo_us, hi_us, frames, discar
     if best is None:
         return 1, "auto_fallback", probes
     return (1 if best > 0 else -1), "auto", probes
-
 
 def find_integration_for_target(ctx, target_dn, tolerance_dn, *, gpol_v, frame_hz, lo_us, hi_us,
                                 frames=None, discard=None, max_iterations=14, slope_sign="auto"):
@@ -2059,7 +1160,6 @@ def find_integration_for_target(ctx, target_dn, tolerance_dn, *, gpol_v, frame_h
         "history": history,
     }
 
-
 def scan_integration(ctx, values, *, gpol_v, frame_hz, frames=None, discard=None):
     rows = []
     for integration in values:
@@ -2067,7 +1167,6 @@ def scan_integration(ctx, values, *, gpol_v, frame_hz, frames=None, discard=None
                              frames=frames, discard=discard)
         rows.append(result.to_summary())
     return rows
-
 
 def scan_gpol(ctx, values, *, integration_us, frame_hz, frames=None, discard=None):
     rows = []
@@ -2077,10 +1176,8 @@ def scan_gpol(ctx, values, *, integration_us, frame_hz, frames=None, discard=Non
         rows.append(result.to_summary())
     return rows
 
-
 def pick_row(rows, target_dn):
     return min(rows, key=lambda row: abs(float(row["mean_dn"]) - float(target_dn)))
-
 
 def frange(start, stop, step):
     values = []
@@ -2090,71 +1187,14 @@ def frange(start, stop, step):
         current += float(step)
     return values
 
-
 # --------------------------------------------------------------------------- sim blackbody server
-
-
-class SimBlackbodyServer:
-    """Minimal DOC058 TCP blackbody used for the ``live`` target when no real blackbody is configured."""
-
-    def __init__(self, temperature=20.0, host="127.0.0.1"):
-        sys.path.insert(0, str(USE_ROOT.parent / "dll_frame" / "simulators"))
-        from ir_sim_devices import Blackbody  # noqa: E402
-        self.bb = Blackbody(tcp=True, temperature=float(temperature), stable=True)
-        self.srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.srv.bind((host, 0))
-        self.srv.listen(4)
-        self.port = self.srv.getsockname()[1]
-        self.stop = threading.Event()
-        self.thread = threading.Thread(target=self._serve, daemon=True)
-
-    def start(self):
-        self.thread.start()
-        return self
-
-    def _serve(self):
-        self.srv.settimeout(0.1)
-        while not self.stop.is_set():
-            try:
-                conn, _ = self.srv.accept()
-            except socket.timeout:
-                continue
-            except OSError:
-                break
-            with conn:
-                conn.settimeout(0.1)
-                buf = b""
-                while not self.stop.is_set():
-                    try:
-                        chunk = conn.recv(4096)
-                    except socket.timeout:
-                        continue
-                    except OSError:
-                        break
-                    if not chunk:
-                        break
-                    buf += chunk
-                    while b"\r" in buf:
-                        request, buf = buf.split(b"\r", 1)
-                        reply = self.bb.handle(request)
-                        if reply:
-                            conn.sendall(reply)
-
-    def close(self):
-        self.stop.set()
-        try:
-            self.srv.close()
-        except OSError:
-            pass
-        self.thread.join(2)
-
 
 # --------------------------------------------------------------------------- context builder
 
-
 def build_parser(default_out="runs/purposes"):
     parser = argparse.ArgumentParser(add_help=True)
-    parser.add_argument("--target", choices=("live", "sim-fpa"), default="sim-fpa")
+    parser.add_argument("--target", choices=TARGETS, default="sim-fpa",
+                        help="live=真实台架+真实/人工黑体；hil=真实台架+进程内仿真黑体（HIL）；sim-fpa=全虚拟")
     parser.add_argument("--profile", choices=("FPA", "component"), default="FPA")
     parser.add_argument("--out-dir", default=default_out)
     parser.add_argument("--state-file", default=None)
@@ -2169,8 +1209,11 @@ def build_parser(default_out="runs/purposes"):
     parser.add_argument("--sim-bench", default=str(DEFAULT_SIM_BENCH))
     parser.add_argument("--analysis-config", default=str(DEFAULT_ANALYSIS))
     parser.add_argument("--sdk-dir", default=None)
+    parser.add_argument("--allow-live-recapture", action="store_true",
+                        help="分析目的（p08/p10/p11）归档缺失/失效时允许现场补采（默认拒绝，绝不隐式 I/O）")
+    parser.add_argument("--dut-id", default=None,
+                        help="本次运行的被测样件身份（优先于旧 state.dut_id；换同型号样件必填）")
     return parser
-
 
 def options_from_args(args):
     return PurposeOptions(
@@ -2189,8 +1232,9 @@ def options_from_args(args):
         sim_bench=Path(args.sim_bench),
         analysis_config=Path(args.analysis_config),
         sdk_dir=Path(args.sdk_dir) if args.sdk_dir else None,
+        allow_live_recapture=bool(args.allow_live_recapture),
+        dut_id=(args.dut_id or None),
     )
-
 
 SIM_FPA_SERIAL_PORTS = {
     "it6332a": ("COM10", 115200),
@@ -2199,39 +1243,6 @@ SIM_FPA_SERIAL_PORTS = {
     "detector-serial": ("COM16", 115200),
     "dcn1000": ("COM20", 9600),
 }
-
-_SIM_BLACKBODY = None
-
-SIM_BLACKBODY_DEVICE_ID = "bb_sim"
-
-
-def start_sim_blackbody(temperature=20.0):
-    """Start (or reuse) the in-process DOC058 simulated blackbody and return its server."""
-    global _SIM_BLACKBODY
-    if _SIM_BLACKBODY is None:
-        _SIM_BLACKBODY = SimBlackbodyServer(float(temperature)).start()
-    return _SIM_BLACKBODY
-
-
-def stop_sim_blackbody():
-    global _SIM_BLACKBODY
-    if _SIM_BLACKBODY is not None:
-        try:
-            _SIM_BLACKBODY.close()
-        finally:
-            _SIM_BLACKBODY = None
-
-
-def sim_blackbody_device(server=None, device_id=SIM_BLACKBODY_DEVICE_ID):
-    """Return ``(device_id, device_cfg)`` for the in-process simulated blackbody."""
-    server = start_sim_blackbody() if server is None else server
-    return device_id, {
-        "driver": "pcn7-lt",
-        "source": "simulated",
-        "connection": {"type": "tcp", "host": "127.0.0.1", "tcp_port": server.port,
-                       "timeout_ms": 1500},
-    }
-
 
 def _make_station(options):
     global _SIM_BLACKBODY
@@ -2266,13 +1277,9 @@ def _make_station(options):
     else:
         config = load_station(options.station)
         config["output_dir"] = str(Path(options.out_dir) / "attempts")
-        if "blackbody" not in (config.get("roles") or {}):
-            device_id, device_cfg = sim_blackbody_device()
-            config.setdefault("devices", {})[device_id] = device_cfg
-            config.setdefault("roles", {})["blackbody"] = {"device": device_id,
-                                                           "mode": "managed"}
+        # No blackbody device/role is ever injected for a live run: a missing thermal condition
+        # must be rejected by ``purpose_preflight`` instead of silently measured with a simulator.
     return config
-
 
 def build_context(argv=None, *, station=None, provider=None, station_factory=None, provider_factory=None,
                   log=None, cancel_event=None):
@@ -2300,11 +1307,10 @@ def build_context(argv=None, *, station=None, provider=None, station_factory=Non
             provider = LiveProvider()
     ctx = PurposeContext(options, station, provider, state, log=log, cancel_event=cancel_event,
                          owns_station=owns_station)
-    if options.target == "live" and not ctx.has_blackbody_role():
-        # The live flow must not power-cycle hardware and then discover it has no blackbody source.
-        ctx.prepare_blackbody_fallback()
+    if options.target == "hil":
+        # Explicit HIL target only; the live target never fabricates a thermal condition.
+        ctx.enable_hil_blackbody()
     return ctx
-
 
 def execute_purpose(purpose_id, title, run_fn, ctx, *, skip_detector_on_initially=False,
                     power_off_only=False, notes=None, reuse_power_state=False, trace_extra=None,
@@ -2315,11 +1321,27 @@ def execute_purpose(purpose_id, title, run_fn, ctx, *, skip_detector_on_initiall
     error = None
     cancelled = False
     cancel_error = None
+    token = None
     try:
-        body_result = run_with_power_cycle(
-            ctx, lambda: run_fn(ctx), skip_detector_on_initially=skip_detector_on_initially,
-            power_off_only=power_off_only, cooler_wait_s=ctx.options.power_wait_s,
-            reuse_power_state=reuse_power_state, power_off_on_exit=power_off_on_exit)
+        if not getattr(ctx, "offline_analysis", False):
+            # Reserve the station for THIS run (short lock, registration only).  The owner thread
+            # keeps control through measurement *and* teardown; other threads may still read
+            # state/cancel.  Inside the try so a refused start is still archived for diagnosis.
+            # A maintenance shutdown (``power_off_only``) must still run when a register write is
+            # unresolved: the exemption is scoped to this safe-off entry, never to normal runs.
+            token = ctx.station.begin_measurement(
+                f"{purpose_id} {title}", check_write_uncertain=not power_off_only)
+            ctx.execution_token = token
+        if getattr(ctx, "offline_analysis", False):
+            # Offline recompute from a *validated* archive (preflight already ran the purpose's own
+            # validator): no power cycle, no capture, no detector/blackbody write at all.
+            _record(ctx.audit, "offline_analysis", None, "基于已校验归档复算，不上下电", True)
+            body_result = run_fn(ctx)
+        else:
+            body_result = run_with_power_cycle(
+                ctx, lambda: run_fn(ctx), skip_detector_on_initially=skip_detector_on_initially,
+                power_off_only=power_off_only, cooler_wait_s=ctx.options.power_wait_s,
+                reuse_power_state=reuse_power_state, power_off_on_exit=power_off_on_exit)
         if body_result is None:
             body_result = {}
     except PurposeCancelledError as exc:
@@ -2338,13 +1360,30 @@ def execute_purpose(purpose_id, title, run_fn, ctx, *, skip_detector_on_initiall
             cancel_error = exc
         raise
     finally:
+        if token is not None:
+            # Released on every path (success / failure / cancel); never masks the run result.
+            try:
+                ctx.station.end_measurement(token)
+            except Exception as release_error:  # pragma: no cover - release must never raise
+                ctx.log(f"[warn] 释放执行所有权失败: {release_error}")
+            finally:
+                ctx.execution_token = None
         summary = dict(body_result or {})
         trace = traceability_metadata(ctx.config, sample_std=CAPTURE_SAMPLE_STD,
                                       profile=ctx.profile_data, sdk_dir=ctx.sdk_dir)
+        bb_class = measurement_class(ctx, purpose_id)
         summary["meta"] = {
             "purpose_id": purpose_id,
             "title": title,
             "target": ctx.options.target,
+            "blackbody_dependency": purpose_blackbody_dependency(purpose_id),
+            "blackbody_source": ctx.blackbody_source_label(),
+            "dut_id": getattr(ctx, "dut_id", None),
+            "dut_id_source": getattr(ctx, "dut_id_source", None),
+            "dut_state_conflict": getattr(ctx, "dut_state_conflict", None),
+            "measurement_class": bb_class,
+            "counts_as_live_measurement": bb_class == "live",
+            "offline_analysis": bool(getattr(ctx, "offline_analysis", False)),
             "profile": ctx.options.profile,
             "fast_mode": ctx.fast,
             "use_hub": ctx.options.use_hub,
@@ -2388,8 +1427,18 @@ def execute_purpose(purpose_id, title, run_fn, ctx, *, skip_detector_on_initiall
         npz_payload = summary.pop("npz_payload", None)
         ctx.state.set(f"last_{purpose_id}_status", summary["status"])
         ctx.state.save()
+        # Publication eligibility: cancelled/failed/uncertain runs keep their diagnostic attempt but
+        # never advance the latest pointer (the previous valid measurement stays addressable).
+        publish = (summary.get("status") in ("ok", "skipped")
+                   and not summary.get("cleanup_error")
+                   and not summary.get("error"))
+        # The immutable summary records only the *eligibility* decided by the run status; whether it
+        # really became ``latest`` is decided by the atomic pointer write and lives in the manifest
+        # (a failed pointer write must never leave a "published: true" claim in the evidence).
+        summary["publication_eligible"] = bool(publish)
         written = ctx.write(purpose_id, title, summary, curves=curves, notes=notes,
-                            npz_payload=npz_payload)
+                            npz_payload=npz_payload, publish=publish)
+        summary["published"] = bool(written.get("published"))
         # ``_artifacts_dir`` is the immutable attempt (evidence); ``_latest_dir`` is the
         # operator/GUI view that every re-run refreshes atomically.
         summary["_artifacts_dir"] = written.get("attempt_dir") or str(ctx.out_dir(purpose_id))
@@ -2397,13 +1446,15 @@ def execute_purpose(purpose_id, title, run_fn, ctx, *, skip_detector_on_initiall
         ctx.last_summary = summary
     return ctx.last_summary
 
-
 def run_purpose(purpose_id, title, run_fn, argv=None, *, skip_detector_on_initially=False,
                 power_off_only=False, notes=None, cancel_event=None, **context_kwargs):
     if cancel_event is None:
         cancel_event = current_cancel_event()
     ctx = build_context(argv, cancel_event=cancel_event, **context_kwargs)
     try:
+        # Preflight BEFORE the power cycle: an unmeasurable live run must fail without any
+        # power-on, serial or camera write.
+        purpose_preflight(ctx, purpose_id)
         summary = execute_purpose(purpose_id, title, run_fn, ctx,
                                   skip_detector_on_initially=skip_detector_on_initially,
                                   power_off_only=power_off_only, notes=notes)
@@ -2429,19 +1480,15 @@ def run_purpose(purpose_id, title, run_fn, argv=None, *, skip_detector_on_initia
     print(f"[{purpose_id}] {summary['status']} -> {summary['_artifacts_dir']}", flush=True)
     return summary
 
-
 def cli_exit_code(result):
     return 0 if isinstance(result, dict) and result.get("status") in ("ok", "skipped") else 1
-
 
 def analysis_dll(ctx):
     return ctx.station.bench().analysis
 
-
 def frame_statistics_maps(frames_u16, ctx, sample_std=0):
     import analysis_api
     return analysis_api.compute_frame_stats(analysis_dll(ctx), frames_u16, sample_std=sample_std)
-
 
 def finite_number(value):
     """Finite ``float`` for a real (non-bool) number, else ``None``.
@@ -2454,30 +1501,10 @@ def finite_number(value):
     number = float(value)
     return number if math.isfinite(number) else None
 
-
-def save_npz_atomic(path, payload):
-    """Write a compressed ``.npz`` atomically (temp sibling + ``os.replace``).
-
-    ``np.savez_compressed`` appends ``.npz`` to bare stems, so the archive is always written
-    through an explicit file handle and renamed into place.
-    """
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    try:
-        with tmp.open("wb") as handle:
-            np.savez_compressed(handle, **payload)
-        os.replace(tmp, path)
-    finally:
-        _discard_tmp(tmp)
-    return path
-
-
 def write_state_npz(ctx, name, payload, *, suffix=None):
     """Write ``state/<name>[_<suffix>].npz`` atomically and return its path."""
     filename = f"{name}_{suffix}.npz" if suffix else f"{name}.npz"
     return save_npz_atomic(Path(ctx.options.out_dir) / "state" / filename, payload)
-
 
 # ------------------------------------------------------------------ operating point cache binding
 
@@ -2485,18 +1512,21 @@ OPERATING_POINT_NPZ = "operating_point"
 FRAMES_NPZ = "v1_frames_u16"
 #: Conditions that bind a cached ``operating_point.npz`` to the run that produced it.  A cache
 #: whose metadata does not match the *current* ctx conditions must never feed NUC/GJB math.
-OPERATING_POINT_CONDITION_KEYS = ("integration_us", "frame_hz", "gpol_v", "detector_profile_hash")
+OPERATING_POINT_CONDITION_KEYS = ("integration_us", "frame_hz", "gpol_v", "detector_profile_hash",
+                                  "dut_id", "dut_model", "acquisition_source", "blackbody_source",
+                                  "statistics_mode", "sample_std")
 OPERATING_POINT_TEMPERATURES_C = {"v2": 35.0, "vm": 27.5, "v1": 20.0}
 #: Metadata keys every cache must carry (string identity + provenance).
 OPERATING_POINT_IDENTITY_KEYS = ("measurement_id", "created_utc")
 TEMPERATURE_TOL_C = 1e-6
+#: Coarse guard for the *measured* blackbody readings stored in the cache (the strict stability
+#: criterion is enforced at capture time; this only rejects a cache from another temperature set).
+BLACKBODY_ACTUAL_TOL_C = 1.0
 GPOL_ABS_TOL_V = 1e-9
-
 
 def detector_profile_hash(profile_data):
     """Canonical SHA-256 of ``ctx.profile_data`` (``None`` when no profile is bound)."""
     return canonical_sha256(profile_data) if profile_data is not None else None
-
 
 def operating_point_conditions(ctx, *, integration_us, frame_hz, gpol_v):
     """The current run conditions a cached operating point has to match to be reusable.
@@ -2504,27 +1534,70 @@ def operating_point_conditions(ctx, *, integration_us, frame_hz, gpol_v):
     ``gpol_v`` is stored verbatim (no rounding): the validator compares it with ``math.isclose``
     so a rounded cache can never be mistaken for an exact match.
     """
+    dut_id, dut_model = ctx.dut_identity()
     return {
         "integration_us": int(integration_us),
         "frame_hz": int(frame_hz),
         "gpol_v": float(gpol_v),
         "detector_profile_hash": detector_profile_hash(ctx.profile_data),
         "station_config_hash": station_config_fingerprint(ctx.config),
+        # Identity + provenance: a same-model but different part, or a different source class,
+        # must never reuse this measurement.
+        "dut_id": dut_id,
+        "dut_model": dut_model,
+        "acquisition_source": ctx.acquisition_source(),
+        "blackbody_source": ctx.blackbody_source_label(),
+        "statistics_mode": CAPTURE_STATISTICS_MODE,
+        "sample_std": int(CAPTURE_SAMPLE_STD),
     }
 
-
 def build_operating_point_meta(ctx, *, integration_us, frame_hz, gpol_v, temperatures_c=None,
-                               measurement_id=None):
-    """Metadata scalar embedded in ``operating_point.npz`` / ``v1_frames_u16.npz`` meta_json."""
+                               measurement_id=None, blackbody_actual_c=None, geometry=None,
+                               power_epoch=None):
+    """Metadata scalar embedded in ``operating_point.npz`` / ``v1_frames_u16.npz`` meta_json.
+
+    The cache carries the full reuse contract: DUT identity, acquisition/blackbody provenance,
+    the measured blackbody readings, geometry, statistics convention and (when applicable) the
+    power epochs.  A ``live``/``hil`` capture must supply the real readings and a DUT identity -- a
+    measurement without them can never be written as a reusable cache.
+    """
+    temperatures = dict(temperatures_c or OPERATING_POINT_TEMPERATURES_C)
     meta = operating_point_conditions(ctx, integration_us=integration_us, frame_hz=frame_hz,
                                       gpol_v=gpol_v)
+    dut_id = meta.get("dut_id")
+    if ctx.acquisition_source() != "simulation" and not ctx.dut_identity_is_authoritative():
+        raise RuntimeError(
+            "无法写入测量缓存：本次运行没有权威的被测样件身份"
+            f"（当前 dut_id={dut_id!r}, 来源={ctx.dut_id_source!r}）。"
+            "仅来自持久 state 的身份只能选择历史离线证据，不能给现场采集贴标；"
+            "请用 --dut-id / config.dut_id / 探测器 serial 登记本次样件")
+    if blackbody_actual_c is None:
+        if ctx.acquisition_source() != "simulation":
+            raise RuntimeError("无法写入测量缓存：缺少各温度点的实测黑体读数 blackbody_actual_c")
+        blackbody_actual_c = dict(temperatures)
+    actuals = {}
+    for key in ("v1", "v2", "vm"):
+        number = finite_number((blackbody_actual_c or {}).get(key))
+        if number is None:
+            raise ValueError(f"blackbody_actual_c.{key} 必须为有限数值，"
+                             f"当前为 {(blackbody_actual_c or {}).get(key)!r}")
+        actuals[key] = number
     meta.update({
         "measurement_id": str(measurement_id or uuid.uuid4().hex),
         "created_utc": utc_now(),
-        "temperatures_c": dict(temperatures_c or OPERATING_POINT_TEMPERATURES_C),
+        "temperatures_c": temperatures,
+        "measurement_class": measurement_class(ctx, "p07"),
+        "blackbody_source": ctx.blackbody_source_label(),
+        "blackbody_actual_c": actuals,
+        "dut_id_source": getattr(ctx, "dut_id_source", None),
     })
+    resolved_geometry = geometry if geometry is not None else ctx.expected_geometry()
+    if resolved_geometry is not None:
+        meta["geometry"] = [int(resolved_geometry[0]), int(resolved_geometry[1])]
+    epochs = power_epoch if power_epoch is not None else ctx.power_epoch_snapshot()
+    if epochs:
+        meta["power_epoch"] = dict(epochs)
     return meta
-
 
 def _parse_operating_point_meta(data):
     """Decode the ``meta_json`` scalar of an open npz; returns ``(meta, error_reason)``."""
@@ -2550,7 +1623,6 @@ def _parse_operating_point_meta(data):
         return None, f"meta_json 顶层必须为 JSON 对象，实际为 {type(meta).__name__}"
     return meta, None
 
-
 def _meta_condition_problem(key, meta, current):
     """Return a mismatch description for one condition key, or ``""`` when it matches."""
     if not isinstance(meta, dict) or key not in meta:
@@ -2575,10 +1647,17 @@ def _meta_condition_problem(key, meta, current):
         return f"{key} 缓存={value!r} 当前={current!r}"
     return ""
 
-
-def _validate_meta(meta, expected, *, expected_temperatures=None, expected_measurement_id=None):
+def _validate_meta(meta, expected, *, expected_temperatures=None, expected_measurement_id=None,
+                   expected_geometry=None, expected_power_epoch=None):
     """Full strict-metadata check; returns a mismatch description (``""`` when valid)."""
     problems = []
+    # DUT identity is required evidence: a cache whose part cannot be proven must not be reused.
+    cached_dut = meta.get("dut_id")
+    if not isinstance(cached_dut, str) or not cached_dut.strip():
+        problems.append(f"dut_id 缺失（旧缓存无法证明被测样件）: {cached_dut!r}")
+    expected_dut = expected.get("dut_id")
+    if expected_dut is None:
+        problems.append("当前工位未登记 DUT 序列号，无法证明与该缓存为同一只样件")
     for key in OPERATING_POINT_CONDITION_KEYS:
         problem = _meta_condition_problem(key, meta, expected.get(key))
         if problem:
@@ -2616,8 +1695,55 @@ def _validate_meta(meta, expected, *, expected_temperatures=None, expected_measu
                     continue
                 if not math.isclose(parsed[key], target, rel_tol=0.0, abs_tol=TEMPERATURE_TOL_C):
                     problems.append(f"temperatures_c.{key} 缓存={parsed[key]!r} 当前={target!r}")
+    # Measured blackbody readings: required evidence and a coarse cross-temperature guard.
+    actuals = meta.get("blackbody_actual_c")
+    if not isinstance(actuals, dict):
+        problems.append(f"blackbody_actual_c 缺失（无法证明实测温度）: {actuals!r}")
+    else:
+        parsed_actuals = {}
+        for key in ("v1", "v2", "vm"):
+            number = finite_number(actuals.get(key))
+            if number is None:
+                problems.append(f"blackbody_actual_c.{key} 必须为有限数值，"
+                                f"缓存={actuals.get(key)!r}")
+            else:
+                parsed_actuals[key] = number
+        if expected_temperatures is not None and len(parsed_actuals) == 3:
+            for key in ("v1", "v2", "vm"):
+                try:
+                    target = float(expected_temperatures[key])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if abs(parsed_actuals[key] - target) > BLACKBODY_ACTUAL_TOL_C:
+                    problems.append(
+                        f"blackbody_actual_c.{key} 缓存={parsed_actuals[key]!r} "
+                        f"与目标 {target!r} 相差超过 {BLACKBODY_ACTUAL_TOL_C} °C")
+    # Geometry: required evidence (positive int pair); the arrays must actually have that shape
+    # (checked in ``load_operating_point``) and an explicit target must match exactly.
+    geometry = meta.get("geometry")
+    if not isinstance(geometry, (list, tuple)) or len(geometry) != 2:
+        problems.append(f"geometry 缺失或不是 [height, width] 二元组，缓存={geometry!r}")
+    else:
+        try:
+            height, width = int(geometry[0]), int(geometry[1])
+        except (TypeError, ValueError):
+            problems.append(f"geometry 必须为 [height, width] 整数对，缓存={geometry!r}")
+        else:
+            if height <= 0 or width <= 0:
+                problems.append(f"geometry 必须为正整数，缓存={geometry!r}")
+            elif expected_geometry is not None and [height, width] != list(expected_geometry):
+                problems.append(f"geometry 缓存={[height, width]!r} "
+                                f"当前={list(expected_geometry)!r}")
+    if expected_power_epoch is not None:
+        cached_epoch = meta.get("power_epoch")
+        if not isinstance(cached_epoch, dict):
+            problems.append(f"power_epoch 缺失（本流程要求绑定电源周期）: {cached_epoch!r}")
+        else:
+            for role, epoch in expected_power_epoch.items():
+                if cached_epoch.get(role) != epoch:
+                    problems.append(f"power_epoch.{role} 缓存={cached_epoch.get(role)!r} "
+                                    f"当前={epoch!r}")
     return "; ".join(problems)
-
 
 def _validate_arrays(data, keys, ndim, expected_dtypes=None):
     """Validate every required array: ndim, non-empty, numeric dtype, shared shape, all finite.
@@ -2658,16 +1784,18 @@ def _validate_arrays(data, keys, ndim, expected_dtypes=None):
         return None, f"数组形状不一致: {shapes}"
     return arrays, ""
 
-
 def load_operating_point(ctx, *, integration_us, frame_hz, gpol_v, keys=("v1_mean", "v2_mean"),
                          ndim=2, expected_temperatures=None, expected_measurement_id=None,
-                         cache_path=None, expected_dtypes=None):
+                         cache_path=None, expected_dtypes=None, expected_geometry=None,
+                         expected_power_epoch=None):
     """Load a ``state/*.npz`` cache only when its metadata *and* payload are fully valid.
 
     Returns ``(maps, status)``; ``maps`` is ``None`` whenever the cache is absent, unreadable, has
     a malformed/stale ``meta_json`` or a payload that fails the strict array checks.  ``status``
     records the evidence (``accepted``/``reason``/``meta``/``conditions``) for the summary.
     ``cache_path`` overrides the ``ctx.state['op_npz']`` lookup (used for the archived frames).
+    The validated result is memoised per (file identity + conditions), so a preflight verdict and
+    the subsequent ``run`` use one and the same validated payload (no second load, no re-capture).
     """
     status = {"op_npz": None, "accepted": False, "reason": None, "meta": None,
               "conditions": None, "cache_rejected_reason": None,
@@ -2681,6 +1809,15 @@ def load_operating_point(ctx, *, integration_us, frame_hz, gpol_v, keys=("v1_mea
     if not path.is_file():
         status["reason"] = "cache_file_missing"
         return None, status
+    memo_key = _operating_point_memo_key(
+        path, integration_us=integration_us, frame_hz=frame_hz, gpol_v=gpol_v, keys=keys,
+        ndim=ndim, expected_temperatures=expected_temperatures,
+        expected_measurement_id=expected_measurement_id, expected_dtypes=expected_dtypes,
+        expected_geometry=expected_geometry, expected_power_epoch=expected_power_epoch)
+    memo = ctx.__dict__.setdefault("_operating_point_memo", {})
+    if memo_key in memo:
+        maps, cached_status = memo[memo_key]
+        return (None if maps is None else dict(maps)), dict(cached_status)
     expected = operating_point_conditions(ctx, integration_us=integration_us,
                                          frame_hz=frame_hz, gpol_v=gpol_v)
     status["conditions"] = expected
@@ -2693,7 +1830,9 @@ def load_operating_point(ctx, *, integration_us, frame_hz, gpol_v, keys=("v1_mea
                 return None, status
             problem = _validate_meta(meta, expected,
                                      expected_temperatures=expected_temperatures,
-                                     expected_measurement_id=expected_measurement_id)
+                                     expected_measurement_id=expected_measurement_id,
+                                     expected_geometry=expected_geometry,
+                                     expected_power_epoch=expected_power_epoch)
             if problem:
                 status["reason"] = f"metadata_mismatch:{problem}"
                 return None, status
@@ -2702,26 +1841,68 @@ def load_operating_point(ctx, *, integration_us, frame_hz, gpol_v, keys=("v1_mea
             if array_problem:
                 status["reason"] = f"cache_payload_invalid:{array_problem}"
                 return None, status
+            # The declared geometry must be the *actual* frame shape of every array (2D maps use
+            # their shape, 3D frame stacks their last two dims).  A meta that merely claims a
+            # geometry is not evidence.
+            declared = meta.get("geometry") if isinstance(meta, dict) else None
+            if isinstance(declared, (list, tuple)) and len(declared) == 2:
+                try:
+                    declared_shape = [int(declared[0]), int(declared[1])]
+                except (TypeError, ValueError):
+                    declared_shape = None
+                if declared_shape is not None:
+                    mismatched = {key: list(array.shape[-2:]) for key, array in arrays.items()
+                                  if list(array.shape[-2:]) != declared_shape}
+                    if mismatched:
+                        status["reason"] = (
+                            f"cache_payload_invalid:geometry 与实际数组形状不符 "
+                            f"声明={declared_shape!r} 实际={mismatched!r}")
+                        return None, status
             maps = {key: np.array(array, copy=True) for key, array in arrays.items()}
     except Exception as exc:  # a damaged cache degrades to live capture, never crashes the run
         status["reason"] = f"cache_unreadable:{type(exc).__name__}: {exc}"
         return None, status
     status["accepted"] = True
     status["source"] = "state_npz"
+    # One validated payload per (file identity + conditions): the preflight verdict and the run
+    # consume exactly the same arrays instead of loading a large archive twice.
+    memo[memo_key] = (maps, dict(status))
     return maps, status
 
+def _operating_point_memo_key(path, *, integration_us, frame_hz, gpol_v, keys, ndim,
+                              expected_temperatures, expected_measurement_id, expected_dtypes,
+                              expected_geometry=None, expected_power_epoch=None):
+    """Identity of one cache validation: file inode/mtime + every condition that is enforced."""
+    try:
+        stat = Path(path).stat()
+        identity = (stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        identity = None
+    temperatures = None
+    if expected_temperatures is not None:
+        temperatures = tuple((key, float(expected_temperatures[key])) for key in ("v1", "v2", "vm"))
+    dtypes = tuple(sorted((key, str(np.dtype(value)))
+                          for key, value in (expected_dtypes or {}).items()))
+    return (str(path), identity, int(integration_us), int(frame_hz), float(gpol_v), tuple(keys),
+            int(ndim), temperatures,
+            None if expected_measurement_id is None else str(expected_measurement_id), dtypes,
+            None if expected_geometry is None else tuple(int(v) for v in expected_geometry),
+            None if expected_power_epoch is None else tuple(sorted(expected_power_epoch.items())))
 
 def validate_operating_point_cache(ctx, *, purpose_id, integration_us, frame_hz, gpol_v,
                                   keys=("v1_mean", "v2_mean"), ndim=2,
                                   expected_temperatures=None, expected_measurement_id=None,
-                                  cache_path=None, expected_dtypes=None):
+                                  cache_path=None, expected_dtypes=None, expected_geometry=None,
+                                  expected_power_epoch=None):
     """Load + validate a cached npz, logging a clear warning and falling back on rejection."""
     maps, status = load_operating_point(ctx, integration_us=integration_us, frame_hz=frame_hz,
                                        gpol_v=gpol_v, keys=keys, ndim=ndim,
                                        expected_temperatures=expected_temperatures,
                                        expected_measurement_id=expected_measurement_id,
                                        cache_path=cache_path,
-                                       expected_dtypes=expected_dtypes)
+                                       expected_dtypes=expected_dtypes,
+                                       expected_geometry=expected_geometry,
+                                       expected_power_epoch=expected_power_epoch)
     if maps is None:
         reason = status.get("reason") or "unknown"
         status["cache_rejected_reason"] = reason

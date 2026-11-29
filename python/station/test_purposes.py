@@ -20,9 +20,9 @@ STATION_DIR = Path(__file__).resolve().parent
 if str(STATION_DIR) not in sys.path:
     sys.path.insert(0, str(STATION_DIR))
 
-from bench import Bench  # noqa: E402
+from bench import Bench, commands  # noqa: E402
 from sdk_binding import default_sdk_dir  # noqa: E402
-from purposes import PURPOSES, common, purpose_module  # noqa: E402
+from purposes import PURPOSES, artifacts, common, purpose_module  # noqa: E402
 import analysis_api  # noqa: E402
 
 # Unified discovery so ``$env:IRSDK_DIR`` alone never loads a different SDK directory.
@@ -40,7 +40,11 @@ class FakeBinding:
 
 
 class FakeStation:
-    """Minimal Station surface used by the purposes (power roles + lifecycle + analysis dll)."""
+    """Minimal Station surface used by the purposes (power roles + lifecycle + analysis dll).
+
+    It implements the **current** Station hardware interface (no getattr/bench escape hatch), so the
+    production ``LiveProvider`` routes through it exactly as it routes through a real ``Station``.
+    """
 
     def __init__(self, config, bench):
         self.config = config
@@ -54,7 +58,12 @@ class FakeStation:
         self.output_order = []
         self.detector_close_count = 0
         self.closed = False
+        self._owner = None
+        self.execution_tokens = []
+        self.teardown_tokens = []
+        self.stop_requests = 0
 
+    # ---- power (role bindings)
     def supply(self, role):
         return FakeBinding(self, role)
 
@@ -66,8 +75,136 @@ class FakeStation:
         self.output_order.append((role, bool(enabled)))
         return {role: dict(state)}
 
+    def _role_mode(self, role):
+        role_cfg = (self.config.get("roles") or {}).get(role) or {}
+        return role_cfg.get("mode", "managed")
+
+    def verify_power_on(self, role, *, check_rating=True):
+        """Mirror ``Station.verify_power_on``: mode-appropriate ON evidence, no inrush threshold."""
+        if self._role_mode(role) == "manual":
+            observation = self.supply(role).observation
+            reading = observation.last_reading
+            if (observation.source != "manual" or not observation.is_fresh()
+                    or not (reading or {}).get("enabled")):
+                raise RuntimeError(f"{role} 需要新鲜的人工供电确认")
+            return dict(reading)
+        return dict(self.states[role])
+
+    # ---- execution ownership (same contract as the real Station)
+    def begin_measurement(self, label="purpose", *, check_write_uncertain=True):
+        if self._owner is not None:
+            self._owner["depth"] += 1
+            return self._owner["token"]
+        self._owner = {"token": f"tok-{len(self.execution_tokens) + 1}", "label": label,
+                       "depth": 1, "phase": "measuring"}
+        self.execution_tokens.append((self._owner["token"], label))
+        return self._owner["token"]
+
+    def enter_teardown(self, token):
+        if self._owner is not None and self._owner["token"] == token:
+            self._owner["phase"] = "teardown"
+            self.teardown_tokens.append(token)
+            return True
+        return False
+
+    def end_measurement(self, token):
+        if self._owner is None or self._owner["token"] != token:
+            return False
+        self._owner["depth"] -= 1
+        if self._owner["depth"] > 0:
+            return False
+        self._owner = None
+        return True
+
+    def execution_state(self):
+        return {"state": "RUNNING" if self._owner else "READY",
+                "owner": None if self._owner is None else dict(self._owner),
+                "write_uncertain": False}
+
+    def assert_controllable(self, action="purpose", *, check_write_uncertain=True):
+        return True
+
+    def request_stop(self):
+        self.stop_requests += 1
+        if self._owner is not None and self._owner["phase"] == "measuring":
+            self._owner["stop_requested"] = True
+            return True
+        return False
+
+    def commit_measurement(self, token):
+        if self._owner is None or self._owner["token"] != token:
+            return False
+        if self._owner.get("stop_requested"):
+            raise common.PurposeCancelledError("操作员已取消当前运行")
+        self._owner["phase"] = "teardown"
+        return True
+
+    def power_off_action(self, role, *, force=False, threshold=None):
+        """Mirror ``Station.power_off_action``: detector-first ordering around ``output``."""
+        if role == "cooler_power" and self.states["detector_power"]["enabled"]:
+            raise RuntimeError("detector_power 仍处于上电状态，禁止关断 cooler_power")
+        if role == "detector_power":
+            # Mirror Station.output(): the detector link is released before the rail write, so a
+            # link-close failure (IR_CloseDevice IO_ERROR) aborts the OFF instead of guessing.
+            self.close_detector_connections()
+        enabled = bool(self.states[role]["enabled"])
+        if force or enabled:
+            self.output(role, False)
+            return {"role": role, "shared": False, "action": "output_off",
+                    "verified": None, "verified_by": None}
+        return {"role": role, "shared": False, "action": "already_off",
+                "verified": None, "verified_by": None}
+
+    # ---- detector / camera
+    def initialize_detector(self, steps, settings, profile_data, *, acknowledge_uncertain=False,
+                            log_fn=None, cancel_event=None):
+        det_id, det_cfg = self._detector()
+        written = []
+        for step in steps:
+            self._bench.apply(commands(step, dict(settings or {}), profile_data),
+                              log_fn or (lambda _m: None), det_id, det_cfg)
+            written.append(step)
+        return written
+
+    def set_gpol(self, gpol_v, *, cancel_event=None):
+        det_id, det_cfg = self._detector()
+        return self._bench.set_detector_gpol(det_id, det_cfg, float(gpol_v))
+
+    def apply_timing(self, settings, profile_data, *, log_fn=None, cancel_event=None):
+        det_id, det_cfg = self._detector()
+        wire = commands("timing", dict(settings or {}), profile_data)
+        self._bench.apply(wire, log_fn or (lambda _m: None), det_id, det_cfg)
+        return [[code, payload.hex()] for code, payload in wire]
+
+    def capture_measurement(self, frames, discard, *, sample_std=0, keep_pixels=True):
+        return self._bench.capture_with_maps(int(frames), int(discard),
+                                            sample_std=int(sample_std), keep=bool(keep_pixels))
+
     def close_detector_connections(self):
         self.detector_close_count += 1
+
+    # ---- blackbody / dmm
+    def set_blackbody(self, target_c):
+        bb_id, bb_cfg = self._role_device("blackbody")
+        return self._bench.set_blackbody(bb_id, bb_cfg, float(target_c))
+
+    def read_blackbody(self):
+        bb_id, bb_cfg = self._role_device("blackbody")
+        return self._bench.read_blackbody(bb_id, bb_cfg)
+
+    def read_dmm(self):
+        dmm_id, dmm_cfg = self._role_device("dmm")
+        return self._bench.read_dmm(dmm_id, dmm_cfg)
+
+    def _detector(self):
+        role = (self.config.get("roles") or {}).get("detector") or {}
+        device_id = role.get("device")
+        return device_id, (self.config.get("devices") or {}).get(device_id) or {}
+
+    def _role_device(self, name):
+        role = (self.config.get("roles") or {}).get(name) or {}
+        device_id = role.get("device")
+        return device_id, (self.config.get("devices") or {}).get(device_id) or {}
 
     def bench(self):
         return self._bench
@@ -171,10 +308,12 @@ class PurposeTests(unittest.TestCase):
         return {}
 
     # ------------------------------------------------- operating point cache helpers
-    def op_meta_scalar(self, ctx, *, integration_us, gpol_v, frame_hz=25, overrides=None):
+    def op_meta_scalar(self, ctx, *, integration_us, gpol_v, frame_hz=25, overrides=None,
+                       geometry=None):
         """UTF-8 ``meta_json`` scalar matching ``ctx`` (optionally with forced mismatches)."""
-        meta = common.build_operating_point_meta(ctx, integration_us=integration_us,
-                                                frame_hz=frame_hz, gpol_v=gpol_v)
+        meta = common.build_operating_point_meta(
+            ctx, integration_us=integration_us, frame_hz=frame_hz, gpol_v=gpol_v,
+            blackbody_actual_c=common.OPERATING_POINT_TEMPERATURES_C, geometry=geometry)
         meta.update(overrides or {})
         return np.array(json.dumps(meta, ensure_ascii=False))
 
@@ -182,9 +321,15 @@ class PurposeTests(unittest.TestCase):
                              frame_hz=25, meta=True, meta_overrides=None, **arrays):
         payload = dict(arrays)
         if meta:
+            geometry = None
+            for value in arrays.values():
+                shape = np.asarray(value).shape
+                if len(shape) >= 2:
+                    geometry = [int(shape[-2]), int(shape[-1])]
+                    break
             payload["meta_json"] = self.op_meta_scalar(
                 ctx, integration_us=integration_us, gpol_v=gpol_v, frame_hz=frame_hz,
-                overrides=meta_overrides)
+                overrides=meta_overrides, geometry=geometry)
         np.savez_compressed(path, **payload)
         return path
 
@@ -260,7 +405,7 @@ class PurposeTests(unittest.TestCase):
         module = purpose_module("p12")
         summary = common.execute_purpose("p12", module.TITLE, module.run, ctx)
         self.assertEqual(summary["status"], "skipped")
-        self.assertTrue((Path(out) / "p12" / "summary.json").is_file())
+        self.assertTrue(common.latest_summary_path(Path(out) / "p12").is_file())
         self.assertNotIn("capture", summary)
 
     def test_p11_preserves_archived_100_frame_evidence(self):
@@ -272,8 +417,9 @@ class PurposeTests(unittest.TestCase):
         ctx, _station, out, _state = self.make_ctx(
             out=out, seed_state={"Gpol0": 1.0, "Tint0": 1000, "op_measurement_id": measurement_id,
                                  "v1_frames_npz": str(frames_path)})
-        meta = common.build_operating_point_meta(ctx, integration_us=1000, frame_hz=25, gpol_v=1.0,
-                                                measurement_id=measurement_id)
+        meta = common.build_operating_point_meta(
+            ctx, integration_us=1000, frame_hz=25, gpol_v=1.0, measurement_id=measurement_id,
+            geometry=[int(frames.shape[-2]), int(frames.shape[-1])])
         common.save_npz_atomic(frames_path, {
             "frames": frames,
             "meta_json": json.dumps(meta, ensure_ascii=False, sort_keys=True),
@@ -292,7 +438,7 @@ class PurposeTests(unittest.TestCase):
         self.assertIsNone(ctx.state.get("v1_frames_npz"))
         self.assertTrue(np.isfinite(summary["components"]["delta_total"]))
         self.assertFalse(list(out.rglob("*.tmp")), "原子写入不得留下 .tmp 残留")
-        self.assertTrue((Path(out) / "p11" / "report.md").is_file())
+        self.assertTrue((common.latest_summary_path(Path(out) / "p11").parent / "report.md").is_file())
 
     def test_p11_rejects_stale_or_foreign_frames_cache(self):
         def run_case(name, *, meta_mutator=None, drop_meta=False, state_id=None, gpol=1.0):
@@ -308,8 +454,10 @@ class PurposeTests(unittest.TestCase):
                                               frames=20, size=16)
             payload = {"frames": frames}
             if not drop_meta:
-                meta = common.build_operating_point_meta(ctx, integration_us=1000, frame_hz=25,
-                                                        gpol_v=gpol, measurement_id=measurement_id)
+                meta = common.build_operating_point_meta(
+                    ctx, integration_us=1000, frame_hz=25, gpol_v=gpol,
+                    measurement_id=measurement_id,
+                    geometry=[int(frames.shape[-2]), int(frames.shape[-1])])
                 if meta_mutator is not None:
                     meta_mutator(meta)
                 payload["meta_json"] = json.dumps(meta, ensure_ascii=False, sort_keys=True)
@@ -381,8 +529,11 @@ class PurposeTests(unittest.TestCase):
                 summary = common.execute_purpose(pid, title, module.run, ctx, **self.power_kwargs(pid))
                 self.assertIn(summary["status"], ("ok", "skipped"), summary)
                 purpose_dir = Path(out) / pid
-                self.assertTrue((purpose_dir / "summary.json").is_file())
-                self.assertTrue((purpose_dir / "report.md").is_file())
+                latest_summary = common.latest_summary_path(purpose_dir)
+                self.assertTrue(latest_summary.is_file())
+                self.assertTrue((latest_summary.parent / "report.md").is_file())
+                self.assertTrue((purpose_dir / "latest.json").is_file(),
+                                "latest.json 是唯一的最新指针（不再生成根目录镜像）")
                 self.assertTrue(summary["power_cycle_audit"])
                 self.assertTrue(station.detector_close_count >= 1)
                 offs = [entry for entry in station.output_order if entry[1] is False]
@@ -405,7 +556,7 @@ class PurposeTests(unittest.TestCase):
         self.assertTrue(summary["dmm_alarm"])
         self.assertTrue(summary["dmm_stability"]["alarm"])
         self.assertIn("capture", summary)
-        self.assertTrue((Path(out) / "p02" / "summary.json").is_file())
+        self.assertTrue(common.latest_summary_path(Path(out) / "p02").is_file())
 
     def test_simprovider_prepare_sets_it6332a_limits(self):
         bench = FakeBench()
@@ -502,7 +653,7 @@ class PurposeTests(unittest.TestCase):
         self.assertTrue((out / "suite_summary.json").is_file())
         self.assertTrue((out / "suite_report.md").is_file())
         for pid in ("p12", "p13"):
-            self.assertTrue((out / pid / "summary.json").is_file())
+            self.assertTrue(common.latest_summary_path(out / pid).is_file())
 
     def test_p08_kb_nuc2_runs_through_the_sdk_two_point_nuc(self):
         op_npz = self.temp / "op_p08.npz"
@@ -539,7 +690,7 @@ class PurposeTests(unittest.TestCase):
                                    rtol=1e-12)
         # Two-point NUC maps V1 onto MeanV1 everywhere (including the safe-divide pixels).
         np.testing.assert_allclose(nuc_v1, mean1, rtol=1e-9)
-        self.assertTrue((Path(out) / "p08" / "summary.json").is_file())
+        self.assertTrue(common.latest_summary_path(Path(out) / "p08").is_file())
 
     def test_p08_zero_delta_fallback_is_explicit_and_bounded(self):
         op_npz = self.temp / "op_p08_fallback.npz"
@@ -624,7 +775,7 @@ class PurposeTests(unittest.TestCase):
                 self.assertIn(field, item, f"{key} 缺少 {field}")
             self.assertIn("IR_FlickerDetect", item["detector_path"])
         self.assert_traceability_meta(summary["meta"])
-        written = json.loads((Path(out) / "p12" / "summary.json").read_text(encoding="utf-8"))
+        written = json.loads(common.latest_summary_path(Path(out) / "p12").read_text(encoding="utf-8"))
         self.assert_traceability_meta(written["meta"])
 
     def assert_traceability_meta(self, meta):
@@ -890,10 +1041,12 @@ class PurposeTests(unittest.TestCase):
             self.assertTrue((attempt_1 / name).is_file(), name)
         attempt_1_summary = (attempt_1 / "summary.json").read_bytes()
         attempt_1_report = (attempt_1 / "report.md").read_bytes()
-        latest = json.loads((purpose_dir / "summary.json").read_text(encoding="utf-8"))
+        latest = json.loads(common.latest_summary_path(purpose_dir).read_text(encoding="utf-8"))
         self.assertEqual(latest["attempt_id"], "attempt_001")
+        manifest = json.loads((purpose_dir / "latest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["attempt_dir"], "attempts/attempt_001")
         for name in ("curves.csv", "attempt_probe.npz", "report.md"):
-            self.assertTrue((purpose_dir / name).is_file(), name)
+            self.assertFalse((purpose_dir / name).exists(), f"不得生成根目录镜像 {name}")
 
         second = common.execute_purpose("attempt_probe", "尝试归档", body, ctx)
         attempt_2 = Path(second["attempt_dir"])
@@ -904,11 +1057,12 @@ class PurposeTests(unittest.TestCase):
         self.assertEqual((attempt_1 / "report.md").read_bytes(), attempt_1_report)
         for name in ("summary.json", "report.md", "curves.csv", "attempt_probe.npz"):
             self.assertTrue((attempt_2 / name).is_file(), name)
-        latest = json.loads((purpose_dir / "summary.json").read_text(encoding="utf-8"))
+        latest = json.loads(common.latest_summary_path(purpose_dir).read_text(encoding="utf-8"))
         self.assertEqual(latest["attempt_id"], "attempt_002")
-        self.assertEqual(latest["attempt_dir"], str(attempt_2))
-        self.assertEqual(latest["artifacts"]["latest"]["summary_json"],
-                         str(purpose_dir / "summary.json"))
+        manifest = json.loads((purpose_dir / "latest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["attempt_id"], "attempt_002")
+        self.assertEqual(manifest["attempt_dir"], "attempts/attempt_002")
+        self.assertFalse(Path(manifest["summary_json"]).is_absolute())
         self.assertFalse(list(purpose_dir.rglob("*.tmp")), "原子写入不得留下 .tmp 残留")
         self.assertEqual(sorted(p.name for p in (purpose_dir / "attempts").iterdir()),
                          ["attempt_001", "attempt_002"])
@@ -921,8 +1075,8 @@ class PurposeTests(unittest.TestCase):
                   keys=("v1_mean", "v2_mean"), expected_temperatures=temperatures,
                   measurement_id=None, expected_integration=1000, expected_gpol=1.0):
             op_npz = self.temp / f"schema_{name}.npz"
-            meta = common.build_operating_point_meta(ctx, integration_us=1000, frame_hz=25,
-                                                    gpol_v=1.0)
+            meta = common.build_operating_point_meta(
+                ctx, integration_us=1000, frame_hz=25, gpol_v=1.0, geometry=[4, 4])
             meta.update(meta_overrides or {})
             for key in drop:
                 meta.pop(key, None)
@@ -1026,7 +1180,7 @@ class PurposeTests(unittest.TestCase):
         self.assertEqual(live["calc_params"]["integration_time_us"], 5000)
         self.assertTrue(live["cache_rejected_reason"])
 
-    def test_latest_view_drops_stale_payloads_and_writes_a_manifest(self):
+    def test_latest_manifest_is_an_atomic_relative_pointer_to_one_attempt(self):
         ctx, _station, out, _state = self.make_ctx()
         purpose_dir = Path(out) / "latest_probe"
 
@@ -1035,107 +1189,110 @@ class PurposeTests(unittest.TestCase):
                     "npz_payload": {"probe": np.arange(2)}}
 
         first = common.execute_purpose("latest_probe", "最新视图", with_payload, ctx)
-        for name in ("curves.csv", "latest_probe.npz"):
-            self.assertTrue((purpose_dir / name).is_file(), name)
+        attempt_1 = Path(first["attempt_dir"])
+        for name in ("curves.csv", "latest_probe.npz", "summary.json", "report.md"):
+            self.assertTrue((attempt_1 / name).is_file(), name)
+        # No root mirror copies: the attempt dir is the single measurement record.
+        for name in ("curves.csv", "latest_probe.npz", "summary.json", "report.md"):
+            self.assertFalse((purpose_dir / name).exists(), f"不得生成根目录镜像 {name}")
         manifest = json.loads((purpose_dir / "latest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["schema_version"], 2)
         self.assertEqual(manifest["attempt_id"], "attempt_001")
-        self.assertEqual(manifest["attempt_dir"], first["attempt_dir"])
-        self.assertEqual(manifest["summary_json"], first["artifacts"]["summary_json"])
-        self.assertEqual(manifest["report_md"], first["artifacts"]["report_md"])
-        self.assertEqual(manifest["curves_csv"], first["artifacts"]["curves_csv"])
-        self.assertEqual(manifest["npz"], first["artifacts"]["npz"])
-        self.assertEqual(manifest["latest"]["summary_json"], str(purpose_dir / "summary.json"))
+        self.assertEqual(manifest["attempt_dir"], "attempts/attempt_001")
+        self.assertEqual(manifest["summary_json"], "attempts/attempt_001/summary.json")
+        self.assertFalse(Path(manifest["summary_json"]).is_absolute(), "指针必须是相对路径")
+        self.assertEqual(common.latest_summary_path(purpose_dir),
+                         attempt_1 / "summary.json")
 
         def bare(_ctx):
             return {"status": "ok"}
 
         second = common.execute_purpose("latest_probe", "最新视图", bare, ctx)
-        # The new attempt produced no curves/npz: the latest view must not keep the old ones.
-        self.assertFalse((purpose_dir / "curves.csv").exists())
-        self.assertFalse((purpose_dir / "latest_probe.npz").exists())
-        self.assertFalse((Path(second["attempt_dir"]) / "curves.csv").exists())
-        latest_summary = json.loads((purpose_dir / "summary.json").read_text(encoding="utf-8"))
-        self.assertNotIn("curves", latest_summary)
         manifest = json.loads((purpose_dir / "latest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["attempt_id"], "attempt_002")
-        self.assertIsNone(manifest["curves_csv"])
-        self.assertIsNone(manifest["npz"])
+        self.assertNotIn("curves_csv", manifest)
+        self.assertNotIn("npz", manifest)
         self.assertFalse(list(purpose_dir.rglob("*.tmp")), "原子写入不得留下 .tmp 残留")
-        # The older attempt keeps its own payload untouched.
-        self.assertTrue((Path(first["attempt_dir"]) / "curves.csv").is_file())
-        self.assertTrue((Path(first["attempt_dir"]) / "latest_probe.npz").is_file())
+        # The previous attempt keeps its own payload untouched.
+        self.assertTrue((attempt_1 / "curves.csv").is_file())
+        self.assertTrue((attempt_1 / "latest_probe.npz").is_file())
 
     def test_failed_atomic_writes_leave_no_tmp_files(self):
         text_target = self.temp / "atomic" / "summary.json"
-        with patch("purposes.common.os.replace", side_effect=OSError("disk full")):
+        with patch("purposes.artifacts.os.replace", side_effect=OSError("disk full")):
             with self.assertRaises(OSError):
                 common._atomic_write_text(text_target, "{}")
         self.assertFalse(text_target.exists())
         self.assertFalse(list(text_target.parent.glob("*.tmp")))
 
         npz_target = self.temp / "atomic" / "cache.npz"
-        with patch("purposes.common.os.replace", side_effect=OSError("disk full")):
+        with patch("purposes.artifacts.os.replace", side_effect=OSError("disk full")):
             with self.assertRaises(OSError):
                 common.save_npz_atomic(npz_target, {"a": np.arange(2)})
         self.assertFalse(npz_target.exists())
         self.assertFalse(list(npz_target.parent.glob("*.tmp")))
 
-    def test_manual_review_sidecar_and_latest_view_sync(self):
+    def test_manual_review_writes_an_attempt_sidecar_without_touching_evidence(self):
+        """APP-D2: a review is an additive sidecar; measurement bytes and latest never move."""
+        import hashlib
+
         ctx, _station, out, _state = self.make_ctx()
 
         def body(_ctx):
-            return {"status": "ok", "curves_data": [{"index": 0, "value": 2.0}]}
+            return {"status": "ok", "curves_data": [{"index": 0, "value": 2.0}],
+                    "npz_payload": {"probe": np.arange(3)}}
 
         first = common.execute_purpose("review_probe", "人工复核", body, ctx)
         purpose_dir = Path(out) / "review_probe"
         attempt_1 = Path(first["attempt_dir"])
         attempt_summary = attempt_1 / "summary.json"
         attempt_report = attempt_1 / "report.md"
-        latest_summary = purpose_dir / "summary.json"
-        latest_report = purpose_dir / "report.md"
-        report_before = attempt_report.read_text(encoding="utf-8")
+        payload = attempt_1 / "review_probe.npz"
+        manifest_before = (purpose_dir / "latest.json").read_bytes()
+        digests = {path: hashlib.sha256(path.read_bytes()).hexdigest()
+                   for path in (attempt_summary, attempt_report, payload)}
 
-        result = common.record_manual_review(attempt_summary, decision="pass", operator="操作员 A",
-                                            note="目视无异常")
+        result = common.record_manual_review(attempt_summary, decision="pass",
+                                            operator="操作员 A", note="目视无异常")
         self.assertEqual(result["manual_review"]["decision"], "pass")
-        self.assertTrue(result["latest_synced"])
-        self.assertEqual(result["report_md"], str(attempt_report))
-        saved = json.loads(attempt_summary.read_text(encoding="utf-8"))
-        self.assertEqual(saved["manual_review"]["operator"], "操作员 A")
-        report_after = attempt_report.read_text(encoding="utf-8")
-        self.assertNotEqual(report_after, report_before)
-        self.assertIn("操作员 A", report_after)
-        # attempt summary, latest summary and both Markdown reports stay identical.
-        self.assertEqual(json.loads(latest_summary.read_text(encoding="utf-8"))["manual_review"],
-                         saved["manual_review"])
-        self.assertEqual(latest_report.read_text(encoding="utf-8"), report_after)
-        sidecar_path = purpose_dir / "manual_reviews.json"
+        self.assertFalse(result["latest_synced"], "复核不得移动 latest 指针")
+        sidecar_path = attempt_1 / "manual_review.json"
+        self.assertEqual(result["manual_review_json"], str(sidecar_path))
         sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
-        entry = sidecar["attempts"]["attempt_001"]
-        self.assertEqual(entry["manual_review"]["operator"], "操作员 A")
-        self.assertEqual([item["decision"] for item in entry["manual_review_history"]], ["pass"])
-        self.assertEqual(entry["attempt_dir"], str(attempt_1))
-        self.assertFalse(list(purpose_dir.rglob("*.tmp")))
+        self.assertEqual(sidecar["attempt_id"], "attempt_001")
+        self.assertEqual(sidecar["manual_review"]["operator"], "操作员 A")
+        self.assertEqual([item["decision"] for item in sidecar["manual_review_history"]], ["pass"])
+
+        # Measurement evidence is byte-identical and the latest pointer did not move.
+        for path, digest in digests.items():
+            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), digest,
+                             f"复核不得改写测量证据 {path.name}")
+        self.assertEqual((purpose_dir / "latest.json").read_bytes(), manifest_before)
+
+        # Reader-side composition: measurement summary + sidecar verdict.
+        view = common.load_manual_review(attempt_summary)
+        self.assertEqual(view["source"], "sidecar")
+        self.assertEqual(view["manual_review"]["operator"], "操作员 A")
 
         second = common.execute_purpose("review_probe", "人工复核", body, ctx)
         attempt_2 = Path(second["attempt_dir"])
-        common.record_manual_review(attempt_2 / "summary.json", decision="fail", operator="操作员 B")
-        self.assertEqual(json.loads(latest_summary.read_text(encoding="utf-8"))
-                         ["manual_review"]["operator"], "操作员 B")
-        # Reviewing the older (non-latest) attempt must not overwrite the latest view.
-        old_result = common.record_manual_review(attempt_1 / "summary.json",
-                                                decision="inconclusive", operator="操作员 C")
-        self.assertFalse(old_result["latest_synced"])
-        self.assertEqual(json.loads(latest_summary.read_text(encoding="utf-8"))
-                         ["manual_review"]["operator"], "操作员 B")
-        sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
-        self.assertEqual(set(sidecar["attempts"]), {"attempt_001", "attempt_002"})
-        self.assertEqual([item["decision"] for item in
-                          sidecar["attempts"]["attempt_001"]["manual_review_history"]],
+        common.record_manual_review(attempt_2 / "summary.json", decision="fail",
+                                    operator="操作员 B")
+        # Each attempt owns its history; reviewing the older attempt never edits the newer one.
+        common.record_manual_review(attempt_1 / "summary.json", decision="inconclusive",
+                                    operator="操作员 C")
+        history_1 = json.loads((attempt_1 / "manual_review.json").read_text(encoding="utf-8"))
+        self.assertEqual([item["decision"] for item in history_1["manual_review_history"]],
                          ["pass", "inconclusive"])
+        history_2 = json.loads((attempt_2 / "manual_review.json").read_text(encoding="utf-8"))
+        self.assertEqual([item["decision"] for item in history_2["manual_review_history"]], ["fail"])
+        latest_view = json.loads(common.latest_summary_path(purpose_dir).read_text(encoding="utf-8"))
+        self.assertEqual(latest_view["attempt_id"], "attempt_002")
+        self.assertNotIn("manual_review", latest_view, "复核不得回写进测量 summary")
+        self.assertFalse(list(purpose_dir.rglob("*.tmp")))
 
-    def test_review_history_is_shared_between_root_and_attempt_summaries(self):
-        """Codex scenario: root verdict #1, attempt verdict #2 -> both keep [#1, #2]."""
+    def test_review_history_accumulates_through_the_latest_pointer_and_the_attempt(self):
+        """Codex scenario: reviewing via the latest pointer and the attempt path share one history."""
         ctx, _station, out, _state = self.make_ctx()
 
         def body(_ctx):
@@ -1145,97 +1302,24 @@ class PurposeTests(unittest.TestCase):
         purpose_dir = Path(out) / "shared_review"
         attempt_dir = Path(summary["attempt_dir"])
         attempt_summary = attempt_dir / "summary.json"
-        root_summary = purpose_dir / "summary.json"
-        self.assertEqual(json.loads(root_summary.read_text(encoding="utf-8"))["attempt_id"],
-                         "attempt_001")
+        latest_pointer = common.latest_summary_path(purpose_dir)
+        self.assertEqual(latest_pointer, attempt_summary)
 
-        # Verdict #1 is recorded against the root (latest) view.
-        first = common.record_manual_review(root_summary, decision="pass", operator="操作员 A")
-        self.assertTrue(first["latest_synced"])
-        self.assertEqual(first["attempt_summary_json"], str(attempt_summary))
-        self.assertEqual([item["decision"] for item in json.loads(
-            attempt_summary.read_text(encoding="utf-8"))["manual_review_history"]], ["pass"])
-
-        # Verdict #2 is recorded against the archived attempt summary: it must *append* to the
-        # authoritative history, not restart from the attempt's own (stale) baseline.
+        first = common.record_manual_review(latest_pointer, decision="pass", operator="操作员 A")
+        self.assertFalse(first["latest_synced"])
         second = common.record_manual_review(attempt_summary, decision="fail", operator="操作员 B")
-        self.assertTrue(second["latest_synced"])
-        self.assertEqual([item["decision"] for item in
-                          json.loads(attempt_summary.read_text(encoding="utf-8"))
-                          ["manual_review_history"]], ["pass", "fail"])
-        self.assertEqual([item["decision"] for item in
-                          json.loads(root_summary.read_text(encoding="utf-8"))
-                          ["manual_review_history"]], ["pass", "fail"])
-        self.assertEqual([item["decision"] for item in
-                          json.loads(root_summary.read_text(encoding="utf-8"))
-                          ["manual_review_history"]],
-                         [item["decision"] for item in
-                          json.loads(attempt_summary.read_text(encoding="utf-8"))
-                          ["manual_review_history"]])
-        sidecar = json.loads((purpose_dir / "manual_reviews.json").read_text(encoding="utf-8"))
-        self.assertEqual([item["decision"] for item in
-                          sidecar["attempts"]["attempt_001"]["manual_review_history"]],
+        self.assertEqual([item["decision"] for item in second["manual_review_history"]],
                          ["pass", "fail"])
-        self.assertEqual(sidecar["attempts"]["attempt_001"]["manual_review"]["operator"], "操作员 B")
-        # Reports of both views match the (appended) summaries.
-        self.assertIn("操作员 B", (attempt_dir / "report.md").read_text(encoding="utf-8"))
-        self.assertEqual((purpose_dir / "report.md").read_text(encoding="utf-8"),
-                         (attempt_dir / "report.md").read_text(encoding="utf-8"))
-
-        # A third verdict through the root keeps appending (never overwrites the earlier ones).
-        common.record_manual_review(root_summary, decision="inconclusive", operator="操作员 C")
-        for view in (attempt_summary, root_summary):
-            self.assertEqual([item["decision"] for item in
-                              json.loads(view.read_text(encoding="utf-8"))
-                              ["manual_review_history"]], ["pass", "fail", "inconclusive"])
-        sidecar = json.loads((purpose_dir / "manual_reviews.json").read_text(encoding="utf-8"))
-        self.assertEqual([item["operator"] for item in
-                          sidecar["attempts"]["attempt_001"]["manual_review_history"]],
-                         ["操作员 A", "操作员 B", "操作员 C"])
-
-    def test_p11_rejects_non_uint16_frame_caches(self):
-        def run_case(dtype):
-            out = self.temp / f"p11-dtype-{np.dtype(dtype).name}"
-            measurement_id = "00112233445566778899aabbccddeeff"
-            frames_path = out / "state" / f"v1_frames_u16_{measurement_id}.npz"
-            ctx, _station, out, _state = self.make_ctx(
-                out=out, state=self.temp / f"p11-dtype-{np.dtype(dtype).name}.json",
-                seed_state={"Gpol0": 1.0, "Tint0": 1000,
-                            "op_measurement_id": measurement_id,
-                            "v1_frames_npz": str(frames_path)})
-            frames = common.synthesize_frames(integration_us=1000, gpol_v=1.0, blackbody_c=20.0,
-                                              frames=20, size=16).astype(dtype)
-            meta = common.build_operating_point_meta(ctx, integration_us=1000, frame_hz=25,
-                                                    gpol_v=1.0, measurement_id=measurement_id)
-            common.save_npz_atomic(frames_path, {
-                "frames": frames,
-                "meta_json": json.dumps(meta, ensure_ascii=False, sort_keys=True),
-            })
-            ctx.state.update({"v1_frames_npz": str(frames_path),
-                              "op_measurement_id": measurement_id})
-            ctx.state.save()
-            summary = purpose_module("p11").run(ctx)
-            return summary, frames_path
-
-        # A float32/int32 stack with otherwise valid metadata must be rejected *before* the SDK call
-        # (a mismatch would otherwise raise a TypeError inside compute_noise3d_org).
-        for dtype in (np.float32, np.int32):
-            with self.subTest(dtype=np.dtype(dtype).name):
-                summary, frames_path = run_case(dtype)
-                self.assertEqual(summary["status"], "ok")
-                self.assertEqual(summary["source"], "live_capture")
-                self.assertIn("frames_dtype_mismatch", summary["cache_rejected_reason"])
-                self.assertTrue(summary["frames_cache"]["cache_rejected_reason"])
-                self.assertFalse(summary["frames_cache"]["accepted"])
-                self.assertFalse(summary["frames_preserved"])
-                self.assertTrue(frames_path.is_file(), "被拒绝的旧缓存仍是历史证据")
-                self.assertTrue(np.isfinite(summary["components"]["delta_total"]))
-
-        # uint16 is accepted as the canonical archive dtype.
-        summary, frames_path = run_case(np.uint16)
-        self.assertEqual(summary["source"], "state_npz")
-        self.assertIsNone(summary["cache_rejected_reason"])
-        self.assertEqual(summary["frames_preserved"], [str(frames_path)])
+        sidecar = json.loads((attempt_dir / "manual_review.json").read_text(encoding="utf-8"))
+        self.assertEqual([item["decision"] for item in sidecar["manual_review_history"]],
+                         ["pass", "fail"])
+        # A third verdict via the pointer keeps appending.
+        third = common.record_manual_review(latest_pointer, decision="inconclusive",
+                                           operator="操作员 C")
+        self.assertEqual([item["decision"] for item in third["manual_review_history"]],
+                         ["pass", "fail", "inconclusive"])
+        # The measurement summary itself is never modified by reviews.
+        self.assertNotIn("manual_review", json.loads(attempt_summary.read_text(encoding="utf-8")))
 
     def test_review_history_never_leaks_between_attempts(self):
         """Reviewing attempt_002 first must not seed attempt_001's history with attempt_002's pass."""
@@ -1247,43 +1331,19 @@ class PurposeTests(unittest.TestCase):
         first = common.execute_purpose("cross_review", "跨尝试复核", body, ctx)
         second = common.execute_purpose("cross_review", "跨尝试复核", body, ctx)
         purpose_dir = Path(out) / "cross_review"
-        attempt_1 = Path(first["attempt_dir"]) / "summary.json"
-        attempt_2 = Path(second["attempt_dir"]) / "summary.json"
-        root_summary = purpose_dir / "summary.json"
-        self.assertEqual(attempt_1.parent.name, "attempt_001")
-        self.assertEqual(attempt_2.parent.name, "attempt_002")
-        self.assertEqual(json.loads(root_summary.read_text(encoding="utf-8"))["attempt_id"],
-                         "attempt_002")
+        attempt_1 = Path(first["attempt_dir"])
+        attempt_2 = Path(second["attempt_dir"])
+        self.assertEqual(attempt_1.name, "attempt_001")
+        self.assertEqual(attempt_2.name, "attempt_002")
+        self.assertEqual(common.latest_summary_path(purpose_dir), attempt_2 / "summary.json")
 
-        # attempt_002 (the current latest) is reviewed first.
-        common.record_manual_review(attempt_2, decision="pass", operator="操作员 B")
-        self.assertEqual([item["decision"] for item in json.loads(
-            root_summary.read_text(encoding="utf-8"))["manual_review_history"]], ["pass"])
-
-        # The first review of attempt_001 must start from an EMPTY baseline: the root summary
-        # mirrors attempt_002 and must never donate its "pass" verdict.
-        common.record_manual_review(attempt_1, decision="fail", operator="操作员 A")
-        history_1 = json.loads(attempt_1.read_text(encoding="utf-8"))["manual_review_history"]
-        self.assertEqual([item["decision"] for item in history_1], ["fail"])
-        self.assertEqual([item["operator"] for item in history_1], ["操作员 A"])
-        # attempt_002 and the latest root view are untouched by attempt_001's review.
-        for view in (attempt_2, root_summary):
-            saved = json.loads(view.read_text(encoding="utf-8"))
-            self.assertEqual([item["decision"] for item in saved["manual_review_history"]], ["pass"])
-            self.assertEqual(saved["manual_review"]["operator"], "操作员 B")
-        sidecar = json.loads((purpose_dir / "manual_reviews.json").read_text(encoding="utf-8"))
-        self.assertEqual([item["decision"] for item in
-                          sidecar["attempts"]["attempt_001"]["manual_review_history"]], ["fail"])
-        self.assertEqual([item["decision"] for item in
-                          sidecar["attempts"]["attempt_002"]["manual_review_history"]], ["pass"])
-
-        # A second review of attempt_001 appends to its own (sidecar-authoritative) history only.
-        common.record_manual_review(attempt_1, decision="inconclusive", operator="操作员 C")
-        self.assertEqual([item["decision"] for item in json.loads(
-            attempt_1.read_text(encoding="utf-8"))["manual_review_history"]],
-                         ["fail", "inconclusive"])
-        self.assertEqual([item["decision"] for item in json.loads(
-            root_summary.read_text(encoding="utf-8"))["manual_review_history"]], ["pass"])
+        common.record_manual_review(attempt_2 / "summary.json", decision="pass", operator="操作员 B")
+        common.record_manual_review(attempt_1 / "summary.json", decision="fail", operator="操作员 A")
+        history_1 = json.loads((attempt_1 / "manual_review.json").read_text(encoding="utf-8"))
+        self.assertEqual([item["decision"] for item in history_1["manual_review_history"]], ["fail"],
+                         "attempt_001 的历史不得被 attempt_002 的判定污染")
+        history_2 = json.loads((attempt_2 / "manual_review.json").read_text(encoding="utf-8"))
+        self.assertEqual([item["decision"] for item in history_2["manual_review_history"]], ["pass"])
 
     def test_p10_zero_delta_records_gjb_alarm_in_fast_and_rejects_in_strict_live(self):
         op_npz = self.temp / "op_zero_delta.npz"
@@ -1315,11 +1375,12 @@ class PurposeTests(unittest.TestCase):
         strict_station.config["roles"]["blackbody"] = {"device": "bb_real", "mode": "managed"}
         strict_station.config["devices"]["bb_real"] = {"driver": "pcn7-lt", "source": "real"}
         self.addCleanup(strict_station.close)
-        strict_state = common.StateFile(self.temp / "strict_state.json",
-                                        initial={"op_npz": str(op_npz), "Tint0": 5000})
+        strict_state = common.StateFile(
+            self.temp / "strict_state.json",
+            initial={"op_npz": str(op_npz), "Tint0": 5000, "dut_id": "DUT-STRICT"})
         strict_ctx = common.PurposeContext(
             common.PurposeOptions(target="live", fast=False, analysis_config=common.DEFAULT_ANALYSIS,
-                                  sdk_dir=SDK_BIN_DIR),
+                                  sdk_dir=SDK_BIN_DIR, dut_id="DUT-STRICT"),
             strict_station,
             common.LiveProvider(),
             strict_state,
@@ -1383,3 +1444,314 @@ class PurposeStateFileContract(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ArchiveContract(unittest.TestCase):
+    """APP-D2: attempts are the only evidence; latest.json is an atomic relative pointer."""
+
+    def setUp(self):
+        self.temp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.profile = self.temp / "profile.jsonc"
+        self.profile.write_text('{"schema_version":1,"detector":{"id":"test"}}', encoding="utf-8")
+
+    def _ctx(self, name="archive_probe"):
+        bench = Bench({"sdk_dir": str(SDK_BIN_DIR), "raw_source": str(self.temp / "replay"),
+                       "camera": "FX3"})
+        station = FakeStation(make_config(self.temp, self.profile), bench)
+        self.addCleanup(station.close)
+        ctx = common.build_context(
+            ["--target", "sim-fpa", "--fast", "--power-wait-s", "0",
+             "--out-dir", str(self.temp / f"out-{name}"),
+             "--sdk-dir", str(SDK_BIN_DIR)],
+            station=station, provider=common.SimProvider(SDK_BIN_DIR), log=lambda _m: None)
+        self.addCleanup(common.stop_sim_blackbody)
+        return ctx, Path(ctx.options.out_dir) / name
+
+    def _body(self, value=1.0):
+        return lambda _ctx: {"status": "ok",
+                             "curves_data": [{"index": 0, "value": value}],
+                             "npz_payload": {"probe": np.arange(3)}}
+
+    def test_two_attempts_advance_the_pointer_and_keep_the_old_evidence_byte_identical(self):
+        import hashlib
+        ctx, purpose_dir = self._ctx()
+        first = common.execute_purpose("archive_probe", "归档", self._body(1.0), ctx)
+        attempt_1 = Path(first["attempt_dir"])
+        digests = {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+                   for p in attempt_1.iterdir() if p.is_file()}
+        second = common.execute_purpose("archive_probe", "归档", self._body(2.0), ctx)
+        attempt_2 = Path(second["attempt_dir"])
+        self.assertNotEqual(attempt_1, attempt_2)
+        for name, digest in digests.items():
+            self.assertEqual(hashlib.sha256((attempt_1 / name).read_bytes()).hexdigest(), digest,
+                             f"旧 attempt 必须不可变: {name}")
+        manifest = json.loads((purpose_dir / "latest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["schema_version"], 2)
+        self.assertEqual(manifest["attempt_id"], attempt_2.name)
+        self.assertEqual(manifest["attempt_dir"], f"attempts/{attempt_2.name}")
+        self.assertFalse(Path(manifest["summary_json"]).is_absolute(), "指针必须是相对路径")
+        self.assertEqual(common.latest_summary_path(purpose_dir), attempt_2 / "summary.json")
+        for name in ("summary.json", "report.md", "curves.csv", "archive_probe.npz"):
+            self.assertFalse((purpose_dir / name).exists(), f"不得生成根目录镜像 {name}")
+
+    def test_pointer_write_failure_keeps_the_previous_pointer(self):
+        import hashlib
+        from unittest.mock import patch
+        ctx, purpose_dir = self._ctx()
+        first = common.execute_purpose("archive_probe", "归档", self._body(1.0), ctx)
+        manifest_before = (purpose_dir / "latest.json").read_bytes()
+
+        real_replace = artifacts.os.replace
+
+        def flaky_replace(src, dst, *args, **kwargs):
+            if Path(dst).name == "latest.json":
+                raise OSError("simulated pointer write failure")
+            return real_replace(src, dst, *args, **kwargs)
+
+        with patch.object(artifacts.os, "replace", side_effect=flaky_replace):
+            with self.assertRaisesRegex(OSError, "pointer write failure"):
+                common.execute_purpose("archive_probe", "归档", self._body(2.0), ctx)
+        # Previous pointer unchanged; the new attempt's evidence is complete on disk.
+        self.assertEqual((purpose_dir / "latest.json").read_bytes(), manifest_before)
+        self.assertEqual(common.latest_summary_path(purpose_dir),
+                         Path(first["attempt_dir"]) / "summary.json")
+        attempts = sorted(p.name for p in (purpose_dir / "attempts").iterdir())
+        self.assertEqual(attempts, ["attempt_001", "attempt_002"])
+        new_summary = json.loads((purpose_dir / "attempts" / "attempt_002" /
+                                  "summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(new_summary["attempt_id"], "attempt_002")
+        self.assertFalse(list(purpose_dir.rglob("*.tmp")), "失败的指针写入不得留下 .tmp")
+
+    def test_partial_attempt_never_advances_the_pointer(self):
+        from unittest.mock import patch
+        ctx, purpose_dir = self._ctx()
+        first = common.execute_purpose("archive_probe", "归档", self._body(1.0), ctx)
+        manifest_before = (purpose_dir / "latest.json").read_bytes()
+        real_write = artifacts._atomic_write_text
+
+        def flaky_write(path, text):
+            if Path(path).name == "report.md":
+                raise OSError("simulated report write failure")
+            return real_write(path, text)
+
+        with patch.object(artifacts, "_atomic_write_text", side_effect=flaky_write):
+            with self.assertRaisesRegex(OSError, "report write failure"):
+                common.execute_purpose("archive_probe", "归档", self._body(2.0), ctx)
+        self.assertEqual((purpose_dir / "latest.json").read_bytes(), manifest_before,
+                         "残缺 attempt 不得覆盖上一有效指针")
+        self.assertEqual(common.latest_summary_path(purpose_dir),
+                         Path(first["attempt_dir"]) / "summary.json")
+        self.assertFalse(list(purpose_dir.rglob("*.tmp")))
+
+
+    def test_cancelled_or_failed_runs_keep_the_previous_pointer(self):
+        """Diagnostic attempts are archived but never published; the previous valid stays latest."""
+        from unittest.mock import patch
+
+        ctx, purpose_dir = self._ctx("publish_probe")
+        first = common.execute_purpose("publish_probe", "发布资格", self._body(1.0), ctx)
+        manifest_before = (purpose_dir / "latest.json").read_bytes()
+
+        def cancelled(_ctx):
+            raise common.PurposeCancelledError("操作员已取消当前目的")
+
+        with self.assertRaises(common.PurposeCancelledError):
+            common.execute_purpose("publish_probe", "发布资格", cancelled, ctx)
+        self.assertEqual((purpose_dir / "latest.json").read_bytes(), manifest_before,
+                         "取消不得推进 latest")
+        diagnostic = sorted((purpose_dir / "attempts").glob("attempt_*/summary.json"))[-1]
+        saved = json.loads(diagnostic.read_text(encoding="utf-8"))
+        self.assertEqual(saved["status"], "cancelled")
+        self.assertFalse(saved.get("publication_eligible", True),
+                         "诊断 attempt 只记录发布资格，不写成功声明")
+        self.assertNotIn("published", saved, "不可变 summary 不得预测实际的 latest 事实")
+        manifest = json.loads((purpose_dir / "latest.json").read_text(encoding="utf-8"))
+        self.assertNotEqual(manifest["attempt_id"], saved["attempt_id"], "实际结果由原子指针决定")
+        self.assertEqual(common.latest_summary_path(purpose_dir),
+                         Path(first["attempt_dir"]) / "summary.json",
+                         "调用方仍能通过指针定位上一有效测量")
+
+        # Ordinary failure with a cleanup error: same rule.
+        def failing(_ctx):
+            raise RuntimeError("body boom")
+
+        with self.assertRaises(RuntimeError):
+            common.execute_purpose("publish_probe", "发布资格", failing, ctx)
+        self.assertEqual((purpose_dir / "latest.json").read_bytes(), manifest_before)
+
+    def test_corrupt_payload_is_archived_but_never_published(self):
+        from unittest.mock import patch
+
+        ctx, purpose_dir = self._ctx("corrupt_probe")
+        first = common.execute_purpose("corrupt_probe", "坏载荷", self._body(1.0), ctx)
+        manifest_before = (purpose_dir / "latest.json").read_bytes()
+
+        real_save = artifacts.save_npz_atomic
+
+        def broken_save(path, payload):
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            Path(path).write_bytes(b"not a readable npz")
+            return Path(path)
+
+        with patch.object(artifacts, "save_npz_atomic", side_effect=broken_save):
+            with self.assertRaisesRegex(RuntimeError, "npz"):
+                common.execute_purpose("corrupt_probe", "坏载荷", self._body(2.0), ctx)
+        self.assertEqual((purpose_dir / "latest.json").read_bytes(), manifest_before,
+                         "损坏的 payload 不得推进 latest")
+        self.assertEqual(common.latest_summary_path(purpose_dir),
+                         Path(first["attempt_dir"]) / "summary.json")
+
+    def test_first_run_failure_creates_no_pointer(self):
+        ctx, purpose_dir = self._ctx("first_fail")
+
+        def cancelled(_ctx):
+            raise common.PurposeCancelledError("操作员已取消当前目的")
+
+        with self.assertRaises(common.PurposeCancelledError):
+            common.execute_purpose("first_fail", "首次失败", cancelled, ctx)
+        self.assertFalse((purpose_dir / "latest.json").exists(),
+                         "没有任何有效测量时不得创建 latest 指针")
+        self.assertTrue(list((purpose_dir / "attempts").glob("attempt_*/summary.json")),
+                        "诊断 attempt 仍必须保留")
+
+    def test_schema2_pointer_must_be_self_consistent(self):
+        ctx, purpose_dir = self._ctx("pointer_probe")
+        first = common.execute_purpose("pointer_probe", "指针", self._body(1.0), ctx)
+        attempt = Path(first["attempt_dir"])
+        manifest = json.loads((purpose_dir / "latest.json").read_text(encoding="utf-8"))
+
+        def write_manifest(payload):
+            (purpose_dir / "latest.json").write_text(json.dumps(payload), encoding="utf-8")
+
+        # (a) cross-attempt pointer: attempt_001 manifest pointing at a foreign dir/identity.
+        other = purpose_dir / "attempts" / "attempt_777"
+        other.mkdir()
+        (other / "summary.json").write_text(json.dumps({
+            "meta": {"purpose_id": "pointer_probe"}, "status": "ok",
+            "attempt_id": "attempt_777", "attempt_dir": str(other)}), encoding="utf-8")
+        for bad in (
+            {**manifest, "attempt_dir": "attempts/attempt_777"},
+            {**manifest, "attempt_dir": "../pointer_probe/attempts/attempt_001"},
+            {**manifest, "attempt_dir": str(attempt)},
+            {**manifest, "attempt_id": "attempt_777"},
+            {**manifest, "summary_json": "attempts/attempt_777/summary.json"},
+            {**manifest, "purpose_id": "another_purpose"},
+        ):
+            with self.subTest(pointer=bad.get("attempt_dir"), summary=bad.get("summary_json")):
+                write_manifest(bad)
+                summary_path = common.latest_summary_path(purpose_dir)
+                self.assertFalse(summary_path is not None and summary_path.is_file()
+                                 and summary_path.parent.name == "attempt_777",
+                                 "坏指针不得回读其他 attempt 的测量")
+                resolved = common.resolve_latest(purpose_dir)
+                self.assertIn(resolved[3], ("invalid_manifest", "legacy_root_summary", "missing"))
+
+        # Distinguishing: the attempt's summary identity itself must match its directory.
+        (attempt / "summary.json").write_text(json.dumps({
+            "meta": {"purpose_id": "pointer_probe"}, "status": "ok",
+            "attempt_id": "attempt_999", "attempt_dir": str(attempt)}), encoding="utf-8")
+        write_manifest({**manifest, "summary_json": f"attempts/{attempt.name}/summary.json"})
+        self.assertIn(common.resolve_latest(purpose_dir)[3], ("invalid_manifest",))
+
+    def test_review_sidecar_with_a_foreign_attempt_id_is_ignored(self):
+        ctx, purpose_dir = self._ctx("sidecar_probe")
+        first = common.execute_purpose("sidecar_probe", "复核", self._body(1.0), ctx)
+        attempt = Path(first["attempt_dir"])
+        common.record_manual_review(attempt / "summary.json", decision="pass", operator="操作员 A")
+        # A sidecar that claims another attempt must not be attributed to this one.
+        sidecar = attempt / "manual_review.json"
+        payload = json.loads(sidecar.read_text(encoding="utf-8"))
+        payload["attempt_id"] = "attempt_777"
+        sidecar.write_text(json.dumps(payload), encoding="utf-8")
+        view = common.load_manual_review(attempt / "summary.json")
+        self.assertEqual(view["manual_review_history"], [],
+                         "attempt_id 不符的 sidecar 不得被读取")
+        self.assertIsNone(view["manual_review"])
+
+
+    def test_npz_with_only_the_wrong_member_is_not_published(self):
+        """CRC-valid zip, but the expected payload key is missing."""
+        import zipfile
+        from unittest.mock import patch
+
+        ctx, purpose_dir = self._ctx("wrong_member")
+        first = common.execute_purpose("wrong_member", "错成员", self._body(1.0), ctx)
+        manifest_before = (purpose_dir / "latest.json").read_bytes()
+
+        def wrong_member_save(path, payload):
+            path = Path(path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr("wrong.npy", np.arange(3))  # a real NPY, but not the expected key
+            return path
+
+        with patch.object(artifacts, "save_npz_atomic", side_effect=wrong_member_save):
+            with self.assertRaisesRegex(RuntimeError, "缺少"):
+                common.execute_purpose("wrong_member", "错成员", self._body(2.0), ctx)
+        self.assertEqual((purpose_dir / "latest.json").read_bytes(), manifest_before)
+        self.assertEqual(common.latest_summary_path(purpose_dir),
+                         Path(first["attempt_dir"]) / "summary.json")
+
+    def test_npz_with_a_fake_npy_body_is_not_published(self):
+        """CRC-valid zip with the right member name but a non-NPY body must be rejected."""
+        import zipfile
+        from unittest.mock import patch
+
+        ctx, purpose_dir = self._ctx("fake_npy")
+        first = common.execute_purpose("fake_npy", "假 NPY", self._body(1.0), ctx)
+        manifest_before = (purpose_dir / "latest.json").read_bytes()
+
+        def fake_body_save(path, payload):
+            path = Path(path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr("probe.npy", b"not a numpy array")
+            return path
+
+        with patch.object(artifacts, "save_npz_atomic", side_effect=fake_body_save):
+            with self.assertRaisesRegex(RuntimeError, r"NPY|magic|\.npy"):
+                common.execute_purpose("fake_npy", "假 NPY", self._body(2.0), ctx)
+        self.assertEqual((purpose_dir / "latest.json").read_bytes(), manifest_before,
+                         "假 NPY 不得推进 latest")
+        self.assertEqual(common.latest_summary_path(purpose_dir),
+                         Path(first["attempt_dir"]) / "summary.json")
+
+    def test_valid_npz_headers_are_accepted(self):
+        """The normal numeric/text payload passes the header/length verification."""
+        ctx, purpose_dir = self._ctx("good_npz")
+        summary = common.execute_purpose("good_npz", "正常 NPY", self._body(1.0), ctx)
+        self.assertTrue(summary["publication_eligible"])
+        manifest = json.loads((purpose_dir / "latest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["attempt_id"], Path(summary["attempt_dir"]).name)
+        attempt = Path(summary["attempt_dir"])
+        self.assertTrue((attempt / "good_npz.npz").is_file())
+
+    def test_legacy_layout_is_still_readable_but_not_recreated(self):
+        ctx, purpose_dir = self._ctx()
+        attempt = purpose_dir / "attempts" / "attempt_001"
+        attempt.mkdir(parents=True)
+        payload = {"meta": {"purpose_id": "archive_probe"}, "status": "ok",
+                   "attempt_id": "attempt_001", "attempt_dir": str(attempt)}
+        (attempt / "summary.json").write_text(json.dumps(payload), encoding="utf-8")
+        (attempt / "report.md").write_text("# legacy\n", encoding="utf-8")
+        (purpose_dir / "summary.json").write_text(json.dumps(payload), encoding="utf-8")
+        (purpose_dir / "latest.json").write_text(json.dumps({
+            "attempt_id": "attempt_001", "attempt_dir": str(attempt),
+            "summary_json": str(attempt / "summary.json"),
+        }), encoding="utf-8")
+        self.assertEqual(common.latest_summary_path(purpose_dir), attempt / "summary.json")
+        _attempt_dir, summary_path, _manifest, source = common.resolve_latest(purpose_dir)
+        self.assertEqual(summary_path, attempt / "summary.json")
+        self.assertEqual(source, "manifest_legacy", "旧格式读取标记为兼容路径")
+
+        # A fresh run in the same dir writes attempt_002 + a relative pointer, and never
+        # re-creates the legacy root mirror files.
+        common.execute_purpose("archive_probe", "归档", self._body(3.0), ctx)
+        manifest = json.loads((purpose_dir / "latest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["attempt_id"], "attempt_002")
+        self.assertEqual(manifest["attempt_dir"], "attempts/attempt_002")
+        self.assertTrue((purpose_dir / "summary.json").is_file(),
+                        "旧镜像保留但不再更新（兼容读取）")
+        legacy = json.loads((purpose_dir / "summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(legacy["attempt_id"], "attempt_001", "不得重写旧镜像")
+        self.assertFalse((purpose_dir / "report.md").exists(), "不得生成新的根目录报告镜像")

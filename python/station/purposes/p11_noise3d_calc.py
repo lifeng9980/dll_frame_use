@@ -49,7 +49,9 @@ def _load_frames_cache(ctx, *, integration_us, frame_hz, gpol_v):
         ctx, purpose_id=PURPOSE_ID, integration_us=integration_us, frame_hz=frame_hz,
         gpol_v=gpol_v, keys=("frames",), ndim=3,
         expected_measurement_id=str(measurement_id), cache_path=frames_npz,
-        expected_dtypes={"frames": np.dtype(np.uint16)})
+        expected_dtypes={"frames": np.dtype(np.uint16)},
+        expected_temperatures=common.OPERATING_POINT_TEMPERATURES_C,
+        expected_geometry=ctx.expected_geometry())
     status["frames_npz"] = str(frames_npz)
     if frames is None:
         return None, status
@@ -71,6 +73,9 @@ def _load_or_capture(ctx):
     frames, status = _load_frames_cache(ctx, integration_us=tint, frame_hz=frame_hz, gpol_v=gpol)
     if frames is not None:
         return frames, str(status.get("frames_npz")), "state_npz", status
+    # Offline-first: a run already classified as a pure recompute must never capture on-site.
+    common.require_offline_evidence(ctx, PURPOSE_ID,
+                                    status.get("cache_rejected_reason") or status.get("reason"))
     ctx.set_blackbody(20.0)
     ctx.wait_blackbody(20.0, timeout_s=600.0 if not ctx.fast else 5.0)
     result = ctx.capture(integration_us=tint, frame_hz=frame_hz, gpol_v=gpol,
@@ -78,6 +83,20 @@ def _load_or_capture(ctx):
     if result.pixels is None:
         raise RuntimeError("采集未保留帧数据，无法计算 3D 噪声")
     return result.pixels, None, "live_capture", status
+
+
+def preflight(ctx):
+    """Validate the archived V1 frames **now** (no hardware): never power-cycle then fail."""
+    frame_hz = DEFAULT_FRAME_HZ
+    gpol = float(ctx.state.get("Gpol0", 1.0))
+    tint = int(ctx.state.get("Tint0", 1000))
+    frames, status = _load_frames_cache(ctx, integration_us=tint, frame_hz=frame_hz, gpol_v=gpol)
+    if frames is None:
+        return {"ok": False,
+                "reason": f"百帧归档不可用: {status.get('cache_rejected_reason') or status.get('reason')}"}
+    return {"ok": True, "source": "state_npz", "frames_npz": status.get("frames_npz"),
+            "frame_count": int(frames.shape[0]),
+            "cache_measurement_class": (status.get("meta") or {}).get("measurement_class")}
 
 
 def run(ctx):
@@ -101,6 +120,7 @@ def run(ctx):
     return {
         "status": "ok",
         "source": source,
+        "cache_measurement_class": (cache_status.get("meta") or {}).get("measurement_class"),
         "frames_cache": cache_status,
         "cache_rejected_reason": cache_status.get("cache_rejected_reason"),
         "criteria": {"frames": criteria.frames, "hist_interval": criteria.hist_interval,

@@ -31,6 +31,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -198,6 +199,28 @@ def _requested_library_dir(directory):
         if _directory_has_libraries(candidate):
             return candidate
     return None
+
+
+def is_cancelled_error(error):
+    """True when a caught SDK ``RuntimeError`` came from ``IR_CANCELLED`` (status 8).
+
+    ``call_sdk`` keeps the structured status in the message (``(8) [IR_CANCELLED] ...``); a future
+    error object exposing ``status`` is also accepted.  Used to distinguish an operator cancel from
+    a transient capture failure (only the latter may be retried).
+    """
+    status = getattr(error, "status", None)
+    if status is not None:
+        try:
+            return int(status) == 8
+        except (TypeError, ValueError):
+            return False
+    # Text fallback: only the exact ``call_sdk`` message shape counts
+    # (``<api> (<status>) [<STATUS_NAME>] <err text>``), so an arbitrary "(8) [" substring in a
+    # driver message can never be mistaken for a cancellation.
+    return _CANCELLED_MESSAGE.search(str(error)) is not None
+
+
+_CANCELLED_MESSAGE = re.compile(r"\(8\) \[IR_CANCELLED\]")
 
 
 def default_sdk_dir():

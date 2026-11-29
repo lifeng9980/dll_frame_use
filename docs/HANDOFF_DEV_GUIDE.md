@@ -479,7 +479,179 @@ p01（室温）/p02（关断）需要目视与 RMS 人工复核：
 - 函数：`purposes.common.record_manual_review(summary_path, decision=..., operator=..., note=None)`，`decision ∈ ("pass", "fail", "inconclusive")`。
 - 写回：`summary.json` 的 `manual_review`（当前判定，含 `reviewed_utc`）与 `manual_review_history`（最多 50 条），原子替换写入（`.tmp` → `os.replace`）。
 - 校验：非法 `decision`、空 `operator`、非字符串 `note` 一律在落盘前抛错；`summary.json` 不存在抛 `FileNotFoundError`。
-- GUI：`gui.py` 右侧「人工判定复核」面板可选 `summary.json`、选择判定、填写操作员与说明，提交后异步写回并回显时间戳；「二类测试目的」面板可勾选/运行单条目的或套件（实机目标需二次确认）。
+- GUI：`gui.py` 右侧「人工判定复核」面板可选 `summary.json`、选择判定、填写操作员与说明，提交后异步写回并回显时间戳；「二类测试目的」面板可勾选/运行单条目的或套件（`live`/`hil` 目标需二次确认）。
+
+## 4.10 黑体测量契约与 `live`/`hil`/`sim-fpa` 目标
+
+**目标语义（无隐式仿真）**
+
+| 目标 | 探测器/FX3/电源 | 黑体 | 记录 |
+|---|---|---|---|
+| `sim-fpa` | 虚拟台架（合成 RAW） | 虚拟 | `measurement_class=simulation` |
+| `hil` | **真实** | 进程内 DOC058 仿真（显式 `--target hil`） | `measurement_class=hil`、`counts_as_live_measurement=false` |
+| `live` | **真实** | 仅 `source=real` 或 `mode=manual`（人工确认） | `measurement_class=live` |
+
+- 不带 `--target` 时默认 `sim-fpa`；`live` 在无真实/人工黑体时**不会**自动降级为仿真。
+- `purposes.BLACKBODY_DEPENDENCY` 是目的依赖的唯一真相源：`required`（p01–p07、p09、p12）、`analysis`（**p08**、p10、p11）、`maintenance`（p13）。
+- `common.purpose_preflight(ctx, purpose_id)` 在 `execute_purpose` 之前（即任何电源/串口/采集动作之前）执行：
+  - `maintenance` 先判定：停机永远允许，即使黑体缺失或标记为 `simulated`/`replay`；p13 跳过非实时黑体设定，仍按先探测器后制冷机关断。
+  - `live` + `source ∈ {simulated, replay}` 一律拒绝（配置显式标注为仿真的设备也不得参与正式测量）。
+  - `live` + `analysis`：调用目的自身的 `preflight`（p10/p11）**现在**校验归档；通过则以 `offline_analysis` 复算（不上下电、不采集），失败直接拒绝，不先上下电再报错，也不静默现场补采。
+- `--target hil` 时工位若已配置真实黑体，HIL 目标仍使用进程内仿真（不驱动真实黑体），并写入 HIL 记录；避免同一批产物语义含糊。
+- `operating_point.npz` / `v1_frames_u16.npz` 的 `meta_json` 追加 `measurement_class`、`blackbody_source`，p10/p11 结果回填 `cache_measurement_class`，旧归档仍可读取（新增键不参与必填校验）。
+
+## 4.11 执行所有权与硬件入口（APP-B）
+
+**单一执行所有者（短锁预约，测量期间不持锁）**
+
+| API | 语义 |
+|---|---|
+| `Station.begin_measurement(label)` | 短锁内登记 `token/thread/run_id/phase`；同线程可嵌套（depth），异线程立即 `RuntimeError`；`require_operable`/`enter_running` 供“直接调用只取排他、不改状态”使用 |
+| `Station.enter_teardown(token)` | 进入安全收尾：保留所有权，拒止迟到停止请求 |
+| `Station.end_measurement(token)` | 幂等释放（异常/取消的 `finally` 必走）；未解决的 `write_uncertain` 保持为 `AWAITING_RETEST_DECISION` |
+| `Station.execution_state()` | 只读快照（run_id/thread/label/phase/depth），不改状态、不清 `write_uncertain` |
+| `Station.request_stop()` | 在状态锁内把 `IR_RequestStop` 送达**当前**所有者，绝不关句柄；teardown 阶段或运行结束后返回 `False` |
+
+- **直接公开调用自持排他**：`output` / `initialize_detector` / `set_gpol` / `apply_timing` / `capture_measurement` / `set_blackbody` 内部经 `_control_scope` 自动预约（无 owner 时新建、已有同线程 owner 时嵌套，`finally` 必释放）。因此 GUI 直调、`Station.preview`/`_safe_off` 与目的引擎走同一门禁，直接调用期间异线程写被拒、`request_stop` 可达；**不**改变状态机（`PAUSED` 下的安全断电语义不变）。
+- `Station.run()` 也使用同一预约（`enter_running=True`，进出统一走 `end_measurement`），所以 `execution_state`/`request_stop` 能识别运行中的原生采集，异线程写被拒；`run()` 自己的 ACK/重试/报告路径未改。
+
+- 写入口（电源输出、GPOL、timing、采集、黑体设定、句柄释放、`safe_shutdown`、`close`、`run`）统一经 `_require_control`：**先**做跨线程快速拒绝（不等 owner 释放），**再**在状态锁内复核。
+- owner 豁免**只**覆盖它自己的 `RUNNING` 子操作；`HANDOFF_PENDING`/`TEARDOWN`/`PAUSED`/`CLOSED` 与角色隔离仍生效（`output` 保留 PAUSED 下的安全断电能力，`clear_write_uncertain` 保留 PAUSED 下的重测决策）。
+- 读操作（`telemetry`/power/`read_dmm`/`read_blackbody`/`execution_state`）在 `RUNNING` 期间**任意线程**可用；原生采集调用在锁外执行，因此状态查询与取消不会被长采集阻塞（回归：`test_execution_state_and_stop_are_reachable_while_native_capture_blocks`）。
+- `LiveProvider` 只调用当前 `Station` 接口（已删除 `getattr`/`bench()` 旁路）；测试替身必须实现同一接口，否则显式 `AttributeError`。
+- `run_with_power_cycle` 与 `Station.run()` 共用电源预检 `Station.verify_power_on()`（模式感知的 ON 证据，不套用冷启动电流门槛），保电重测不再维护第三套判定。
+
+**回放工位的预检**：`live`/`hil` 目标下配置了 `raw_source` 时，`purpose_preflight` 在**任何上下电/串口写之前**拒绝需硬件的目的（RAW 回放只提供离线采集/复算）；`maintenance`（p13 停机）与已判为 `offline_analysis` 的 p10/p11 不受影响。
+
+**`write_uncertain` 的唯一豁免**：仅 `power_off_only=True`（p13 停机）可用 `check_write_uncertain=False` 进入有序安全关断；普通运行仍被 `write_uncertain` 在上下电前拒绝，且经核验的断电会按既有设计（`verified_power_off` 账本条目）清除该标志。
+
+**取消与重试（owner 作用域）**：`IR_RequestStop` 只中止**当前**原生操作作用域，下一次 `IR_ReadFrames` 不会继承——因此 `request_stop()` 同时在 owner 记录上置 `stop_requested`，由 `Station.raise_if_cancelled()` 在以下边界消费：寄存器写入每一步之前、每次采集尝试（含重试）之前、**原生调用成功返回后**。取消（或 SDK 返回 `IR_CANCELLED`）**不**走 `close_camera` + 重试，而是归档 `status=cancelled` / `failure_category=cancelled`；普通瞬时取图失败仍按原策略重试一次。
+
+**成功的线性化**：`Station.commit_measurement(token)` 在**同一个短锁**内完成「检查未消费的 stop → 置 `phase=teardown`」；它就在 `report.update(status="ok")` 之前调用。因此：（a）提交前被接受的 stop → 提交抛取消，绝不写 `ok`；（b）提交（或 `enter_teardown`）之后 `request_stop()` 返回 `False`，调用方不会拿到「已停止」却又能看到 ok 结果的歧义。`Station.run` 在归档之前的 `finally` 仍会幂等 `enter_teardown`，归档/收尾期间的 stop 一律拒收；cancel 标记随 owner 退场消亡，下一次运行不受影响。
+
+**直接调用的成功承诺**：`_control_scope` 告知本次调用是否**创建了最外层 owner**。最外层直调（`capture_measurement`/`output`/初始化/GPOL/timing/黑体）在返回结果前经 `_finish_control(created, token)` → `commit_measurement`（同锁「检查 stop + 切 teardown」），因此“已接受 stop + 返帧/返值”不可能共存，提交后的 stop 返回 `False`；**嵌套在外层执行（Purpose/`run()`）里的调用绝不提交、绝不切外层 `phase`**，只消费 stop（后续外层续跑与外层 stop 仍有效）。
+
+## 4.12 收尾与关断契约（APP-C 第一批）
+
+**唯一的受控断电动作**：`Station.power_off_action(role, force=False, threshold=None)`
+
+| 场景 | 行为 |
+|---|---|
+| 共享电源 + 本客户端持租约 | 按租约权限退役（`release_role_leases(..., handoff_to="software")`），由 Hub 执行并核验物理断电；本机**不得**越过租约自行写 |
+| 共享电源 + 无租约 | `output(False)` → 严格断电谓词核验（可选阈值）→ 不通过则保留状态并返回未证实证据 |
+| 独立电源 | `output(False)` + 严格核验（由 `_safe_off` 的重试/阈值循环收口） |
+| `cooler_power` | **先** `_require_detector_power_off_for_cooler_off()`（enabled=False + 残余电流或新鲜人工确认）；未证实 / 读回失败 / 隔离 → 抱错且制冷机保持上电，**不**走 attach/manual 旁路 |
+
+- 目的层的 `common._safe_off` 仍保留审计链（`read_before_off` / `safe_off_cmd` / `safe_off`）、残余电流阈值与重试，但实际的 OFF/租约动作统一走上述动作；`Station.safe_shutdown()` 也调用同一动作，因此 GUI 手动收尾与目的收尾是**同一条路径**。
+- **对称 ON 门禁**：`output("detector_power", True)` 前必须能证明制冷机可信 ON（managed/attach 回读，或新鲜的人工确认），否则不写探测器轨。
+- **同次收尾的探测器失败必须阻断制冷机**：`Station.safe_shutdown()` 内只要 detector 阶段报错（写入失败 / OFF 未证实 / 租约退役结果未知），本次收尾即**不再尝试** cooler（无 release、无 OFF），把 `blocked_by_detector_power: …` 记入 `skipped` 与错误列表并保留 cooler 租约；仅其余独立角色继续 best-effort。Purpose 层的 `run_with_power_cycle` 早已用 `cleanup_error is None` 门禁 + `safe_off_blocked` 审计实现同一语义，无需改动。
+- **双共享租约故障注入（真实 BenchHub）**：`test_phase1.Phase1.test_dual_shared_shutdown_orders_detector_then_cooler_with_lease_retirement` 与同组 4 例用真实 `BenchHub` + `HubInstrumentPort` + 模拟仪表验证：探测器 OFF 成功且读回确认 → 探测器租约按权限退役 → 再关制冷机（仪器级 OFF 与租约退役**双顺序**均有断言）；探测器读回失败、租约丢失、release 阶段失败一律**不关制冷机**、保留制冷机租约可恢复，并可从异常定位。本地未经验证的 OFF 现在会直接抛错（不再返回“疑似成功”证据）。
+- **Purpose 的成功承诺**：`run_with_power_cycle` 在 `body()` 返回后、归档 `ok` 前调用 `ctx.commit_measurement()`；已接受的 stop → 抛取消（仍执行有序关断、`cleanup_error=None`、summary `status=cancelled`），已承诺后的 stop → `False`。保电重测（`require_power_cycle=False`）仍为零额外 OFF/ON。
+
+## 4.16 归档与最新指针（APP-D2 第二小批）
+
+- **唯一测量证据**：`attempts/attempt_NNN/`（`summary.json` / `report.md` / `curves.csv` / `<purpose>.npz`）。运行**不再**生成根目录镜像副本；旧镜像仅作兼容读取。
+- **发布资格**：只有 `status ∈ {ok, skipped}` 且无 `cleanup_error`/`error` 的运行才推进指针；取消/失败/`write_uncertain` 的 attempt 仍完整归档（`published: false`）作为诊断证据，**不**覆盖上一有效指针；首次失败不创建 `latest.json`（调用方仍可用 `_artifacts_dir`/attempt 目录定位诊断）。
+- **实质校验**：发布前除 `summary` 可解析/`attempt_id` 一致/report 非空外，NPZ 用 `zipfile` **流式**校验：成员名必须与**实际 payload 键**一致（`<key>.npy`）、`testzip()` 逐成员 CRC、并从有界前缀解析每个 `.npy` 头（magic/版本/`descr`/`shape`），声明长度必须等于存储长度且**拒绝 object/pickle**（数值/Unicode 等保持支持），全程不把数组解压进内存；CSV/报告做有界 UTF-8 可读性检查。CRC 正常但成员错误、或成员名正确但内容不是 NPY 的归档都会被拒。
+- **summary 只记资格**：不可变 `summary.json` 写 `publication_eligible`（由运行状态决定），**不写**「已发布」声明；是否真的成为 latest 由原子指针文件决定（指针写失败时证据里不会留下成功声明）。
+- **指针自洽（schema 2）**：必须是 `attempts/<attempt_id>` 相对路径、无 `..`/绝对路径、summary 位于该 attempt 内且 `attempt_id`/`purpose_id` 与目录/清单一致；不自洽的指针**不跟随**（返回 `invalid_manifest`），不会回读其他 attempt/样件的证据。旧格式（schema 1/绝对指针/根镜像）仅兼容读取。
+- **人工复核 sidecar** 读取时校验 `attempt_id`：身份不符的 sidecar 被忽略，不向其他 attempt/样件泄漏判定。
+- **原子最新指针**：`latest.json`（`schema_version: 2`）只含**相对**指针（`attempt_dir` / `summary_json` / `report_md` / 可选 `curves_csv` / `npz`）。写入顺序：attempt 全部文件 → 重新读取校验（summary 可解析、`attempt_id` 一致、report 非空、payload 存在）→ 才原子替换 `latest.json`。数据/指针写失败、取消或残缺 attempt **不推进**指针，`.tmp` 不残留。
+- **统一读取**：`common.resolve_latest(purpose_dir)`（manifest → 目录存在性 → 旧根镜像兼容）与 `latest_summary_path()`；GUI 的 `latest_summary_path` 直接复用；套件/单目的结果里的 `_artifacts_dir` 始终是该 attempt。
+- **人工判定**：写同 attempt 的独立 `manual_review.json`（`attempt_id` / 判定 / 操作者 / `reviewed_utc` / 历史），**不**改写 `summary.json`/`report.md`/payload，**不**移动 `latest.json`；读取时由 `common.load_manual_review()` 组合展示。历史 `manual_reviews.json` 聚合文件仅用于历史种子兼容。
+
+## 4.19 执行生命周期收口（CLEAN 第三小片 / §21 收尾）
+
+**模块边界**：`purposes/execution.py`（`490` 行）拥有受控上下电、取消等待与显式重测点；`purposes/common.py` 由 `2319` 行降至 `1923` 行。
+
+- 依赖 DAG：`common -> {artifacts, providers, execution}`，`execution -> artifacts`，`providers`/`artifacts -> 无`；`execution.py` 不 import `common`（AST 校验），仍无环。
+- 迁移（原样搬迁，顺序/错误语义未变）：`POWER_ON_I_*`/`POWER_OFF_I_*`/`COOLER_*_WAIT_S`/`*_RETRIES`/`RESTART_HISTORY_LIMIT`、`evaluate_power_off`/`evaluate_power_on`、`_record`/`_residual_current`/`_wait_step`、`_safe_off`/`_safe_on`/`safe_power_on`/`_verify_reuse_power`、`run_with_power_cycle`、`check_cancelled`/`_wait_or_cancel`、`RestartPoint`/`_as_restart_point`/`apply_restart_point`。
+- **保留在 `common`**：`execute_purpose`、`retest_purpose`。理由：二者编排产物/状态与策略钩子（`measurement_class`、`purpose_blackbody_dependency`、`ArtifactWriter`），`retest_purpose` 直接调用 `execute_purpose`；搬走会形成 `common <-> execution` 环，或需为单一调用点引入 callback 适配，违反"不为硬拆叠间接"。
+- 执行安全不变：仍唯一经 `Station.power_off_action` 受控关断、`verify_power_on` 复用校验、`ctx.commit_measurement` 承诺语义；取消边界仍为 `check_cancelled` + `ctx.cancel_event` + 原生边界消费。
+- `common` 以显式 re-export 暴露全部 25 个迁移名（`common.run_with_power_cycle is execution.run_with_power_cycle` 等），p01–p13、GUI/CLI/套件与测试 import 不变。
+- 未动：`PurposeContext`、preflight、operating-point 缓存/`StateFile`、扫描辅助、`latest` 指针逻辑（仍由 `artifacts` 独占）。
+
+## 4.18 Provider 层收口（CLEAN 第二小片）
+
+**模块边界**：`purposes/providers.py`（`472` 行）成为 Provider 唯一 owner；`purposes/common.py` 由 `2807` 行降至 `2319` 行。
+
+- 依赖方向固定为 `purposes.common -> purposes.providers`；`providers.py` **不 import** `common`/`artifacts`（只依赖 `bench`、`sdk_binding`、stdlib、numpy），`artifacts.py` 同理；`import purposes.common` 时两个子模块先加载，无环。
+- 迁移内容（原样搬迁，行为未变）：`SimProvider`、`LiveProvider`、合成模型（`SIM_*`、`_PRNU_CACHE`、`_prnu_maps`、`sim_response_dn`、`synthesize_frames`）、采集结果 DTO（`CaptureResult`、`_result_from_maps`）、`_timing_settings`、DOC058 模拟黑体服务（`SimBlackbodyServer`、`start/stop_sim_blackbody`、`sim_blackbody_device`、`SIM_BLACKBODY_DEVICE_ID`）、`CAPTURE_SAMPLE_STD`/`SDK_RELEASE_BIN`。
+- `common` 仍以显式 re-export 暴露这些名字（`common.SimProvider is providers.SimProvider` 等），p07/p08/p10/p11、GUI/CLI 与测试的 import 不变。
+- **生产路径不变**：`LiveProvider` 仍只调用 `Station` 的受控方法（`initialize_detector`/`set_gpol`/`apply_timing`/`capture_measurement`），无 Bench 旁路；`SimProvider` 仍走临时 RAW 回放 + 真实 `IR_station`/`IR_analysis`。
+- ctx ↔ provider 契约：provider 方法接收 `ctx`（duck typing）并只使用 `station/settings/profile_data/state/log/cancel_event/options/timing_override_for`，不反向 import 引擎；取消仍由 `ctx.cancel_event` 与 `Station.raise_if_cancelled` 承担。
+- 测试 mock 对准 owner：`patch.object(providers, "start_sim_blackbody")`（原 `common.start_sim_blackbody`）。
+- 未搬：`_make_station`/`PurposeContext`/流程与重测/取消、preflight、operating-point 缓存与 `StateFile`、`write_state_npz`、扫描辅助（下一片再议 `execution/restart`）。
+
+## 4.17 归档职责收口（CLEAN 第一小片）
+
+**模块边界（单写者）**：`purposes/artifacts.py`（`754` 行）成为归档/指针/复核的唯一 owner；`purposes/common.py` 由约 `3300` 行降至 `2807` 行，只保留 PurposeContext、Provider、流程/重测/取消、缓存校验（operating-point）、扫描辅助等职责。
+
+- 依赖方向固定为 `purposes.common -> purposes.artifacts`；`artifacts.py` **不 import common**（仅标准库 + numpy），因此不存在循环。
+- `common` 以显式 re-export 保留既有入口（`write_artifacts` / `resolve_latest` / `latest_summary_path` / `latest_manifest` / `record_manual_review` / `load_manual_review` / `render_report` / `render_summary_report` / `save_npz_atomic` / `utc_now` / `REVIEW_DECISIONS` / `MANUAL_REVIEW_HISTORY_LIMIT` 及原子写原语），GUI/CLI/测试的既有 import 不变。
+- 归档原子写、`latest.json` 校验、NPY 流式校验、复核 sidecar、以及仅为兼容保留的 legacy 辅助（`_load_manual_reviews` / `_write_summary_and_report` / `_read_summary_review` / `_current_latest_attempt` / `_summary_attempt_id` / `_atomic_copy`）全部随之迁移；**行为与 schema 未变**。
+- 测试 mock 改为对准真实 owner：`purposes.artifacts.save_npz_atomic` / `_atomic_write_text` / `os.replace`。
+- 缓存（operating-point）与 `StateFile` 仍留在 `common`：它们被 `PurposeContext`、p07/p08/p10/p11 与缓存校验共用，且依赖 `operating_point_*`/`ctx`（依赖图上是 `common` 内部环），本片不搬。
+
+## 4.15 本次 DUT 登记（APP-D2 第一小批）
+
+**形式化入口**：单目的 CLI `--dut-id`、套件 `run_all_purposes --dut-id`（透传每条子目的）、GUI「二类测试目的」面板「被测样件」输入框。空值不下发（保持旧 runner 调用形状）。
+
+**权威顺序（旧持久 state 不得静默优先）**：`--dut-id`（本次登记）→ `config.dut_id` → 探测器设备 `serial` → `state.dut_id`（离线分析唯一可用来源）→ `sim-fpa`（虚拟目标回落）。
+
+- 当 `state.dut_id` 与更权威身份不一致时：采用权威值、**写回 state**、记录日志与 `meta.dut_state_conflict`（含 previous/adopted/source），使后续缓存写入不会绑定旧样件。
+- 运行信息记录 `meta.dut_id` / `meta.dut_id_source`（`explicit|config|serial|state|simulation`）；缓存 `meta_json` 记录 `dut_id` / `dut_id_source`。
+- 校验仍由 §4.14 的身份/来源/温度/几何证据决定：**同型号换样件立即拒绝旧缓存**（`dut_id` 不符），当前工位未登记 DUT 时也拒绝。
+- **state-only 的边界（硬门禁）**：仅来自持久 `state.dut_id` 的身份（`dut_id_source == "state"`）**只能选择历史离线证据**；它不能授权任何现场采集，也不能给可复用的运行点缓存贴标：
+  - `purpose_preflight` 在知道“是否离线复算”之后检查：`live`/`hil` 的现场采集（含 p08/p10/p11 的 `--allow-live-recapture`）若 `dut_id` 缺失或来源为 `state` → `DutIdentityError`（在任何上下电/串口/采集之前）；`maintenance`（p13）不受限；`sim-fpa` 不继承实机 state。
+  - 写缓存再防御一次：`build_operating_point_meta` 对 `acquisition_source != simulation` 且身份非权威（`explicit/config/serial`）直接拒绝，避免把换样件标成旧身份。
+  - 已登记（`--dut-id` / `config.dut_id` / 探测器 `serial`）的现场采集照常；历史离线复算仍可按 state 身份进行。
+- 跨目的使用**本次登记**：GUI/套件/单目的都通过 `--dut-id` 透传，`state.dut_id` 仅在采用更权威身份时被同步写回（`meta.dut_state_conflict` 记录 previous/adopted/source），不存在“后台静默改写”。
+- 本小批**未动**归档：`attempts/` 不可变、`latest.json` 原子指针、人工复核 sidecar 列入下一小批。
+
+## 4.14 测量缓存的数据身份（APP-D 第一小批）
+
+**权威输入**：`dut_id`（state → config → 探测器 `serial`；`sim-fpa` 回落 `"sim-fpa"`）、DUT 型号（profile `detector.id[/revision]`）、采集来源类（`sim-fpa=simulation` / `hil` / `live` / `raw_source=replay`）、黑体来源（`real/manual/simulated`）、实测黑体读数（p07 每点 `wait_blackbody` 的 `mean_c/actual_c`）、几何（拍摄 shape 或工位 `geometry`）、统计口径（`population` + `sample_std`）、电源周期（ownership epoch 快照，记录用）。
+
+**缓存 meta_json 新增必填项**：`dut_id`、`dut_model`、`acquisition_source`、`blackbody_source`、`blackbody_actual_c{v1,v2,vm}`、`statistics_mode`、`sample_std`；`geometry`/`power_epoch` 记录并在工位声明目标几何 / 调用方传入期望电源周期时强制比对。
+
+| 复用判定 | 结果 |
+|---|---|
+| `dut_id` 相同且非空；型号/来源/黑体来源/统计口径一致；实测温度与目标相差 ≤ `1.0 °C` | 接受 |
+| **同型号换 DUT**（`dut_id` 不同）或当前工位**未登记 DUT** | 拒绝（`dut_id …`） |
+| 跨来源（如 `hil`/`simulation` 缓存用于 `live`）或黑体来源不同 | 拒绝 |
+| 实测温度与目标集不一致 | 拒绝（`blackbody_actual_c.*`） |
+| 旧记录缺 `dut_id`/`acquisition_source`/`blackbody_actual_c`/`statistics_mode` 等证据 | 显式失效（逐项列出缺失），**不**推断为 live、**不**静默补采 |
+| 工位声明 `geometry` 且与缓存不符 / `power_epoch` 期望不符 | 拒绝 |
+| 有效离线复算 | 通过，且**零硬件 I/O**（不建 SDK 句柄、无电源/采集/关断动作） |
+
+- 写入端：`live`/`hil` 的 p07 若无 `dut_id` 或缺实测黑体读数 → **拒绝写缓存**并给出明确错误；`sim-fpa` 用 `"sim-fpa"` 与设定值等价。
+- 读取端：P08/P10/P11 共用 `validate_operating_point_cache`（含温度、几何、身份、来源、统计口径），缓存记忆化保证 preflight 与 run 使用同一份已校验数组。
+- **几何（APP-D2 收紧）**：`geometry` 为**必填**正整数二元组；`load_operating_point` 逐数组核对 `shape[-2:]`（2D 地图用自身 shape，3D 帧栈用后两维）必须等于 `meta.geometry`；工位 `config.geometry` 存在时严格相等；**显式无效 geometry**（非二元/非整数/非正）直接报错，不当作“无目标”绕过。p07 按 `v1_mean.shape` 写入，产出的正常缓存不受影响。
+- **离线优先（APP-D2）**：分析目的（p08/p10/p11）**默认只做离线复算**；归档缺失/失效时在上下电前拒绝，即使工位有真实/人工黑体也一样。只有显式 `--allow-live-recapture`（测试策略授权）才允许现场补采。一旦 preflight 判定为离线（`ctx.offline_analysis`），运行期若证据不可用（未命中已校验记忆）→ `require_offline_evidence` 直接拒绝，不现场采集。**P08 与 P10/P11 完全同契约**（有效缓存 → 纯离线、无上下电；缺/坏缓存 → 上下电前拒绝；只有同一 `--allow-live-recapture` 才走其原有 V1/V2 现场采集）；`execute_purpose` 对 `analysis` 目的在有效缓存时**跳过整个 power cycle**。
+- **口径说明**：
+  - `BLACKBODY_ACTUAL_TOL_C = 1.0 °C` 是**复用策略的粗门禁**（防止把另一温度的归档拿来复用），**不是**测量要求；真正的测量判据仍是 `wait_blackbody` 的稳定窗口（Excel：≤35 °C 尾 15 点 <0.002 °C；>35 °C <0.0004·T，见 §`evaluate_blackbody_stability`）。
+  - `power_epoch` 是**记录字段**（capture 时的 ownership epoch），不代表“实际电源周期”，也未被当作断电/上电证据；本批线上 P10/P11 默认不比较它，仅在调用方显式传入期望时比对。
+  - DUT 登记：运行前由 `state.dut_id`（优先）或工位 `config.dut_id` / 探测器设备 `serial` 提供；**state 是本次运行的权威输入**，缓存校验不会用其他来源覆盖它。运营层面换样件必须更新 state，否则旧 state 会让同一身份被复用（GUI/CLI 登记入口列入下一批，本批不做硬件探测）。
+- 下一小批（未做）：`latest.json` 只指向唯一 attempt、人工复核独立追溯、提交失败保留上一有效指针；DUT 登记 GUI/CLI。
+
+## 4.13 设备句柄关闭契约（`IR_CloseDevice` 5 码）
+
+**支持边界**：5 码契约自 SDK 包 `verify-20261129-010208-181/package/IR-SDK-1.8.0-Windows.zip`（SHA `a7cf6e50…e487`）起生效（DLL 与 `bindings/python/irsdk` 必须在**同一前缀**）。同为 `1.8.0` 的旧包只有「释放句柄」语义（旧 57 导出）：宿主不会把新契约无声套上去。
+
+判据只用官方数值状态（`SdkCallError.status`，即 `irsdk.abi` 的 `IR_OK/IR_BAD_ARGUMENT/IR_INVALID_HANDLE/IR_IO_ERROR/IR_BUSY`），**不解析错误文本**；拿不到数值状态（旧包 / 非 SDK 异常）一律保守：保留句柄与 payload 并报错。
+
+| 状态 | 缓存句柄/payload | 语义 |
+|---|---|---|
+| `IR_OK` (0) | 淘汰 | 已关闭，端点已归还 |
+| `IR_IO_ERROR` (6) | 淘汰 | 句柄已消费，但**物理状态未知**：只进既有 fail-closed/`cleanup_error` 路径，**禁止当作 OFF 证明** |
+| `IR_INVALID_HANDLE` (5) | 淘汰 | 句柄已失效（已消费/从未打开/并发关闭） |
+| `IR_BUSY` (9) | **保留**（同一 handle+payload） | 占用未解除，同一句柄重试 |
+| `IR_BAD_ARGUMENT` (2) | **保留** | 本次无副作用，修正参数后重试 |
+| 无 `status` / 其他码 | **保留** | 未知 → 保守，绝不猜「已关闭」 |
+
+- 实现点：`Bench.close_device`（在既有每设备锁内决策）、`Bench.close()`（每个设备走同一表并聚合错误）、`Station.close_detector_connections()/release_all_handles()/close()`（错误直接进入现有收尾/cleanup 链路）。
+- 验证：`test_bench.CloseDeviceContract`（五码 + 旧包文本不解析 + 未知码 + 无缓存 + `close()` 继续处理并保留 BUSY）与 `test_bench.CloseDeviceAgainstInstalledSdk`（真实新包 `IR_CloseDevice(0)==5`，无需硬件）；`test_purposes_l4.DetectorLinkCloseUncertain`（链路关闭 `IO_ERROR` ⇒ 审计可见、制冷机保持、`cleanup_error` 上报）。
 
 ---
 
@@ -552,7 +724,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\drivers\dp100_bridge\build
 
 ## 5.4 `dll_frame_use` 单测、冒烟与启动
 
-当前测试套件按域拆分（共 **147** 个离线单测，全部零硬件）：
+当前测试套件按域拆分（共 **402** 个离线单测，全部零硬件）：
 
 | 文件 | 覆盖域 |
 |---|---|
@@ -568,7 +740,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\drivers\dp100_bridge\build
 ```powershell
 cd D:\ProjectFile\ProjectFile_QDL\sln\module\dll_frame_use
 
-# 1) 全量离线单测（147 个，当前基线全部通过；建议带 IRSDK_DIR 指向已安装前缀）
+# 1) 全量离线单测（402 个，当前基线全部通过；建议带 IRSDK_DIR 指向已安装前缀）
 $env:IRSDK_DIR = '<IR SDK 安装前缀>'
 & D:\CS\py\.venv_3_12\Scripts\python.exe -m unittest discover -s python/station -p "test_*.py" -v
 
@@ -660,7 +832,7 @@ cd D:\ProjectFile\ProjectFile_QDL\sln\module\dll_frame_use
 & D:\CS\py\.venv_3_12\Scripts\python.exe python/station/hil_accept_step4.py
 ```
 
-脚本按 **初始只读快照 → Case A（原生 CLI 能力拦截 + 读回 + 收尾关断）→ Case B1（双路切电与恢复）→ Case B2（模拟黑体失稳与重达稳时序）→ Case B3（10 批 × 100 帧保电实采）→ Case B4（`finally` 恢复初始供电并写 `hil_summary.json`）** 自动执行。
+脚本按 **初始只读快照 → Case A（原生 CLI 能力拦截 + 只读读回；产品电源**不**切换）→ Case A-mock（纯模拟通用电源写验收）→ Case B1（双路切电与恢复）→ Case B2（模拟黑体失稳与重达稳时序）→ Case B3（10 批 × 100 帧保电实采）→ Case B4（`finally` 恢复初始供电并写 `hil_summary.json`）** 自动执行。
 
 ## 6.5 典型故障排查表
 
@@ -698,13 +870,14 @@ cd D:\ProjectFile\ProjectFile_QDL\sln\module\dll_frame_use
 
 ### C. `dll_frame_use`（工位应用）
 - [ ] `IRSDK_DIR`（或 `pip install <sdk>/bindings/python`）可用，`sdk_binding.BINDING_SOURCE == "irsdk"` 且 `sdk_binding.py` 内零 `ctypes.Structure`。
-- [ ] `python -m unittest discover -s python/station -p "test_*.py" -v` **147/147** 通过（见 5.4 表：L1/L2/L3/L3.5/L4 分域套件）。
+- [ ] `python -m unittest discover -s python/station -p "test_*.py" -v` **402/402** 通过（见 5.4 表：L1/L2/L3/L3.5/L4 分域套件）。
 - [ ] `python/station/gui.py --smoke` 与 `python/station/app.py --smoke` 退出码均为 `0`（`QT_QPA_PLATFORM=offscreen`）。
 - [ ] GUI 实机启动后「刷新设备读数」正常显示双路 `12.00 V / 2.000 A` 与 DMM `~0.96 V`。
 - [ ] `runs/`、`station.local.json`、`drivers/*/build*/`、`.vscode/` 均被 `.gitignore` 排除。
 
 ### D. HIL 实机全量验收（`hil_accept_step4.py`）
-- [ ] Case A：两路 `power_set` 预检返回 `10`；`--run` 的 `run_status == "COMPLETED"`、`cleanup_status == 0`；CLI 收尾后 DP100 回读为关闭。
+- [ ] Case A：两路 `power_set` 预检返回 `10`；`--run` 的 `run_status == "COMPLETED"`、`cleanup_status == 0`；`--run` 配方**不含** `power_output`/`power_set`，且 CLI 前后两路产品电源 `enabled` 不变（产品上下电只走 Case B 的受控 `Station`）。
+- [ ] Case A-mock（开发构建）：`plugins/ir_test_power_driver.dll` 存在时，纯模拟 `power_output(off_after_run)` 配方 `--run` 为 `COMPLETED/0` 且 `command_ok=true`；插件缺失时记录 `skipped`（客户包不含该插件）。
 - [ ] Case B1：双路切电全序恢复后 8 帧有效、`uniform_frame_indices == []`。
 - [ ] Case B2：黑体失稳必超时；重达稳后 `capture_started_mono_ns >= blackbody.stabilized_mono_ns`，`blackbody.source == "simulated"`。
 - [ ] Case B3：`total_batches == 10`、`total_valid_frames == 1000`、`total_raw_bytes == 655,360,000`、`reused_pixel_buffer_count == 1`、`power_off_commands_delta_during_b3 == {"detector_power": 0, "cooler_power": 0}`。

@@ -51,15 +51,19 @@ $env:IRSDK_DIR = 'C:\path\to\irsdk_stage_1_8_0'          # 已安装前缀（含
 - 可选中相位等单个步骤再次执行，保持供电并复用连接，清队列并丢弃过渡帧后重采。每次尝试在预检前即创建唯一归档目录并写出诊断 `result.json`；关闭界面释放 SDK 和仪器句柄。
 - 每次采集在 `runs` 下生成唯一目录，包括 RAW16、帧索引、探测器配置快照和诊断结果。均匀帧的索引记录在 `result.json`。可给工位配置加入 `raw_source` 指向一份 SDK RAW16 回放目录，用“采集并保存一批”离线复算。
 - 黑体未安装，界面提供成像与批次统计。当前时域噪声使用总体标准差。DMM 读数为二极管电压。
+- **不隐式仿真**：`live` 目标要求真实/人工黑体（`roles.blackbody`，`source=real` 或 `mode=manual`）。工位无黑体、或黑体来源被标为 `simulated`/`replay` 时，需要黑体的测试目的会在**任何上电/串口写之前**被拒绝；仿真黑体只能通过显式 `hil` 目标启用。
 
 ## 二类测试目的（L4）
 
-- 界面「二类测试目的」面板可勾选并运行单条目的或整套 13 条目的（`purposes/`），默认 `sim-fpa` 离线目标；选择 `live` 会二次确认（目的使用独立的 purpose-scoped `Station`，与工位会话分时互斥）。
+- 界面「二类测试目的」面板可勾选并运行单条目的或整套 13 条目的（`purposes/`），目标三选一：`sim-fpa`（全虚拟，默认）、`live`（真实台架 + 真实/人工黑体）、`hil`（真实探测器/FX3/电源 + 进程内仿真黑体）。`live`/`hil` 会二次确认（目的使用独立的 purpose-scoped `Station`，与工位会话分时互斥）。
+- `live` 不自动降级为 HIL：黑体缺失或来源为 `simulated`/`replay` 时，p01–p09/p12 在任何上下电/串口写之前即被拒绝；p10/p11 只有在归档校验通过时做纯离线复算（不上下电、不静默补采）；p13 停机永远允许，并保持先探测器后制冷机的有序关断。
+- 每个 `summary.json` 的 `meta` 记录 `measurement_class`（`live`/`hil`/`simulation`/`analysis`/`maintenance`）、`blackbody_source`、`counts_as_live_measurement`；`hil` 与仿真结果不计作实机测量。
+- 一条目的整个测量（含安全收尾）由单一执行所有者（线程 + 本次运行）预留：其它线程的电源/寄存器/采集/句柄写入口立即被拒，状态查询与取消仍可用；配置了 `raw_source` 的回放工位会被正式 `live`/`hil` 目预检拒绝（停机与离线复算除外）。
 - 失败重测使用 `purposes.common.RestartPoint` + `retest_purpose()`：**不假定硬件可逆回退**，重新采集前按声明重放功率状态/上电等待/黑体达稳/GPOL/timing，并把 `restart_point`、`retest_of`、`restart_applied` 同时写入 `summary.json` 与 `state.json`（含 `restart_history` 审计）。
 - `find_integration_for_target(..., slope_sign="auto")` 先探测响应极性再二分：正斜率模拟器（S07-H1A，`+1`）与负斜率真实 TC002A（`-1`）都能收敛。
 - p01/p02 目视与 RMS 人工结论经 `purposes.common.record_manual_review(summary_path, decision=..., operator=..., note=...)` 写回 `manual_review` 与 `manual_review_history`；界面「人工判定复核」面板直接调用该接口。
 
-在仓库根目录运行工位测试（当前 147 个离线单测，零硬件；建议先设 `IRSDK_DIR`）。
+在仓库根目录运行工位测试（当前 402 个离线单测，零硬件；建议先设 `IRSDK_DIR`）。
 
 ```powershell
 & D:\CS\py\.venv_3_12\Scripts\python.exe -m unittest discover -s python/station -p "test_*.py" -v

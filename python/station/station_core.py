@@ -14,6 +14,7 @@ re-export of both.
 """
 import csv
 import copy
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
 import math
@@ -26,7 +27,7 @@ from uuid import uuid4
 import numpy as np
 
 from bench import Bench, DETECTOR_STEPS, DRIVER_KINDS, POWER_DRIVERS, STEPS, commands, read_profile
-from sdk_binding import canonical_sha256, traceability_metadata
+from sdk_binding import canonical_sha256, is_cancelled_error, traceability_metadata
 from config_loader import (  # noqa: F401
     VALID_ROLE_MODES,
     _is_power_role,
@@ -102,6 +103,17 @@ class PurposeCancelledError(RuntimeError):
         self.summary = summary
 
 
+def _off_check(reading, threshold):
+    """Strict OFF evidence (``enabled is False`` + finite ``|current| <= threshold``)."""
+    passed, reason, current = check_power_off_reading(reading, threshold)
+    return {"phase": "off",
+            "enabled": reading.get("enabled") if isinstance(reading, dict) else None,
+            "current_a": current,
+            "threshold_a": float(threshold),
+            "reason": reason,
+            "passed": bool(passed)}
+
+
 def _check_cancel(cancel_event):
     """Raise :class:`PurposeCancelledError` when the operator cancelled the running purpose."""
     if cancel_event is not None and cancel_event.is_set():
@@ -159,6 +171,8 @@ class Station:
         self.detector_ready_after = 0.0
         self.state = "READY"
         self.write_uncertain = False
+        # Execution-ownership reservation (set only by ``begin_measurement``; released on run exit).
+        self._measure_owner = None
         self.attempt_counter = 0
         self._in_native_recipe = False
         self._op_lock = threading.RLock()
@@ -403,9 +417,19 @@ class Station:
         return result
 
     def output(self, role_name, enabled):
+        # Rejected before the state lock so an intruder never queues behind a slow owner write.
+        self._require_owner_thread("控制电源输出")
+        with self._control_scope(f"电源输出 {role_name}") as (created, token):
+            result = self._output_locked(role_name, enabled)
+            self._finish_control(created, token)
+            return result
+
+    def _output_locked(self, role_name, enabled):
         with self._op_lock:
-            if self.state in ("RUNNING", "HANDOFF_PENDING", "TEARDOWN", "CLOSED") or self._in_native_recipe:
-                raise RuntimeError(f"当前状态 {self.state} 禁止控制电源输出")
+            # PAUSED stays controllable: a safety power-off must remain possible on a bench whose
+            # register state is only partially known.
+            self._require_control("控制电源输出", blocked_states=("RUNNING", "HANDOFF_PENDING",
+                                                              "TEARDOWN", "CLOSED"))
             own = self.ownership.get(role_name)
             if own is not None:
                 if own.isolated:
@@ -414,6 +438,10 @@ class Station:
                     raise PermissionError(f"角色 {role_name} 当前处于 {own.mode} 模式，禁止写入电源输出")
             if role_name == "cooler_power" and not enabled:
                 self._require_detector_power_off_for_cooler_off()
+            if role_name == "detector_power" and enabled:
+                # Symmetric ON gate: never energize the detector without credible cooler evidence
+                # (managed/attach readback or a *fresh* manual attestation -- no bypass).
+                self._require_power_on("cooler_power")
             if role_name == "detector_power":
                 self.release_detector(clear_uncertain=False)
             state = self.supply(role_name).set_output(enabled)
@@ -430,13 +458,16 @@ class Station:
             return {role_name: state}
 
     def close_detector_connections(self):
-        if self.sdk:
-            det_role = (self.config.get("roles") or {}).get("detector")
-            det_id = det_role.get("device") if det_role else None
-            try:
-                self.sdk.close_camera()
-            finally:
-                self.sdk.close_detector(det_id)
+        with self._op_lock:
+            # Handle ownership: only the run owner may release links during a measurement.
+            self._require_owner_thread("释放探测器连接")
+            if self.sdk:
+                det_role = (self.config.get("roles") or {}).get("detector")
+                det_id = det_role.get("device") if det_role else None
+                try:
+                    self.sdk.close_camera()
+                finally:
+                    self.sdk.close_detector(det_id)
 
     def invalidate_detector_state(self):
         self.applied.clear()
@@ -444,9 +475,13 @@ class Station:
         self.detector_ready_after = 0.0
 
     def clear_write_uncertain(self, reason="manual_clear", operator=None):
+        self._require_owner_thread("清除 write_uncertain")
         with self._op_lock:
-            if self.state in ("RUNNING", "HANDOFF_PENDING", "TEARDOWN", "CLOSED") or self._in_native_recipe:
-                raise RuntimeError(f"当前状态 {self.state} 禁止清除 write_uncertain")
+            # Owner-aware: a verified power-off during the run's own teardown may clear the flag; a
+            # foreign thread (or a status query) must never reacquire write control this way.
+            # ``PAUSED`` stays clearable (unchanged: that is the retest-decision state).
+            self._require_control("清除 write_uncertain",
+                                  blocked_states=("RUNNING", "HANDOFF_PENDING", "TEARDOWN", "CLOSED"))
             was_uncertain = self.write_uncertain
             if was_uncertain and self.handoff_ledger is not None:
                 # Ledger first: a failed audit append must fail closed and keep write_uncertain set.
@@ -515,10 +550,260 @@ class Station:
         """Reject a hardware action while the station is busy, paused or holds an isolated role."""
         if self.state in self._HW_BLOCKED_STATES or self._in_native_recipe:
             raise RuntimeError(f"当前状态 {self.state} 禁止{action}")
+        self._require_no_isolation(action)
+
+    def _require_no_isolation(self, action):
         isolated = [own.role for own in self.ownership.values() if own.isolated]
         if isolated:
             raise RuntimeError(
                 f"以下角色处于未提交/未知隔离状态，禁止{action}: {', '.join(isolated)}")
+
+    #: States in which instrument *reads* are refused.  ``RUNNING`` is deliberately absent: a
+    #: measurement owner must be able to read DMM/blackbody/supply while it owns the station, and
+    #: other threads may still query state.
+    _READ_BLOCKED_STATES = ("HANDOFF_PENDING", "TEARDOWN", "CLOSED", "PAUSED")
+
+    def _require_read(self, action):
+        """Read gate: queries stay available during a measurement (from any thread)."""
+        if self.state in self._READ_BLOCKED_STATES or self._in_native_recipe:
+            raise RuntimeError(f"当前状态 {self.state} 禁止{action}")
+
+    def _require_control(self, action, *, blocked_states=None):
+        """Control-op gate: while a measurement owns the station, only its thread may write.
+
+        Reads (``telemetry`` / power / DMM / :meth:`execution_state`) and :meth:`request_stop` stay
+        reachable from any thread.  Power writes, detector register writes, capture and device
+        handle changes are reserved to the execution owner thread (nested same-thread calls keep
+        working because the owner is compared by thread id, not depth).
+
+        The foreign-owner check runs **before** the state lock, so an intruder is rejected
+        immediately instead of queueing behind a slow owner operation (a queued call could
+        otherwise slip through once the run released ownership).
+
+        ``blocked_states`` overrides the default blocked set for operations that must remain
+        available in a partially-written (``PAUSED``) session, e.g. the safety power-off.
+        """
+        self._require_owner_thread(action)  # fast path: immediate mismatch rejection
+        with self._op_lock:
+            owner = self._measure_owner
+            blocked = self._HW_BLOCKED_STATES if blocked_states is None else tuple(blocked_states)
+            if owner is not None and owner["thread"] == threading.get_ident():
+                # The owner exemption only covers its own RUNNING sub-operations: it must never
+                # bypass RUNNING-adjacent states (HANDOFF/TEARDOWN/PAUSED/CLOSED) or isolation.
+                if self.state != "RUNNING" and (self.state in blocked or self._in_native_recipe):
+                    raise RuntimeError(f"当前状态 {self.state} 禁止{action}")
+                self._require_no_isolation(action)
+                return owner
+            if owner is not None:
+                raise PermissionError(
+                    f"工位正在执行 {owner['label']}（线程 {owner['thread']}），禁止跨线程{action}")
+            if self.state in blocked or self._in_native_recipe:
+                raise RuntimeError(f"当前状态 {self.state} 禁止{action}")
+            self._require_no_isolation(action)
+            return owner
+
+    def _require_owner_thread(self, action):
+        """Reject a control op issued by a thread other than the current run owner."""
+        owner = self._measure_owner
+        if owner is not None and owner["thread"] != threading.get_ident():
+            raise PermissionError(
+                f"工位正在执行 {owner['label']}（线程 {owner['thread']}），禁止跨线程{action}；"
+                "其他线程只能读取状态或请求取消")
+        return owner
+
+    def begin_measurement(self, label="purpose", *, check_write_uncertain=True,
+                          require_operable=True, enter_running=True, action_label="启动测量"):
+        """Reserve the station for one measurement run (short lock: registration only).
+
+        Returns an opaque token.  The same thread may nest (depth is counted), so a purpose can call
+        the guarded operations without re-registering.  The lock is **not** held during the run:
+        state reads, telemetry and :meth:`request_stop` stay available to other threads.
+
+        ``require_operable``/``enter_running`` exist for the **direct public call** path
+        (:meth:`_control_scope`): such a call only needs exclusivity, not a state transition, so a
+        safety power-off on a ``PAUSED`` bench keeps working.
+        """
+        with self._op_lock:
+            owner = self._measure_owner
+            if owner is not None:
+                if owner["thread"] == threading.get_ident():
+                    owner["depth"] += 1
+                    return owner["token"]
+                raise RuntimeError(
+                    f"工位已被 {owner['label']} 占用（线程 {owner['thread']}），禁止并发测量")
+            if require_operable:
+                self._require_operable("启动测量")
+            if check_write_uncertain and self.write_uncertain:
+                raise RuntimeError(
+                    "上一次寄存器写入状态未知 (write_uncertain)，禁止启动新的硬件会话，"
+                    "请先重新确认或完整初始化")
+            if self.state == "RUNNING":
+                # A RUNNING station without an owner means another engine (native recipe / stale
+                # session) is in flight: a direct call must not join it as a pseudo-owner.
+                raise RuntimeError(f"工位当前状态 RUNNING 禁止{action_label}：已有运行未持有本会话所有权")
+            entered = bool(enter_running) and self.state != "RUNNING"
+            if enter_running:
+                self.state = "RUNNING"
+            self._measure_owner = {
+                "token": uuid4().hex,
+                "run_id": uuid4().hex[:8],
+                "thread": threading.get_ident(),
+                "label": str(label),
+                "depth": 1,
+                "phase": "measuring",
+                "entered_running": entered,
+                # Set by ``request_stop``; consumed by ``raise_if_cancelled`` between native calls.
+                "stop_requested": False,
+                "started_utc": datetime.now(timezone.utc).isoformat(),
+            }
+            return self._measure_owner["token"]
+
+    @contextmanager
+    def _control_scope(self, action):
+        """Auto-reserve one direct public hardware call (nested when the run already owns it).
+
+        Yields ``(created, token)``: ``created`` is ``True`` only when this call **created** the
+        outermost reservation, which lets the caller make an atomic success commitment
+        (:meth:`_finish_control`).  A nested call (inside a purpose / ``Station.run``) never commits
+        and never flips the outer phase.
+
+        A direct ``capture_measurement`` / ``output`` / register write is therefore itself an
+        exclusive execution: a foreign thread cannot write concurrently, and ``request_stop``
+        reaches the thread that is actually inside the call.  The station state is not changed, so
+        safety power-off from ``PAUSED`` keeps its semantics.
+        """
+        with self._op_lock:
+            owner = self._measure_owner
+            nested = owner is not None and owner["thread"] == threading.get_ident()
+            if nested:
+                owner["depth"] += 1
+                token, created = owner["token"], False
+        if not nested:
+            token = self.begin_measurement(action, check_write_uncertain=False,
+                                           require_operable=False, enter_running=False,
+                                           action_label=action)
+            created = True
+        try:
+            yield created, token
+        finally:
+            self.end_measurement(token)
+
+    def _finish_control(self, created, token):
+        """Commit (outermost direct call) or consume (nested call) the stop before returning.
+
+        Outermost: success and ``phase=teardown`` are committed in one short lock, so a stop
+        accepted anywhere up to that instant cancels instead of returning a result, and a later stop
+        is refused (``request_stop() is False``).  Nested: only consumes the outer owner's stop --
+        the outer run keeps ownership, its phase stays ``measuring`` and its stop stays live.
+        """
+        if created:
+            if not self.commit_measurement(token):
+                raise RuntimeError("执行所有权已丢失，拒绝返回成功结果")
+        else:
+            self.raise_if_cancelled()
+
+    def enter_teardown(self, token):
+        """Mark the run as finalizing; late stop requests are then refused (owner keeps control)."""
+        with self._op_lock:
+            owner = self._measure_owner
+            if owner is None or owner["token"] != token:
+                return False
+            owner["phase"] = "teardown"
+            return True
+
+    def commit_measurement(self, token):
+        """Atomically commit the run's result: success and ``phase=teardown`` in one short lock.
+
+        A stop accepted *before* this point turns the commit into a cancellation (the caller must
+        not write ``status=ok``); once committed, :meth:`request_stop` returns ``False`` so a caller
+        never sees a "stopped" answer for a result that was already promised.
+        """
+        with self._op_lock:
+            owner = self._measure_owner
+            if owner is None or owner["token"] != token:
+                return False
+            if owner.get("stop_requested"):
+                raise PurposeCancelledError("操作员已取消当前运行")
+            owner["phase"] = "teardown"
+            owner["committed"] = True
+            return True
+
+    def end_measurement(self, token):
+        """Release the run reservation (idempotent; safe to call from a ``finally``)."""
+        with self._op_lock:
+            owner = self._measure_owner
+            if owner is None or owner["token"] != token:
+                return False
+            owner["depth"] -= 1
+            if owner["depth"] > 0:
+                return False
+            self._measure_owner = None
+            if owner.get("entered_running") and self.state == "RUNNING":
+                # An unresolved register write stays visible after the run (never silently cleared).
+                self.state = "AWAITING_RETEST_DECISION" if self.write_uncertain else "READY"
+            return True
+
+    def execution_state(self):
+        """Read-only execution-ownership snapshot (never mutates state or ``write_uncertain``)."""
+        with self._op_lock:
+            owner = self._measure_owner
+            return {
+                "state": self.state,
+                "owner": None if owner is None else {
+                    "run_id": owner["run_id"],
+                    "thread": owner["thread"],
+                    "label": owner["label"],
+                    "phase": owner["phase"],
+                    "depth": owner["depth"],
+                    "stop_requested": bool(owner.get("stop_requested")),
+                    "started_utc": owner["started_utc"],
+                },
+                "write_uncertain": bool(self.write_uncertain),
+            }
+
+    def request_stop(self):
+        """Ask the current run's SDK calls to stop (any thread, never closes a handle).
+
+        Delivered under the state lock so a stop can never slip into the teardown phase or the
+        *next* run: the owner record and the SDK call are one atomic step.  The request is also
+        recorded **on the owner** because ``IR_RequestStop`` only aborts the *current* native
+        operation scope -- a later capture/retry in the same run would otherwise proceed normally.
+        Once the owner entered its safe teardown the request is refused instead of disturbing the
+        ordered power-off / lease release that is already in flight.
+        """
+        with self._op_lock:
+            owner = self._measure_owner
+            if owner is None:
+                return False
+            if owner["phase"] == "teardown":
+                self.log(f"[cancel] {owner['label']} 已进入安全收尾，忽略迟到的停止请求")
+                return False
+            owner["stop_requested"] = True
+            bench = self.sdk
+            if bench is None:
+                return True  # the flag alone still cancels a run that has no SDK handle yet
+            try:
+                bench.request_stop()
+            except Exception as error:  # pragma: no cover - transport failure is not a cancel
+                self.log(f"[warn] IR_RequestStop 失败: {error}")
+            return True
+
+    def cancel_requested(self):
+        """Whether the current owner received a stop request that it has not consumed yet."""
+        with self._op_lock:
+            owner = self._measure_owner
+            return bool(owner is not None and owner.get("stop_requested"))
+
+    def raise_if_cancelled(self):
+        """Consume the owner's stop request between native calls / before a retry.
+
+        Never fires during the safe teardown: the ordered power-off must complete after a cancel.
+        """
+        with self._op_lock:
+            owner = self._measure_owner
+            if owner is None or not owner.get("stop_requested") or owner["phase"] != "measuring":
+                return False
+        raise PurposeCancelledError("操作员已取消当前运行")
 
     def assert_operable(self, action="purpose", *, check_write_uncertain=True):
         """Station-wide preflight: prove a hardware session may start before anything is issued.
@@ -532,6 +817,20 @@ class Station:
             if check_write_uncertain and self.write_uncertain:
                 raise RuntimeError(
                     "上一次寄存器写入状态未知 (write_uncertain)，禁止启动新的硬件会话，"
+                    "请先重新确认或完整初始化")
+            return True
+
+    def assert_controllable(self, action="purpose", *, check_write_uncertain=True):
+        """Owner-aware preflight for an in-flight run (the run owner may proceed).
+
+        Same evidence as :meth:`assert_operable`, but a write/measurement call coming from the
+        current execution owner thread is allowed even though the station is ``RUNNING``.
+        """
+        with self._op_lock:
+            self._require_control(action)
+            if check_write_uncertain and self.write_uncertain:
+                raise RuntimeError(
+                    "上一次寄存器写入状态未知 (write_uncertain)，禁止继续硬件操作，"
                     "请先重新确认或完整初始化")
             return True
 
@@ -611,8 +910,8 @@ class Station:
         self.write_uncertain = True
         self.state = "AWAITING_RETEST_DECISION"
 
-    def _require_power_on(self, role_name):
-        """Verify a bound power role is really enabled (``None`` when the role is unbound)."""
+    def _power_on_state(self, role_name):
+        """Mode-appropriate ON-state evidence (``None`` when the role is not bound to a supply)."""
         roles = self.config.get("roles") or {}
         if role_name not in roles or role_name not in self.power_roles():
             return None
@@ -624,18 +923,47 @@ class Station:
             if observation.source != "manual" or not observation.is_fresh() or not (reading or {}).get("enabled"):
                 raise RuntimeError(f"{role_name} 需要新鲜的人工供电确认")
             return dict(reading)
-        state = self.read_role_with_retry(
+        return self.read_role_with_retry(
             role_name, max_retries=1, source="attach" if mode == "attach" else None)
-        if not state.get("enabled"):
+
+    def _require_power_on(self, role_name):
+        """Verify a bound power role is really enabled (``None`` when the role is unbound)."""
+        state = self._power_on_state(role_name)
+        if state is not None and not state.get("enabled"):
             raise RuntimeError(f"{role_name} 输出未开启")
+        return state
+
+    def verify_power_on(self, role_name, *, check_rating=True):
+        """Shared ON-state verification for ``run()`` prechecks and power-preserving retests.
+
+        Proves the rail is ON with live, mode-appropriate evidence (a reused rail legitimately draws
+        far less than the cold-start inrush threshold, so no current threshold is applied here).
+        """
+        state = self._power_on_state(role_name)
+        if state is None:
+            return None
+        if check_rating:
+            role_cfg = ((self.config.get("roles") or {}).get(role_name) or {})
+            expect_rating(state, role_cfg.get("expected_voltage_v", 12.0),
+                          role_cfg.get("expected_current_a", 2.0))
         return state
 
     def initialize_detector(self, steps, settings, profile_data, *, acknowledge_uncertain=False,
                             log_fn=None, cancel_event=None):
         """Write the full detector step list atomically and fail closed on any write error."""
         log = log_fn or self.log
+        self._require_owner_thread("执行探测器初始化")
+        with self._control_scope("探测器初始化") as (created, token):
+            result = self._initialize_detector_locked(
+                steps, settings, profile_data, acknowledge_uncertain=acknowledge_uncertain,
+                log=log, cancel_event=cancel_event)
+            self._finish_control(created, token)
+            return result
+
+    def _initialize_detector_locked(self, steps, settings, profile_data, *, acknowledge_uncertain,
+                                    log, cancel_event):
         with self._op_lock:
-            self._require_operable("执行探测器初始化")
+            self._require_control("执行探测器初始化")
             det_id, det_cfg = self._require_detector_writable("执行探测器初始化")
             provided_steps = tuple(steps or ())
             required_steps = tuple(self.config.get("steps") or DETECTOR_STEPS)
@@ -678,8 +1006,15 @@ class Station:
     def set_gpol(self, gpol_v, *, cancel_event=None):
         """Apply the detector GPOL bias through the single guarded write path."""
         value = _finite_number(gpol_v, "gpol_v")
+        self._require_owner_thread("写入 GPOL")
+        with self._control_scope("写入 GPOL") as (created, token):
+            result = self._set_gpol_locked(value, cancel_event)
+            self._finish_control(created, token)
+            return result
+
+    def _set_gpol_locked(self, value, cancel_event):
         with self._op_lock:
-            self._require_operable("写入 GPOL")
+            self._require_control("写入 GPOL")
             if self.write_uncertain:
                 raise RuntimeError("上一次寄存器写入状态未知，禁止写入 GPOL")
             det_id, det_cfg = self._require_detector_writable("写入 GPOL")
@@ -694,8 +1029,16 @@ class Station:
     def apply_timing(self, settings, profile_data, *, log_fn=None, cancel_event=None):
         """Write the integration/frame timing frame once through the guarded write path."""
         log = log_fn or self.log
+        self._require_owner_thread("写入 timing")
+        with self._control_scope("写入 timing") as (created, token):
+            result = self._apply_timing_locked(settings, profile_data, log=log,
+                                               cancel_event=cancel_event)
+            self._finish_control(created, token)
+            return result
+
+    def _apply_timing_locked(self, settings, profile_data, *, log, cancel_event):
         with self._op_lock:
-            self._require_operable("写入 timing")
+            self._require_control("写入 timing")
             if self.write_uncertain:
                 raise RuntimeError("上一次寄存器写入状态未知，禁止写入 timing")
             det_id, det_cfg = self._require_detector_writable("写入 timing")
@@ -711,33 +1054,59 @@ class Station:
             return self.applied["timing"]
 
     def capture_measurement(self, frames, discard, *, sample_std=0, keep_pixels=True):
-        """Capture one batch with the power interlock (``keep_pixels=False`` is zero-copy)."""
-        with self._op_lock:
-            self._require_operable("执行采集")
-            if self.write_uncertain:
-                raise RuntimeError("上一次寄存器写入状态未知，禁止执行采集")
-            self.require_capture_power()
-            return self.bench().capture_with_maps(
-                int(frames), int(discard), sample_std=int(sample_std), keep=bool(keep_pixels))
+        """Capture one batch with the power interlock (``keep_pixels=False`` is zero-copy).
+
+        The gate is validated under the state lock, then the (potentially multi-second) native
+        capture runs **outside** it: ``execution_state`` and ``request_stop`` must stay reachable
+        while the SDK call blocks.
+        """
+        self._require_owner_thread("执行采集")
+        with self._control_scope("执行采集") as (created, token):
+            with self._op_lock:
+                self._require_control("执行采集")
+                if self.write_uncertain:
+                    raise RuntimeError("上一次寄存器写入状态未知，禁止执行采集")
+                self.require_capture_power()
+            self.raise_if_cancelled()
+            try:
+                result = self.bench().capture_with_maps(
+                    int(frames), int(discard), sample_std=int(sample_std), keep=bool(keep_pixels))
+            except RuntimeError as error:
+                if self.cancel_requested() or is_cancelled_error(error):
+                    # A stop is a cancellation, never a hardware failure (and never retried here).
+                    raise PurposeCancelledError("操作员已取消当前运行") from error
+                raise
+            # Atomic success commitment (outermost) / stop consumption (nested) before returning.
+            self._finish_control(created, token)
+            return result
 
     def set_blackbody(self, target_c):
         value = _finite_number(target_c, "blackbody.target_c")
+        self._require_owner_thread("设置黑体温度")
+        with self._control_scope("设置黑体温度") as (created, token):
+            result = self._set_blackbody_locked(value)
+            self._finish_control(created, token)
+            return result
+
+    def _set_blackbody_locked(self, value):
         with self._op_lock:
-            self._require_operable("设置黑体温度")
+            self._require_control("设置黑体温度")
             self._require_role_managed("blackbody", "设置黑体温度")
             bb_id, bb_cfg = self._role_device_target("blackbody", "设置黑体温度")
             return self._port_for_cfg(bb_cfg).set_blackbody(bb_id, bb_cfg, float(value))
 
     def read_blackbody(self):
         with self._op_lock:
-            self._require_operable("读取黑体温度")
+            # Reads stay available during a measurement (the owner must be able to poll it);
+            # only genuinely blocked lifecycle states refuse them.
+            self._require_read("读取黑体温度")
             self._require_readable("blackbody", "读取黑体温度")
             bb_id, bb_cfg = self._role_device_target("blackbody", "读取黑体温度")
             return self._port_for_cfg(bb_cfg).read_blackbody(bb_id, bb_cfg)
 
     def read_dmm(self):
         with self._op_lock:
-            self._require_operable("读取 DMM")
+            self._require_read("读取 DMM")
             self._require_readable("dmm", "读取 DMM")
             dmm_id, dmm_cfg = self._role_device_target("dmm", "读取 DMM")
             return self._port_for_cfg(dmm_cfg).read_dmm(dmm_id, dmm_cfg)
@@ -756,6 +1125,8 @@ class Station:
 
     def release_all_handles(self):
         """Close every cached SDK handle while keeping the station READY and power untouched."""
+        # Rejected before the state lock: an intruder must not queue behind the owner and then win.
+        self._require_owner_thread("释放硬件句柄")
         with self._op_lock:
             if self.state in ("RUNNING", "HANDOFF_PENDING", "TEARDOWN", "CLOSED") or self._in_native_recipe:
                 raise RuntimeError(f"当前状态 {self.state} 禁止释放硬件句柄")
@@ -1066,14 +1437,79 @@ class Station:
                 if self.state == "HANDOFF_PENDING":
                     self.state = saved_state
 
+    def power_off_action(self, role_name, *, force=False, threshold=None):
+        """The single controlled OFF *action* (shared lease authority + detector-first ordering).
+
+        Shared rails are retired through their Hub lease (``handoff_to="software"``); an independent
+        rail is written through the guarded ``output``.  ``cooler_power`` first requires a *proven*
+        detector OFF -- an unproven OFF or a stale/failed readback raises here, leaving the cooler
+        untouched (no attach/manual bypass).  Returned evidence is what the caller audits:
+
+        ``{"role", "shared", "action", "verified", "verified_by"}`` where ``action`` is
+        ``output_off`` / ``already_off`` / ``lease_retired`` / ``skipped`` and ``verified`` is the
+        strict OFF check when this station performed (and could read back) the write.
+        """
+        self._require_owner_thread(f"关断 {role_name}")
+        with self._op_lock:
+            self._require_control(f"关断 {role_name}")
+            own = self.ownership.get(role_name)
+            if own is not None and own.isolated:
+                raise RuntimeError(f"{role_name} 处于故障隔离状态，状态未知，禁止关断")
+            if own is not None and own.shutdown_owner != "software":
+                return {"role": role_name, "shared": False, "action": "skipped",
+                        "reason": f"shutdown_owner={own.shutdown_owner}", "verified": None}
+            if role_name == "cooler_power":
+                self._require_detector_power_off_for_cooler_off()
+            device_id = getattr(own, "device_id", None) if own is not None else None
+            device_cfg = (self.config.get("devices") or {}).get(device_id) or {}
+            shared = bool(device_cfg.get("shared"))
+            channel = getattr(own, "channel", None) if own is not None else None
+
+        evidence = {"role": role_name, "shared": shared, "action": None, "verified": None,
+                    "verified_by": None}
+        if shared and device_id is not None:
+            port = self.hub_port()
+            if port.has_lease("power", device_id, channel):
+                # Lease authority: the Hub performs *and verifies* the physical OFF when the lease is
+                # retired (its own detector-OFF dependency is enforced hub-side).  The station must
+                # not write the rail behind the lease it is about to release.
+                port.release_role_leases(role_name, device_id, channel, handoff_to="software")
+                evidence.update(action="lease_retired", verified_by="hub")
+                return evidence
+            if force or self.supply(role_name).read().get("enabled"):
+                self.output(role_name, False)
+                evidence["action"] = "output_off"
+                if threshold is not None:
+                    evidence["verified"] = _off_check(self.supply(role_name).read(), threshold)
+                    evidence["verified_by"] = "station"
+                    if not evidence["verified"]["passed"]:
+                        # Fail-closed: an unverified OFF is not a success and must not be reported
+                        # as one (and must not be used as proof for the cooler).
+                        raise RuntimeError(
+                            f"{role_name} 关断未通过电流门槛: "
+                            f"{json.dumps(evidence['verified'], ensure_ascii=False)}")
+            else:
+                evidence["action"] = "already_off"
+            return evidence
+
+        if force or self.supply(role_name).read().get("enabled"):
+            self.output(role_name, False)
+            evidence["action"] = "output_off"
+        else:
+            evidence["action"] = "already_off"
+        return evidence
+
     def safe_shutdown(self, standby_c=25.0):
         """Shut down only hardware still owned by software (detector_power -> cooler_power -> blackbody)."""
+        self._require_owner_thread("执行安全收尾")
         with self._op_lock:
-            if self.state in ("RUNNING", "HANDOFF_PENDING", "CLOSED") or self._in_native_recipe:
+            if self.state in ("HANDOFF_PENDING", "CLOSED") or self._in_native_recipe:
                 raise RuntimeError(f"当前状态 {self.state} 禁止执行安全收尾")
             errors = []
             shutdown_roles = []
             skipped_roles = []
+            # Set when the detector stop action fails: the cooler must then be skipped in this call.
+            detector_blocked = None
             self.close_detector_connections()
 
             ordered_power = [
@@ -1083,6 +1519,14 @@ class Station:
                 own = self.ownership.get(role_name)
                 if own is None or own.device_id is None:
                     continue
+                if role_name == "cooler_power" and detector_blocked is not None:
+                    # Same shutdown call: the detector stop failed (or its retirement result is
+                    # unknown), so the cooler must NOT be attempted at all -- a later Hub rejection
+                    # is not the assembly guarantee we rely on.
+                    reason = f"blocked_by_detector_power: {detector_blocked}"
+                    skipped_roles.append({"role": role_name, "reason": reason})
+                    errors.append(f"{role_name}: {reason}")
+                    continue
                 if own.isolated:
                     skipped_roles.append({"role": role_name, "reason": "isolated"})
                     continue
@@ -1090,27 +1534,18 @@ class Station:
                     skipped_roles.append({"role": role_name, "reason": f"shutdown_owner={own.shutdown_owner}"})
                     continue
                 try:
-                    if role_name == "cooler_power":
-                        self._require_detector_power_off_for_cooler_off()
-                    device_cfg = self.config["devices"][own.device_id]
-                    if device_cfg.get("shared"):
-                        port = self.hub_port()
-                        if port.has_lease("power", own.device_id, own.channel):
-                            port.release_role_leases(role_name, own.device_id, own.channel, handoff_to="software")
-                            shutdown_roles.append(role_name)
-                        elif self.supply(role_name).read().get("enabled"):
-                            self.output(role_name, False)
-                            port.release_role_leases(role_name, own.device_id, own.channel, handoff_to="software")
-                            shutdown_roles.append(role_name)
-                        else:
-                            skipped_roles.append({"role": role_name, "reason": "already_off"})
-                    elif self.supply(role_name).read().get("enabled"):
-                        self.output(role_name, False)
-                        shutdown_roles.append(role_name)
+                    # One controlled action for both shared (lease authority) and independent rails.
+                    evidence = self.power_off_action(role_name)
+                    if evidence["action"] == "skipped":
+                        skipped_roles.append({"role": role_name, "reason": evidence.get("reason")})
                     else:
-                        skipped_roles.append({"role": role_name, "reason": "already_off"})
+                        shutdown_roles.append(role_name)
                 except Exception as err:
                     errors.append(f"{role_name}: {err}")
+                    if role_name == "detector_power":
+                        # Any detector failure (write, verification or lease retirement) blocks the
+                        # cooler for the rest of THIS shutdown; the cooler lease is retained.
+                        detector_blocked = str(err) or type(err).__name__
 
             bb_own = self.ownership.get("blackbody")
             if bb_own is not None and bb_own.device_id is not None:
@@ -1172,9 +1607,9 @@ class Station:
         Only an unbound manual role may be attested this way: when a physical supply is bound the
         station requires measured readback, and contradictory operator evidence is rejected.
         """
+        self._require_owner_thread("人工确认电源断电")
         with self._op_lock:
-            if self.state in ("RUNNING", "HANDOFF_PENDING", "TEARDOWN", "CLOSED") or self._in_native_recipe:
-                raise RuntimeError(f"当前状态 {self.state} 禁止人工确认电源断电")
+            self._require_control("人工确认电源断电")
             if self._role_mode(role_name) != "manual":
                 raise PermissionError(f"角色 {role_name} 不是 manual 模式，禁止人工断电确认")
             role_cfg = (self.config.get("roles") or {}).get(role_name) or {}
@@ -1210,6 +1645,7 @@ class Station:
             blackbody_target=None, read_dmm=False, max_capture_retries=1,
             acknowledge_uncertain=False, archive_raw=True,
             manual_confirm_cb=None, manual_confirmed=False):
+        self._require_owner_thread("启动运行")
         with self._op_lock:
             if self.state in ("RUNNING", "HANDOFF_PENDING", "TEARDOWN", "CLOSED") or self._in_native_recipe:
                 raise RuntimeError(f"工位当前状态 {self.state} 不允许启动运行")
@@ -1218,7 +1654,12 @@ class Station:
                 raise RuntimeError(f"存在故障隔离角色 ({', '.join(isolated_roles)})，禁止继续测试")
             if self.state == "PAUSED":
                 raise RuntimeError("工位当前处于 PAUSED，请先调用 resume() 并核验状态")
-            self.state = "RUNNING"
+        # Unified execution reservation: `run()` is one owner-scoped measurement like a purpose, so
+        # `execution_state`/`request_stop` recognise it and foreign threads cannot write into it.
+        # The write_uncertain policy stays run()'s own (acknowledge_uncertain/recovery report).
+        token = self.begin_measurement(
+            f"run {run_id or point_id or self.state}".strip(),
+            check_write_uncertain=False, require_operable=False, enter_running=True)
 
         attempt = None
         report = None
@@ -1355,15 +1796,10 @@ class Station:
                             raise
                         continue
                     try:
-                        state = self.read_role_with_retry(
-                            role_name,
-                            max_retries=1,
-                            source="attach" if mode == "attach" else None,
-                        )
-                        expect_rating(state, role_cfg.get("expected_voltage_v", 12.0),
-                                      role_cfg.get("expected_current_a", 2.0))
+                        # Shared precheck with the power-preserving retest path (one implementation).
+                        state = self.verify_power_on(role_name)
                         report["power_telemetry"][role_name] = state
-                        if not state["enabled"]:
+                        if not state.get("enabled"):
                             if role_name == "detector_power" and mode == "managed":
                                 self.release_detector(clear_uncertain=False)
                             raise RuntimeError(f"{role_name} 输出未开启")
@@ -1452,6 +1888,8 @@ class Station:
                     raise
 
             for step, frames in wire:
+                # A stop requested between native calls must end the run, not be forgotten.
+                self.raise_if_cancelled()
                 self.applied.pop(step, None)
                 event(STEPS[step])
                 try:
@@ -1489,6 +1927,9 @@ class Station:
 
             last_capture_err = None
             for cap_attempt in range(max_capture_retries + 1):
+                # Before a retry (and before the first attempt) the owner's stop request wins:
+                # IR_RequestStop only aborts the *current* native scope, never the next one.
+                self.raise_if_cancelled()
                 if cap_attempt > 0:
                     try:
                         self.require_capture_power()
@@ -1526,6 +1967,14 @@ class Station:
                     report["capture_started_mono_ns"] = cap_mono_ns
                     break
                 except RuntimeError as error:
+                    if self.cancel_requested() or is_cancelled_error(error):
+                        # Operator cancel (or IR_CANCELLED from the SDK): never retried, never
+                        # recorded as a normal capture failure.  The teardown still runs.
+                        report["status"] = "cancelled"
+                        report["failure_category"] = "cancelled"
+                        report["capture_cancelled"] = True
+                        self.log("[cancel] 采集已取消，停止重试并按安全收尾退出")
+                        raise PurposeCancelledError("操作员已取消当前运行") from error
                     last_capture_err = error
                     try:
                         self.bench().close_camera()
@@ -1570,6 +2019,9 @@ class Station:
                 elif dmm_id is not None:
                     dmm_cfg = self.config["devices"][dmm_id]
                     report["dmm_voltage_v"] = self._port_for_cfg(dmm_cfg).read_dmm(dmm_id, dmm_cfg)
+            # The native call returned successfully, but a stop accepted while it was running still
+            # wins: consume it before any result work (never record an "ok" after a stop).
+            self.raise_if_cancelled()
             uniform = np.flatnonzero(pixels.min(axis=(1, 2)) == pixels.max(axis=(1, 2))).tolist()
             if active_hub_leases:
                 try:
@@ -1577,6 +2029,11 @@ class Station:
                 except Exception:
                     report["failure_category"] = "lease_lost_during_capture"
                     raise
+            # Final linearization: either the result is committed (teardown entered, later stops are
+            # refused) or a stop that arrived up to this instant cancels the run.
+            if not self.commit_measurement(token):
+                # Defensive: losing the reservation must never be reported as a successful run.
+                raise RuntimeError("执行所有权已丢失，拒绝写入成功结果")
             report.update(
                 status="ok",
                 valid_frames=int(pixels.shape[0]),
@@ -1593,10 +2050,17 @@ class Station:
             run_error = error
             if report is not None:
                 report["error"] = str(error)
-                if report["failure_category"] is None:
+                if isinstance(error, PurposeCancelledError):
+                    # Cancellation is not a hardware failure: archive it as such, never as "ok".
+                    report["status"] = "cancelled"
+                    report["failure_category"] = "cancelled"
+                elif report["failure_category"] is None:
                     report["failure_category"] = "unexpected_error"
             raise
         finally:
+            # Finalizing: late stop requests are refused from here on, so the archive write and the
+            # ordered exit cannot be disturbed by a cancel that arrives during teardown.
+            self.enter_teardown(token)
             try:
                 if report is not None and attempt is not None:
                     # Snapshot every report field while the station is still RUNNING, then persist
@@ -1621,9 +2085,9 @@ class Station:
                             else:
                                 raise
             finally:
-                with self._op_lock:
-                    if self.state == "RUNNING":
-                        self.state = self._run_exit_state()
+                # Same owner-aware exit transition as a purpose: an unresolved register write keeps
+                # AWAITING_RETEST_DECISION (never silently cleared by leaving the run).
+                self.end_measurement(token)
 
     def _run_exit_state(self):
         """Target state once :meth:`run` leaves ``RUNNING`` (``write_uncertain`` gates the restest)."""
@@ -1648,6 +2112,7 @@ class Station:
         return target
 
     def preview(self):
+        self._require_owner_thread("执行 preview()")
         with self._op_lock:
             if self.state in ("RUNNING", "HANDOFF_PENDING", "TEARDOWN", "CLOSED") or self._in_native_recipe:
                 raise RuntimeError(f"当前状态 {self.state} 禁止执行 preview()")
@@ -1666,6 +2131,7 @@ class Station:
         Shared software leases request Hub shutdown or standby. Frozen handoffs
         are released into isolation, preserving their hardware state.
         """
+        self._require_owner_thread("立即 close()")
         with self._op_lock:
             if self.state in ("RUNNING", "HANDOFF_PENDING") or self._in_native_recipe:
                 raise RuntimeError(f"当前状态 {self.state} 禁止立即 close()")

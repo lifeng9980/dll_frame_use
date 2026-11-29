@@ -165,6 +165,16 @@ def build_native_cli_station(cfg: dict, raw_replay: Path, device_ids: tuple[str,
     }
 
 
+def _rail_enabled_snapshot(cfg: dict) -> dict:
+    """Read-only product-rail state (never writes; used to prove the CLI was read-only)."""
+    station = Station(cfg, lambda _m: None)
+    try:
+        tel = station.telemetry()
+    finally:
+        station.close()
+    return {role: bool(tel[role]["enabled"]) for role in ("detector_power", "cooler_power")}
+
+
 def run_case_a_cli(cfg: dict, out_root: Path, raw_replay: Path | None = None) -> dict:
     """Case A (native CLI) against a guaranteed-usable RAW replay source."""
     with raw_replay_source(raw_replay) as replay:
@@ -182,6 +192,7 @@ def _run_case_a_cli(cfg: dict, out_root: Path, raw_replay: Path) -> dict:
         cfg, raw_replay, tuple(dict.fromkeys((det_role["device"], cool_role["device"], dmm_role["device"])))
     )
 
+    rails_before = _rail_enabled_snapshot(cfg)
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
         st_path = tmp_path / "station_cli.json"
@@ -219,26 +230,22 @@ def _run_case_a_cli(cfg: dict, out_root: Path, raw_replay: Path) -> dict:
             )
             checks[role_name] = {"returncode": proc.returncode, "stderr": proc.stderr.strip()}
 
+        # Read-only contract (same as the IT6332A Case A): the native CLI must NOT switch the
+        # product rails -- every power transition goes through the interlocked Station (Case B).
         run_rec = {
             "schemav": 1,
-            "recipe_id": "hil-case-a-cli",
+            "recipe_id": "hil-case-a-cli-readonly",
             "limits": [],
             "steps": [
                 {"id": "dp_rd1", "type": "power_read", "device": det_role["device"], "channel": det_role["channel"]},
-                {
-                    "id": "dp_on",
-                    "type": "power_output",
-                    "device": det_role["device"],
-                    "channel": det_role["channel"],
-                    "enabled": True,
-                    "off_after_run": True,
-                },
-                {"id": "dp_rd2", "type": "power_read", "device": det_role["device"], "channel": det_role["channel"]},
                 {"id": "udp_rd", "type": "power_read", "device": cool_role["device"], "channel": cool_role["channel"]},
                 {"id": "dmm_rd", "type": "dmm_read", "device": dmm_role["device"], "mode": "diode", "set_mode": False},
                 {"id": "cap", "type": "capture", "frames": 2, "frame_timeout_ms": 2000, "output": "batch"},
             ],
         }
+        write_steps = [step for step in run_rec["steps"] if step["type"] in ("power_output", "power_set")]
+        _require(not write_steps,
+                 f"Case A 的产品电源必须只读，禁止 native 写步骤: {write_steps}")
         run_rec_path = tmp_path / "run_cli.json"
         run_rec_path.write_text(json.dumps(run_rec), encoding="utf-8")
         cli_out = out_root / "case_a_cli_out"
@@ -256,19 +263,84 @@ def _run_case_a_cli(cfg: dict, out_root: Path, raw_replay: Path) -> dict:
                  f"Case A CLI result is not COMPLETED/0: {cli_result.get('run_status')}/"
                  f"{cli_result.get('cleanup_status')}")
 
-    # Verify DP100 was switched off by SDK recipe cleanup
-    s_verify = Station(cfg, lambda _m: None)
-    try:
-        after_tel = s_verify.telemetry()
-    finally:
-        s_verify.close()
-    _require(after_tel["detector_power"]["enabled"] is False,
-             f"Expected DP100 off after CLI cleanup: {after_tel}")
+    # Read-only contract: the native CLI must not have changed either product rail.  The product
+    # power switching itself is exercised by Case B (interlocked ``Station``) only.
+    rails_after = _rail_enabled_snapshot(cfg)
+    _require(rails_before == rails_after,
+             f"Case A 的 native CLI 不得改变产品电源: before={rails_before} after={rails_after}")
     return {
         "checks_power_set_unsupported": checks,
+        "run_recipe": run_rec,
+        "rails_before": rails_before,
+        "rails_after": rails_after,
         "cli_result": cli_result,
-        "post_cli_telemetry": after_tel,
+        "contract": "read_only_product_power",
     }
+
+
+def run_case_a_mock_power_write(cfg: dict, out_root: Path,
+                                raw_replay: Path | None = None) -> dict:
+    """Pure-simulation acceptance of the native **general** power-write path.
+
+    Case A keeps the product rails read-only, so the only place a native ``power_output`` write is
+    exercised is the SDK's mock external-power plugin (``plugins/ir_test_power_driver.dll``).  No
+    product device is present in this station: nothing real can be switched.
+
+    Skipped (recorded, not failed) when the plugin is absent -- release customer packages do not
+    ship it.
+    """
+    cli_exe = Path(cfg["sdk_dir"]) / "ir_run_recipe.exe"
+    mock_dll = Path(cfg["sdk_dir"]) / "plugins" / "ir_test_power_driver.dll"
+    if not cli_exe.is_file() or not mock_dll.is_file():
+        return {"skipped": "native CLI or mock power plugin not available (development build only)"}
+
+    def run_once(replay: Path) -> dict:
+        station_obj = {
+            "schemav": 1,
+            "acquisition": {"backend": "raw_replay", "source": str(replay), "valid_bits": 16},
+            "devices": {
+                "mock_power": {
+                    "kind": "external-power",
+                    "connection": {"driver_path": str(mock_dll), "driver_id": "mock_power",
+                                   "driver_config": {}},
+                }
+            },
+        }
+        recipe = {
+            "schemav": 1,
+            "recipe_id": "hil-case-a-mock-power-write",
+            "limits": [],
+            "steps": [
+                {"id": "mock_rd1", "type": "power_read", "device": "mock_power", "channel": 1},
+                {"id": "mock_on", "type": "power_output", "device": "mock_power", "channel": 1,
+                 "enabled": True, "off_after_run": True},
+                {"id": "mock_rd2", "type": "power_read", "device": "mock_power", "channel": 1},
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            st_path = tmp_path / "station_mock_power.json"
+            st_path.write_text(json.dumps(station_obj, indent=2), encoding="utf-8")
+            rec_path = tmp_path / "run_mock_power.json"
+            rec_path.write_text(json.dumps(recipe, indent=2), encoding="utf-8")
+            cli_out = out_root / "case_a_mock_power_out"
+            proc = subprocess.run(
+                [str(cli_exe), "--run", "--station", str(st_path), "--recipe", str(rec_path),
+                 "--output", str(cli_out)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            _require(proc.returncode == 0,
+                     f"Mock power write --run failed ({proc.returncode}): "
+                     f"{proc.stdout}\n{proc.stderr}")
+            result = json.loads((cli_out / "result.json").read_text(encoding="utf-8"))
+        _require(result["run_status"] == "COMPLETED" and result["cleanup_status"] == 0,
+                 f"Mock power write result is not COMPLETED/0: "
+                 f"{result.get('run_status')}/{result.get('cleanup_status')}")
+        _require(result.get("command_ok") is True, "Mock power write did not acknowledge the write step")
+        return {"run_recipe": recipe, "station_schema": station_obj, "cli_result": result}
+
+    with raw_replay_source(raw_replay) as replay:
+        return run_once(replay)
 
 
 def run_case_a_it6332a_cli(cfg: dict, out_root: Path, raw_replay: Path | None = None) -> dict:
@@ -427,7 +499,15 @@ def main(argv=None):
         print("=== Case A: Native ir_run_recipe.exe ===")
         raw_override = Path(args.raw_source) if args.raw_source else None
         summary["case_a_cli"] = run_case_a_cli(cfg, hil_root, raw_replay=raw_override)
-        print("[PASS] Case A completed")
+        print("[PASS] Case A completed (read-only product power)")
+        # The native general power-write path is accepted only against the mock plugin: no product
+        # rail is switched outside the interlocked Station lifecycle.
+        summary["case_a_mock_power_write"] = run_case_a_mock_power_write(
+            cfg, hil_root, raw_replay=raw_override)
+        if summary["case_a_mock_power_write"].get("skipped"):
+            print(f"[SKIP] Mock power write: {summary['case_a_mock_power_write']['skipped']}")
+        else:
+            print("[PASS] Case A mock power write (pure simulation)")
 
         # Case B: Python Station HIL
         print("=== Case B: Python Station HIL ===")

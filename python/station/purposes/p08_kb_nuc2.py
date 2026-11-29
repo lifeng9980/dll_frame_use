@@ -36,15 +36,41 @@ def _rfpn_pct(image):
     return float(np.std(image) / abs(mean) * 100.0)
 
 
+def _conditions(ctx, *, frame_hz=25):
+    return (float(ctx.state.get("Gpol0", 1.0)), int(ctx.state.get("Tint0", 1000)))
+
+
+def _validated_cache(ctx, *, frame_hz=25):
+    """Shared-validator load of the operating point (no hardware access)."""
+    gpol, tint = _conditions(ctx, frame_hz=frame_hz)
+    return common.validate_operating_point_cache(
+        ctx, purpose_id=PURPOSE_ID, integration_us=tint, frame_hz=frame_hz, gpol_v=gpol,
+        expected_temperatures=common.OPERATING_POINT_TEMPERATURES_C,
+        expected_geometry=ctx.expected_geometry())
+
+
+def preflight(ctx):
+    """Validate the operating-point archive now (same contract as p10/p11).
+
+    A valid cache means a pure offline recompute; a missing/invalid one is refused before any
+    power-on unless the test strategy explicitly authorised on-site re-capture.
+    """
+    cached, status = _validated_cache(ctx)
+    if cached is not None:
+        return {"ok": True, "source": "state_npz", "op_npz": status.get("op_npz"),
+                "cache_measurement_class": (status.get("meta") or {}).get("measurement_class")}
+    return {"ok": False,
+            "reason": f"运行点缓存不可用: {status.get('cache_rejected_reason') or status.get('reason')}"}
+
+
 def _load_or_capture(ctx, *, frame_hz=25):
-    gpol = float(ctx.state.get("Gpol0", 1.0))
-    tint = int(ctx.state.get("Tint0", 1000))
-    # A cache is only reusable when its embedded conditions match this run exactly; otherwise
-    # NUC would be computed from stale integration/gpol/detector-profile data.
-    cached, cache_status = common.validate_operating_point_cache(
-        ctx, purpose_id=PURPOSE_ID, integration_us=tint, frame_hz=frame_hz, gpol_v=gpol)
+    gpol, tint = _conditions(ctx, frame_hz=frame_hz)
+    cached, cache_status = _validated_cache(ctx, frame_hz=frame_hz)
     if cached is not None:
         return cached["v1_mean"], cached["v2_mean"], "state_npz", cache_status
+    # Offline-first: a run already classified as a pure recompute must never capture on-site.
+    common.require_offline_evidence(
+        ctx, PURPOSE_ID, cache_status.get("cache_rejected_reason") or cache_status.get("reason"))
     captured = {}
     for key, temperature in (("v1", 20.0), ("v2", 35.0)):
         ctx.set_blackbody(temperature)

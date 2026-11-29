@@ -729,6 +729,197 @@ threading.Event().wait()
             admin._request("POST", "/admin/clear_isolation",
                            {"resource_type": "power", "device_id": target[0], "channel": target[1]})
 
+    # ------------------------------------------------------------------ dual-shared lease shutdown
+    # APP-C: the formal entry (`Station.safe_shutdown()`) against a **real BenchHub** + real
+    # `HubInstrumentPort` + simulated transports.  Ordering is asserted both at the instrument level
+    # (OFF commands) and at the lease level (retirement order).
+
+    class _CrossInstrument(It6332a):
+        """Transport-level fault injection for the simulated supplies."""
+
+        stuck_on = False
+        bad_readback = False
+
+        def handle(self, command):
+            text = command.strip().upper()
+            if self.bad_readback and text in (b"VOLT?", b"CURR?"):
+                return b"invalid\r\n"
+            if self.stuck_on and text == b"OUTP?":
+                return b"1\r\n"
+            return super().handle(command)
+
+    def _dual_shared_bench(self, *, ledger_name="dual", rails_on=True, release_mode="ok",
+                           extra_roles=None):
+        detector = self._power(self._CrossInstrument())
+        cooler_instrument = self._sim("cooler", "it6332a", self._CrossInstrument())
+        # Channel-1 setpoints must match the role rating (12 V / 2 A) before an ON is accepted.
+        cooler_instrument.voltage[:1] = [12.0]
+        cooler_instrument.current_limit[:1] = [2.0]
+        self._instruments = {"power": detector, "cooler": cooler_instrument}
+        events = []
+        detector.on_output_changed = (
+            lambda channel, enabled: events.append(("detector", enabled)))
+        cooler_instrument.on_output_changed = (
+            lambda channel, enabled: events.append(("cooler", enabled)))
+        dep = {"resource_type": "power", "device_id": "power", "channel": 1}
+        hub = self._hub(ledger=self.temp / f"{ledger_name}.json")
+        port = self._port(hub, "dual")
+        roles = {
+            "detector_power": {"device": "power", "channel": 1},
+            "cooler_power": {"device": "cooler", "channel": 1},
+        }
+        roles.update(extra_roles or {})
+        station = self._station(port, roles)
+        port.ensure_lease("power", "power", 1, shutdown_owner="software")
+        port.ensure_lease("power", "cooler", 1, shutdown_owner="software", depends_on=dep)
+        if rails_on:
+            station.output("cooler_power", True)
+            station.output("detector_power", True)
+        events.clear()
+        leases = []
+        real_release = port.release_role_leases
+
+        def release(role, device_id, channel=None, *, handoff_to="software"):
+            leases.append(role)
+            if role == "detector_power" and release_mode == "raise_before":
+                raise TimeoutError("detector lease retirement failed before the Hub call")
+            result = real_release(role, device_id, channel, handoff_to=handoff_to)
+            if role == "detector_power" and release_mode == "raise_after":
+                # The Hub completed the retirement (rail OFF + lease released), but the reply was
+                # lost: the Station cannot know the outcome.
+                raise TimeoutError("detector lease retirement reply lost")
+            return result
+
+        port.release_role_leases = release
+        return station, port, hub, events, leases
+
+    def test_dual_shared_shutdown_orders_detector_then_cooler_with_lease_retirement(self):
+        station, port, _hub, events, leases = self._dual_shared_bench()
+        result = station.safe_shutdown()
+        self.assertEqual(result["shutdown"], ["detector_power", "cooler_power"])
+        self.assertEqual(events, [("detector", False), ("cooler", False)],
+                         "必须先关探测器、再关制冷机（仪器级 OFF 顺序）")
+        self.assertEqual(leases, ["detector_power", "cooler_power"],
+                         "必须先退役探测器租约、再退役制冷机租约")
+        self.assertFalse(port.has_lease("power", "power", 1))
+        self.assertFalse(port.has_lease("power", "cooler", 1))
+
+    def test_detector_readback_failure_keeps_the_cooler_and_is_diagnosable(self):
+        station, port, _hub, events, leases = self._dual_shared_bench(ledger_name="read")
+        for instrument in self._instruments.values():
+            instrument.bad_readback = True
+        with self.assertRaisesRegex(RuntimeError, "detector_power"):
+            station.safe_shutdown()
+        self.assertEqual([event for event in events if event[0] == "cooler"], [],
+                         "探测器 OFF 未证实：制冷机不得下发 OFF")
+        self.assertTrue(port.has_lease("power", "cooler", 1),
+                        "制冷机租约必须保留（可恢复资源）")
+        self.assertNotIn("cooler_power", leases)
+
+    def test_lost_detector_lease_keeps_the_cooler_and_retains_recoverable_resources(self):
+        station, port, hub, events, leases = self._dual_shared_bench(ledger_name="lost")
+        instrument = self._instruments["power"]
+        instrument.drop_command = "CHAN:OUTP OFF"
+        instrument.drop_count = 10
+        # Owner lost authority without an OFF: retire the detector lease directly in the Hub.
+        with hub._lock:
+            entry = next(lease for lease in hub._leases.values()
+                         if lease.get("device_id") == "power" and lease.get("channel") == 1)
+            hub._retire(entry)
+        # The client-side cache also lost the lease (lapsed/evicted): no authority left to OFF it.
+        with port._lock:
+            port._leases.pop(("power", "power", 1), None)
+        self.assertFalse(port.has_lease("power", "power", 1),
+                         "本地租约缓存必须已失效（同步检查，避免与 Hub 心跳的时序竞争）")
+        with self.assertRaises(RuntimeError):
+            station.safe_shutdown()
+        self.assertEqual(events, [], "租约丢失不得被当作探测器已断电")
+        self.assertTrue(port.has_lease("power", "cooler", 1))
+
+    def test_safe_shutdown_keeps_best_effort_for_other_independent_roles(self):
+        aux = self._sim("aux", "it6332a", It6332a())
+        aux.voltage[:1] = [12.0]
+        aux.current_limit[:1] = [2.0]
+        aux_events = []
+        aux.on_output_changed = lambda channel, enabled: aux_events.append((channel, enabled))
+        station, port, _hub, _events, leases = self._dual_shared_bench(
+            ledger_name="aux", release_mode="raise_before",
+            extra_roles={"aux_power": {"device": "aux", "channel": 1, "mode": "managed"}})
+        station.config["devices"]["aux"]["shared"] = False  # independent rail, direct write
+        station.output("aux_power", True)
+        aux_events.clear()
+        with self.assertRaisesRegex(RuntimeError, "blocked_by_detector_power"):
+            station.safe_shutdown()
+        self.assertEqual(aux_events, [(1, False)],
+                         "独立其他角色仍应 best-effort 关断")
+        self.assertNotIn("cooler_power", leases)
+        self.assertTrue(port.has_lease("power", "cooler", 1))
+
+    def test_safe_shutdown_skips_cooler_when_detector_retirement_fails(self):
+        station, port, _hub, events, leases = self._dual_shared_bench(
+            ledger_name="retire-before", release_mode="raise_before")
+        with self.assertRaisesRegex(RuntimeError, "blocked_by_detector_power"):
+            station.safe_shutdown()
+        self.assertNotIn("cooler_power", leases, "同次收尾不得尝试制冷机 release")
+        self.assertEqual([event for event in events if event[0] == "cooler"], [],
+                         "同次收尾不得下发制冷机 OFF")
+        self.assertTrue(port.has_lease("power", "cooler", 1), "制冷机租约必须保留")
+
+    def test_safe_shutdown_skips_cooler_when_detector_retirement_result_is_unknown(self):
+        station, port, _hub, events, leases = self._dual_shared_bench(
+            ledger_name="retire-after", release_mode="raise_after")
+        with self.assertRaisesRegex(RuntimeError, "blocked_by_detector_power"):
+            station.safe_shutdown()
+        # The detector retirement did complete (rail off, lease gone), yet its result is unknown:
+        # the cooler must still not be attempted in this shutdown call.
+        self.assertIn(("detector", False), events)
+        self.assertNotIn("cooler_power", leases, "不得尝试制冷机 release")
+        self.assertEqual([event for event in events if event[0] == "cooler"], [])
+        self.assertTrue(port.has_lease("power", "cooler", 1))
+
+    def test_safe_shutdown_skips_cooler_when_the_detector_write_fails(self):
+        station, port, _hub, _events, leases = self._dual_shared_bench(ledger_name="write")
+        # Deterministic write failure: the simulated supply drops the channel-OFF command.
+        instrument = self._instruments["power"]
+        instrument.drop_command = "CHAN:OUTP OFF"
+        instrument.drop_count = 10
+        with self.assertRaises(RuntimeError):
+            station.safe_shutdown()
+        self.assertNotIn("cooler_power", leases)
+        self.assertTrue(port.has_lease("power", "cooler", 1))
+
+    def test_lease_release_failure_keeps_the_cooler(self):
+        station, port, _hub, events, leases = self._dual_shared_bench(ledger_name="release")
+        real_release = port.release_role_leases
+
+        def release(role, device_id, channel=None, *, handoff_to="software"):
+            if role == "detector_power":
+                raise RuntimeError("hub release rejected: 409")
+            return real_release(role, device_id, channel, handoff_to=handoff_to)
+
+        port.release_role_leases = release
+        with self.assertRaises(RuntimeError):
+            station.safe_shutdown()
+        self.assertEqual(events, [])
+        self.assertTrue(port.has_lease("power", "cooler", 1))
+
+    def test_symmetric_on_gate_and_power_preserving_rounds_issue_no_extra_off_on(self):
+        station, port, _hub, events, _leases = self._dual_shared_bench(
+            ledger_name="on", rails_on=False)
+        # Symmetric ON gate through the real Hub: detector before cooler is refused, no rail change.
+        with self.assertRaises(RuntimeError):
+            station.output("detector_power", True)
+        self.assertEqual(events, [], "制冷机未确认上电时不得给探测器上电")
+        station.output("cooler_power", True)
+        station.output("detector_power", True)
+        events.clear()
+        for _round in (1, 2):
+            self.assertTrue(station.verify_power_on("detector_power")["enabled"])
+            self.assertTrue(station.verify_power_on("cooler_power")["enabled"])
+        self.assertEqual(events, [], "保电重测每轮不得产生额外 OFF/ON")
+        self.assertTrue(port.has_lease("power", "power", 1))
+        self.assertTrue(port.has_lease("power", "cooler", 1))
+
     def test_app_shutdown_blocks_cooler_with_failed_or_transferred_detector(self):
         detector, cooler, dep, target, _ = self._power_group(False)
         hub = self._hub()
@@ -737,8 +928,11 @@ threading.Event().wait()
             "detector_power": {"device": "power", "channel": 1},
             "cooler_power": {"device": target[0], "channel": target[1]},
         })
-        station.output("detector_power", True)
+        # Symmetric ON gate: the detector may never be energized before a credible cooler ON.
+        with self.assertRaisesRegex(RuntimeError, "cooler_power"):
+            station.output("detector_power", True)
         station.output("cooler_power", True)
+        station.output("detector_power", True)
         with self.assertRaisesRegex(RuntimeError, "禁止关断"):
             station.output("cooler_power", False)
         detector.drop_command = "CHAN:OUTP OFF"
@@ -755,8 +949,8 @@ threading.Event().wait()
             "detector_power": {"device": "power", "channel": 1},
             "cooler_power": {"device": target[0], "channel": target[1]},
         }, run_dir="handoff-runs")
-        station.output("detector_power", True)
         station.output("cooler_power", True)
+        station.output("detector_power", True)
         station.pause()
         station.degrade_role("detector_power", "manual", operator="Alice", handoff_confirmed=True)
         with self.assertRaisesRegex(RuntimeError, "禁止关断"):

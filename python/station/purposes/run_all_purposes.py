@@ -18,8 +18,11 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Run the 13 production-test purposes in sequence")
     parser.add_argument("--only", default="", help="逗号分隔的目的编号，如 01,02,10")
     parser.add_argument("--cycle-each", action="store_true", help="每条独立上下电循环（默认行为，保留兼容）")
-    parser.add_argument("--target", choices=("live", "sim-fpa"), default="sim-fpa")
+    parser.add_argument("--target", choices=common.TARGETS, default="sim-fpa",
+                        help="live/hil/sim-fpa（hil = 真实台架 + 进程内仿真黑体，产物记为 HIL）")
     parser.add_argument("--profile", choices=("FPA", "component"), default="FPA")
+    parser.add_argument("--dut-id", default=None,
+                        help="本次运行的被测样件身份（透传给每条目的；换同型号样件必填）")
     parser.add_argument("--out-dir", default="runs/purposes")
     parser.add_argument("--state-file", default=None)
     parser.add_argument("--use-hub", action="store_true")
@@ -76,6 +79,8 @@ def main(argv=None, *, cancel_event=None, station=None):
             "--power-wait-s", str(args.power_wait_s),
             "--frames", str(args.frames),
         ]
+        if args.dut_id:
+            child_argv.extend(["--dut-id", str(args.dut_id)])
         if args.use_hub:
             child_argv.append("--use-hub")
         if args.fast:
@@ -136,6 +141,8 @@ def main(argv=None, *, cancel_event=None, station=None):
             "purpose_id": pid,
             "title": title,
             "status": summary.get("status"),
+            "measurement_class": (summary.get("meta") or {}).get("measurement_class"),
+            "blackbody_source": (summary.get("meta") or {}).get("blackbody_source"),
             "artifacts": summary.get("_artifacts_dir"),
         })
     suite = {
@@ -144,6 +151,7 @@ def main(argv=None, *, cancel_event=None, station=None):
             "profile": args.profile,
             "fast_mode": bool(args.fast),
             "use_hub": bool(args.use_hub),
+            "dut_id": args.dut_id,
             "cycle_each": True,
             "cancelled": bool(cancelled),
             "state_file": str(state_file),
@@ -160,9 +168,10 @@ def main(argv=None, *, cancel_event=None, station=None):
              f"- target: `{suite['meta']['target']}` / profile: `{suite['meta']['profile']}`"
              f" / fast: `{suite['meta']['fast_mode']}`",
              f"- status: `{suite['status']}`", "",
-             "| 目的 | 标题 | 状态 | 产物 |", "|---|---|---|---|"]
+             "| 目的 | 标题 | 状态 | 测量来源 | 产物 |", "|---|---|---|---|---|"]
     for item in results:
-        lines.append(f"| {item['purpose_id']} | {item['title']} | {item['status']} | `{item['artifacts']}` |")
+        lines.append(f"| {item['purpose_id']} | {item['title']} | {item['status']} | "
+                     f"{item.get('measurement_class') or '-'} | `{item['artifacts']}` |")
     (out_dir / "suite_report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print(f"[suite] {suite['status']} -> {path}", flush=True)
     if failure is not None:

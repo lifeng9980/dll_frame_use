@@ -47,9 +47,22 @@ def run(ctx):
     # The measurement id is generated *before* anything is written so both caches carry the same
     # provenance and a re-run can never overwrite this attempt's evidence.
     measurement_id = uuid.uuid4().hex
-    op_meta = common.build_operating_point_meta(ctx, integration_us=tint, frame_hz=frame_hz,
-                                                gpol_v=gpol, temperatures_c=points,
-                                                measurement_id=measurement_id)
+    # Measured (not nominal) readings travel with the cache: a recompute must be able to prove the
+    # thermal condition actually established at capture time.
+    actuals = {}
+    for key, item in results.items():
+        reading = item.get("blackbody") or {}
+        actual = common.finite_number(reading.get("mean_c"))
+        if actual is None:
+            actual = common.finite_number(reading.get("actual_c"))
+        if actual is None:
+            raise RuntimeError(f"p07 缺少 {key} 的实测黑体读数，拒绝写入可复用缓存: {reading!r}")
+        actuals[key] = actual
+    shape = maps["v1_mean"].shape
+    op_meta = common.build_operating_point_meta(
+        ctx, integration_us=tint, frame_hz=frame_hz, gpol_v=gpol, temperatures_c=points,
+        measurement_id=measurement_id, blackbody_actual_c=actuals,
+        geometry=[int(shape[0]), int(shape[1])])
     meta_json = json.dumps(op_meta, ensure_ascii=False, sort_keys=True)
     maps["meta_json"] = meta_json
     frames_payload["meta_json"] = meta_json

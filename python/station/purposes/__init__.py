@@ -23,6 +23,31 @@ PURPOSES = (
 
 PURPOSE_IDS = tuple(item[0] for item in PURPOSES)
 
+#: Blackbody dependency of each purpose, checked by ``common.purpose_preflight`` **before** any
+#: power-on or instrument write.  ``live`` runs without a real/manual blackbody role are refused
+#: for ``required`` purposes; ``analysis`` purposes may run from archived evidence only; and
+#: ``maintenance`` purposes never need a blackbody (shutdown must stay possible without one).
+BLACKBODY_DEPENDENCY = {
+    "p01": "required",     # 室温成像/RMS：黑体 20 °C 是流程条件
+    "p02": "required",     # 关断测试：按设定温差降温，需黑体条件
+    "p03": "required",     # 120 °C 测试
+    "p04": "required",     # Gpol 测试 70 °C
+    "p05": "required",     # 积分时间扫描 70 °C
+    "p06": "required",     # 半阱查找 20 °C
+    "p07": "required",     # 工作点 V1/Vm/V2
+    "p08": "analysis",     # KB 两点校正：有效运行点缓存时纯离线复算（与 p10/p11 同契约）
+    "p09": "required",     # 功耗：与图像同工况（20 °C）采样
+    "p10": "analysis",     # 国军标：有效运行点缓存时纯离线复算
+    "p11": "analysis",     # 3D 噪声：有效百帧缓存时纯离线复算
+    "p12": "required",     # 闪元测试 20 °C 成像
+    "p13": "maintenance",  # 停机：不因缺少黑体而阻塞
+}
+
+
+def blackbody_dependency(purpose_id):
+    """Dependency class for ``purpose_id`` (unknown ids are treated as ``required``)."""
+    return BLACKBODY_DEPENDENCY.get(str(purpose_id), "required")
+
 
 def purpose_module(purpose_id):
     for pid, module_name, _title, _temp in PURPOSES:

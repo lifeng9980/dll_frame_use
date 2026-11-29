@@ -85,7 +85,7 @@
 
 > 注：该次完整 10×100 HIL 运行于代码审查修复前的 `bf22202-dirty` / `07f78fa-dirty` 基线；后续审查修复完成后在 `1c5c7a3` / `a99d75f` 基线上已补跑全套 Release CTest、单测与实机只读 `--probe-live`。
 
-- **Case A（原生 CLI 与能力拦截）**：`ir_run_recipe.exe` 对不支持 `power_set` 的 DP100 / UDP6730 均在静态预检返回 `status=10 (IR_UNSUPPORTED)`；原生读取 DP100 / UDP6730 / DMM6500 成功且 `cleanup_status = IR_OK`。
+- **Case A（原生 CLI 与能力拦截，只读）**：`ir_run_recipe.exe` 对不支持 `power_set` 的 DP100 / UDP6730 均在静态预检返回 `status=10 (IR_UNSUPPORTED)`；`--run` 只做 `power_read`/`dmm_read`/`capture`（**不**下发 `power_output`/`power_set`，前后产品电源状态不变）并返回 `cleanup_status = IR_OK`。产品上下电只经受控 `Station`（Case B）。通用 native 电源写验收改在开发构建下用 `plugins/ir_test_power_driver.dll` 纯模拟进行。
 - **Case B1（双路主动上下电恢复）**：严格按顺序完成关断 → 上电 → 等待 4 s → 初始化恢复全 ACK。
 - **Case B2（模拟黑体失稳与重达稳顺序）**：注入失稳触发 `IR_WaitBlackbodyStable (7)` 超时；恢复达稳后实测首帧采集时间戳（`74845921000000 ns`）严格晚于稳定窗口完成时刻（`74845625000000 ns`，间隔 ~`296 ms`）。
 - **Case B3（10 批 × 100 帧实采与保电重测）**：

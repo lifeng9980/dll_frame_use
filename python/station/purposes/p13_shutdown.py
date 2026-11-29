@@ -13,13 +13,21 @@ TITLE = "停机"
 
 def run(ctx):
     standby_c = float(ctx.state.get("standby_c", 20.0))
-    reading = ctx.set_blackbody(standby_c)
+    # Shutdown is a maintenance action: never blocked by a missing/simulated/replay blackbody, and
+    # it never drives a non-real-time thermal source.  A real/manual blackbody is still put back to
+    # the standby setpoint; the ordered detector->cooler power-off below always runs.
+    source = ctx.blackbody_source_label()
+    reading = None
+    if source in ("real", "manual"):
+        reading = ctx.set_blackbody(standby_c)
     ctx.close_detector()
     return {
         "status": "ok",
         "standby_c": standby_c,
         "blackbody_set": reading,
-        "note": "按流程表不等待黑体达稳；断电顺序由 power_cycle_audit 记录（先探测器后制冷机）",
+        "blackbody_source": source,
+        "note": "按流程表不等待黑体达稳；黑体缺失/非实时来源时跳过待机设定而不阻塞停机；"
+                "断电顺序由 power_cycle_audit 记录（先探测器后制冷机）",
     }
 
 

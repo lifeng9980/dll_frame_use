@@ -91,6 +91,38 @@ def __getattr__(name):
 
 POWER_DRIVERS = {"it6332a", "udp6730", "external-power"}
 
+#: Approved ``IR_CloseDevice`` status contract (SDK package >= verify-20261129-010208-181).
+#: Decided strictly by the numeric status -- the error text is never parsed.
+CLOSE_DEVICE_OK = 0
+CLOSE_DEVICE_BAD_ARGUMENT = 2
+CLOSE_DEVICE_INVALID_HANDLE = 5
+CLOSE_DEVICE_IO_ERROR = 6
+CLOSE_DEVICE_BUSY = 9
+#: Handle consumed: OK (closed), IO_ERROR (consumed, physical state unknown), INVALID_HANDLE.
+CLOSE_DEVICE_EVICT_STATUSES = (CLOSE_DEVICE_OK, CLOSE_DEVICE_IO_ERROR, CLOSE_DEVICE_INVALID_HANDLE)
+#: Handle still valid: BAD_ARGUMENT (no side effect) and BUSY (same handle after the owner exits).
+CLOSE_DEVICE_RETAIN_STATUSES = (CLOSE_DEVICE_BAD_ARGUMENT, CLOSE_DEVICE_BUSY)
+
+
+class DeviceCloseError(RuntimeError):
+    """Non-OK ``IR_CloseDevice`` outcome, classified strictly by the official numeric status.
+
+    ``status`` is ``None`` when the loaded package predates the 5-code contract (no
+    ``SdkCallError.status``) or when the exception is not an SDK status error: those are handled
+    conservatively (handle retained, never treated as closed/off).
+    ``evicted`` reports whether the cached handle was consumed by the call.
+    ``status == IR_IO_ERROR`` means the *physical* device state is unknown -- callers must go
+    through the existing fail-closed cleanup path and must never use it as proof of OFF.
+    """
+
+    def __init__(self, device_id, *, status=None, evicted=False, text=""):
+        self.device_id = device_id
+        self.status = status
+        self.evicted = bool(evicted)
+        label = "unknown-status" if status is None else f"status={status}"
+        super().__init__(f"IR_CloseDevice({device_id!r}) failed [{label}]: {text}")
+
+
 
 def _validate_blackbody_params(target_c, tolerance_c=None, stable_window_ms=None, timeout_ms=None):
     if isinstance(target_c, bool) or not isinstance(target_c, (int, float)) or not math.isfinite(float(target_c)):
@@ -191,15 +223,45 @@ class Bench:
                     self._payloads()[device_id] = payload
             return handle
 
+    @staticmethod
+    def close_status(error):
+        """Official numeric ``SdkCallError.status`` only; ``None`` for legacy/unknown errors."""
+        status = getattr(error, "status", None)
+        if isinstance(status, bool) or not isinstance(status, int):
+            return None
+        return status
+
+    def _forget_device(self, device_id):
+        with self._lock():
+            self.handles.pop(device_id, None)
+            self._payloads().pop(device_id, None)
+
     def close_device(self, device_id):
-        """Close and evict one cached device handle (idempotent; returns whether one existed)."""
+        """Close one cached handle, deciding strictly by the ``IR_CloseDevice`` status contract.
+
+        Returns ``True`` when the handle was closed (``IR_OK``) and ``False`` when nothing was
+        cached.  Every other outcome raises :class:`DeviceCloseError`:
+
+        * ``IR_IO_ERROR`` / ``IR_INVALID_HANDLE`` -> the handle is consumed: evict it (never as OFF);
+        * ``IR_BUSY`` / ``IR_BAD_ARGUMENT`` -> keep the same handle + payload for a retry;
+        * unknown status / legacy error without ``SdkCallError.status`` -> keep it (conservative).
+        """
         with self._device_lock(device_id):
             with self._lock():
-                handle = self.handles.pop(device_id, None)
-                self._payloads().pop(device_id, None)
-            if handle is not None:
+                handle = self.handles.get(device_id)
+            if handle is None:
+                return False
+            try:
                 self.call("IR_CloseDevice", handle)
-            return handle is not None
+            except Exception as error:
+                status = self.close_status(error)
+                evict = status in CLOSE_DEVICE_EVICT_STATUSES
+                if evict:
+                    self._forget_device(device_id)
+                raise DeviceCloseError(device_id, status=status, evicted=evict,
+                                       text=str(error)) from error
+            self._forget_device(device_id)
+            return True
 
     def apply(self, frames, progress, device_id, device_cfg):
         with self._device_lock(device_id):
@@ -495,14 +557,7 @@ class Bench:
             dev_ids = list(self.handles.keys())
         for dev_id in dev_ids:
             try:
-                with self._device_lock(dev_id):
-                    with self._lock():
-                        handle = self.handles.get(dev_id)
-                    if handle is not None:
-                        self.call("IR_CloseDevice", handle)
-                        with self._lock():
-                            self.handles.pop(dev_id, None)
-                            self._payloads().pop(dev_id, None)
+                self.close_device(dev_id)
             except RuntimeError as error:
                 errors.append(str(error))
         if errors:
