@@ -1644,6 +1644,22 @@ class BlockingIoCancelLatency(unittest.TestCase):
         self.assertTrue(self.station.write_uncertain, "部分初始化后必须保持 write_uncertain")
         self.assertEqual(self.station.state, "AWAITING_RETEST_DECISION")
 
+    def test_cancel_event_set_during_timing_encoding_prevents_the_write(self):
+        profile = json.loads(Path(self.config["profile"]).read_text(encoding="utf-8"))
+        cancelled = threading.Event()
+        encode = station_core.commands
+
+        def encode_and_cancel(*args, **kwargs):
+            wire = encode(*args, **kwargs)
+            cancelled.set()
+            return wire
+
+        with patch.object(station_core, "commands", side_effect=encode_and_cancel):
+            with self.assertRaises(station_core.PurposeCancelledError):
+                self.station.apply_timing(self.config["settings"], profile, cancel_event=cancelled)
+        self.assertFalse(any(call[0] == "apply" for call in self.bench.calls))
+        self.assertFalse(self.station.write_uncertain)
+
     def test_second_writer_is_excluded_while_a_register_write_blocks(self):
         """Moving I/O out of the state lock must not open a second concurrent writer.
 
@@ -3766,6 +3782,234 @@ class HealthSessionEvidence(unittest.TestCase):
                 health = station.power_session_health()
                 self.assertFalse(health["healthy"], f"{name} 必须拒绝: {health}")
                 self.assertTrue(health["reason"], f"{name} 必须给出原因")
+
+
+class StationRunWriteGate(unittest.TestCase):
+    """Safety gates and owner cancellation before Station.run writes registers."""
+
+    def setUp(self):
+        temp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.config = _ownership_config(temp)
+        self.config["steps"] = ["timing", "sample"]
+        Path(self.config["profile"]).write_text('{"schema_version":1,"detector":{"id":"test"}}',
+                                               encoding="utf-8")
+        self.bench = _RecordingBench()
+        self.bench.rails = {1: {"enabled": True, "set_voltage": 12.0, "set_current": 2.0,
+                                "voltage": 12.0, "current": 0.25},
+                            2: {"enabled": True, "set_voltage": 12.0, "set_current": 2.0,
+                                "voltage": 12.0, "current": 0.30}}
+        self.station = station_core.Station(self.config, lambda _m: None)
+        self.station.sdk = self.bench
+        self.addCleanup(setattr, self.station, "sdk", None)
+        self.addCleanup(setattr, self.station, "_measure_owner", None)
+
+    def _run_once(self):
+        return self.station.run(self.config["steps"], self.config["settings"],
+                                self.config["profile"], archive_raw=False)
+
+    def test_run_refuses_register_writes_while_write_uncertain(self):
+        self.station.write_uncertain = True
+        self.bench.calls.clear()
+        with self.assertRaises(RuntimeError):
+            self._run_once()
+        self.assertEqual([c for c in self.bench.calls if c[0] == "apply"], [],
+                         f"写未确认时不得再写寄存器: {self.bench.calls}")
+
+    def test_run_does_not_write_registers_with_the_detector_rail_off(self):
+        self.bench.rails[1] = {"enabled": False, "set_voltage": 12.0, "set_current": 2.0,
+                               "voltage": 0.0, "current": 0.0}
+        self.bench.calls.clear()
+        with self.assertRaises(RuntimeError):
+            self._run_once()
+        self.assertEqual([c for c in self.bench.calls if c[0] == "apply"], [],
+                         f"探测器未上电时不得写寄存器: {self.bench.calls}")
+
+    def test_boot_wait_can_be_stopped_by_the_owner(self):
+        waiting = threading.Event()
+        outcome = {}
+
+        def signal_boot_wait(message):
+            if message.startswith("等待探测器上电启动"):
+                waiting.set()
+
+        self.station.log = signal_boot_wait
+
+        def worker():
+            self.station.detector_ready_after = time.monotonic() + 2.0
+            try:
+                self._run_once()
+                outcome["result"] = "returned"
+            except BaseException as error:  # noqa: BLE001
+                outcome["error"] = error
+                outcome["at"] = time.monotonic()
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        self.assertTrue(waiting.wait(3), "必须先进入启动窗口")
+        stopped_at = time.monotonic()
+        self.assertTrue(self.station.request_stop(), "启动窗口期间停止必须被接受")
+        thread.join(10)
+        self.assertFalse(thread.is_alive())
+        self.assertIsInstance(outcome.get("error"), station_core.PurposeCancelledError, repr(outcome))
+        self.assertLess(outcome["at"] - stopped_at, 1.0,
+                        "停止必须在启动窗口内生效，而不是等满整个窗口")
+        self.assertFalse(any(call[0] == "apply" for call in self.bench.calls))
+
+
+    def test_failed_write_stays_running_until_the_attempt_is_archived(self):
+        """F10: RUNNING is kept until the archive; only then may the state become
+        AWAITING_RETEST_DECISION, and the original OSError must survive."""
+        station, bench = self.station, self.bench
+        token = station.begin_measurement("init", enter_running=True)
+        try:
+            station.detector_ready_after = 0.0
+            station.initialize_detector(self.config["steps"], self.config["settings"],
+                                        json.loads(Path(self.config["profile"])
+                                                   .read_text(encoding="utf-8")),
+                                        dut_id="DUT-1")
+        finally:
+            station.end_measurement(token)
+        seen = {}
+
+        def failing_apply(wire, log, device_id, device_cfg):
+            raise OSError("wire fault")
+
+        bench.apply = failing_apply
+        original_archive = station._archive_result
+
+        def archive_spy(*args, **kwargs):
+            seen["state_at_archive"] = station.state
+            return original_archive(*args, **kwargs)
+
+        station._archive_result = archive_spy
+        with self.assertRaises(OSError) as caught:
+            station.run(["timing"], self.config["settings"], self.config["profile"],
+                        archive_raw=False)
+        self.assertEqual(seen.get("state_at_archive"), "RUNNING",
+                         f"归档时仍必须是 RUNNING: {seen}")
+        self.assertIn("wire fault", str(caught.exception), "原始 OSError 不得被替换")
+        self.assertEqual(station.state, "AWAITING_RETEST_DECISION")
+        self.assertTrue(station.write_uncertain)
+        self.assertIsNone(station._init_evidence, "写失败必须使旧初始化证据失效")
+
+    def test_run_waits_out_the_detector_boot_window_before_writing(self):
+        deadline = time.monotonic() + 0.6
+        self.station.detector_ready_after = deadline
+        written = []
+
+        def recording_apply(wire, log, device_id, device_cfg):
+            written.append(time.monotonic())
+
+        def stop_after_register_writes(*args, **kwargs):
+            raise RuntimeError("capture reached after register writes")
+
+        self.bench.apply = recording_apply
+        self.bench.capture = stop_after_register_writes
+        with self.assertRaisesRegex(RuntimeError, "capture reached after register writes"):
+            self._run_once()
+        self.assertEqual(len(written), len(self.config["steps"]))
+        self.assertTrue(all(timestamp >= deadline for timestamp in written))
+
+
+class RunWriteEvidenceProbe(unittest.TestCase):
+    """S06 probe: do ``Station.run`` register writes invalidate the initialisation evidence that a
+    later healthy reacquire trusts?"""
+
+    def setUp(self):
+        temp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.config = _ownership_config(temp)
+        self.config["steps"] = ["timing", "sample"]
+        Path(self.config["profile"]).write_text('{"schema_version":1,"detector":{"id":"test"}}',
+                                               encoding="utf-8")
+        self.bench = _RecordingBench()
+        self.bench.rails = {1: {"enabled": True, "set_voltage": 12.0, "set_current": 2.0,
+                                "voltage": 12.0, "current": 0.25},
+                            2: {"enabled": True, "set_voltage": 12.0, "set_current": 2.0,
+                                "voltage": 12.0, "current": 0.30}}
+        self.bench.handles = {"det": object()}
+        self.station = station_core.Station(self.config, lambda _m: None)
+        self.station.sdk = self.bench
+        self.addCleanup(setattr, self.station, "sdk", None)
+        self.addCleanup(setattr, self.station, "_measure_owner", None)
+        self.profile = json.loads(Path(self.config["profile"]).read_text(encoding="utf-8"))
+        token = self.station.begin_measurement("init")
+        try:
+            self.station.detector_ready_after = 0.0
+            self.station.initialize_detector(self.config["steps"], self.config["settings"],
+                                             self.profile, dut_id="DUT-1")
+        finally:
+            self.station.end_measurement(token)
+
+    def _run(self, *, steps=None, settings=None):
+        try:
+            _pixels, report, _attempt = self.station.run(
+                steps if steps is not None else self.config["steps"],
+                settings or self.config["settings"],
+                self.config["profile"], archive_raw=False)
+            return {"report": report}
+        except BaseException as error:  # noqa: BLE001
+            return {"error": error}
+
+    def _assert_evidence_invalidated(self):
+        health = self.station.power_session_health(expected_dut_id="DUT-1")
+        self.assertFalse(health["healthy"],
+                         f"run 写寄存器后旧初始化证据必须失效: {health}")
+        self.assertIn("初始化", health["reason"] or "")
+
+    def test_run_with_different_settings_invalidates_the_init_evidence(self):
+        self.bench.calls.clear()
+        self._run(settings={**self.config["settings"], "integration_us": 4321})
+        self.assertEqual(sum(call[0] == "apply" for call in self.bench.calls), 2)
+        self._assert_evidence_invalidated()
+        self.assertFalse(self.station.write_uncertain)
+
+    def test_run_with_a_partial_step_list_invalidates_the_init_evidence(self):
+        self.bench.calls.clear()
+        self._run(steps=["timing"], settings={**self.config["settings"], "integration_us": 4321})
+        self.assertEqual(sum(call[0] == "apply" for call in self.bench.calls), 1)
+        self._assert_evidence_invalidated()
+
+    def test_cancel_between_two_steps_still_invalidates_the_evidence(self):
+        def cancel_after_first(wire, log, device_id, device_cfg):
+            self.bench.calls.append(("apply", [code for code, _p in wire]))
+            self.station.request_stop()
+
+        self.bench.apply = cancel_after_first
+        self.bench.calls.clear()
+        out = self._run()
+        self.assertIsInstance(out.get("error"), station_core.PurposeCancelledError)
+        self.assertEqual(sum(call[0] == "apply" for call in self.bench.calls), 1)
+        self._assert_evidence_invalidated()
+
+    def test_stop_accepted_before_first_write_keeps_the_init_evidence(self):
+        self.bench.calls.clear()
+        accepted = []
+
+        def stop_before_write(message):
+            if message == station_core.STEPS["timing"]:
+                accepted.append(self.station.request_stop())
+
+        self.station.log = stop_before_write
+        out = self._run()
+        self.assertEqual(accepted, [True])
+        self.assertIsInstance(out.get("error"), station_core.PurposeCancelledError)
+        self.assertFalse(any(call[0] == "apply" for call in self.bench.calls))
+        self.assertTrue(self.station.power_session_health(expected_dut_id="DUT-1")["healthy"])
+
+    def test_pure_capture_keeps_the_evidence(self):
+        """No register writes -> the initialisation evidence must stay valid."""
+        import numpy as np
+
+        self.bench.apply = lambda *_a, **_k: self.fail("不得写寄存器")
+
+        def fake_capture(frames, discard):
+            return (np.zeros((int(frames), 4, 4), dtype=np.uint16), [], (0.0, 0.0), 1)
+
+        self.bench.capture = fake_capture
+        out = self._run(steps=[])
+        self.assertIn("report", out, f"纯捕获运行必须成功: {out.get('error')!r}")
+        self.assertTrue(self.station.power_session_health(expected_dut_id="DUT-1")["healthy"],
+                        "无寄存器写的运行不得使初始化证据失效")
 
 
 

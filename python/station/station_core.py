@@ -1268,11 +1268,34 @@ class Station:
         _check_cancel(cancel_event)
         self.raise_if_cancelled()
 
-    def _mark_write_uncertain(self):
-        """Fail closed: an ambiguous detector write needs an operator retest decision."""
+    def _apply_step(self, step, wire, *, log, det_id, det_cfg, cancel_event=None,
+                    invalidate_init_evidence=False, mark_state=True):
+        """Admit a register write under the state lock, then execute the I/O outside it."""
+        with self._op_lock:
+            _check_cancel(cancel_event)
+            self.raise_if_cancelled()
+            if invalidate_init_evidence:
+                self._init_evidence = None
+            self.applied.pop(step, None)
+        try:
+            self.bench().apply(wire, log, det_id, det_cfg)
+        except Exception:
+            with self._op_lock:
+                # ``mark_state=False`` keeps the outer state machine (e.g. ``run``'s RUNNING until
+                # the attempt is archived); the flag alone is what the caller acts on.
+                self._mark_write_uncertain(transition=mark_state)
+            raise
+        record = [[code, payload.hex()] for code, payload in wire]
+        with self._op_lock:
+            self.applied[step] = record
+        return record
+
+    def _mark_write_uncertain(self, *, transition=True):
+        """Fail closed: flag an ambiguous detector write (optionally move the outer state)."""
         self.write_uncertain = True
         self._init_evidence = None
-        self.state = "AWAITING_RETEST_DECISION"
+        if transition:
+            self.state = "AWAITING_RETEST_DECISION"
 
     def _power_on_state(self, role_name):
         """Mode-appropriate ON-state evidence (``None`` when the role is not bound to a supply)."""
@@ -1350,32 +1373,21 @@ class Station:
         # stays registrable and is honoured at the commit point below.
         self._require_detector_write_ready(cancel_event, "执行探测器初始化")
         self._require_power_on("cooler_power")
-        for index, step in enumerate(provided_steps):
+        for step in provided_steps:
             # Consume both cancel sources at every step boundary: a stop accepted while the
             # previous step was in flight must block the next serial write.  A partially written
             # list keeps ``write_uncertain`` (the register state is no longer known).
-            if cancel_event is not None and cancel_event.is_set():
-                if index > 0 or written:
-                    with self._op_lock:
-                        self._mark_write_uncertain()
-                raise PurposeCancelledError("操作员已取消当前目的")
             try:
+                _check_cancel(cancel_event)
                 self.raise_if_cancelled()
+                wire = commands(step, dict(settings or {}), profile_data)
+                self._apply_step(step, wire, log=log, det_id=det_id, det_cfg=det_cfg,
+                                 cancel_event=cancel_event)
             except PurposeCancelledError:
-                if index > 0 or written:
+                if written:
                     with self._op_lock:
                         self._mark_write_uncertain()
                 raise
-            wire = commands(step, dict(settings or {}), profile_data)
-            try:
-                self.bench().apply(wire, log, det_id, det_cfg)
-            except Exception:
-                with self._op_lock:
-                    self.applied.pop(step, None)
-                    self._mark_write_uncertain()
-                raise
-            with self._op_lock:
-                self.applied[step] = [[code, payload.hex()] for code, payload in wire]
             written.append(step)
         with self._op_lock:
             self.write_uncertain = False
@@ -1461,17 +1473,8 @@ class Station:
         # Interlock before payload encoding so an OFF/booting rail is refused before anything else.
         self._require_detector_write_ready(cancel_event, "写入 timing")
         wire = commands("timing", dict(settings or {}), profile_data)
-        self.raise_if_cancelled()
-        try:
-            self.bench().apply(wire, log, det_id, det_cfg)
-        except Exception:
-            with self._op_lock:
-                self.applied.pop("timing", None)
-                self._mark_write_uncertain()
-            raise
-        with self._op_lock:
-            self.applied["timing"] = [[code, payload.hex()] for code, payload in wire]
-            return self.applied["timing"]
+        return self._apply_step("timing", wire, log=log, det_id=det_id, det_cfg=det_cfg,
+                                cancel_event=cancel_event)
 
     def capture_measurement(self, frames, discard, *, sample_std=0, keep_pixels=True):
         """Capture one batch with the power interlock (``keep_pixels=False`` is zero-copy).
@@ -2331,7 +2334,15 @@ class Station:
                 remaining = self.detector_ready_after - time.monotonic()
                 if remaining > 0:
                     self.log(f"等待探测器上电启动 {remaining:.1f} 秒")
-                    time.sleep(remaining)
+                    # The boot wait must be owner-cancellable: a bare sleep would swallow a stop for
+                    # the whole window (the register write is only allowed after this gate).
+                    deadline = time.monotonic() + remaining
+                    while True:
+                        self.raise_if_cancelled()
+                        left = deadline - time.monotonic()
+                        if left <= 0:
+                            break
+                        time.sleep(min(0.05, left))
                 self.pending_discard = settings["discard"]
 
             bb_spec = blackbody_target or self.config.get("blackbody_target")
@@ -2408,20 +2419,24 @@ class Station:
             for step, frames in wire:
                 # A stop requested between native calls must end the run, not be forgotten.
                 self.raise_if_cancelled()
-                self.applied.pop(step, None)
                 event(STEPS[step])
+                # Event delivery can accept a stop. Recheck before admitting the write and
+                # invalidate the old evidence only once the write is admitted.
+                det_role = self.config["roles"]["detector"]
+                det_id = det_role["device"]
+                det_cfg = self.config["devices"][det_id]
                 try:
-                    det_role = self.config["roles"]["detector"]
-                    det_id = det_role["device"]
-                    self.bench().apply(frames, event, det_id, self.config["devices"][det_id])
+                    self._apply_step(step, frames, log=event, det_id=det_id, det_cfg=det_cfg,
+                                     invalidate_init_evidence=True, mark_state=False)
+                except PurposeCancelledError:
+                    report["write_uncertain"] = self.write_uncertain
+                    raise
                 except Exception:
-                    # Fail closed on write_uncertain ONLY: the state machine stays RUNNING until
+                    # Same fail-closed mark as the primitive; the state machine stays RUNNING until
                     # result.json is archived (the finally block owns the transition).
-                    self.write_uncertain = True
                     report["write_uncertain"] = True
                     report["failure_category"] = "detector_write_uncertain"
                     raise
-                self.applied[step] = [[code, payload.hex()] for code, payload in frames]
             if wire:
                 report["command_ok"] = True
                 self.write_uncertain = False
