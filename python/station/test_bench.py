@@ -247,11 +247,6 @@ class CloseDeviceAgainstInstalledSdk(unittest.TestCase):
         self.assertEqual(raised.status, bench_module.CLOSE_DEVICE_INVALID_HANDLE)
 
 
-
-if __name__ == "__main__":
-    unittest.main()
-
-
 class ArchiveRoundTripAgainstReplay(unittest.TestCase):
     """App-written RAW16 archive must stay replay-readable by the same SDK package.
 
@@ -298,6 +293,73 @@ class ArchiveRoundTripAgainstReplay(unittest.TestCase):
             },
         }), encoding="utf-8")
         return str(profile)
+
+    def test_case_a_direct_dual_channel_capture_never_writes_instruments(self):
+        from unittest.mock import Mock
+
+        import numpy as np
+
+        from station_core import Station
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = {"frames": 2, "discard": 0}
+            cfg = {
+                "sdk_dir": str(default_sdk_dir()),
+                "raw_source": str(self._raw_source(root)),
+                "output_dir": str(root / "runs"),
+                "allow_simulated_capture": True,
+                "capture_requires_detector_power": True,
+                "roles": {
+                    "detector_power": {"device": "supply", "channel": 1, "mode": "managed"},
+                    "cooler_power": {"device": "supply", "channel": 2, "mode": "managed"},
+                    "dmm": {"device": "meter", "mode": "managed"},
+                },
+                "devices": {
+                    "supply": {"driver": "it6332a", "connection": {}},
+                    "meter": {"driver": "dmm6500", "connection": {}},
+                },
+            }
+            bench = Bench(cfg)
+            bench.open_device = Mock(side_effect=AssertionError("offline test opened an instrument"))
+            bench.apply = Mock(side_effect=AssertionError("read-only test applied registers"))
+            bench.read_dmm = Mock(return_value=0.6125)
+            bench.read_power = Mock(side_effect=lambda _id, _cfg, channel: {
+                "enabled": True, "voltage": 12.0, "current": {1: 0.25, 2: 0.50}[channel],
+            })
+            station = Station(cfg, lambda _message: None)
+            station.sdk = bench
+            roles = ("detector_power", "cooler_power")
+
+            def read_rails():
+                return {role: station.supply(role).read() for role in roles}
+
+            try:
+                before = read_rails()
+                self.assertEqual([before[role]["current"] for role in roles], [0.25, 0.50])
+                frame, report, attempt = station.run(
+                    [], settings, self._profile(root), read_dmm=True, archive_raw=False)
+                self.assertEqual(before, read_rails())
+            finally:
+                station.close()
+
+            self.assertEqual(
+                [(call.args[0], call.args[2]) for call in bench.read_power.call_args_list],
+                [("supply", 1), ("supply", 2), ("supply", 1), ("supply", 1), ("supply", 2)],
+            )
+            bench.read_dmm.assert_called_once_with("meter", cfg["devices"]["meter"])
+            bench.open_device.assert_not_called()
+            bench.apply.assert_not_called()
+            self.assertIsNone(station._hub_port)
+            self.assertEqual(station.state, "CLOSED")
+            np.testing.assert_array_equal(frame, np.arange(16, 32, dtype=np.uint16).reshape(4, 4))
+            archived = json.loads((attempt / "result.json").read_text(encoding="utf-8"))
+            for result in (report, archived):
+                self.assertEqual(result["status"], "ok")
+                self.assertEqual(result["valid_frames"], 2)
+                self.assertEqual(result["dmm_voltage_v"], 0.6125)
+                self.assertFalse(result["raw_archived"])
+            self.assertFalse((attempt / "frames.raw").exists())
 
     def test_app_archive_is_replay_readable(self):
         import csv
@@ -358,3 +420,7 @@ class ArchiveRoundTripAgainstReplay(unittest.TestCase):
             finally:
                 reader.close_camera()
                 reader.close()
+
+
+if __name__ == "__main__":
+    unittest.main()
