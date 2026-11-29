@@ -1,14 +1,17 @@
 """p07 工作点测试：25 Hz、Gpol0/Gpol1、Tint0/Tint1，依次稳态采集 35/27.5/20 °C 并保存轻量缓存。"""
 try:
-    from purposes import common
+    from purposes import artifacts, common
 except ImportError:  # direct script execution
     import pathlib
     import sys
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-    from purposes import common
+    from purposes import artifacts, common
 
 import json
+from pathlib import Path
 import uuid
+
+import numpy as np
 
 PURPOSE_ID = "p07"
 TITLE = "工作点测试"
@@ -40,6 +43,82 @@ def _validate_single_point(value):
         raise ValueError(
             f"p07 只支持 20.0 °C 检查点恢复，实际请求 {number!r}；不支持任意温度游标")
     return number
+
+
+def validate_checkpoint(ctx, restart_point):
+    """Resolve and validate the complete published evidence required for 20 °C re-capture."""
+    try:
+        records, _schema = artifacts.read_state_commit(ctx.state.path)
+    except Exception as err:
+        raise RuntimeError(f"无法读取已发布的工作点证据: {err}") from err
+    record = records.get(PURPOSE_ID) or {}
+    if not record.get("attempt_id"):
+        raise RuntimeError("没有已发布的完整 P07 工作点证据，拒绝单点恢复（不做全扫回退）")
+    attempt_dir, summary_path, record, source = artifacts.resolve_committed(
+        ctx.state.path, PURPOSE_ID, purpose_dir=ctx.out_dir(PURPOSE_ID))
+    if source != "state_commit":
+        raise RuntimeError("已发布的工作点不是本状态域的提交证据，拒绝单点恢复")
+    payload = json.loads(Path(summary_path).read_text(encoding="utf-8"))
+    if payload.get("status") not in ("ok", "skipped") or payload.get("partial"):
+        raise RuntimeError("已发布的工作点不是一次成功的完整测量，拒绝单点恢复")
+    prior_record = {**record, "attempt_id": record.get("attempt_id"),
+                    "summary_path": str(summary_path),
+                    "station_config_hash": record.get("station_config_hash")
+                    or (payload.get("meta") or {}).get("station_config_hash")}
+    # The measurement identity must agree across the frozen sources (record / state / summary /
+    # archive) -- never be taken from the very NPZ being validated.
+    summary_meta = (payload.get("meta") or {}) if isinstance(payload, dict) else {}
+    candidates = {"record": record.get("measurement_id"),
+                  "summary": summary_meta.get("measurement_id")
+                  or payload.get("cache", {}).get("measurement_id"),
+                  "state": ctx.state.get("op_measurement_id")}
+    if any(not value for value in candidates.values()):
+        raise RuntimeError(f"工作点测量身份不完整 {candidates}，拒绝单点恢复")
+    if len({str(value) for value in candidates.values()}) != 1:
+        raise RuntimeError(f"工作点测量身份不一致 {candidates}，拒绝单点恢复")
+    record_measurement_id = str(candidates["record"])
+    op_path = Path(str(record.get("op_npz") or ""))
+    if (not str(record.get("attempt_dir") or "").strip()
+            or not op_path.resolve().is_relative_to(attempt_dir.resolve())):
+        raise RuntimeError("工作点 NPZ 不在所验证的 attempt 目录下，拒绝单点恢复")
+    if not op_path.is_file():
+        raise RuntimeError("已发布的工作点 NPZ 不存在，拒绝单点恢复")
+    try:
+        with np.load(op_path, allow_pickle=False) as data:
+            archived_meta, meta_error = common._parse_operating_point_meta(data)
+    except Exception as err:
+        raise RuntimeError(f"已发布的工作点归档不可读（{err}），拒绝单点恢复") from err
+    if meta_error or not isinstance(archived_meta, dict):
+        raise RuntimeError(f"已发布的工作点 meta 不可读（{meta_error}），拒绝单点恢复")
+    for key in ("integration_us", "frame_hz", "gpol_v"):
+        if archived_meta.get(key) is None:
+            raise RuntimeError(f"已发布的工作点缺少采集条件 {key}，拒绝单点恢复")
+    maps, status = common.load_operating_point(
+        ctx, integration_us=int(archived_meta["integration_us"]),
+        frame_hz=int(archived_meta["frame_hz"]), gpol_v=float(archived_meta["gpol_v"]),
+        keys=("v1_mean", "v2_mean", "vm_mean"),
+        expected_temperatures=common.OPERATING_POINT_TEMPERATURES_C,
+        expected_measurement_id=record_measurement_id,
+        expected_geometry=ctx.expected_geometry(),
+        cache_path=record.get("op_npz"))
+    if maps is None or not status.get("accepted"):
+        raise RuntimeError(
+            f"已发布的工作点归档未通过校验（{status.get('reason')}），拒绝单点恢复")
+    meta = status.get("meta") or archived_meta
+    if str(meta.get("measurement_id")) != record_measurement_id:
+        raise RuntimeError("工作点归档的测量身份与记录不一致，拒绝单点恢复")
+    conditions = {"gpol_v": float(archived_meta["gpol_v"]),
+                  "integration_us": int(archived_meta["integration_us"]),
+                  "frame_hz": int(archived_meta["frame_hz"])}
+    for key in ("gpol_v", "integration_us", "frame_hz"):
+        declared = getattr(restart_point, key, None)
+        if declared is not None and (
+                float(declared) != float(conditions[key]) if key == "gpol_v"
+                else int(declared) != int(conditions[key])):
+            raise ValueError(
+                f"RestartPoint.{key}={declared!r} 与已发布工作点 {conditions[key]!r} 不一致")
+    prior_record["conditions"] = conditions
+    return prior_record
 
 
 def run(ctx, *, checkpoint=None, prior=None):

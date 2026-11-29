@@ -250,8 +250,6 @@ def evaluate_dmm_stability(samples, *, profile="FPA", fast=False, tail_points=No
 
 # --------------------------------------------------------------------------- blackbody preflight
 
-class BlackbodyPreflightError(RuntimeError):
-    """The run cannot establish its thermal/analysis condition; refuse before any write."""
 
 #: Sources that are never acceptable as a formal live thermal condition.
 NON_LIVE_BLACKBODY_SOURCES = ("simulated", "replay")
@@ -1166,12 +1164,6 @@ class PurposeContext:
                                npz_payloads=npz_payloads, publish=publish)
 
 # --------------------------------------------------------------------------- retest / restart
-def summary_meta_config(payload):
-    """Station config hash recorded in an archived attempt summary (evidence, not inference)."""
-    meta = (payload or {}).get("meta") or {}
-    return meta.get("station_config_hash")
-
-
 def retest_purpose(ctx, purpose_id, title, run_fn, restart_point, *, retest_of=None, notes=None,
                    skip_detector_on_initially=False, power_off_only=False,
                    healthy_reacquire=False):
@@ -1194,82 +1186,14 @@ def retest_purpose(ctx, purpose_id, title, run_fn, restart_point, *, retest_of=N
     if checkpoint is not None:
         if purpose_id != "p07":
             raise ValueError(f"单点检查点恢复只支持 p07，实际为 {purpose_id!r}")
-        from purposes import artifacts as _artifacts_reader
-        record = {}
-        try:
-            records = _artifacts_reader.read_state_commit(ctx.state.path)[0]
-        except Exception as err:
-            raise RuntimeError(f"无法读取已发布的工作点证据: {err}") from err
-        record = dict(records.get("p07") or {})
-        if not record.get("attempt_id"):
-            raise RuntimeError("没有已发布的完整 P07 工作点证据，拒绝单点恢复（不做全扫回退）")
-        attempt_dir, summary_path, record, source = _artifacts_reader.resolve_committed(
-            ctx.state.path, "p07", purpose_dir=ctx.out_dir("p07"))
-        if source != "state_commit":
-            raise RuntimeError("已发布的工作点不是本状态域的提交证据，拒绝单点恢复")
-        payload = json.loads(Path(summary_path).read_text(encoding="utf-8"))
-        if payload.get("status") not in ("ok", "skipped") or payload.get("partial"):
-            raise RuntimeError("已发布的工作点不是一次成功的完整测量，拒绝单点恢复")
-        prior_record = {**record, "attempt_id": record.get("attempt_id"),
-                        "summary_path": str(summary_path),
-                        "station_config_hash": record.get("station_config_hash")
-                        or summary_meta_config(payload)}
-        # Real payload validation: read the archived meta first, then re-run the shared loader with
-        # the *recorded* conditions so a forged/missing NPZ cannot pass.
-        # The measurement identity must agree across the frozen sources (record / state / summary /
-        # archive) -- never be taken from the very NPZ being validated.
-        summary_meta = (payload.get("meta") or {}) if isinstance(payload, dict) else {}
-        state_mid = ctx.state.get("op_measurement_id")
-        candidates = {"record": record.get("measurement_id"),
-                      "summary": summary_meta.get("measurement_id")
-                      or payload.get("cache", {}).get("measurement_id"),
-                      "state": state_mid}
-        if any(not value for value in candidates.values()):
-            raise RuntimeError(f"工作点测量身份不完整 {candidates}，拒绝单点恢复")
-        if len({str(value) for value in candidates.values()}) != 1:
-            raise RuntimeError(f"工作点测量身份不一致 {candidates}，拒绝单点恢复")
-        _record_measurement_id = str(candidates["record"])
-        op_path = Path(str(record.get("op_npz") or ""))
-        if not str(record.get("attempt_dir") or "").strip() or                 not op_path.resolve().is_relative_to(Path(str(record["attempt_dir"])).resolve()):
-            raise RuntimeError("工作点 NPZ 不在所验证的 attempt 目录下，拒绝单点恢复")
-        if not op_path.is_file():
-            raise RuntimeError("已发布的工作点 NPZ 不存在，拒绝单点恢复")
-        import numpy as _np
-        try:
-            with _np.load(op_path, allow_pickle=False) as _data:
-                archived_meta, meta_error = _parse_operating_point_meta(_data)
-        except Exception as err:
-            raise RuntimeError(f"已发布的工作点归档不可读（{err}），拒绝单点恢复") from err
-        if meta_error or not isinstance(archived_meta, dict):
-            raise RuntimeError(f"已发布的工作点 meta 不可读（{meta_error}），拒绝单点恢复")
-        for key in ("integration_us", "frame_hz", "gpol_v"):
-            if archived_meta.get(key) is None:
-                raise RuntimeError(f"已发布的工作点缺少采集条件 {key}，拒绝单点恢复")
-        maps, status = load_operating_point(
-            ctx, integration_us=int(archived_meta["integration_us"]),
-            frame_hz=int(archived_meta["frame_hz"]), gpol_v=float(archived_meta["gpol_v"]),
-            keys=("v1_mean", "v2_mean", "vm_mean"),
-            expected_temperatures=OPERATING_POINT_TEMPERATURES_C,
-            expected_measurement_id=_record_measurement_id,
-            expected_geometry=ctx.expected_geometry(),
-            cache_path=record.get("op_npz"))
-        if maps is None or not status.get("accepted"):
-            raise RuntimeError(
-                f"已发布的工作点归档未通过校验（{status.get('reason')}），拒绝单点恢复")
-        meta = status.get("meta") or archived_meta
-        if str(meta.get("measurement_id")) != _record_measurement_id:
-            raise RuntimeError("工作点归档的测量身份与记录不一致，拒绝单点恢复")
-        conditions = {"gpol_v": float(archived_meta["gpol_v"]),
-                      "integration_us": int(archived_meta["integration_us"]),
-                      "frame_hz": int(archived_meta["frame_hz"])}
-        for key in ("gpol_v", "integration_us", "frame_hz"):
-            declared = getattr(rp, key, None)
-            if declared is not None and (
-                    float(declared) != float(conditions[key]) if key == "gpol_v"
-                    else int(declared) != int(conditions[key])):
-                raise ValueError(
-                    f"RestartPoint.{key}={declared!r} 与已发布工作点 {conditions[key]!r} 不一致")
-        prior_record["conditions"] = conditions
+        # The purpose module owns its own prior-evidence contract (no registry: the existing lazy
+        # loader resolves it, exactly like ``purpose_preflight`` does for the module validator).
+        from purposes import purpose_module
+        module = purpose_module(purpose_id)
+        validator = getattr(module, "validate_checkpoint", None)
+        if not callable(validator):
+            raise ValueError(f"{purpose_id} 不支持单点检查点恢复")
+        prior_record = validator(ctx, rp)
     trace = {"restart_point": rp.to_dict(), "retest_of": retest_of, "restart_applied": []}
     _record(ctx.audit, "retest_start", rp.step_name,
             f"retest_of={retest_of}; purpose={purpose_id}; reason={rp.reason}", True)

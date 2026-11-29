@@ -1012,7 +1012,7 @@ write_uncertain。修复前 `request_stop()` 被状态锁阻塞 10.0–11.1 s �
 
 - 依赖方向固定为 `purposes.common -> purposes.artifacts`；`artifacts.py` **不 import common**（仅标准库 + numpy），因此不存在循环。
 - `common` 以显式 re-export 保留既有入口（`write_artifacts` / `resolve_latest` / `latest_summary_path` / `latest_manifest` / `record_manual_review` / `load_manual_review` / `render_report` / `render_summary_report` / `save_npz_atomic` / `utc_now` / `REVIEW_DECISIONS` / `MANUAL_REVIEW_HISTORY_LIMIT` 及原子写原语），GUI/CLI/测试的既有 import 不变。
-- 归档原子写、`latest.json` 校验、NPY 流式校验、复核 sidecar、以及仅为兼容保留的 legacy 辅助（`_load_manual_reviews` / `_write_summary_and_report` / `_read_summary_review` / `_current_latest_attempt` / `_summary_attempt_id` / `_atomic_copy`）全部随之迁移；**行为与 schema 未变**。
+- `artifacts.py` 负责原子归档、`latest.json` 与 NPY 校验、历史归档读取和复核 sidecar。旧报告镜像的私有辅助函数经确认无调用方后已移除。
 - 测试 mock 改为对准真实 owner：`purposes.artifacts.save_npz_atomic` / `_atomic_write_text` / `os.replace`。
 - 缓存（operating-point）与 `StateFile` 仍留在 `common`：它们被 `PurposeContext`、p07/p08/p10/p11 与缓存校验共用，且依赖 `operating_point_*`/`ctx`（依赖图上是 `common` 内部环），本片不搬。
 
