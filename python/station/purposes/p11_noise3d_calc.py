@@ -1,9 +1,10 @@
-"""p11 3D 噪声计算：读取 V1 100 帧（或现采），调用 IR_Noise3DComputeFramesDn。
+"""p11 3D 噪声计算：使用 V1 归档或获准现场补采，调用 IR_Noise3DComputeFramesDn。
 
-The 100-frame V1 cache is *measurement evidence*: p07 archives it under a measurement-scoped,
-immutable name and p11 never deletes it (only the in-memory/state pointer is cleared once the
-computation is done).  A cache whose ``meta_json`` no longer matches the current conditions and
-``op_measurement_id`` is rejected and re-captured instead of silently using stale frames.
+The V1 frame cache is *measurement evidence*: p07 archives it under a measurement-scoped, immutable
+name and p11 never deletes it nor clears the state reference, so the same frames stay reusable for
+repeated recomputes.  A cache whose ``meta_json`` no longer matches the current conditions and
+``op_measurement_id`` is rejected instead of silently using stale frames, and a **formal** run
+requires the frame count defined by the validated ``noise3d_criteria.frames``.
 """
 try:
     from purposes import common
@@ -27,7 +28,34 @@ COMPONENT_KEYS = ("delta_t", "delta_i", "delta_j", "delta_ij", "delta_ti", "delt
                   "valid_pixel_count", "frame_count")
 
 
-def _load_frames_cache(ctx, *, integration_us, frame_hz, gpol_v):
+def _criteria(ctx):
+    """The validated P11 criteria (resolved once per run by the callers)."""
+    analysis = common.load_analysis_config(ctx.options.analysis_config)
+    criteria = analysis.noise3d_criteria
+    frames = criteria.frames
+    if isinstance(frames, bool) or not isinstance(frames, int) or frames < 2:
+        raise ValueError(f"noise3d_criteria.frames 必须为 >= 2 的整数，当前为 {frames!r}")
+    return criteria
+
+
+def _is_diagnostic(ctx):
+    return bool(ctx.fast or ctx.acquisition_source() == "simulation"
+                or ctx.options.target in ("hil", "sim-fpa"))
+
+
+def _minimum_frames(ctx, criteria):
+    """Formal runs need the configured count; diagnostic chains keep the 2-frame floor."""
+    return 2 if _is_diagnostic(ctx) else int(criteria.frames)
+
+
+def _capture_frames(ctx, criteria):
+    """How many frames to request when capturing: diagnostics keep their historical request."""
+    if ctx.fast:
+        return 20
+    return 100 if _is_diagnostic(ctx) else int(criteria.frames)
+
+
+def _load_frames_cache(ctx, *, integration_us, frame_hz, gpol_v, criteria=None):
     """Validate the archived V1 frames cache (conditions + measurement id + 3D payload)."""
     frames_npz = ctx.state.get("v1_frames_npz")
     if not frames_npz:
@@ -56,8 +84,13 @@ def _load_frames_cache(ctx, *, integration_us, frame_hz, gpol_v):
     if frames is None:
         return None, status
     array = frames["frames"]
-    if array.shape[0] < 2:
-        reason = f"frame_count_too_small:{array.shape[0]}"
+    criteria = criteria if criteria is not None else _criteria(ctx)
+    status["frame_count"] = int(array.shape[0])
+    status["required_frames"] = _minimum_frames(ctx, criteria)
+    if array.shape[0] < status["required_frames"]:
+        reason = (f"frame_count_below_required:{array.shape[0]}"
+                  f"<{status['required_frames']}")
+        status["reason"] = reason
         status["cache_rejected_reason"] = reason
         status["accepted"] = False
         status["source"] = "live_capture"
@@ -66,45 +99,58 @@ def _load_frames_cache(ctx, *, integration_us, frame_hz, gpol_v):
     return array, status
 
 
-def _load_or_capture(ctx):
+def _load_or_capture(ctx, criteria=None):
     frame_hz = DEFAULT_FRAME_HZ
     gpol = float(ctx.state.get("Gpol0", 1.0))
     tint = int(ctx.state.get("Tint0", 1000))
-    frames, status = _load_frames_cache(ctx, integration_us=tint, frame_hz=frame_hz, gpol_v=gpol)
+    criteria = criteria if criteria is not None else _criteria(ctx)
+    frames, status = _load_frames_cache(ctx, integration_us=tint, frame_hz=frame_hz, gpol_v=gpol,
+                                        criteria=criteria)
     if frames is not None:
         return frames, str(status.get("frames_npz")), "state_npz", status
     # Offline-first: a run already classified as a pure recompute must never capture on-site.
     common.require_offline_evidence(ctx, PURPOSE_ID,
                                     status.get("cache_rejected_reason") or status.get("reason"))
+    required = _minimum_frames(ctx, criteria)
     ctx.set_blackbody(20.0)
     ctx.wait_blackbody(20.0, timeout_s=600.0 if not ctx.fast else 5.0)
     result = ctx.capture(integration_us=tint, frame_hz=frame_hz, gpol_v=gpol,
-                         frames=20 if ctx.fast else 100, keep=True)
+                         frames=_capture_frames(ctx, criteria), keep=True)
     if result.pixels is None:
         raise RuntimeError("采集未保留帧数据，无法计算 3D 噪声")
+    captured = int(result.pixels.shape[0])
+    status["frame_count"] = captured
+    status["required_frames"] = required
+    if captured < required:
+        # Never let a short on-site batch masquerade as a formal result (no silent truncation
+        # either: longer batches are used as-is).
+        raise RuntimeError(
+            f"本次采集帧数 {captured} 低于正式口径 {required}（noise3d_criteria.frames），"
+            "拒绝作为正式 P11 结果")
     return result.pixels, None, "live_capture", status
 
 
 def preflight(ctx):
-    """Validate the archived V1 frames **now** (no hardware): never power-cycle then fail."""
+    """Validate the frame requirement + archived V1 frames **now** (no hardware)."""
+    criteria = _criteria(ctx)
     frame_hz = DEFAULT_FRAME_HZ
     gpol = float(ctx.state.get("Gpol0", 1.0))
     tint = int(ctx.state.get("Tint0", 1000))
-    frames, status = _load_frames_cache(ctx, integration_us=tint, frame_hz=frame_hz, gpol_v=gpol)
+    frames, status = _load_frames_cache(ctx, integration_us=tint, frame_hz=frame_hz, gpol_v=gpol,
+                                        criteria=criteria)
     if frames is None:
         return {"ok": False,
-                "reason": f"百帧归档不可用: {status.get('cache_rejected_reason') or status.get('reason')}"}
+                "reason": f"V1 帧归档不可用: {status.get('cache_rejected_reason') or status.get('reason')}"}
     return {"ok": True, "source": "state_npz", "frames_npz": status.get("frames_npz"),
             "frame_count": int(frames.shape[0]),
             "cache_measurement_class": (status.get("meta") or {}).get("measurement_class")}
 
 
 def run(ctx):
-    frames, frames_path, source, cache_status = _load_or_capture(ctx)
+    criteria = _criteria(ctx)
+    frames, frames_path, source, cache_status = _load_or_capture(ctx, criteria)
     if frames.ndim != 3 or frames.shape[0] < 2:
         raise ValueError(f"3D 噪声需要至少 2 帧，实际 shape={frames.shape}")
-    analysis = common.load_analysis_config(ctx.options.analysis_config)
-    criteria = analysis.noise3d_criteria
     result = analysis_api.compute_noise3d_org(
         common.analysis_dll(ctx), frames, hist_interval=int(criteria.hist_interval))
     hist = {"hist_interval": int(criteria.hist_interval),
@@ -125,7 +171,7 @@ def run(ctx):
         "components": {key: result.get(key) for key in COMPONENT_KEYS},
         "histogram": hist,
         "frames_preserved": preserved,
-        "note": "百帧 V1 缓存为 p07 的不可变证据，计算完成后只清除引用、不删除文件",
+        "note": "V1 帧归档为 P07 的不可变证据，保留文件和引用以供复算",
     }
 
 

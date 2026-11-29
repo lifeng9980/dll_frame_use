@@ -680,6 +680,193 @@ class RestartReplay(unittest.TestCase):
             fast, integration_us=1000, frame_hz=25, gpol_v=1.0, cache_path=fast_npz)
         self.assertIsNotNone(maps_fast, status_fast)
 
+
+    def _p11_frames_cache(self, count, *, ctx=None, target="live"):
+        import numpy as np
+
+        ctx = ctx or _context(self, provider=RecordingProvider(), argv_extra=("FORMAL",),
+                              target=target)
+        ctx.dut_id, ctx.dut_id_source = "DUT-LIVE-01", "explicit"
+        frames = np.zeros((count, 4, 4), dtype=np.uint16)
+        meta = common.build_operating_point_meta(
+            ctx, integration_us=1000, frame_hz=25, gpol_v=1.0,
+            blackbody_actual_c=common.OPERATING_POINT_TEMPERATURES_C, geometry=[4, 4],
+            require_all_temperatures=False)
+        path = Path(ctx.temp) / f"frames_{count}.npz"
+        np.savez(path, frames=frames, meta_json=np.array(json.dumps(meta, sort_keys=True)))
+        ctx.state.set("op_measurement_id", meta["measurement_id"])
+        ctx.state.set("v1_frames_npz", str(path))
+        ctx.state.set("Gpol0", 1.0)
+        ctx.state.set("Tint0", 1000)
+        return ctx, path, meta
+
+    def test_p11_formal_minimum_frames_come_from_the_validated_config(self):
+        """20/99 refused, 100 accepted for a formal run; diagnostics keep the 2-frame floor."""
+        module = purpose_module("p11")
+        accepted = {}
+        for count in (20, 99, 100):
+            ctx, _path, _meta = self._p11_frames_cache(count)
+            frames, status = module._load_frames_cache(ctx, integration_us=1000, frame_hz=25,
+                                                       gpol_v=1.0)
+            accepted[count] = (frames is not None, status.get("frame_count"),
+                               status.get("required_frames"), status.get("cache_rejected_reason"))
+        self.assertFalse(accepted[20][0], accepted[20])
+        self.assertFalse(accepted[99][0], accepted[99])
+        self.assertTrue(accepted[100][0], accepted[100])
+        self.assertEqual(accepted[100][2], 100)
+
+        dash, _path, _meta = self._p11_frames_cache(
+            20, ctx=_context(self, provider=RecordingProvider()))
+        frames, status = module._load_frames_cache(dash, integration_us=1000, frame_hz=25,
+                                                   gpol_v=1.0)
+        self.assertIsNotNone(frames, f"fast/诊断链保持 >=2: {status}")
+        self.assertEqual(status["required_frames"], 2)
+
+    def test_p11_preflight_enforces_the_formal_frame_requirement(self):
+        """Real ``common.purpose_preflight`` entry: refusal before any device action, 100 accepted."""
+        provider = RecordingProvider()
+        ctx = _context(self, provider=provider, argv_extra=("FORMAL",), target="live")
+        ctx.dut_id, ctx.dut_id_source = "DUT-LIVE-01", "explicit"
+        with self.assertRaises(common.BlackbodyPreflightError):
+            common.purpose_preflight(ctx, "p11")   # no cache and no authorisation
+        self.assertEqual(provider.calls, [], "无缓存拒绝必须零硬件动作")
+
+        for count in (20, 99):
+            with self.subTest(count=count):
+                short = _context(self, provider=RecordingProvider(), argv_extra=("FORMAL",),
+                                 target="live")
+                with patch.object(short, "blackbody_source_label", return_value="real"):
+                    self._p11_frames_cache(count, ctx=short)
+                    with self.assertRaisesRegex(common.BlackbodyPreflightError, f"{count}<100"):
+                        common.purpose_preflight(short, "p11")
+                self.assertEqual(short.station.output_order, [])
+                self.assertEqual(short.provider.calls, [])
+
+        good, _path, _meta = self._p11_frames_cache(100)
+        verdict = common.purpose_preflight(good, "p11")
+        self.assertTrue(verdict.get("ok"), verdict)
+        self.assertEqual(verdict.get("frame_count"), 100)
+
+    def _set_p11_frame_requirement(self, ctx, frames):
+        import json5
+
+        source = Path(ctx.options.analysis_config)
+        analysis = json5.loads(source.read_text(encoding="utf-8-sig"))
+        analysis["noise3d_criteria"]["frames"] = frames
+        path = ctx.temp / "analysis.json"
+        path.write_text(json.dumps(analysis), encoding="utf-8")
+        ctx.options.analysis_config = str(path)
+
+    def test_p11_invalid_frame_requirement_refuses_an_authorized_recapture(self):
+        provider = RecordingProvider()
+        ctx = _context(self, provider=provider,
+                       argv_extra=("FORMAL", "--allow-live-recapture", "--dut-id", "DUT-LIVE-01"),
+                       target="live")
+        self._set_p11_frame_requirement(ctx, 1)
+        with patch.object(ctx, "blackbody_source_label", return_value="real"):
+            with self.assertRaisesRegex(ValueError, r"noise3d_criteria\.frames"):
+                common.purpose_preflight(ctx, "p11")
+        with self.assertRaisesRegex(ValueError, r"noise3d_criteria\.frames"):
+            purpose_module("p11").run(ctx)
+        self.assertEqual(ctx.station.output_order, [])
+        self.assertEqual(provider.calls, [])
+
+    def test_p11_authorized_capture_checks_the_actual_frame_count(self):
+        """Authorised re-capture: 99 is refused after capture, 100/longer accepted, diagnostics
+        keep their historical request."""
+        module = purpose_module("p11")
+
+        def run_with(count, *, argv_extra=(), target="live", configured_frames=None):
+            provider = RecordingProvider()
+            provider.capture_frames = []
+            original = provider.capture
+
+            def capture(current, **kwargs):
+                provider.capture_frames.append(int(kwargs["frames"]))
+                frames = np.zeros((count, 4, 4), dtype=np.uint16)
+                base = original(current, **kwargs)
+                base.pixels = frames
+                base.frames = count
+                return base
+
+            provider.capture = capture
+            ctx = _context(self, provider=provider, argv_extra=argv_extra, target=target)
+            ctx.dut_id, ctx.dut_id_source = "DUT-LIVE-01", "explicit"
+            if configured_frames is not None:
+                self._set_p11_frame_requirement(ctx, configured_frames)
+            if "--allow-live-recapture" in argv_extra:
+                with patch.object(ctx, "blackbody_source_label", return_value="real"):
+                    self.assertIsNone(common.purpose_preflight(ctx, "p11"))
+            try:
+                frames, _path, _source, _status = module._load_or_capture(ctx)
+                return frames.shape[0], provider.capture_frames
+            except RuntimeError as error:
+                self.assertIn(f"本次采集帧数 {count}", str(error))
+                return None, provider.capture_frames
+
+        formal = ("FORMAL", "--allow-live-recapture")
+        self.assertEqual(run_with(99, argv_extra=formal), (None, [100]),
+                         "正式补采按配置请求 100 帧，实际 99 必须拒绝")
+        self.assertEqual(run_with(100, argv_extra=formal), (100, [100]))
+        self.assertEqual(run_with(150, argv_extra=formal), (150, [100]),
+                         "较长批次不截断")
+        self.assertEqual(run_with(79, argv_extra=formal, configured_frames=80), (None, [80]))
+        self.assertEqual(run_with(80, argv_extra=formal, configured_frames=80), (80, [80]))
+
+        # Diagnostic chains keep their historical capture request (fast 20, non-fast HIL/sim 100).
+        status, requested = run_with(20)
+        self.assertEqual((status, requested), (20, [20]))
+        status, requested = run_with(100, argv_extra=("FORMAL",), target="hil")
+        self.assertEqual((status, requested), (100, [100]),
+                         "非 fast HIL 诊断链保持 100 帧请求")
+
+
+    def test_loaded_operating_point_arrays_survive_the_closed_archive(self):
+        """No extra copy: the arrays outlive the NpzFile, are reusable, and two reads agree."""
+        import numpy as np
+
+        ctx = _context(self, provider=RecordingProvider(), argv_extra=("FORMAL",), target="live")
+        ctx.dut_id, ctx.dut_id_source = "DUT-LIVE-01", "explicit"
+        op_npz = Path(ctx.temp) / "op_copy.npz"
+        meta = common.build_operating_point_meta(
+            ctx, integration_us=1000, frame_hz=25, gpol_v=1.0,
+            blackbody_actual_c=common.OPERATING_POINT_TEMPERATURES_C, geometry=[4, 4])
+        np.savez(op_npz,
+                 v1_mean=np.full((4, 4), 1000.0), v2_mean=np.full((4, 4), 1100.0),
+                 vm_mean=np.full((4, 4), 1050.0), v1_noise=np.full((4, 4), 5.0),
+                 meta_json=np.array(json.dumps(meta, sort_keys=True)))
+
+        validated = {}
+        validate = common._validate_arrays
+
+        def record_arrays(*args, **kwargs):
+            arrays, reason = validate(*args, **kwargs)
+            validated.update(arrays)
+            return arrays, reason
+
+        with patch.object(common, "_validate_arrays", side_effect=record_arrays):
+            maps, status = common.load_operating_point(
+                ctx, integration_us=1000, frame_hz=25, gpol_v=1.0,
+                keys=("v1_mean", "v2_mean"), cache_path=op_npz)
+        self.assertIsNotNone(maps, status)
+        self.assertIs(maps["v1_mean"], validated["v1_mean"])
+        self.assertIs(maps["v2_mean"], validated["v2_mean"])
+        self.assertTrue(maps["v1_mean"].flags.writeable,
+                        "保持 NumPy 默认可写性，不强制只读")
+        self.assertEqual(maps["v1_mean"].dtype, np.float64)
+        self.assertTrue(maps["v1_mean"].flags.c_contiguous)
+        # The archive handle is already closed here: the arrays must still be valid.
+        self.assertEqual(float(maps["v1_mean"][0, 0]), 1000.0)
+        self.assertEqual(int(np.count_nonzero(maps["v2_mean"] - maps["v1_mean"])), 16)
+
+        again, status2 = common.load_operating_point(
+            ctx, integration_us=1000, frame_hz=25, gpol_v=1.0,
+            keys=("v1_mean", "v2_mean"), cache_path=op_npz)
+        self.assertTrue(status2["accepted"])
+        self.assertIs(again["v1_mean"], maps["v1_mean"])
+        np.testing.assert_array_equal(again["v1_mean"], maps["v1_mean"])
+        np.testing.assert_array_equal(again["v2_mean"], maps["v2_mean"])
+
     def test_retest_is_refused_by_the_same_preflight_as_a_formal_run(self):
         """F06 red probes: live+replay and live without an authoritative DUT must be refused by the
         retest entry exactly like the formal entry -- zero hardware, zero shared-state write."""

@@ -2249,7 +2249,9 @@ def load_operating_point(ctx, *, integration_us, frame_hz, gpol_v, keys=("v1_mea
                             f"cache_payload_invalid:geometry 与实际数组形状不符 "
                             f"声明={declared_shape!r} 实际={mismatched!r}")
                         return None, status
-            maps = {key: np.array(array, copy=True) for key, array in arrays.items()}
+            # ``np.load`` already materialises each member as an independent array, so no extra copy
+            # is needed here. Analysis reads the input arrays and writes to separate output buffers.
+            maps = arrays
     except Exception as exc:  # a damaged cache degrades to live capture, never crashes the run
         status["reason"] = f"cache_unreadable:{type(exc).__name__}: {exc}"
         return None, status
