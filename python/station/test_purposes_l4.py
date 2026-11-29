@@ -2250,15 +2250,26 @@ class CacheIdentityContract(unittest.TestCase):
             config["devices"]["bb_real"] = {"driver": "pcn7-lt", "source": "real"}
 
         ctx, station = self._fake_ctx(temp, target="live", configure=configure)
-        ctx.state.set("Tint0", 1000)
-        ctx.state.set("op_npz", str(Path(temp) / "missing.npz"))
+        old_cache = str(temp / "previous_kb.npz")
+        ctx.state.commit(
+            {"dut_id": "DUT-TEST-001", "Tint0": 1000, "op_npz": str(temp / "missing.npz"),
+             "kb_npz": old_cache},
+            purpose_id="p08", record={"attempt_id": "attempt_001"},
+        )
+        state_path = ctx.state.path
+        state_before = state_path.read_bytes()
         provider = ctx.provider
         provider.calls.clear()
+        argv = ["--target", "live", "--dut-id", "DUT-TEST-001",
+                "--out-dir", str(temp / "out"), "--state-file", str(state_path),
+                "--sdk-dir", str(SDK_BIN_DIR)]
         with self.assertRaisesRegex(common.BlackbodyPreflightError, "allow-live-recapture"):
-            common.purpose_preflight(ctx, "p08")
-        self.assertFalse(ctx.offline_analysis)
+            common.run_purpose("p08", "KB 校正 2", purpose_module("p08").run, argv,
+                               station=station, provider=provider, log=lambda _message: None)
         self.assertEqual(station.output_order, [])
-        self.assertEqual(provider.calls, [], "坏证据不得触发黑体/采集")
+        self.assertEqual(provider.calls, [])
+        self.assertEqual(state_path.read_bytes(), state_before)
+        self.assertFalse((temp / "out" / "p08" / "attempts").exists())
 
     def test_p08_explicit_recapture_authorisation_uses_the_live_path(self):
         temp = Path(self.enterContext(tempfile.TemporaryDirectory()))
