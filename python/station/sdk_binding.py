@@ -224,30 +224,28 @@ _CANCELLED_MESSAGE = re.compile(r"\(8\) \[IR_CANCELLED\]")
 
 
 def default_sdk_dir():
-    """Resolve the SDK library directory before falling back to the dev checkout.
+    """Resolve the default SDK library directory through the **official** resolver.
 
-    Order: ``IR_SDK_BIN_DIR`` -> ``IR_SDK_LIB_DIR`` -> ``IRSDK_DIR`` -> ``IR_SDK_ROOT``, each
-    probed with :func:`_requested_library_dir` (so ``<prefix>``, ``<prefix>/bin``,
-    ``<archive>/cmake`` and ``<prefix>/lib/cmake/IRSDK`` all work) and finally the sibling
-    ``dll_frame/实验/build-release/bin`` development build.
+    One authority: ``irsdk.resolve_sdk_library_dir()`` owns the default search order
+    (``IR_SDK_LIB_DIR`` -> ``IR_SDK_BIN_DIR`` -> ``IRSDK_DIR`` -> ``IR_SDK_ROOT`` -> the package
+    relative install layout).  The App keeps only its own policies around it: the binding
+    bootstrap, an explicit ``station.json`` ``sdk_dir`` (strict, never falls back to the
+    environment -- see :func:`_requested_library_dir`) and the last-resort sibling development
+    checkout used by local development when nothing else resolves.
 
-    Each variable is probed on its own on purpose: falling back to
-    ``irsdk.resolve_sdk_library_dir`` here would let a misconfigured ``IRSDK_DIR`` be satisfied
-    by ``irsdk``'s own package-relative search *before* the remaining configured variables (and
-    the dev checkout) are considered.
+    Return a diagnostic path if no installation or development directory resolves.
     """
-    configured = []
+    try:
+        return Path(_irsdk.resolve_sdk_library_dir())
+    except FileNotFoundError:
+        pass
+    if _directory_has_libraries(_DEV_SDK_BIN_DIR):
+        return _DEV_SDK_BIN_DIR
+    # Nothing resolved: keep reporting the caller's own configuration for the load error.
     for variable in ("IR_SDK_BIN_DIR", "IR_SDK_LIB_DIR", *_ENV_ROOTS):
         value = os.environ.get(variable)
-        if not value:
-            continue
-        configured.append(Path(value))
-        resolved = _requested_library_dir(value)
-        if resolved is not None:
-            return resolved
-    if configured:
-        # Report the caller's own path: the load error must name what they configured.
-        return configured[0]
+        if value:
+            return Path(value)
     return _DEV_SDK_BIN_DIR
 
 

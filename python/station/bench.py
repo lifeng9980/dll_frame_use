@@ -158,8 +158,9 @@ class Bench:
         self.camera = None
         self._batch_cache = None
         self._preview_cache = None
-        # ``station.json`` may omit ``sdk_dir``: fall back to IR_SDK_BIN_DIR / IR_SDK_LIB_DIR /
-        # IRSDK_DIR / IR_SDK_ROOT (then the sibling dev checkout) instead of failing.
+        # ``station.json`` may omit ``sdk_dir``: the official resolver then owns the default order
+        # (IR_SDK_LIB_DIR -> IR_SDK_BIN_DIR -> IRSDK_DIR -> IR_SDK_ROOT -> package layout), with the
+        # sibling dev checkout only as the last resort.
         configured_sdk_dir = config.get("sdk_dir")
         path = Path(configured_sdk_dir).resolve() if configured_sdk_dir else default_sdk_dir()
         self.libraries = load_sdk(path)

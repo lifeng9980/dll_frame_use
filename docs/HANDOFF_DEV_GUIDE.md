@@ -1187,7 +1187,7 @@ Copy-Item station.json station.local.json
 
 - `python/station/sdk_binding.py` 不再声明任何 `ctypes.Structure` 或签名表，而是从官方 `irsdk` 包 re-export 全部结构体/枚举/常量/`EXPECTED_SIZES`/`verify_struct_sizes`/`STATION_SIGNATURES`/`ANALYSIS_SIGNATURES`/`STATION_EXPORTS`/`ANALYSIS_EXPORTS`/loader，仅保留工位应用短名（`Geometry`/`Array`/`Source`/`Stamp`/`Batch`/`Dmm`/`PowerReading`/`BlackbodyReading`/`CaptureStats`/`DRIVER_KINDS`/`_call_analysis`/`STRUCT_SIZES`）与追溯字段；`sdk_binding.BINDING_SOURCE == "irsdk"` 可用于报告自证。
 - `irsdk` 发现顺序：① 已在 `sys.path` 上（推荐 `python -m pip install <sdk-prefix>/bindings/python`）；② `$IRSDK_DIR` / `$IR_SDK_ROOT`（支持 `<root>/bindings/python`、`<pkg>/cmake` 与 `<prefix>/lib/cmake/IRSDK` 两种 CMake 布局）；③ 环境变量都未设置时的兼容回退 `<本仓>/../dll_frame/bindings/python`。三者均不可用时报 `ImportError` 并提示 `IRSDK_DIR` / pip 安装。
-- SDK DLL 目录解析（`sdk_binding.default_sdk_dir()`）：`IR_SDK_BIN_DIR` → `IR_SDK_LIB_DIR` → `IRSDK_DIR` → `IR_SDK_ROOT`（经 `irsdk.resolve_sdk_library_dir`）→ 最后才是 `dll_frame/实验/build-release/bin` 开发构建。`station.json` 未写 `sdk_dir` 时 `Bench` 也走同一回退，因此只要设置 `IRSDK_DIR` 即可运行。
+- SDK DLL 目录解析（`sdk_binding.default_sdk_dir()`）：**单一权威 = 官方** `irsdk.resolve_sdk_library_dir()`，顺序 `IR_SDK_LIB_DIR` → `IR_SDK_BIN_DIR` → `IRSDK_DIR` → `IR_SDK_ROOT` → 官方包相对安装布局，最后才是 `dll_frame/实验/build-release/bin` 开发回退。App 只保留绑定 bootstrap、显式 `sdk_dir` 严格拒错（`_requested_library_dir`）与开发回退；**不复制** CMake 文件形状路由。`station.json` 未写 `sdk_dir` 时 `Bench` 也走同一回退，因此只要设置 `IRSDK_DIR` 即可运行。
 - 显式 `sdk_dir`（`station.json` / `Bench({...})`）为权威值：若该目录不含 `IR_station`+`IR_analysis`，直接报 `FileNotFoundError`，**不会**静默改用 `IRSDK_DIR` 指向的另一个 SDK（避免追溯版本与实载 DLL 不一致）。
 
 ```powershell

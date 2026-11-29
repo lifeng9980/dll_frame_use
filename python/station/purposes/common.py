@@ -118,8 +118,9 @@ USE_ROOT = STATION_DIR.parents[1]
 DEFAULT_STATION = USE_ROOT / "station.json"
 DEFAULT_SIM_BENCH = USE_ROOT / "config" / "bench.example.jsonc"
 DEFAULT_ANALYSIS = USE_ROOT / "config" / "analysis" / "gjb_tc002a.jsonc"
-# SDK libraries when the station/purpose config does not pin ``sdk_dir``.  Resolution order:
-# IR_SDK_BIN_DIR -> IR_SDK_LIB_DIR -> IRSDK_DIR -> IR_SDK_ROOT -> sibling dev checkout.
+# SDK libraries when the station/purpose config does not pin ``sdk_dir``.  Resolution order is the
+# official resolver's: IR_SDK_LIB_DIR -> IR_SDK_BIN_DIR -> IRSDK_DIR -> IR_SDK_ROOT -> package
+# layout, with the sibling dev checkout only as the last resort.
 
 DETECTOR_STEPS = tuple(DETECTOR_STEPS)  # canonical order, re-exported from bench
 

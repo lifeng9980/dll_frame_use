@@ -29,7 +29,7 @@ Windows x64 下调用 `dll_frame` 的 PySide6 工位界面 + 零 Qt 工位核心
 
 - ABI 唯一真相源是 SDK 自带的 `irsdk` 包：`python/station/sdk_binding.py` 只做 re-export（`BINDING_SOURCE = "irsdk"`），并用 `test_sdk_binding.py` 断言“零重复结构体/签名表”。
 - `irsdk` 发现顺序：① 已在 `sys.path`；② `IRSDK_DIR` / `IR_SDK_ROOT`（支持 `<root>/bindings/python`、`<pkg>/cmake`、`<prefix>/lib/cmake/IRSDK`）；③ 环境变量都没设时才回退 `<本仓>/../dll_frame/bindings/python`。
-- SDK DLL 目录：`IR_SDK_BIN_DIR` → `IR_SDK_LIB_DIR` → `IRSDK_DIR` → `IR_SDK_ROOT` → 相邻 `dll_frame/实验/build-release/bin`；`station.json` 未写 `sdk_dir` 时自动采用该顺序，写了的 `sdk_dir` 为权威值（目录内缺 DLL 即报错，不静默换 SDK）。
+- SDK DLL 目录（未写 `sdk_dir` 时）：由官方 `irsdk.resolve_sdk_library_dir()` 单点解析，顺序为 `IR_SDK_LIB_DIR` → `IR_SDK_BIN_DIR` → `IRSDK_DIR` → `IR_SDK_ROOT` → **官方包相对安装布局**，最后才是相邻 `dll_frame/实验/build-release/bin` 开发回退；`station.json` 写了的 `sdk_dir` 为权威值（目录内缺 DLL 即报错，不静默换 SDK）。CMake 包请用**目录**形式（`<prefix>/lib/cmake/IRSDK` 或 `<archive>/cmake`）；`IRSDKConfig.cmake` **文件**路径需配对带文件形状支持的 SDK loader（ac12652 及更早会自动落到包相对目录，故此处不复制该路由）。
 
 ```powershell
 $env:IRSDK_DIR = 'C:\path\to\irsdk_stage_1_8_0'          # 已安装前缀（含 include/ bin/ bindings/python/）

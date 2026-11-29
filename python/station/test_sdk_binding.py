@@ -479,6 +479,66 @@ class OfficialBindingTests(unittest.TestCase):
         with _patched_sdk_env(IR_SDK_BIN_DIR=str(prefix / "does-not-exist"),
                               IRSDK_DIR=str(cmake_package)):
             assert_resolves_to_prefix()
+    def test_default_sdk_dir_follows_the_official_resolver_order(self):
+        """App default discovery is the official resolver's order (LIB > BIN > roots > package)."""
+        a = _fake_sdk_prefix(self.enterContext(tempfile.TemporaryDirectory()))
+        b = _fake_sdk_prefix(self.enterContext(tempfile.TemporaryDirectory()))
+        dir_a = (a / _platform_library_subdir()).resolve()
+        dir_b = (b / _platform_library_subdir()).resolve()
+        self.assertNotEqual(dir_a, dir_b)
+
+        with _patched_sdk_env(IR_SDK_LIB_DIR=str(a), IR_SDK_BIN_DIR=str(b)):
+            self.assertEqual(Path(sdk.default_sdk_dir()).resolve(), dir_a,
+                             "IR_SDK_LIB_DIR 必须优先于 IR_SDK_BIN_DIR（与 irsdk 一致）")
+            self.assertEqual(Path(irsdk.resolve_sdk_library_dir()).resolve(), dir_a,
+                             "App 与官方解析器必须给出同一目录")
+
+        with _patched_sdk_env(IR_SDK_LIB_DIR=str(a / "does-not-exist"), IR_SDK_BIN_DIR=str(b)):
+            self.assertEqual(Path(sdk.default_sdk_dir()).resolve(), dir_b,
+                             "坏的高优先级变量不得遮蔽有效低优先级")
+
+        with _patched_sdk_env(IRSDK_DIR=str(a), IR_SDK_BIN_DIR=str(b)):
+            self.assertEqual(Path(sdk.default_sdk_dir()).resolve(), dir_b,
+                             "IR_SDK_BIN_DIR 优先于 IRSDK_DIR")
+
+    def test_default_discovery_directory_form_of_a_cmake_package_is_supported(self):
+        """The directory form works through the official resolver (the App adds no routing)."""
+        prefix = _fake_sdk_prefix(self.enterContext(tempfile.TemporaryDirectory()))
+        package = _fake_installed_cmake_package(prefix)
+        with _patched_sdk_env(IRSDK_DIR=str(package)):
+            self.assertEqual(Path(sdk.default_sdk_dir()).resolve(),
+                             (prefix / _platform_library_subdir()).resolve())
+            self.assertEqual(Path(sdk._requested_library_dir(package)).resolve(),
+                             (prefix / _platform_library_subdir()).resolve())
+
+    def test_package_relative_layout_wins_over_the_dev_checkout(self):
+        """With no env at all the *imported package's* layout wins (origin-independent probe)."""
+        package = _fake_sdk_prefix(self.enterContext(tempfile.TemporaryDirectory()))
+        fake_module = package / "bindings" / "python" / "irsdk" / "loader.py"
+        fake_module.parent.mkdir(parents=True, exist_ok=True)
+        fake_module.write_text("", encoding="utf-8")
+        dev = _fake_sdk_prefix(self.enterContext(tempfile.TemporaryDirectory()))
+        with (
+            _patched_sdk_env(),
+            mock.patch.object(irsdk.loader, "__file__", str(fake_module)),
+            mock.patch.object(sdk, "_DEV_SDK_BIN_DIR", dev / _platform_library_subdir()),
+        ):
+            resolved = Path(sdk.default_sdk_dir()).resolve()
+            self.assertEqual(resolved, (package / _platform_library_subdir()).resolve())
+            self.assertNotEqual(resolved, Path(sdk._DEV_SDK_BIN_DIR).resolve(),
+                                "包相对布局必须优先于开发回退")
+
+    def test_dev_checkout_is_the_last_resort_when_nothing_resolves(self):
+        dev = _fake_sdk_prefix(self.enterContext(tempfile.TemporaryDirectory()))
+        with (
+            _patched_sdk_env(),
+            mock.patch.object(sdk._irsdk, "resolve_sdk_library_dir",
+                              side_effect=FileNotFoundError("no sdk")),
+            mock.patch.object(sdk, "_DEV_SDK_BIN_DIR", dev / _platform_library_subdir()),
+        ):
+            self.assertEqual(Path(sdk.default_sdk_dir()).resolve(),
+                             (dev / _platform_library_subdir()).resolve(),
+                             "回退目标必须是真实含库的目录")
 
     def test_explicit_sdk_dir_is_authoritative_over_the_environment(self):
         prefix = _fake_sdk_prefix(self.enterContext(tempfile.TemporaryDirectory()))
