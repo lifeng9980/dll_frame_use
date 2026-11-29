@@ -187,13 +187,17 @@ python/station/app.py（薄向后兼容壳：re-export station_core + gui）
 |---|---|---|
 | `driver` | 是 | 仅允许 `it6332a`、`udp6730`、`external-power`，经 `bench.py` 的 `POWER_DRIVER_KINDS` 映射为 SDK 枚举 `4`、`9`、`10`；未知值抛 `未知电源驱动`。 |
 | `driver_path` | 仅 `external-power` | 外部电源驱动 DLL 路径（相对路径基于 `station.json` 所在目录解析）。 |
-| `driver_id` | 仅 `external-power` | 期望驱动标识（DP100 为 `dp100`）。 |
+| `driver_id` | 可选，仅 `external-power` | 期望驱动类型（DP100 为 `dp100`），SDK 在打开设备前与驱动描述符比较。 |
 | `driver_config` | 仅 `external-power` | 透传给外部驱动的配置对象；其中 `dll_path` 亦按相对路径解析，DP100 另含 `serial` 与 `timeout_ms`（整数 `[50, 60000]`，默认 `1500`）。 |
 | 其余连接字段 | 视驱动而定 | 除 `driver` 外的所有键原样序列化为 JSON 传给 `IR_OpenDevice`（如 `port`、`baud_rate`、`timeout_ms` 或 `host`/`tcp_port`）。 |
 
 关键特性：
 - 同一 `device_id` 只打开一次，句柄缓存在 `Bench.power_handles[device_id]`；两个角色指向同一 `device_id` 不同通道时共享单一物理会话。
 - `IT6332A` 支持通道 `1..3`；`UDP6730` 与 `DP100` 均仅支持通道 `1`。
+
+设备别名用于配置引用和 BenchHub 租约，角色另行指定通道。显式配置 `driver_id: "dp100"` 时，App 在加载配置时检查 `driver_config.serial` 为非空可打印 ASCII（`0x21..0x7e`）。同一配置内，DP100 序列号大小写不同或使用不同桥接 DLL 路径，均按同一个端点判重。其他外部驱动负责校验各自的配置。
+
+SDK 的驱动描述符确认驱动类型，DP100 桥接在设备打开时通过厂商接口核验物理序列号，并在同一加载实例内限制重复接入。独立配置、Hub 进程或桥接 DLL 副本之间的物理设备互斥尚无保证。
 
 ## 3.3 `power_roles` 字段与静态校验
 

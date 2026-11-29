@@ -867,6 +867,54 @@ class RestartReplay(unittest.TestCase):
         np.testing.assert_array_equal(again["v1_mean"], maps["v1_mean"])
         np.testing.assert_array_equal(again["v2_mean"], maps["v2_mean"])
 
+
+    def test_dp100_serial_identity_contract_is_validated_at_config_time(self):
+        """Explicit ``driver_id='dp100'`` must carry a printable ASCII serial (bridge contract)."""
+        from config_loader import normalize_station_config
+
+        base = {
+            "schemav": 1,
+            "roles": {"detector_power": {"device": "dp100_main", "channel": 1},
+                      "cooler_power": {"device": "cooler_supply", "channel": 1}},
+            "steps": ["timing"], "settings": {"integration_us": 1000, "frame_hz": 50},
+        }
+
+        def device(serial, path="drv/ir_dp100_bridge.dll", driver_id="dp100"):
+            config = {"dll_path": "ATK-DP100DLL(x64).dll"}
+            if serial is not None:
+                config["serial"] = serial
+            identity = {"driver_id": driver_id} if driver_id is not None else {}
+            return {"driver": "external-power", "connection": {
+                "type": "external", "driver_path": path, "driver_config": config, **identity}}
+
+        def normalize(first, **aliases):
+            cooler = {"driver": "udp6730", "connection": {"type": "serial", "port": "COM9"}}
+            devices = {"dp100_main": first, "cooler_supply": cooler, **aliases}
+            return normalize_station_config({**base, "devices": devices})
+
+        good = normalize(device("1427A905"))
+        self.assertEqual(good["devices"]["dp100_main"]["connection"]["driver_config"]["serial"],
+                         "1427A905")
+
+        for bad in (None, "", 123, "1427 905", "1427\t905", "序列号", "1427A905\n", "\x7f"):
+            with self.subTest(serial=bad):
+                with self.assertRaisesRegex(ValueError, r"dp100_main\.connection\.driver_config\.serial"):
+                    normalize(device(bad))
+
+        with self.assertRaisesRegex(ValueError, "物理端点冲突"):
+            normalize(device("1427A905"),
+                      dp100_copy=device("1427a905", path="other/ir_dp100_bridge.dll"))
+
+        separate = normalize(device("1427A905"),
+                             dp100_other=device("1427A906", path="other/ir_dp100_bridge.dll"))
+        self.assertEqual(set(separate["devices"]), {"dp100_main", "dp100_other", "cooler_supply"})
+
+        for driver_id in (None, "vendor-example"):
+            with self.subTest(driver_id=driver_id):
+                generic = normalize(device(None, path="vendor_generic.dll", driver_id=driver_id))
+                conn = generic["devices"]["dp100_main"]["connection"]
+                self.assertNotIn("serial", conn["driver_config"])
+
     def test_retest_is_refused_by_the_same_preflight_as_a_formal_run(self):
         """F06 red probes: live+replay and live without an authoritative DUT must be refused by the
         retest entry exactly like the formal entry -- zero hardware, zero shared-state write."""

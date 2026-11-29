@@ -171,6 +171,30 @@ def _strip_win32_device_prefix(port_text):
     return text
 
 
+#: The DP100 bridge (``drivers/dp100_bridge``) already requires this serial shape and uses it as
+#: its intra-process identity key, so the App validates the *same* contract at config time instead
+#: of letting an unidentifiable device through.  Only the explicit ``driver_id == "dp100"`` case is
+#: constrained: generic external drivers keep their own descriptor-level config mode.
+_DP100_DRIVER_ID = "dp100"
+
+
+def _validate_dp100_serial(conn: dict, where: str) -> None:
+    driver_id = str(conn.get("driver_id") or "").strip().lower()
+    if driver_id != _DP100_DRIVER_ID:
+        return
+    driver_config = conn.get("driver_config")
+    if not isinstance(driver_config, dict):        # the caller already checked this
+        return
+    serial = driver_config.get("serial")
+    if not isinstance(serial, str) or not serial:
+        raise ValueError(
+            f"{where}.driver_config.serial 必须为非空字符串（DP100 桥接以它作为物理身份）")
+    if any(ord(ch) <= 0x20 or ord(ch) >= 0x7F for ch in serial):
+        raise ValueError(
+            f"{where}.driver_config.serial 必须为可打印 ASCII（0x21..0x7e，不含空白/控制字符），"
+            f"当前为 {serial!r}")
+
+
 def canonical_endpoint_key(driver, conn):
     """Build canonical physical endpoint key so aliases (e.g. COM6, com6, \\\\.\\COM6) collide deterministically."""
     conn_type = conn.get("type")
@@ -430,6 +454,8 @@ def normalize_station_config(raw_config, base_dir=None, system_id=None):
                 raise ValueError(f"devices.{dev_id}.connection.driver_config 必须为对象")
             if drv_cfg.get("dll_path"):
                 drv_cfg["dll_path"] = _resolve_if_set(base_dir, drv_cfg["dll_path"])
+            # Same identity contract as the DP100 bridge (explicit driver_id only).
+            _validate_dp100_serial(conn, f"devices.{dev_id}.connection")
 
         ep_key = canonical_endpoint_key(driver, conn)
         if ep_key in endpoint_owners:
