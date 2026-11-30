@@ -1256,7 +1256,7 @@ cd D:\ProjectFile\ProjectFile_QDL\sln\module\dll_frame_use
 & D:\CS\py\.venv_3_12\Scripts\python.exe python/station/hil_accept_step4.py
 ```
 
-默认脚本依次执行初始只读快照、Station 只读 Case A（不再调用原生 Recipe CLI）、模拟电源写验收和 Case B。Case B 验证双路切电与恢复、模拟黑体失稳后重新达稳，以及 10 批 × 100 帧保电实采，最后恢复初始供电并写入 `hil_summary.json`。
+默认脚本依次执行初始只读快照、Station 只读 Case A（不再调用原生 Recipe CLI）和 Case B；模拟插件 `power_output`/`off_after_run`/`cleanup` 契约由 SDK CTest（`power_tcp`、`virtual_station_hil`、`recipe_flow`）覆盖，App 只在 `hil_summary.json` 中写入指针字段 `case_a_mock_power_write`（`engine=sdk-ctest`、`executed_here=false`、`covered_by=[...]`），不重复执行也不声明通过。Case B 验证双路切电与恢复、模拟黑体失稳后重新达稳，以及 10 批 × 100 帧保电实采，最后恢复初始供电并写入 `hil_summary.json`。
 
 使用 `--case-a-it6332a` 时，只执行 Station/Bench 双通道只读验收。共享电源角色必须为 `attach`。可选 DMM 在 RAW16 回放前读回，两帧回放后再核对两路输出状态。此模式在 `hil_summary.json` 中写入 `case_a_it6332a_station`。
 
@@ -1302,8 +1302,8 @@ cd D:\ProjectFile\ProjectFile_QDL\sln\module\dll_frame_use
 - [ ] `runs/`、`station.local.json`、`drivers/*/build*/`、`.vscode/` 均被 `.gitignore` 排除。
 
 ### D. HIL 实机全量验收（`hil_accept_step4.py`）
-- [ ] Case A：两路 `power_set` 预检返回 `10`；`--run` 的 `run_status == "COMPLETED"`、`cleanup_status == 0`；`--run` 配方**不含** `power_output`/`power_set`，且 CLI 前后两路产品电源 `enabled` 不变（产品上下电只走 Case B 的受控 `Station`）。
-- [ ] Case A-mock（开发构建）：`plugins/ir_test_power_driver.dll` 存在时，纯模拟 `power_output(off_after_run)` 配方 `--run` 为 `COMPLETED/0` 且 `command_ok=true`；插件缺失时记录 `skipped`（客户包不含该插件）。
+- [ ] Case A：Station 先完成两路输出状态与 DMM 只读采样，再回放两帧 RAW16。核对前后两路 `enabled` 一致和 `case_a_station.capture.status == "ok"`。
+- [ ] Case A-mock（SDK CTest 归属）：纯模拟 `power_output(off_after_run)` 的 `COMPLETED/0`、`command_ok=true`、取消/清理与产品生命周期拒绝由 SDK `power_tcp` / `virtual_station_hil` / `recipe_flow` 覆盖；App Step4 只写指针字段，不重复执行。
 - [ ] Case B1：双路切电全序恢复后 8 帧有效、`uniform_frame_indices == []`。
 - [ ] Case B2：黑体失稳必超时；重达稳后 `capture_started_mono_ns >= blackbody.stabilized_mono_ns`，`blackbody.source == "simulated"`。
 - [ ] Case B3：`total_batches == 10`、`total_valid_frames == 1000`、`total_raw_bytes == 655,360,000`、`reused_pixel_buffer_count == 1`、`power_off_commands_delta_during_b3 == {"detector_power": 0, "cooler_power": 0}`。

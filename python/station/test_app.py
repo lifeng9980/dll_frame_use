@@ -22,7 +22,7 @@ from app import (C, DEFAULT_STATION, PurposeCancelledError, RoleOwnership, Stati
 from bench import Bench, read_profile, sdk_connection_payload
 from sdk_binding import default_sdk_dir
 import hil_accept_step4
-from hil_accept_step4 import build_native_cli_station, run_case_a_it6332a_station
+from hil_accept_step4 import run_case_a_it6332a_station
 from powers import PowerRoleBinding
 
 SDK_ROOT = Path(os.environ.get("IR_SDK_ROOT") or (Path(__file__).resolve().parents[3] / "dll_frame"))
@@ -725,7 +725,7 @@ class Step3StateAndDiagnostics(unittest.TestCase):
                 finally:
                     station.close()
 
-                # Native CLI Case A for shared IT6332A via explicit CLI entry (--station ... --case-a-it6332a)
+                # Station Case A for IT6332A via dedicated CLI mode (--station ... --case-a-it6332a)
                 it_station_path = Path(tmp) / "station_it6332a.json"
                 it_station_path.write_text(json.dumps(cfg), encoding="utf-8")
                 with patch.object(hil_accept_step4, "USE_ROOT", Path(tmp)):
@@ -818,25 +818,6 @@ class Step3StateAndDiagnostics(unittest.TestCase):
                 self.assertEqual(getattr(ok_bench, "handles", {}), {},
                                  f"底层句柄未释放: {getattr(ok_bench, 'handles', None)}")
 
-                # Native CLI capability check for UDP6730 (no IR_POWER_CAP_SET -> --check=10 / IR_UNSUPPORTED)
-                udp_station = build_native_cli_station(cfg, raw_dir, ("udp6730_main",))
-                st_path = Path(tmp) / "udp_station.json"
-                rec_path = Path(tmp) / "udp_bad_set.json"
-                st_path.write_text(json.dumps(udp_station), encoding="utf-8")
-                rec_path.write_text(json.dumps({
-                    "schemav": 1,
-                    "recipe_id": "udp-set-unsupported",
-                    "limits": [],
-                    "steps": [{"id": "set", "type": "power_set", "device": "udp6730_main",
-                               "channel": 1, "voltage_v": 12.0, "current_limit_a": 2.0}],
-                }), encoding="utf-8")
-                import subprocess
-                proc = subprocess.run(
-                    [str(SDK_BIN_DIR / "ir_run_recipe.exe"), "--check",
-                     "--station", str(st_path), "--recipe", str(rec_path)],
-                    capture_output=True, text=True, encoding="utf-8", errors="replace",
-                )
-                self.assertEqual(proc.returncode, 10, proc.stderr)
         finally:
             for ev, srv, t in ((it_stop, it_srv, it_t), (dmm_stop, dmm_srv, dmm_t), (udp_stop, udp_srv, udp_t)):
                 ev.set()
@@ -2581,7 +2562,7 @@ class HilAcceptStep4Hygiene(unittest.TestCase):
 
 
 class CaseAProductPowerReadOnly(unittest.TestCase):
-    """Case A must never switch product rails; the only native write is on the mock plugin."""
+    """Step4 Case A must leave product rails unchanged and rely on the SDK for mock tests."""
 
     class _FakeProc:
         def __init__(self, returncode=0, stdout="", stderr=""):
@@ -2734,7 +2715,7 @@ class CaseAProductPowerReadOnly(unittest.TestCase):
               patch.object(hil, "git_head", return_value="test"),
               patch.object(hil, "Station") as station_factory,
               patch.object(hil, "run_case_a_station", side_effect=RuntimeError("Case A refused")),
-              patch.object(hil, "run_case_a_mock_power_write") as mock_write):
+              patch.object(hil, "mock_power_coverage_note") as mock_write):
             snapshot = station_factory.return_value
             snapshot.telemetry.return_value = {"detector_power": rail, "cooler_power": rail,
                                                "dmm": 0.6125}
@@ -2758,35 +2739,65 @@ class CaseAProductPowerReadOnly(unittest.TestCase):
             hil.run_case_a_station(cfg, Path(temp) / "out", self._replay(temp))
         self.assertEqual(cfg, before, "拒绝不得改写调用方 cfg")
 
-    def test_native_power_write_is_accepted_only_against_the_mock_plugin(self):
+    def test_default_step4_mock_field_points_at_sdk_coverage_without_a_claim(self):
+        """The retired App mock Recipe path is reported as SDK-owned, never as an App pass."""
         import hil_accept_step4 as hil
+
+        note = hil.mock_power_coverage_note()
+        self.assertEqual(note["engine"], "sdk-ctest")
+        self.assertFalse(note["executed_here"])
+        self.assertEqual(note["covered_by"],
+                         ["power_tcp", "virtual_station_hil",
+                          "recipe_flow"])
+        for fabricated in ("cli_result", "run_recipe", "run_status", "cleanup_status"):
+            self.assertNotIn(fabricated, note, f"不得伪造 {fabricated}")
+        self.assertIn("未在此声明通过", note["statement"])
+
+    def test_default_step4_with_stubbed_first_half_still_enters_case_b(self):
+        """No mock DLL / no ir_run_recipe: a stubbed Case A must still lead into Case B."""
+        import hil_accept_step4 as hil
+
         temp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         cfg = self._config(temp)
-        sdk_dir = Path(cfg["sdk_dir"])
-        (sdk_dir / "plugins").mkdir(parents=True)
-        (sdk_dir / "ir_run_recipe.exe").write_bytes(b"stub")
-        (sdk_dir / "plugins" / "ir_test_power_driver.dll").write_bytes(b"stub")
-        replay = self._replay(temp)
-        recipes, runs = [], []
-        sub_patch, station_patch = self._patches(temp, recipes, runs)
-        with sub_patch, station_patch:
-            result = hil.run_case_a_mock_power_write(cfg, Path(temp) / "out", raw_replay=replay)
+        rail = {"enabled": False, "set_voltage": 12.0, "set_current": 2.0}
 
-        self.assertNotIn("skipped", result)
-        recipe = result["run_recipe"]
-        self.assertEqual([step["type"] for step in recipe["steps"]],
-                         ["power_read", "power_output", "power_read"])
-        self.assertTrue(all(step["device"] == "mock_power" for step in recipe["steps"]))
-        self.assertEqual(set(result["station_schema"]["devices"]), {"mock_power"},
-                         "模拟写验收不得包含任何产品设备")
-        payload = result["station_schema"]["devices"]["mock_power"]["connection"]
-        self.assertTrue(payload["driver_path"].endswith("ir_test_power_driver.dll"))
-        self.assertEqual(payload["driver_id"], "mock_power")
+        class _EnteredCaseB(RuntimeError):
+            pass
 
-    def test_mock_write_is_skipped_when_the_plugin_is_absent(self):
+        class _StubStation:
+            def __init__(self, _cfg, _log=None):
+                pass
+
+            def telemetry(self):
+                return {"detector_power": dict(rail), "cooler_power": dict(rail),
+                        "dmm": 0.6125}
+
+            def release_detector(self):
+                raise _EnteredCaseB("Case B started")
+
+            def close(self):
+                pass
+
+        with (patch.object(hil, "USE_ROOT", temp),
+              patch.object(hil, "load_station", return_value=cfg),
+              patch.object(hil, "git_head", return_value="test"),
+              patch.object(hil, "Station", _StubStation),
+              patch.object(hil, "run_case_a_station",
+                           return_value={"engine": "station", "refused": None}) as case_a,
+              patch.object(hil.subprocess, "run") as cli_run):
+            with self.assertRaises(_EnteredCaseB):
+                hil.main([])
+        case_a.assert_called_once()
+        cli_run.assert_not_called()
+
+    def test_case_b_is_kept_after_the_mock_path_removal(self):
         import hil_accept_step4 as hil
-        temp = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        cfg = self._config(temp)  # no plugins/ directory at all
-        result = hil.run_case_a_mock_power_write(cfg, Path(temp) / "out",
-                                                 raw_replay=self._replay(temp))
-        self.assertIn("skipped", result)
+
+        import inspect
+        source = inspect.getsource(hil.main)
+        self.assertIn("Case B: Python Station HIL", source, "Case B 必须保留在主流程")
+        self.assertIn("B1: Dual-supply power-off", source)
+        self.assertFalse(hasattr(hil, "run_case_a_mock_power_write"),
+                         "App 不再重复执行 SDK 已覆盖的 mock Recipe 写路径")
+        self.assertFalse(hasattr(hil, "build_native_cli_station"),
+                         "原生 CLI 静态探测改由 SDK power_tcp 覆盖")

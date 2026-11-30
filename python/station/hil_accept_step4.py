@@ -149,86 +149,20 @@ class SimBlackbodyServer:
         self.thread.join(2)
 
 
-def build_native_cli_station(cfg: dict, raw_replay: Path, device_ids: tuple[str, ...]) -> dict:
-    """Build native SDK station.json with one alias per physical device instance."""
-    devices = {}
-    for dev_id in device_ids:
-        dev_cfg = cfg["devices"][dev_id]
-        devices[dev_id] = {
-            "kind": dev_cfg["driver"],
-            "connection": sdk_connection_payload(dev_cfg),
-        }
-    return {
-        "schemav": 1,
-        "acquisition": {"backend": "raw_replay", "source": str(raw_replay), "valid_bits": 16},
-        "devices": devices,
-    }
+def mock_power_coverage_note() -> dict:
+    """Truthful report contract for the mock-plugin power write.
 
-
-def run_case_a_mock_power_write(cfg: dict, out_root: Path,
-                                raw_replay: Path | None = None) -> dict:
-    """Pure-simulation acceptance of the native **general** power-write path.
-
-    Case A keeps the product rails read-only, so the only place a native ``power_output`` write is
-    exercised is the SDK's mock external-power plugin (``plugins/ir_test_power_driver.dll``).  No
-    product device is present in this station: nothing real can be switched.
-
-    Skipped (recorded, not failed) when the plugin is absent -- release customer packages do not
-    ship it.
+    The native ``power_output`` + ``off_after_run`` protection + cleanup semantics are covered by
+    the SDK CTest suite (``power_tcp``, ``virtual_station_hil`` and the recipe product-lifecycle
+    rejection).  This script neither re-runs that path nor reports a pass for it.
     """
-    cli_exe = Path(cfg["sdk_dir"]) / "ir_run_recipe.exe"
-    mock_dll = Path(cfg["sdk_dir"]) / "plugins" / "ir_test_power_driver.dll"
-    if not cli_exe.is_file() or not mock_dll.is_file():
-        return {"skipped": "native CLI or mock power plugin not available (development build only)"}
-
-    def run_once(replay: Path) -> dict:
-        station_obj = {
-            "schemav": 1,
-            "acquisition": {"backend": "raw_replay", "source": str(replay), "valid_bits": 16},
-            "devices": {
-                "mock_power": {
-                    "kind": "external-power",
-                    "connection": {"driver_path": str(mock_dll), "driver_id": "mock_power",
-                                   "driver_config": {}},
-                }
-            },
-        }
-        recipe = {
-            "schemav": 1,
-            "recipe_id": "hil-case-a-mock-power-write",
-            "limits": [],
-            "steps": [
-                {"id": "mock_rd1", "type": "power_read", "device": "mock_power", "channel": 1},
-                {"id": "mock_on", "type": "power_output", "device": "mock_power", "channel": 1,
-                 "enabled": True, "off_after_run": True},
-                {"id": "mock_rd2", "type": "power_read", "device": "mock_power", "channel": 1},
-            ],
-        }
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            st_path = tmp_path / "station_mock_power.json"
-            st_path.write_text(json.dumps(station_obj, indent=2), encoding="utf-8")
-            rec_path = tmp_path / "run_mock_power.json"
-            rec_path.write_text(json.dumps(recipe, indent=2), encoding="utf-8")
-            cli_out = out_root / "case_a_mock_power_out"
-            proc = subprocess.run(
-                [str(cli_exe), "--run", "--station", str(st_path), "--recipe", str(rec_path),
-                 "--output", str(cli_out)],
-                capture_output=True, text=True, encoding="utf-8", errors="replace",
-            )
-            _require(proc.returncode == 0,
-                     f"Mock power write --run failed ({proc.returncode}): "
-                     f"{proc.stdout}\n{proc.stderr}")
-            result = json.loads((cli_out / "result.json").read_text(encoding="utf-8"))
-        _require(result["run_status"] == "COMPLETED" and result["cleanup_status"] == 0,
-                 f"Mock power write result is not COMPLETED/0: "
-                 f"{result.get('run_status')}/{result.get('cleanup_status')}")
-        _require(result.get("command_ok") is True, "Mock power write did not acknowledge the write step")
-        return {"run_recipe": recipe, "station_schema": station_obj, "cli_result": result}
-
-    with raw_replay_source(raw_replay) as replay:
-        return run_once(replay)
-
+    return {
+        "engine": "sdk-ctest",
+        "executed_here": False,
+        "covered_by": ["power_tcp", "virtual_station_hil", "recipe_flow"],
+        "statement": ("模拟插件 power_output / off_after_run / cleanup 由 SDK CTest 覆盖；"
+                      "App Step4 不再重复执行原生 Recipe 写路径，也未在此声明通过"),
+    }
 
 
 def _station_read_only_case_a(cfg: dict, out_root: Path, raw_replay: Path, *,
@@ -441,14 +375,13 @@ def main(argv=None):
         raw_override = Path(args.raw_source) if args.raw_source else None
         summary["case_a_station"] = run_case_a_station(cfg, hil_root, raw_override)
         print("[PASS] Case A completed (read-only product power, Station engine)")
-        # The native general power-write path is accepted only against the mock plugin: no product
-        # rail is switched outside the interlocked Station lifecycle.
-        summary["case_a_mock_power_write"] = run_case_a_mock_power_write(
-            cfg, hil_root, raw_replay=raw_override)
-        if summary["case_a_mock_power_write"].get("skipped"):
-            print(f"[SKIP] Mock power write: {summary['case_a_mock_power_write']['skipped']}")
-        else:
-            print("[PASS] Case A mock power write (pure simulation)")
+        # The mock-plugin power write / ``off_after_run`` protection / cleanup contract is an SDK
+        # CTest responsibility (``power_tcp``, ``virtual_station_hil`` and the recipe product
+        # lifecycle rejection).  This script does not re-run that native Recipe path, and it does
+        # not claim a pass for it.
+        summary["case_a_mock_power_write"] = mock_power_coverage_note()
+        print("[INFO] Mock power write / off_after_run / cleanup: covered by SDK CTest "
+              "(power_tcp, virtual_station_hil); not re-run here")
 
         # Case B: Python Station HIL
         print("=== Case B: Python Station HIL ===")
