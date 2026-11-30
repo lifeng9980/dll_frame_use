@@ -4,3 +4,11 @@ station.local.json
 .vscode/
 build-*/
 drivers/*/build*/
+.venv/
+.pytest_cache/
+*.egg-info/
+/build/
+/dist/
+/data/
+/output/
+/config/station.local.jsonc

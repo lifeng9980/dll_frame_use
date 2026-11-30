@@ -1,0 +1,106 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ui version="4.0">
+ <class>WorkbenchWindow</class>
+ <widget class="QMainWindow" name="WorkbenchWindow">
+  <property name="geometry"><rect><x>0</x><y>0</y><width>1280</width><height>820</height></rect></property>
+  <property name="minimumSize"><size><width>900</width><height>550</height></size></property>
+  <property name="windowTitle"><string>IR Workbench · 研发工作台</string></property>
+  <property name="dockNestingEnabled"><bool>true</bool></property>
+  <widget class="QWidget" name="centralWidget">
+   <layout class="QVBoxLayout" name="centralLayout">
+    <property name="spacing"><number>6</number></property>
+    <property name="leftMargin"><number>6</number></property>
+    <property name="topMargin"><number>6</number></property>
+    <property name="rightMargin"><number>6</number></property>
+    <property name="bottomMargin"><number>6</number></property>
+    <item><widget class="QTabWidget" name="pages">
+     <widget class="QWidget" name="imagingPage">
+      <attribute name="title"><string>实时成像</string></attribute>
+      <layout class="QVBoxLayout" name="imagingLayout">
+       <item><layout class="QHBoxLayout" name="acquisitionControls">
+        <item><widget class="QLabel" name="imagingNote"><property name="sizePolicy"><sizepolicy hsizetype="Ignored" vsizetype="Preferred"><horstretch>1</horstretch><verstretch>0</verstretch></sizepolicy></property><property name="text"><string>离线数据查看</string></property></widget></item>
+        <item><spacer name="imagingSpacer"><property name="orientation"><enum>Qt::Horizontal</enum></property><property name="sizeHint" stdset="0"><size><width>40</width><height>20</height></size></property></spacer></item>
+        <item><widget class="QPushButton" name="previewButton"><property name="enabled"><bool>false</bool></property><property name="text"><string>开始预览</string></property></widget></item>
+        <item><widget class="QPushButton" name="acquireButton"><property name="enabled"><bool>false</bool></property><property name="text"><string>采集并保存…</string></property></widget></item>
+        <item><widget class="QPushButton" name="cancelCaptureButton"><property name="enabled"><bool>false</bool></property><property name="text"><string>取消批次</string></property></widget></item>
+       </layout></item>
+       <item><widget class="QWidget" name="imagePlaceholder" native="true"><layout class="QVBoxLayout" name="imageLayout"><property name="leftMargin"><number>0</number></property><property name="topMargin"><number>0</number></property><property name="rightMargin"><number>0</number></property><property name="bottomMargin"><number>0</number></property></layout></widget></item>
+      </layout>
+     </widget>
+     <widget class="QWidget" name="scanPage">
+      <attribute name="title"><string>扫描实验</string></attribute>
+      <layout class="QVBoxLayout" name="scanPageLayout">
+       <item><layout class="QHBoxLayout" name="scanControls">
+        <item><widget class="QLabel" name="scanNote"><property name="sizePolicy"><sizepolicy hsizetype="Ignored" vsizetype="Preferred"><horstretch>1</horstretch><verstretch>0</verstretch></sizepolicy></property><property name="text"><string>未打开扫描计划</string></property></widget></item>
+        <item><widget class="QPushButton" name="scanPlanButton"><property name="text"><string>打开计划…</string></property></widget></item>
+        <item><widget class="QPushButton" name="scanStartButton"><property name="enabled"><bool>false</bool></property><property name="text"><string>开始扫描…</string></property></widget></item>
+        <item><widget class="QPushButton" name="scanStopButton"><property name="enabled"><bool>false</bool></property><property name="text"><string>停止扫描</string></property></widget></item>
+       </layout></item>
+       <item><widget class="QWidget" name="scanPlaceholder" native="true"><layout class="QVBoxLayout" name="scanLayout"><property name="leftMargin"><number>0</number></property><property name="topMargin"><number>0</number></property><property name="rightMargin"><number>0</number></property><property name="bottomMargin"><number>0</number></property></layout></widget></item>
+      </layout>
+     </widget>
+     <widget class="QWidget" name="analysisPage">
+      <attribute name="title"><string>算法分析</string></attribute>
+      <layout class="QVBoxLayout" name="analysisPageLayout">
+       <property name="leftMargin"><number>0</number></property>
+       <property name="rightMargin"><number>0</number></property>
+       <item><layout class="QHBoxLayout" name="analysisControls">
+        <item><widget class="QComboBox" name="analysisOperation"><item><property name="text"><string>统计 / statistics</string></property></item><item><property name="text"><string>两点校正 / nuc</string></property></item><item><property name="text"><string>三维噪声 / noise3d</string></property></item><item><property name="text"><string>综合指标 / burst</string></property></item><item><property name="text"><string>阈值盲元 / blind_threshold</string></property></item></widget></item>
+        <item><widget class="QToolButton" name="analysisOptionsButton"><property name="text"><string>输入与参数</string></property><property name="checkable"><bool>true</bool></property><property name="checked"><bool>true</bool></property></widget></item>
+        <item><widget class="QPushButton" name="analyzeButton"><property name="text"><string>选择目录并运行…</string></property></widget></item>
+        <item><widget class="QPushButton" name="analysisCancelButton"><property name="text"><string>取消分析</string></property></widget></item>
+       </layout></item>
+       <item><widget class="QScrollArea" name="analysisOptionsScroll"><property name="widgetResizable"><bool>true</bool></property><property name="minimumSize"><size><width>0</width><height>80</height></size></property><property name="maximumSize"><size><width>16777215</width><height>160</height></size></property><widget class="QWidget" name="analysisOptions"><layout class="QVBoxLayout" name="analysisOptionsLayout"><item><widget class="QWidget" name="analysisSdkRow"><layout class="QHBoxLayout" name="analysisSdkRowLayout"><property name="leftMargin"><number>0</number></property><property name="rightMargin"><number>0</number></property><item><widget class="QLabel" name="analysisSdkLabel"><property name="text"><string>SDK</string></property></widget></item><item><widget class="QLineEdit" name="analysisSdkPath"><property name="placeholderText"><string>已安装 SDK 目录</string></property></widget></item><item><widget class="QPushButton" name="analysisSdkButton"><property name="text"><string>选择 SDK…</string></property></widget></item></layout></widget></item><item><widget class="QWidget" name="analysis_evaluationRow"><layout class="QHBoxLayout" name="analysis_evaluationRowLayout"><property name="leftMargin"><number>0</number></property><property name="rightMargin"><number>0</number></property><item><widget class="QLabel" name="analysis_evaluationLabel"><property name="text"><string>评价</string></property></widget></item><item><widget class="QLineEdit" name="analysis_evaluationPath"><property name="readOnly"><bool>true</bool></property><property name="placeholderText"><string>未选择</string></property></widget></item><item><widget class="QPushButton" name="analysis_evaluationButton"><property name="text"><string>选择…</string></property></widget></item><item><widget class="QPushButton" name="analysisCurrentButton"><property name="text"><string>当前离线文件作评价</string></property></widget></item></layout></widget></item><item><widget class="QWidget" name="analysis_lowRow"><layout class="QHBoxLayout" name="analysis_lowRowLayout"><property name="leftMargin"><number>0</number></property><property name="rightMargin"><number>0</number></property><item><widget class="QLabel" name="analysis_lowLabel"><property name="text"><string>低点</string></property></widget></item><item><widget class="QLineEdit" name="analysis_lowPath"><property name="readOnly"><bool>true</bool></property><property name="placeholderText"><string>未选择</string></property></widget></item><item><widget class="QPushButton" name="analysis_lowButton"><property name="text"><string>选择…</string></property></widget></item></layout></widget></item><item><widget class="QWidget" name="analysis_highRow"><layout class="QHBoxLayout" name="analysis_highRowLayout"><property name="leftMargin"><number>0</number></property><property name="rightMargin"><number>0</number></property><item><widget class="QLabel" name="analysis_highLabel"><property name="text"><string>高点</string></property></widget></item><item><widget class="QLineEdit" name="analysis_highPath"><property name="readOnly"><bool>true</bool></property><property name="placeholderText"><string>未选择</string></property></widget></item><item><widget class="QPushButton" name="analysis_highButton"><property name="text"><string>选择…</string></property></widget></item></layout></widget></item><item><widget class="QWidget" name="analysis_blind_maskRow"><layout class="QHBoxLayout" name="analysis_blind_maskRowLayout"><property name="leftMargin"><number>0</number></property><property name="rightMargin"><number>0</number></property><item><widget class="QLabel" name="analysis_blind_maskLabel"><property name="text"><string>盲元 (1=盲)</string></property></widget></item><item><widget class="QLineEdit" name="analysis_blind_maskPath"><property name="readOnly"><bool>true</bool></property><property name="placeholderText"><string>可选，1=盲元</string></property></widget></item><item><widget class="QPushButton" name="analysis_blind_maskButton"><property name="text"><string>选择…</string></property></widget></item><item><widget class="QPushButton" name="analysisBlindClearButton"><property name="text"><string>清除</string></property></widget></item></layout></widget></item><item><widget class="QWidget" name="analysisNucOptions"><layout class="QHBoxLayout" name="analysisNucOptionsLayout"><property name="leftMargin"><number>0</number></property><property name="rightMargin"><number>0</number></property><item><widget class="QCheckBox" name="analysisSampleStd"><property name="text"><string>样本标准差 (N−1)；不勾选使用总体 N</string></property></widget></item></layout></widget></item><item><widget class="QWidget" name="analysisBurstOptions"><layout class="QHBoxLayout" name="analysisBurstOptionsLayout"><property name="leftMargin"><number>0</number></property><property name="rightMargin"><number>0</number></property><item><widget class="QLabel" name="analysisLowTempLabel"><property name="text"><string>低黑体 °C</string></property></widget></item><item><widget class="QLineEdit" name="analysis_low_temp_c"><property name="placeholderText"><string>必填</string></property></widget></item><item><widget class="QLabel" name="analysisHighTempLabel"><property name="text"><string>高黑体 °C</string></property></widget></item><item><widget class="QLineEdit" name="analysis_high_temp_c"><property name="placeholderText"><string>必填</string></property></widget></item><item><widget class="QLabel" name="analysisEvalTempLabel"><property name="text"><string>评价 °C</string></property></widget></item><item><widget class="QLineEdit" name="analysis_evaluation_temp_c"><property name="placeholderText"><string>可选</string></property></widget></item><item><widget class="QLabel" name="analysisVoltsLabel"><property name="text"><string>V / DN</string></property></widget></item><item><widget class="QLineEdit" name="analysis_volts_per_dn"><property name="placeholderText"><string>必填，正数</string></property></widget></item></layout></widget></item><item><widget class="QWidget" name="analysisBlindOptions"><layout class="QHBoxLayout" name="analysisBlindOptionsLayout"><property name="leftMargin"><number>0</number></property><property name="rightMargin"><number>0</number></property><item><widget class="QLabel" name="analysisMinLabel"><property name="text"><string>响应下限 DN</string></property></widget></item><item><widget class="QLineEdit" name="analysis_response_min_dn"><property name="placeholderText"><string>必填</string></property></widget></item><item><widget class="QLabel" name="analysisMaxLabel"><property name="text"><string>响应上限 DN</string></property></widget></item><item><widget class="QLineEdit" name="analysis_response_max_dn"><property name="placeholderText"><string>必填</string></property></widget></item><item><widget class="QLabel" name="analysisNoiseLabel"><property name="text"><string>噪声上限 DN</string></property></widget></item><item><widget class="QLineEdit" name="analysis_noise_max_dn"><property name="placeholderText"><string>必填，总体 σ</string></property></widget></item></layout></widget></item><item><widget class="QWidget" name="analysisArchiveOptions"><layout class="QHBoxLayout" name="analysisArchiveOptionsLayout"><property name="leftMargin"><number>0</number></property><property name="rightMargin"><number>0</number></property><item><widget class="QLabel" name="analysisDutLabel"><property name="text"><string>DUT</string></property></widget></item><item><widget class="QLineEdit" name="analysisDut"><property name="placeholderText"><string>可选探测器标识</string></property></widget></item><item><widget class="QCheckBox" name="analysisSaveMaps"><property name="checked"><bool>true</bool></property><property name="text"><string>保存结果图</string></property></widget></item></layout></widget></item></layout></widget></widget></item>
+       <item><widget class="QLabel" name="analysisHelp"><property name="wordWrap"><bool>true</bool></property><property name="text"><string>选择离线输入；掩码 1=盲元。</string></property></widget></item>
+       <item><widget class="QLabel" name="analysisNote"><property name="text"><string>选择离线输入与 SDK。盲元掩码 1=盲元；不执行限值判定。</string></property><property name="wordWrap"><bool>true</bool></property></widget></item>
+       <item><widget class="QPlainTextEdit" name="analysisMetrics"><property name="readOnly"><bool>true</bool></property><property name="maximumSize"><size><width>16777215</width><height>65</height></size></property><property name="placeholderText"><string>标量结果、单位、诊断和归档目录</string></property></widget></item>
+       <item><widget class="QComboBox" name="analysisMap"><property name="toolTip"><string>选择显示的结果图</string></property></widget></item>
+       <item><widget class="QStackedWidget" name="analysisViews">
+        <widget class="QWidget" name="analysisImagePage"><layout class="QVBoxLayout" name="analysisImageLayout"><property name="leftMargin"><number>0</number></property><property name="topMargin"><number>0</number></property><property name="rightMargin"><number>0</number></property><property name="bottomMargin"><number>0</number></property></layout></widget>
+        <widget class="QWidget" name="analysisStackPage"><layout class="QVBoxLayout" name="analysisStackLayout"><property name="leftMargin"><number>0</number></property><property name="topMargin"><number>0</number></property><property name="rightMargin"><number>0</number></property><property name="bottomMargin"><number>0</number></property></layout></widget>
+       </widget></item>
+      </layout>
+     </widget>
+    </widget></item>
+   </layout>
+  </widget>
+  <widget class="QMenuBar" name="menuBar">
+   <widget class="QMenu" name="fileMenu"><property name="title"><string>文件(&amp;F)</string></property><addaction name="openAction"/><addaction name="stationAction"/><addaction name="separator"/><addaction name="exitAction"/></widget>
+   <widget class="QMenu" name="viewMenu"><property name="title"><string>视图(&amp;V)</string></property><addaction name="devicesDockAction"/><addaction name="datasetDockAction"/></widget>
+   <addaction name="fileMenu"/><addaction name="viewMenu"/>
+  </widget>
+  <widget class="QToolBar" name="fileToolBar"><property name="windowTitle"><string>文件</string></property><attribute name="toolBarArea"><enum>TopToolBarArea</enum></attribute><addaction name="openAction"/></widget>
+  <widget class="QStatusBar" name="statusBar"/>
+  <widget class="QDockWidget" name="devicesDock">
+   <property name="minimumSize"><size><width>220</width><height>180</height></size></property>
+   <property name="windowTitle"><string>设备</string></property><attribute name="dockWidgetArea"><number>1</number></attribute>
+   <widget class="QWidget" name="devicesContent"><layout class="QVBoxLayout" name="devicesLayout">
+    <item><widget class="QLabel" name="offlineLabel"><property name="text"><string>离线模式</string></property></widget></item>
+    <item><widget class="QLabel" name="deviceNote"><property name="text"><string>尚未加载工位配置
+可独立打开数据，或打开工位与遥测</string></property><property name="wordWrap"><bool>true</bool></property></widget></item>
+    <item><widget class="QPushButton" name="connectButton"><property name="visible"><bool>false</bool></property><property name="enabled"><bool>false</bool></property><property name="toolTip"><string>设备连接尚未接入</string></property><property name="text"><string>连接设备</string></property></widget></item>
+    <item><widget class="QPushButton" name="stationButton"><property name="text"><string>工位与遥测…</string></property></widget></item>
+    <item><spacer name="deviceSpacer"><property name="orientation"><enum>Qt::Vertical</enum></property><property name="sizeHint" stdset="0"><size><width>20</width><height>40</height></size></property></spacer></item>
+   </layout></widget>
+  </widget>
+  <widget class="QDockWidget" name="datasetDock">
+   <property name="minimumSize"><size><width>220</width><height>180</height></size></property>
+   <property name="windowTitle"><string>数据</string></property><attribute name="dockWidgetArea"><number>2</number></attribute>
+   <widget class="QWidget" name="datasetContent"><layout class="QVBoxLayout" name="datasetLayout">
+    <item><widget class="QLineEdit" name="pathField"><property name="sizePolicy"><sizepolicy hsizetype="Ignored" vsizetype="Fixed"><horstretch>0</horstretch><verstretch>0</verstretch></sizepolicy></property><property name="accessibleName"><string>文件路径</string></property><property name="placeholderText"><string>未打开数据</string></property><property name="readOnly"><bool>true</bool></property></widget></item>
+    <item><widget class="QLabel" name="shapeLabel"><property name="text"><string>尺寸：—</string></property></widget></item>
+    <item><widget class="QLabel" name="dtypeLabel"><property name="text"><string>类型：—</string></property></widget></item>
+    <item><widget class="QLabel" name="keyLabel"><property name="text"><string>键：—</string></property></widget></item>
+    <item><widget class="QLabel" name="messageLabel"><property name="sizePolicy"><sizepolicy hsizetype="Ignored" vsizetype="Preferred"><horstretch>0</horstretch><verstretch>0</verstretch></sizepolicy></property><property name="text"><string>打开 RAW、TIFF 或 NPZ 文件开始查看。</string></property><property name="wordWrap"><bool>true</bool></property><property name="textInteractionFlags"><set>Qt::TextSelectableByMouse</set></property></widget></item>
+    <item><spacer name="datasetSpacer"><property name="orientation"><enum>Qt::Vertical</enum></property><property name="sizeHint" stdset="0"><size><width>20</width><height>40</height></size></property></spacer></item>
+   </layout></widget>
+  </widget>
+  <action name="openAction"><property name="text"><string>打开数据…</string></property><property name="toolTip"><string>打开 RAW、TIFF 或 NPZ</string></property><property name="shortcut"><string>Ctrl+O</string></property></action>
+  <action name="stationAction"><property name="text"><string>工位与遥测…</string></property></action>
+  <action name="exitAction"><property name="text"><string>退出</string></property><property name="shortcut"><string>Ctrl+Q</string></property></action>
+  <action name="devicesDockAction"><property name="checkable"><bool>true</bool></property><property name="checked"><bool>true</bool></property><property name="text"><string>设备</string></property></action>
+  <action name="datasetDockAction"><property name="checkable"><bool>true</bool></property><property name="checked"><bool>true</bool></property><property name="text"><string>数据</string></property></action>
+ </widget>
+ <resources/>
+ <connections/>
+</ui>

@@ -1,0 +1,111 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ui version="4.0">
+ <class>StationPanel</class>
+ <widget class="QDialog" name="StationPanel">
+  <property name="windowTitle"><string>工位与遥测</string></property>
+  <property name="geometry"><rect><x>0</x><y>0</y><width>940</width><height>560</height></rect></property>
+  <property name="minimumSize"><size><width>760</width><height>480</height></size></property>
+  <layout class="QVBoxLayout" name="panelLayout">
+   <item><widget class="QLabel" name="stationLabel"><property name="text"><string>工位</string></property></widget></item>
+   <item><widget class="QTabWidget" name="stationTabs">
+    <widget class="QWidget" name="controlPage"><attribute name="title"><string>仪器与状态</string></attribute>
+     <layout class="QVBoxLayout" name="controlLayout">
+      <item><layout class="QHBoxLayout" name="selectionLayout">
+       <item><widget class="QComboBox" name="deviceCombo"/></item>
+       <item><widget class="QComboBox" name="channelCombo"/></item>
+       <item><widget class="QPushButton" name="connectDeviceButton"><property name="text"><string>连接</string></property></widget></item>
+       <item><widget class="QPushButton" name="disconnectDeviceButton"><property name="text"><string>断开</string></property></widget></item>
+       <item><widget class="QPushButton" name="readButton"><property name="text"><string>读取</string></property></widget></item>
+      </layout></item>
+      <item><widget class="QLabel" name="deviceStatusLabel"><property name="text"><string>未连接</string></property></widget></item>
+      <item><widget class="QStackedWidget" name="deviceControls">
+       <widget class="QWidget" name="dmmPage"><layout class="QHBoxLayout" name="dmmLayout">
+        <item><widget class="QLabel" name="modeLabel"><property name="text"><string>DMM 模式</string></property></widget></item>
+        <item><widget class="QComboBox" name="modeCombo"><item><property name="text"><string>直流电压 · V</string></property></item><item><property name="text"><string>直流电流 · A</string></property></item><item><property name="text"><string>电阻 · Ohm</string></property></item><item><property name="text"><string>二极管 · V</string></property></item></widget></item>
+        <item><widget class="QPushButton" name="setModeButton"><property name="text"><string>设置并读回</string></property></widget></item>
+       </layout></widget>
+       <widget class="QWidget" name="powerPage"><layout class="QHBoxLayout" name="powerLayout">
+        <item><widget class="QLabel" name="powerRoleLabel"><property name="text"><string>未配置供电角色，输出控制禁用</string></property><property name="wordWrap"><bool>true</bool></property></widget></item>
+        <item><widget class="QPushButton" name="powerOnButton"><property name="text"><string>开启所选输出</string></property></widget></item>
+        <item><widget class="QPushButton" name="powerOffButton"><property name="text"><string>关闭所选输出</string></property></widget></item>
+       </layout></widget>
+       <widget class="QWidget" name="blackbodyPage"><layout class="QHBoxLayout" name="blackbodyLayout">
+        <item><widget class="QLabel" name="targetLabel"><property name="text"><string>黑体设定温度</string></property></widget></item>
+        <item><widget class="QDoubleSpinBox" name="targetSpin"><property name="minimum"><double>-273.150000</double></property><property name="maximum"><double>3000.000000</double></property><property name="decimals"><number>2</number></property><property name="suffix"><string> °C</string></property><property name="value"><double>25.000000</double></property></widget></item>
+        <item><widget class="QPushButton" name="setBlackbodyButton"><property name="text"><string>设置温度并读回</string></property></widget></item>
+       </layout></widget>
+       <widget class="QWidget" name="readOnlyPage"><layout class="QHBoxLayout" name="readOnlyLayout"><item><widget class="QLabel" name="readOnlyLabel"><property name="text"><string>只读遥测</string></property></widget></item></layout></widget>
+      </widget></item>
+      <item><widget class="QPlainTextEdit" name="readingText"><property name="readOnly"><bool>true</bool></property><property name="maximumHeight"><number>145</number></property><property name="placeholderText"><string>无当前有效读数</string></property></widget></item>
+      <item><widget class="QTableWidget" name="samplesTable">
+       <property name="editTriggers"><set>QAbstractItemView::NoEditTriggers</set></property><property name="selectionBehavior"><enum>QAbstractItemView::SelectRows</enum></property>
+       <column><property name="text"><string>设备 / 通道</string></property></column>
+       <column><property name="text"><string>状态</string></property></column>
+       <column><property name="text"><string>序号</string></property></column>
+       <column><property name="text"><string>读取 UTC</string></property></column>
+       <column><property name="text"><string>最后成功 UTC</string></property></column>
+       <column><property name="text"><string>年龄 s</string></property></column>
+       <column><property name="text"><string>当前值</string></property></column>
+       <column><property name="text"><string>错误</string></property></column>
+      </widget></item>
+     </layout>
+    </widget>
+    <widget class="QWidget" name="detectorPage"><attribute name="title"><string>探测器</string></attribute>
+     <layout class="QVBoxLayout" name="detectorPageLayout">
+      <item><widget class="QScrollArea" name="detectorScroll"><property name="widgetResizable"><bool>true</bool></property>
+       <widget class="QWidget" name="detectorScrollContent">
+        <layout class="QVBoxLayout" name="detectorLayout">
+      <item><widget class="QLabel" name="detectorStatusLabel"><property name="text"><string>未配置探测器</string></property><property name="wordWrap"><bool>true</bool></property></widget></item>
+      <item><layout class="QHBoxLayout" name="detectorSessionLayout">
+       <item><widget class="QPushButton" name="detectorOpenButton"><property name="text"><string>连接探测器串口</string></property></widget></item>
+       <item><widget class="QPushButton" name="detectorInitButton"><property name="text"><string>执行配置中的初始化</string></property></widget></item>
+       <item><widget class="QPushButton" name="detectorCloseButton"><property name="text"><string>断开探测器串口</string></property></widget></item>
+      </layout></item>
+      <item><layout class="QFormLayout" name="detectorSettingsLayout">
+       <item row="0" column="0"><widget class="QLabel" name="tintLabel"><property name="text"><string>Tint / μs</string></property></widget></item>
+       <item row="0" column="1"><widget class="QSpinBox" name="tintSpin"><property name="minimum"><number>1</number></property><property name="maximum"><number>2147483647</number></property><property name="value"><number>5000</number></property></widget></item>
+       <item row="1" column="0"><widget class="QLabel" name="frameRateLabel"><property name="text"><string>请求帧频 / Hz</string></property></widget></item>
+       <item row="1" column="1"><widget class="QSpinBox" name="frameRateSpin"><property name="minimum"><number>1</number></property><property name="maximum"><number>2147483647</number></property><property name="value"><number>50</number></property></widget></item>
+       <item row="2" column="0"><widget class="QLabel" name="emptyLabel"><property name="text"><string>请求空闲时间 / μs</string></property></widget></item>
+       <item row="2" column="1"><widget class="QSpinBox" name="emptySpin"><property name="maximum"><number>2147483647</number></property><property name="value"><number>15000</number></property></widget></item>
+       <item row="3" column="1"><widget class="QPushButton" name="setTintButton"><property name="text"><string>设置 Tint / 帧频 / 空闲时间</string></property></widget></item>
+       <item row="4" column="0"><widget class="QLabel" name="gpolLabel"><property name="text"><string>GPOL / V</string></property></widget></item>
+       <item row="4" column="1"><widget class="QDoubleSpinBox" name="gpolSpin"><property name="decimals"><number>4</number></property><property name="minimum"><double>-100.000000</double></property><property name="maximum"><double>100.000000</double></property><property name="value"><double>2.750000</double></property></widget></item>
+       <item row="5" column="1"><widget class="QPushButton" name="setGpolButton"><property name="text"><string>设置 GPOL</string></property></widget></item>
+       <item row="6" column="0"><widget class="QLabel" name="phaseLabel"><property name="text"><string>Phase / ns</string></property></widget></item>
+       <item row="6" column="1"><widget class="QSpinBox" name="phaseSpin"><property name="maximum"><number>2147483647</number></property><property name="value"><number>70</number></property></widget></item>
+       <item row="7" column="1"><widget class="QPushButton" name="setPhaseButton"><property name="text"><string>设置 Phase</string></property></widget></item>
+      </layout></item>
+      <item><widget class="QPlainTextEdit" name="detectorReadback"><property name="minimumSize"><size><width>0</width><height>90</height></size></property><property name="readOnly"><bool>true</bool></property><property name="placeholderText"><string>ACK 确认的请求参数与响应记录。请求帧频不代表实测帧频。</string></property></widget></item>
+        </layout>
+       </widget>
+      </widget></item>
+     </layout>
+    </widget>
+    <widget class="QWidget" name="trendPage"><attribute name="title"><string>趋势</string></attribute>
+     <layout class="QVBoxLayout" name="trendPageLayout">
+      <item><widget class="QLabel" name="trendNote"><property name="text"><string>所选设备 / 通道 · 历史成功读数 · 每字段最多保留 2000 点</string></property></widget></item>
+      <item><widget class="QComboBox" name="fieldCombo"/></item>
+      <item><widget class="QWidget" name="trendPlaceholder" native="true"><layout class="QVBoxLayout" name="trendLayout"><property name="leftMargin"><number>0</number></property><property name="topMargin"><number>0</number></property><property name="rightMargin"><number>0</number></property><property name="bottomMargin"><number>0</number></property></layout></widget></item>
+     </layout>
+    </widget>
+   </widget></item>
+   <item><layout class="QHBoxLayout" name="pollingLayout">
+    <item><widget class="QLabel" name="pollingLabel"><property name="text"><string>轮询已停止</string></property></widget></item>
+    <item><widget class="QPushButton" name="startPollingButton"><property name="text"><string>开始轮询</string></property></widget></item>
+    <item><widget class="QPushButton" name="stopPollingButton"><property name="text"><string>停止轮询</string></property></widget></item>
+    <item><widget class="QLabel" name="recordingLabel"><property name="text"><string>未记录 CSV</string></property></widget></item>
+   </layout></item>
+   <item><layout class="QHBoxLayout" name="recordingLayout">
+    <item><widget class="QLineEdit" name="recordPathField"><property name="placeholderText"><string>新的 CSV 文件路径（不覆盖已有文件）</string></property></widget></item>
+    <item><widget class="QPushButton" name="browseRecordButton"><property name="text"><string>选择…</string></property></widget></item>
+    <item><widget class="QPushButton" name="startRecordingButton"><property name="text"><string>开始记录</string></property></widget></item>
+    <item><widget class="QPushButton" name="stopRecordingButton"><property name="text"><string>停止记录</string></property></widget></item>
+   </layout></item>
+   <item><widget class="QLabel" name="operationLabel"><property name="text"><string>仅显式操作连接设备。关闭窗口只断开连接，不改变输出。</string></property><property name="wordWrap"><bool>true</bool></property><property name="textInteractionFlags"><set>Qt::TextSelectableByMouse</set></property></widget></item>
+   <item><widget class="QDialogButtonBox" name="closeButtonBox"><property name="standardButtons"><set>QDialogButtonBox::Close</set></property></widget></item>
+  </layout>
+ </widget>
+ <resources/>
+ <connections/>
+</ui>

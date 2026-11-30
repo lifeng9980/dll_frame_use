@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ui version="4.0">
+ <class>RawOptionsDialog</class>
+ <widget class="QDialog" name="RawOptionsDialog">
+  <property name="windowTitle"><string>RAW 数据参数</string></property>
+  <layout class="QVBoxLayout" name="dialogLayout">
+   <item><widget class="QLabel" name="noteLabel"><property name="text"><string>按小端、连续帧读取。帧数由文件大小与宽高计算。</string></property><property name="wordWrap"><bool>true</bool></property></widget></item>
+   <item><layout class="QFormLayout" name="optionsLayout">
+    <item row="0" column="0"><widget class="QLabel" name="widthLabel"><property name="text"><string>宽（像素）</string></property><property name="buddy"><cstring>widthSpin</cstring></property></widget></item>
+    <item row="0" column="1"><widget class="QSpinBox" name="widthSpin"><property name="minimum"><number>1</number></property><property name="maximum"><number>1048576</number></property><property name="value"><number>640</number></property></widget></item>
+    <item row="1" column="0"><widget class="QLabel" name="heightLabel"><property name="text"><string>高（像素）</string></property><property name="buddy"><cstring>heightSpin</cstring></property></widget></item>
+    <item row="1" column="1"><widget class="QSpinBox" name="heightSpin"><property name="minimum"><number>1</number></property><property name="maximum"><number>1048576</number></property><property name="value"><number>512</number></property></widget></item>
+    <item row="2" column="0"><widget class="QLabel" name="typeLabel"><property name="text"><string>原始类型</string></property></widget></item>
+    <item row="2" column="1"><widget class="QComboBox" name="typeCombo"><item><property name="text"><string>U16 · 小端无符号 16 位</string></property></item><item><property name="text"><string>U32 · 小端无符号 32 位</string></property></item></widget></item>
+   </layout></item>
+   <item><widget class="QDialogButtonBox" name="buttonBox"><property name="standardButtons"><set>QDialogButtonBox::Cancel|QDialogButtonBox::Ok</set></property></widget></item>
+  </layout>
+ </widget>
+ <resources/>
+ <connections>
+  <connection><sender>buttonBox</sender><signal>accepted()</signal><receiver>RawOptionsDialog</receiver><slot>accept()</slot></connection>
+  <connection><sender>buttonBox</sender><signal>rejected()</signal><receiver>RawOptionsDialog</receiver><slot>reject()</slot></connection>
+ </connections>
+</ui>

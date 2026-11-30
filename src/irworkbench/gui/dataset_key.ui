@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ui version="4.0">
+ <class>DatasetKeyDialog</class>
+ <widget class="QDialog" name="DatasetKeyDialog">
+  <property name="windowTitle"><string>选择 NPZ 数据</string></property>
+  <layout class="QVBoxLayout" name="dialogLayout">
+   <item><widget class="QLabel" name="noteLabel"><property name="text"><string>文件包含多个可读数组，请明确选择一个数据键。</string></property><property name="wordWrap"><bool>true</bool></property></widget></item>
+   <item><widget class="QComboBox" name="keyCombo"/></item>
+   <item><widget class="QDialogButtonBox" name="buttonBox"><property name="standardButtons"><set>QDialogButtonBox::Cancel|QDialogButtonBox::Ok</set></property></widget></item>
+  </layout>
+ </widget>
+ <resources/>
+ <connections>
+  <connection><sender>buttonBox</sender><signal>accepted()</signal><receiver>DatasetKeyDialog</receiver><slot>accept()</slot></connection>
+  <connection><sender>buttonBox</sender><signal>rejected()</signal><receiver>DatasetKeyDialog</receiver><slot>reject()</slot></connection>
+ </connections>
+</ui>
