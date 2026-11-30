@@ -56,6 +56,7 @@
    - `ir_dp100_bridge.dll` 通过 `Dp100SampleGate`（`epoch` + `waiting` 门控）与 `Dp100Receiver` 托管 `Monitor` 锁隔离超时后迟到的异步事件回调，并在关闭前先解绑 `ReceBasicInfoEvent` 再 `Detach()`，消除 UAF 竞态。
 3. **双执行入口清晰分离与设备独占**
    - 原生 CLI（`ir_run_recipe.exe`）独立执行整份配方并按配方规则收尾；交互式工位（`dll_frame_use`）持有跨测点长连接。
+   - 当前 App 的 Step4 通过 Station 执行只读 Case A，汇总字段为 `case_a_station`。原生 CLI 由 SDK 独立交付，App 的当前执行路径无需该可执行文件。
    - 原生 CLI 与 Python 工位 GUI 实机验收需分时运行，交接前释放设备；运行 `dll_frame_use` 前需先在原 `FPA测试上位机-v1.1.3` 释放 `COM5` 和 `FX3`。
 4. **安全上下电顺序与保电重测红线**
    - **保电重测**：连续测点/重测期间电源关断命令计数增量必须为 `0`。

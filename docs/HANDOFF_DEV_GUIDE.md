@@ -1112,7 +1112,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\verify_windows.ps1 `
   -Configuration Release -PythonExe "D:\CS\py\.venv_3_12\Scripts\python.exe" -RequireClean
 ```
 
-- Release 产物位置（`dll_frame_use/station.json` 默认依赖）：`dll_frame/实验/build-release/bin/`（含 `IR_station.dll`、`IR_analysis.dll`、`ir_run_recipe.exe`、`ir_capture_accept.exe`、`plugins/`）。
+- Release 工位库在 `dll_frame/实验/build-release/bin/`。App 从该目录加载 `IR_station.dll` 和 `IR_analysis.dll`，并使用与库配套的官方 Python 绑定。`ir_run_recipe.exe` 和 `ir_capture_accept.exe` 是 SDK 独立工具。
 - 本地开发调试无需洁净仓校验时，可省略 `-RequireClean`。
 
 ## 5.3 `dp100_bridge` 编译与 4 项门禁
@@ -1266,7 +1266,7 @@ cd D:\ProjectFile\ProjectFile_QDL\sln\module\dll_frame_use
 |---|---|---|
 | `COM5` 打开失败 / `拒绝访问` | 原 `FPA测试上位机-v1.1.3` 或残留工位进程占用串口 | 关闭原上位机与残留 Python 进程；必要时重新插拔 CP210x 确认端口号 |
 | `FX3` 打不开或采集 0 帧 | DirectShow 设备被原上位机占用 | 同上，核对 `station.json` 中 `"camera": "FX3"` |
-| `recipe check status=10 (IR_UNSUPPORTED) ... does not support power_set` | **预期静态拦截**：DP100 / UDP6730 仅声明 `READ \| OUTPUT` 能力 | 配方仅使用 `power_read` / `power_output`；电压限流在设备面板预设并用 `expect_rating` 核对 |
+| SDK 原生 CLI 报 `recipe check status=10 (IR_UNSUPPORTED) ... does not support power_set` | **预期静态拦截**：DP100 / UDP6730 仅声明 `READ \| OUTPUT` 能力 | 原生配方可使用 `power_read` 和 `power_output`。电压与限流在设备面板预设，工位用 `expect_rating` 核对 |
 | `--probe-live` 报 `--probe-live requires --dll and --serial` | 使用了错误的位置参数写法 | 改为 `--probe-live <bridge.dll> --dll <vendor.dll> --serial <sn>` |
 | `--check-no-clr` 失败 | 核心双库或原生宿主意外拉入 `clr.dll` / `mscoree.dll` | 立即排查新增 DLL 依赖，严守核心双库零 CLR 红线 |
 | DP100 超时后读回旧值或偶发崩溃 | 厂商托管异步回调迟到或关闭竞态 | 执行 `--test-gate` 验证 `Dp100SampleGate` 与 `Dp100Receiver` 托管锁，确认关闭先解绑事件再 `Detach()` |

@@ -1924,7 +1924,10 @@ class MetricHostPurposeAcceptance(unittest.TestCase):
     def _libs(self):
         import irsdk
 
-        libs = irsdk.load_sdk(str(SDK_BIN_DIR))
+        try:
+            libs = irsdk.load_sdk(str(SDK_BIN_DIR))
+        except ImportError as error:
+            self.fail(f"无法加载独立 metric host 所需的 SDK：{error}")
         missing = [name for name in ("IR_MetricHostOpen", "IR_MetricHostClose", "IR_MetricHostRun")
                    if not hasattr(libs.station, name)]
         if missing:
