@@ -22,7 +22,7 @@ Windows x64 下调用 `dll_frame` 的 PySide6 工位界面 + 零 Qt 工位核心
 
 - **设备/采集**：`IR_OpenDevice`、`IR_SetDetectorRegister`、`IR_SetDetectorGpol`、`IR_MeasureDetectorCurrent`、`IR_WaitPowerCurrentStable`、`IR_OpenFrames`/`IR_ReadFrames`/`IR_TryReadLatestFrame`、`IR_GetCaptureStats`、`IR_SetFrameQueueCapacity`、`IR_RequestStop`、`IR_StopFrames`。
 - **算法（`IR_analysis.dll`）**：`IR_FrameStatistics`、`IR_MapSummaryF64`、`IR_BuildTwoPointNucF64`、`IR_ApplyAffineMapF64`、`IR_Noise3DComputeFramesDn`、`IR_Noise3DBuildCalibDn`、`IR_FlickerDetect`。
-- **追溯 5 字段**：`sdk_station_version`、`sdk_analysis_version`、`sdk_version_error`、`sdk_dir`、`station_config_hash`（另有 `detector_profile_hash`/`statistics_mode`），统一由 `sdk_binding.traceability_metadata()` 写入 `result.json` 与目的 `summary.json`。
+- **追溯字段**：`sdk_station_version`、`sdk_analysis_version`、`sdk_abi_version`、`sdk_build_id`、`sdk_version_error`、`sdk_dir`、`station_config_hash`（另有 `detector_profile_hash`/`statistics_mode`），统一由 `sdk_binding.traceability_metadata()` 写入 `result.json` 与目的 `summary.json`；SDK 加载失败时保留 `sdk_version_error`，两个构建标识为 `null`。
 - **写不确定守卫**：寄存器写入失败置 `write_uncertain`；只有覆盖全部初始化步骤的 `run(..., acknowledge_uncertain=True)` 才能清除，缺步即 fail-closed 保留不确定态。
 
 ## IR SDK 前缀与官方 `irsdk` 绑定

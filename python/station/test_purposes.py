@@ -23,7 +23,7 @@ if str(STATION_DIR) not in sys.path:
     sys.path.insert(0, str(STATION_DIR))
 
 from bench import Bench, commands  # noqa: E402
-from sdk_binding import _library_names, default_sdk_dir  # noqa: E402
+from sdk_binding import _library_names, default_sdk_dir, load_sdk as load_sdk_libraries  # noqa: E402
 from purposes import PURPOSES, artifacts, common, purpose_module  # noqa: E402
 import analysis_api  # noqa: E402
 
@@ -1240,8 +1240,11 @@ class PurposeTests(unittest.TestCase):
         self.assert_traceability_meta(written["meta"])
 
     def assert_traceability_meta(self, meta):
+        libraries = load_sdk_libraries(SDK_BIN_DIR)
         self.assertTrue(meta["sdk_station_version"])
         self.assertTrue(meta["sdk_analysis_version"])
+        self.assertEqual(meta["sdk_abi_version"], libraries.abi_version)
+        self.assertEqual(meta["sdk_build_id"], libraries.build_id)
         self.assertEqual(len(meta["station_config_hash"]), 64)
         self.assertEqual(len(meta["detector_profile_hash"]), 64)
         int(meta["station_config_hash"], 16)

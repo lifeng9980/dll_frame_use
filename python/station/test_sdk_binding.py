@@ -18,6 +18,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
@@ -162,6 +163,9 @@ class SdkLibraryTests(unittest.TestCase):
         self.assertIsNone(versions["error"])
         self.assertEqual(versions["station"], self.libs.station_version)
         self.assertEqual(versions["analysis"], self.libs.analysis_version)
+        # The official loader already validated this identity; the probe only re-reports it.
+        self.assertEqual(versions["abi_version"], self.libs.abi_version)
+        self.assertEqual(versions["build_id"], self.libs.build_id)
         # ``sdk_dir`` stays the station-app name; ``library_dir`` mirrors the official binding.
         self.assertEqual(versions["sdk_dir"], str(self.libs.sdk_dir))
         self.assertEqual(versions["library_dir"], str(self.libs.library_dir))
@@ -170,7 +174,21 @@ class SdkLibraryTests(unittest.TestCase):
         missing = sdk.sdk_versions(Path(tempfile.gettempdir()) / "ir_sdk_missing_dir")
         self.assertIsNone(missing["station"])
         self.assertIsNone(missing["analysis"])
+        self.assertIsNone(missing["abi_version"])
+        self.assertIsNone(missing["build_id"])
         self.assertTrue(missing["error"])
+
+    def test_sdk_versions_tolerate_a_binding_without_build_identity(self):
+        legacy = SimpleNamespace(sdk_dir=SDK_BIN_DIR, library_dir=SDK_BIN_DIR,
+                                 station_version="1.8.0", analysis_version="1.8.0")
+        with mock.patch.object(sdk, "load_sdk", return_value=legacy):
+            versions = sdk.sdk_versions(SDK_BIN_DIR)
+            meta = sdk.traceability_metadata({"sdk_dir": str(SDK_BIN_DIR)})
+        self.assertIsNone(versions["error"])
+        self.assertIsNone(versions["abi_version"])
+        self.assertIsNone(versions["build_id"])
+        self.assertIsNone(meta["sdk_abi_version"])
+        self.assertIsNone(meta["sdk_build_id"])
 
     def test_required_api_is_bound_with_the_error_buffer_convention(self):
         for name in REQUIRED_STATION_API:
@@ -344,21 +362,31 @@ class SdkLibraryTests(unittest.TestCase):
 
 
 class TraceabilityTests(unittest.TestCase):
-    def test_traceability_metadata_contains_the_five_report_fields(self):
+    def test_traceability_metadata_contains_the_report_fields(self):
         config = {"sdk_dir": str(SDK_BIN_DIR), "steps": ["voltage"], "b": 2, "a": 1}
         profile = {"schema_version": 1, "detector": {"id": "T"}}
         meta = sdk.traceability_metadata(config, sample_std=0, profile=profile)
-        for field in ("sdk_station_version", "sdk_analysis_version", "station_config_hash",
-                      "detector_profile_hash", "statistics_mode"):
+        for field in ("sdk_station_version", "sdk_analysis_version", "sdk_abi_version",
+                      "sdk_build_id", "station_config_hash", "detector_profile_hash",
+                      "statistics_mode"):
             self.assertIn(field, meta)
         self.assertEqual(meta["statistics_mode"], "population")
         self.assertEqual(len(meta["station_config_hash"]), 64)
         self.assertEqual(len(meta["detector_profile_hash"]), 64)
         int(meta["station_config_hash"], 16)
         int(meta["detector_profile_hash"], 16)
+        missing = sdk.traceability_metadata(
+            {"sdk_dir": str(Path(tempfile.gettempdir()) / "ir_sdk_missing_dir")})
+        self.assertIsNone(missing["sdk_abi_version"])
+        self.assertIsNone(missing["sdk_build_id"])
+        self.assertTrue(missing["sdk_version_error"])
         if SDK_READY:
+            libraries = sdk.load_sdk(SDK_BIN_DIR)
             self.assertTrue(meta["sdk_station_version"])
             self.assertTrue(meta["sdk_analysis_version"])
+            self.assertEqual(meta["sdk_abi_version"], libraries.abi_version)
+            self.assertEqual(meta["sdk_build_id"], libraries.build_id)
+            self.assertIsNone(meta["sdk_version_error"])
 
     def test_station_fingerprint_ignores_run_scoped_keys(self):
         base = {"sdk_dir": str(SDK_BIN_DIR), "steps": ["voltage"], "output_dir": "runs-a",

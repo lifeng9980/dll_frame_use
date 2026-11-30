@@ -1595,6 +1595,8 @@ def _publish_purpose_result(ctx, purpose_id, title, body_result, cancelled, canc
         "python": sys.version.split()[0],
         "sdk_station_version": trace["sdk_station_version"],
         "sdk_analysis_version": trace["sdk_analysis_version"],
+        "sdk_abi_version": trace["sdk_abi_version"],
+        "sdk_build_id": trace["sdk_build_id"],
         "sdk_version_error": trace["sdk_version_error"],
         "sdk_library_dir": trace["sdk_dir"],
         "station_config_hash": trace["station_config_hash"],

@@ -273,11 +273,16 @@ def sdk_versions(sdk_dir=None):
     except Exception as exc:  # noqa: BLE001 - reports must never fail on a missing SDK
         text = str(directory) if directory is not None else None
         return {"sdk_dir": text, "library_dir": text, "station": None, "analysis": None,
+                "abi_version": None, "build_id": None,
                 "error": f"{type(exc).__name__}: {exc}"}
     return {"sdk_dir": str(libraries.sdk_dir),
             "library_dir": str(libraries.library_dir),
             "station": libraries.station_version,
             "analysis": libraries.analysis_version,
+            # Already validated by the official loader's ABI/build gate; older bindings may
+            # simply not expose them, which stays a ``None`` value (never a raise).
+            "abi_version": getattr(libraries, "abi_version", None),
+            "build_id": getattr(libraries, "build_id", None),
             "error": None}
 
 
@@ -321,6 +326,8 @@ def traceability_metadata(config=None, *, sample_std=0, profile=None, sdk_dir=No
     return {
         "sdk_station_version": versions["station"],
         "sdk_analysis_version": versions["analysis"],
+        "sdk_abi_version": versions["abi_version"],
+        "sdk_build_id": versions["build_id"],
         "sdk_version_error": versions["error"],
         "sdk_dir": versions["sdk_dir"],
         "station_config_hash": station_config_fingerprint(config),

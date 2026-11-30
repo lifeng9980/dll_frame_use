@@ -20,7 +20,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from app import (C, DEFAULT_STATION, PurposeCancelledError, RoleOwnership, Station, W, Window,
                  load_station, normalize_station_config)
 from bench import Bench, read_profile, sdk_connection_payload
-from sdk_binding import default_sdk_dir
+from sdk_binding import default_sdk_dir, load_sdk as load_sdk_libraries
 import hil_accept_step4
 from hil_accept_step4 import run_case_a_it6332a_station
 from powers import PowerRoleBinding
@@ -492,9 +492,33 @@ class Step3StateAndDiagnostics(unittest.TestCase):
             ok_result = report_for(4)
             self.assertEqual(ok_result["failure_category"], None)
             self.assertEqual(ok_result["recovery_steps"]["missing"], [])
-            for field in ("sdk_station_version", "sdk_analysis_version", "station_config_hash",
-                          "detector_profile_hash", "statistics_mode"):
+            for field in ("sdk_station_version", "sdk_analysis_version", "sdk_abi_version",
+                          "sdk_build_id", "station_config_hash", "detector_profile_hash",
+                          "statistics_mode"):
                 self.assertTrue(ok_result.get(field), f"result.json 缺少可追溯字段 {field}")
+            libraries = load_sdk_libraries(SDK_BIN_DIR)
+            self.assertEqual(ok_result["sdk_abi_version"], libraries.abi_version)
+            self.assertEqual(ok_result["sdk_build_id"], libraries.build_id)
+
+    def test_missing_sdk_keeps_error_and_none_build_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._base_config(tmp)
+            cfg["sdk_dir"] = str(Path(tmp) / "no-sdk")
+            station = Station(cfg, lambda _m: None)
+            station.sdk = SimpleNamespace(
+                read_power=lambda *_a: {"enabled": False, "set_voltage": 12.0, "set_current": 2.0,
+                                        "voltage": 0.0, "current": 0.0},
+                close_camera=lambda: None,
+                close_detector=lambda *_a: None,
+                close=lambda: None,
+            )
+            with self.assertRaisesRegex(RuntimeError, "detector_power 输出未开启"):
+                station.run(["sample"], cfg["settings"], cfg["profile"], point_id="A")
+            result = json.loads(next((Path(tmp) / "runs").glob("*/result.json"))
+                                .read_text(encoding="utf-8"))
+            self.assertIsNone(result["sdk_abi_version"])
+            self.assertIsNone(result["sdk_build_id"])
+            self.assertTrue(result["sdk_version_error"])
 
     def test_power_on_commands_not_incremented_on_precheck_failure(self):
         class FakeSdk:
