@@ -15,6 +15,7 @@ from contextlib import contextmanager
 import inspect
 import json
 import math
+import os
 import sys
 import threading
 import time
@@ -251,6 +252,17 @@ def evaluate_dmm_stability(samples, *, profile="FPA", fast=False, tail_points=No
 
 # --------------------------------------------------------------------------- blackbody preflight
 
+#: Engineering-only opt-in (ADR-03): a non-empty value is the RFPN/TN metric plugin file.
+#: The default/legacy P08 path stays byte-for-byte unchanged when this is unset or empty.
+RFPN_TN_PLUGIN_ENV = "IR_APP_RFPN_TN_PLUGIN"
+
+def rfpn_tn_plugin_path():
+    """Return the engineering RFPN/TN plugin path, or ``None`` when the opt-in is disabled."""
+    value = os.environ.get(RFPN_TN_PLUGIN_ENV)
+    if value is None:
+        return None
+    text = value.strip()
+    return text or None
 
 #: Sources that are never acceptable as a formal live thermal condition.
 NON_LIVE_BLACKBODY_SOURCES = ("simulated", "replay")
@@ -329,7 +341,33 @@ def purpose_preflight(ctx, purpose_id):
     # power-off or the power cycle of a *different* purpose.
     ctx.offline_analysis = False
     ctx.offline_analysis_status = None
+    # Any purpose preflight invalidates a previous P08 engineering one-shot snapshot.  This is a
+    # credential, not a lifecycle flag: a later direct execute must revalidate unless *this* call
+    # left a usable snapshot for the same purpose.
+    ctx.__dict__.pop("_p08_engineering_cache", None)
     target = ctx.options.target
+    if purpose_id == "p08" and rfpn_tn_plugin_path():
+        # ADR-03 engineering opt-in: P08 is a pure offline recompute.  Classify it **before** the
+        # sim-fpa early return (which assumes a virtual bench capture) and before the normal
+        # ``--allow-live-recapture`` authorisation: the validated archive is the only admissible
+        # input, so an invalid/missing one is refused with zero power/serial/capture writes.
+        if target not in TARGETS:
+            raise BlackbodyPreflightError(f"{purpose_id}: 未知目标 {target!r}")
+        # Every entry (run/retest/direct execute) starts a fresh evidence resolution.  The run body
+        # then reuses this same validated source/arrays instead of reading the P07 NPZ again.
+        ctx.__dict__.pop("_p08_engineering_cache", None)
+        # Loader memo is context-scoped; invalidate it only for this engineering evidence so a
+        # later same-Context execution cannot reuse old arrays.  Other purposes keep their memo.
+        ctx.__dict__.pop("_operating_point_memo", None)
+        verdict = _analysis_preflight(ctx, purpose_id)
+        if verdict.get("ok"):
+            ctx.offline_analysis = True
+            ctx.offline_analysis_status = verdict
+            return verdict
+        reason = verdict.get("reason") or "证据归档校验未通过"
+        raise BlackbodyPreflightError(
+            f"{purpose_id}: 工程 RFPN/TN 离线复算要求已校验的工作点归档（{reason}）；"
+            "已拒绝现场补采（不上下电、不采集）")
     if target == "sim-fpa":
         return None
     if target not in TARGETS:
@@ -1464,7 +1502,7 @@ def _make_station(options):
     return config
 
 def build_context(argv=None, *, station=None, provider=None, station_factory=None, provider_factory=None,
-                  log=None, cancel_event=None):
+                  log=None, cancel_event=None, purpose_id=None):
     args = build_parser().parse_args(argv)
     options = options_from_args(args)
     if station is None:
@@ -1491,13 +1529,40 @@ def build_context(argv=None, *, station=None, provider=None, station_factory=Non
                          owns_station=owns_station)
     if options.target == "hil":
         # Explicit HIL target only; the live target never fabricates a thermal condition.
-        ctx.enable_hil_blackbody()
+        if purpose_id == "p08" and rfpn_tn_plugin_path():
+            # The engineering P08 opt-in is a pure offline recompute: keep the HIL provenance label
+            # (so cache identity matches the P07 HIL capture) but never start/bind the simulator
+            # before the archive preflight, and never touch it during the recompute.
+            ctx.simulated_blackbody_enabled = True
+            ctx.log("[hil] 工程 RFPN/TN 离线复算：不启动进程内仿真黑体")
+        else:
+            ctx.enable_hil_blackbody()
     return ctx
 
 def execute_purpose(purpose_id, title, run_fn, ctx, *, skip_detector_on_initially=False,
                     power_off_only=False, notes=None, reuse_power_state=False, trace_extra=None,
                     power_off_on_exit=None, state_commit_extra=None, healthy_reacquire=False,
                     archive_only=False):
+    if purpose_id == "p08" and rfpn_tn_plugin_path():
+        # Same-scope guard for direct execute_purpose callers (there is no production entry that
+        # bypasses ``run_purpose``/``retest_purpose``): only a currently valid, accepted snapshot
+        # from this exact Context may be consumed.  Anything else re-runs the full offline
+        # preflight before the Station reservation/power cycle.
+        snapshot = getattr(ctx, "_p08_engineering_cache", None)
+        snapshot_ready = (
+            bool(getattr(ctx, "offline_analysis", False))
+            and isinstance(snapshot, tuple)
+            and len(snapshot) == 2
+            and isinstance(snapshot[0], dict)
+            and isinstance(snapshot[1], dict)
+            and bool(snapshot[1].get("accepted"))
+            and all(key in snapshot[0] for key in ("v1_mean", "v2_mean",
+                                                   "vm_mean", "vm_noise")))
+        if not snapshot_ready:
+            purpose_preflight(ctx, purpose_id)
+        if not getattr(ctx, "offline_analysis", False):
+            raise RuntimeError(
+                "工程 P08 未取得有效离线预检快照，拒绝进入 Station/power")
     ctx.state.set("last_purpose", purpose_id)
     started = utc_now()
     body_result = {}
@@ -1707,6 +1772,39 @@ def _publish_purpose_result(ctx, purpose_id, title, body_result, cancelled, canc
         record.setdefault("dut_id", getattr(ctx, "dut_id", None))
         record.setdefault("status", summary.get("status"))
         record.setdefault("committed_utc", utc_now())
+        if purpose_id == "p08" and rfpn_tn_plugin_path():
+            # The engineering candidate is already archived and verified.  A cancel that arrives
+            # during archive compression/verification must still stop the commit fact.  The
+            # candidate stays byte-identical and unpublished; a separate lightweight cancelled
+            # attempt (no NPZ) carries the operator-facing diagnostic, then the original exception
+            # is re-raised with that summary attached.
+            try:
+                ctx.check_cancel()
+            except PurposeCancelledError as exc:
+                diagnostic = {
+                    "status": "cancelled",
+                    "cancelled": True,
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "publication_eligible": False,
+                    "diagnostic_only": True,
+                    "cache_eligible": False,
+                    "purpose_id": purpose_id,
+                    "title": title,
+                    "meta": dict(summary.get("meta") or {}),
+                    "candidate_attempt_id": written.get("attempt_id"),
+                    "candidate_attempt_dir": written.get("attempt_dir"),
+                    "candidate_summary_json": written.get("summary_json"),
+                    "cancelled_utc": utc_now(),
+                }
+                try:
+                    # ``ctx.write`` mutates the summary with attempt/artifact pointers and returns
+                    # the archive descriptor; keep the summary object itself for the exception.
+                    ctx.write(purpose_id, title, diagnostic, publish=False)
+                except Exception as diagnostic_error:  # never mask the original cancellation
+                    ctx.log(f"[warn] 写工程 P08 取消诊断 attempt 失败: {diagnostic_error}")
+                exc.summary = diagnostic
+                ctx.last_summary = diagnostic
+                raise
         # 2) the commit fact: DUT parameters + payload refs + per-purpose index, one atomic replace.
         #    A failure here leaves the previous reusable state and the latest locator untouched.
         ctx.state.commit(state_commit.get("patch") or {},
@@ -1733,6 +1831,8 @@ def run_purpose(purpose_id, title, run_fn, argv=None, *, skip_detector_on_initia
                 power_off_only=False, notes=None, cancel_event=None, **context_kwargs):
     if cancel_event is None:
         cancel_event = current_cancel_event()
+    engineering_p08_offline = purpose_id == "p08" and rfpn_tn_plugin_path()
+    context_kwargs.setdefault("purpose_id", purpose_id)
     ctx = build_context(argv, cancel_event=cancel_event, **context_kwargs)
     try:
         # Preflight BEFORE the power cycle: an unmeasurable live run must fail without any
@@ -1753,7 +1853,10 @@ def run_purpose(purpose_id, title, run_fn, argv=None, *, skip_detector_on_initia
             ctx.close_blackbody_fallback()
         except Exception as exc:  # pragma: no cover - never mask the purpose result
             ctx.log(f"[warn] 释放模拟黑体句柄失败: {exc}")
-        stop_sim_blackbody()
+        if not engineering_p08_offline:
+            # The engineering P08 opt-in is a pure offline recompute: it never starts the
+            # process-wide simulated blackbody, so it must not stop one owned by another purpose.
+            stop_sim_blackbody()
         if getattr(ctx, "owns_station", True):
             # An injected Station (GUI authoritative session) keeps its handles/ownership state.
             try:

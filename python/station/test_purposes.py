@@ -31,7 +31,6 @@ import analysis_api  # noqa: E402
 SDK_BIN_DIR = Path(default_sdk_dir())
 SDK_READY = all((SDK_BIN_DIR / name).is_file() for name in _library_names())
 
-
 class FakeBinding:
     def __init__(self, station, role):
         self._station = station
@@ -47,6 +46,43 @@ def _npz_bytes(payload):
     buffer = io.BytesIO()
     np.savez_compressed(buffer, **payload)
     return buffer.getvalue()
+
+
+def _rfpn_tn_reference(mean_map, noise_map, valid_mask):
+    """Independent NumPy reference of the archived engineering plugin (clipped 15x15 box)."""
+    mean = np.asarray(mean_map, dtype=np.float64)
+    noise = np.asarray(noise_map, dtype=np.float64)
+    mask = np.asarray(valid_mask, dtype=np.uint8)
+    rows, cols = mean.shape
+    radius = 7
+    valid = (mask != 0) & np.isfinite(mean) & np.isfinite(noise) & (noise >= 0.0)
+    residual = np.zeros((rows, cols), dtype=np.float64)
+    for row in range(rows):
+        r0, r1 = max(0, row - radius), min(rows, row + radius + 1)
+        for col in range(cols):
+            c0, c1 = max(0, col - radius), min(cols, col + radius + 1)
+            local_valid = valid[r0:r1, c0:c1]
+            if valid[row, col] and local_valid.any():
+                window = mean[r0:r1, c0:c1]
+                residual[row, col] = float(mean[row, col] - np.mean(window[local_valid]))
+    if not valid.any():
+        raise ValueError("reference has no valid pixels")
+    r_values, n_values = residual[valid], noise[valid]
+    residual_mean = float(np.mean(r_values))
+    sigma_hf = float(np.std(r_values, ddof=0))
+    sigma_t = float(np.sqrt(np.mean(n_values ** 2)))
+    if sigma_t == 0.0:
+        raise ValueError("reference temporal-noise RMS is zero")
+    outlier = np.zeros((rows, cols), dtype=np.uint8)
+    if sigma_hf > 0.0:
+        outlier[valid] = (np.abs(r_values - residual_mean) > 3.0 * sigma_hf).astype(np.uint8)
+    return {
+        "residual_map": residual,
+        "outlier_mask": outlier,
+        "metrics": {"hf_rfpn_dn": sigma_hf, "tn_rms_dn": sigma_t,
+                    "ratio": sigma_hf / sigma_t,
+                    "valid_count": int(np.count_nonzero(valid))},
+    }
 
 
 def purpose_common_summary(state_path, purpose_id):
@@ -353,6 +389,106 @@ class PurposeTests(unittest.TestCase):
                 overrides=meta_overrides, geometry=geometry)
         np.savez_compressed(path, **payload)
         return path
+
+    # ------------------------------------------------- engineering RFPN/TN opt-in helpers
+    def rfpn_plugin_snapshot(self):
+        """Explicit, stable build product only: no implicit ``%TEMP%`` fallback.
+
+        The SDK host keeps a loaded plugin resident for the process, so tests deliberately use
+        the one explicit build artifact instead of creating per-test temporary DLL copies.
+        """
+        explicit = (os.environ.get("IR_APP_RFPN_TN_PLUGIN") or "").strip()
+        if not explicit:
+            self.skipTest("opt-in: 设置 IR_APP_RFPN_TN_PLUGIN 指向已稳定的工程插件后运行")
+        candidate = Path(explicit)
+        if not candidate.is_file():
+            self.fail(f"IR_APP_RFPN_TN_PLUGIN 指向的插件不存在: {candidate}")
+        return candidate
+
+    def enable_rfpn_plugin(self, plugin):
+        patcher = patch.dict(os.environ, {"IR_APP_RFPN_TN_PLUGIN": str(plugin)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return plugin
+
+    def hil_station_provider(self):
+        bench = Bench({"sdk_dir": str(SDK_BIN_DIR), "raw_source": str(self.temp / "replay"),
+                       "camera": "FX3"})
+        station = FakeStation(make_config(self.temp, self.profile), bench)
+        provider = common.SimProvider(SDK_BIN_DIR)
+        self.addCleanup(station.close)
+        self.addCleanup(provider.close)
+        return station, provider
+
+    def hil_argv(self, out, state, *, extra=()):
+        return ["--target", "hil", "--fast", "--power-wait-s", "0",
+                "--out-dir", str(out), "--state-file", str(state),
+                "--sdk-dir", str(SDK_BIN_DIR), "--frames", "4", "--discard", "1",
+                "--dut-id", "HIL-RFPN-01"] + list(extra)
+
+    def hil_p07_evidence(self, *, state, out):
+        """Real P07 author path: V1/V2/Vm + noise from three independently captured points."""
+        argv = self.hil_argv(out, state)
+        station, provider = self.hil_station_provider()
+        ctx = common.build_context(argv, station=station, provider=provider,
+                                   log=lambda _message: None, purpose_id="p07")
+        summary = common.execute_purpose("p07", purpose_module("p07").TITLE,
+                                         purpose_module("p07").run, ctx)
+        self.assertEqual(summary["status"], "ok", summary)
+        common.stop_sim_blackbody()
+        return argv, summary
+
+    def publish_p07_fixture(self, ctx, *, arrays, measurement_id="0123456789abcdef0123456789abcdef",
+                            npz_measurement_id=None, meta_overrides=None, status="ok",
+                            partial=False, include_meta=True):
+        """Publish a real P07 commit/attempt with caller-controlled (possibly invalid) payload."""
+        op_name = f"operating_point_{measurement_id}.npz"
+        geometry = None
+        for value in arrays.values():
+            shape = np.asarray(value).shape
+            if len(shape) >= 2:
+                geometry = [int(shape[-2]), int(shape[-1])]
+                break
+        meta = common.build_operating_point_meta(
+            ctx, integration_us=1000, frame_hz=25, gpol_v=1.0,
+            measurement_id=npz_measurement_id or measurement_id,
+            blackbody_actual_c=common.OPERATING_POINT_TEMPERATURES_C,
+            geometry=geometry)
+        meta.update(meta_overrides or {})
+        payload = dict(arrays)
+        if include_meta:
+            payload["meta_json"] = np.array(json.dumps(meta, ensure_ascii=False))
+
+        def body(_ctx):
+            return {
+                "status": status,
+                "partial": partial,
+                "integration_us": 1000,
+                "frame_hz": 25,
+                "gpol_v": 1.0,
+                "npz_payloads": {op_name: payload},
+                "state_commit": {
+                    "refs": {"op_npz": op_name},
+                    "patch": {"op_measurement_id": measurement_id},
+                    "summary_keys": {"op_npz": "operating_point_npz"},
+                    "record": {"measurement_id": measurement_id, "purpose": "p07"},
+                },
+                "cache": {"operating_point_npz": op_name, "measurement_id": measurement_id,
+                          "meta": dict(meta)},
+            }
+
+        summary = common.execute_purpose("p07", purpose_module("p07").TITLE, body, ctx)
+        return summary, Path(summary["cache"]["operating_point_npz"])
+
+    def hil_p07_fixture(self, *, state, out, arrays, **kwargs):
+        """Compliant HIL P07 publication for edge-case payloads (missing Vm, zero TN, ...)."""
+        argv = self.hil_argv(out, state)
+        station, provider = self.hil_station_provider()
+        ctx = common.build_context(argv, station=station, provider=provider,
+                                   log=lambda _message: None, purpose_id="p07")
+        summary, op_path = self.publish_p07_fixture(ctx, arrays=arrays, **kwargs)
+        common.stop_sim_blackbody()
+        return argv, summary, op_path
 
     # ---------------------------------------------------------------- criteria
     def test_blackbody_criterion_two_ranges_and_fast_mode(self):
@@ -1196,6 +1332,735 @@ class PurposeTests(unittest.TestCase):
                           side_effect=RuntimeError("IR_BuildTwoPointNucF64 (4) boom")):
             with self.assertRaisesRegex(RuntimeError, "IR_BuildTwoPointNucF64"):
                 module.run(ctx)
+
+    # ------------------------------------------- engineering P08 RFPN/TN offline opt-in
+    def test_p08_engineering_opt_in_consumes_p07_vm_offline_with_real_plugin(self):
+        """Real P07 evidence -> official P08 entry -> real standalone plugin, zero hardware."""
+        plugin = self.enable_rfpn_plugin(self.rfpn_plugin_snapshot())
+        state = self.temp / "eng-state.json"
+        out = self.temp / "eng-out"
+        argv, p07 = self.hil_p07_evidence(state=state, out=out)
+        p07_record = dict(artifacts.read_state_commit(state)[0]["p07"])
+        op_path = Path(p07_record["op_npz"])
+        op_bytes = op_path.read_bytes()
+        with np.load(op_path) as data:
+            v1, v2 = np.array(data["v1_mean"]), np.array(data["v2_mean"])
+            vm, vm_noise = np.array(data["vm_mean"]), np.array(data["vm_noise"])
+        self.assertGreater(float(np.std(vm)), 0.0, "P07 证据必须有非退化的独立 Vm")
+        self.assertGreater(float(np.mean(vm_noise)), 0.0, "P07 证据必须有真实噪声")
+        self.assertFalse(np.array_equal(v1, vm), "Vm 必须是独立温点而不是 V1 复制")
+
+        station, provider = self.hil_station_provider()
+        with patch.object(common, "sim_blackbody_device",
+                          side_effect=AssertionError("工程 P08 不得启动黑体")), \
+             patch.object(common, "stop_sim_blackbody",
+                          side_effect=AssertionError("工程 P08 不得关闭全局黑体")), \
+             patch.object(common, "analysis_dll",
+                          side_effect=AssertionError("工程 P08 不得经 station.bench 取 DLL")):
+            summary = common.run_purpose("p08", purpose_module("p08").TITLE,
+                                         purpose_module("p08").run, list(argv),
+                                         station=station, provider=provider)
+        self.assertEqual(summary["status"], "ok", summary)
+        self.assertTrue(summary["meta"]["offline_analysis"])
+        self.assertEqual(station.output_order, [], "工程 P08 不得上下电")
+        self.assertEqual(station.blackbody_calls, 0, "工程 P08 不得写黑体")
+        self.assertEqual(station.init_calls, 0, "工程 P08 不得初始化探测器")
+        self.assertEqual(station.capture_calls, 0, "工程 P08 不得采集")
+
+        engineering = summary["rfpn_tn"]
+        self.assertEqual(engineering["method"], "plugin:ir_quality.rfpn_tn")
+        self.assertEqual(engineering["plugin_path"], str(plugin.resolve()))
+        self.assertEqual(engineering["source"], "state_npz")
+        self.assertEqual(engineering["source_measurement_id"], p07["cache"]["measurement_id"])
+        self.assertEqual(engineering["vm_temperature_c"], 27.5)
+        self.assertEqual(engineering["vm_actual_c"], 27.5)
+        self.assertEqual(engineering["vm_shape"], list(vm.shape))
+        self.assertEqual(engineering["source_measurement_class"], "hil")
+        self.assertIn("rfpn_tn_vm.npz", engineering["npz"])
+        for key in ("hf_rfpn_dn", "tn_rms_dn", "ratio", "valid_count"):
+            self.assertIn(key, engineering["metrics"])
+            self.assertTrue(np.isfinite(float(engineering["metrics"][key])), key)
+        self.assertGreater(engineering["metrics"]["valid_count"], 0)
+        self.assertGreater(engineering["metrics"]["tn_rms_dn"], 0.0)
+        self.assertIn("rfpn_pct", summary)
+
+        committed = artifacts.read_state_commit(state)[0]
+        published = committed["p08"]
+        tn_path = Path(published["attempt_dir"]) / engineering["npz"]
+        kb_path = Path(summary["cache"]["kb_npz"])
+        self.assertEqual(tn_path.name, "rfpn_tn_vm.npz")
+        self.assertEqual(kb_path.name, "kb_nuc2.npz")
+        self.assertTrue(tn_path.is_file())
+        self.assertTrue(kb_path.is_file())
+        with np.load(tn_path) as data:
+            self.assertEqual(set(data.files), {"residual_map", "outlier_mask", "valid_mask"})
+            residual = np.array(data["residual_map"])
+            outlier = np.array(data["outlier_mask"])
+            mask = np.array(data["valid_mask"])
+            self.assertEqual(residual.shape, vm.shape)
+            self.assertEqual(int(mask.sum()), engineering["metrics"]["valid_count"])
+            self.assertTrue(np.all(np.isfinite(residual[mask.astype(bool)])))
+        with np.load(kb_path) as data:
+            k_map, b_map = np.array(data["k_map"]), np.array(data["b_map"])
+        calibrated_vm = k_map * vm + b_map
+        scaled_noise = np.abs(k_map) * vm_noise
+        calibration_delta = v1 - v2
+        reference_mask = (
+            np.isfinite(v1) & np.isfinite(v2) & np.isfinite(calibration_delta)
+            & (calibration_delta != 0.0)
+            & np.isfinite(vm) & np.isfinite(vm_noise) & (vm_noise >= 0.0)
+            & np.isfinite(k_map) & np.isfinite(b_map)
+            & np.isfinite(calibrated_vm) & np.isfinite(scaled_noise)).astype(np.uint8)
+        np.testing.assert_array_equal(mask, reference_mask)
+        reference = _rfpn_tn_reference(calibrated_vm, scaled_noise, reference_mask)
+        np.testing.assert_allclose(residual, reference["residual_map"],
+                                   rtol=0.0, atol=1e-9)
+        np.testing.assert_array_equal(outlier, reference["outlier_mask"])
+        for key in ("hf_rfpn_dn", "tn_rms_dn", "ratio", "valid_count"):
+            self.assertAlmostEqual(engineering["metrics"][key],
+                                   reference["metrics"][key], places=9)
+        self.assertEqual(Path(published["kb_npz"]), kb_path)
+        self.assertEqual(published["rfpn_tn_npz"], engineering["npz"])
+        self.assertEqual(published["rfpn_tn_source_measurement_id"],
+                         p07["cache"]["measurement_id"])
+        on_disk = json.loads(state.read_text(encoding="utf-8"))
+        self.assertNotIn("rfpn_tn_npz", on_disk,
+                         "工程 NPZ 不得成为业务顶层 state 指针")
+        self.assertNotIn("rfpn_tn_source_measurement_id", on_disk)
+        self.assertEqual(op_path.read_bytes(), op_bytes, "P07 不可变证据必须字节不变")
+
+    def test_p08_engineering_offline_preflight_refuses_missing_vm_even_with_recapture(self):
+        self.enable_rfpn_plugin(self.rfpn_plugin_snapshot())
+        state = self.temp / "eng-missing-vm.json"
+        out = self.temp / "eng-missing-vm-out"
+        v1 = np.full((8, 8), 1000.0)
+        v2 = np.full((8, 8), 1100.0)
+        argv, _p07, op_path = self.hil_p07_fixture(
+            state=state, out=out, arrays={"v1_mean": v1, "v2_mean": v2})
+        state_bytes = state.read_bytes()
+
+        station, provider = self.hil_station_provider()
+        with patch.object(common, "sim_blackbody_device",
+                          side_effect=AssertionError("拒绝路径不得启动黑体")), \
+             patch.object(common, "stop_sim_blackbody",
+                          side_effect=AssertionError("工程 P08 拒绝路径不得关闭全局黑体")):
+            with self.assertRaises(common.BlackbodyPreflightError):
+                common.run_purpose("p08", purpose_module("p08").TITLE,
+                                   purpose_module("p08").run,
+                                   list(argv) + ["--allow-live-recapture"],
+                                   station=station, provider=provider)
+        self.assertEqual(state.read_bytes(), state_bytes, "预检拒绝不得改写已发布状态")
+        self.assertEqual(station.output_order, [], "预检拒绝不得上下电")
+        self.assertEqual(station.blackbody_calls, 0)
+        self.assertEqual(station.init_calls, 0)
+        self.assertEqual(station.capture_calls, 0)
+        self.assertTrue(op_path.is_file())
+
+    def test_p08_engineering_retest_preflight_refuses_invalid_archive_before_power(self):
+        self.enable_rfpn_plugin(self.rfpn_plugin_snapshot())
+        state = self.temp / "eng-retest.json"
+        out = self.temp / "eng-retest-out"
+        argv, _p07, _op_path = self.hil_p07_fixture(
+            state=state, out=out,
+            arrays={"v1_mean": np.full((8, 8), 1000.0),
+                    "v2_mean": np.full((8, 8), 1100.0)})
+        state_bytes = state.read_bytes()
+        station, provider = self.hil_station_provider()
+        ctx = common.build_context(argv, station=station, provider=provider,
+                                   log=lambda _message: None, purpose_id="p08")
+        self.assertEqual(ctx.state.path, state)
+        point = common.RestartPoint(purpose_id="p08", step_name="rfpn-retest",
+                                    reason="offline remeasure", require_power_cycle=False)
+        with self.assertRaises(common.BlackbodyPreflightError):
+            common.retest_purpose(ctx, "p08", purpose_module("p08").TITLE,
+                                  purpose_module("p08").run, point)
+        self.assertEqual(state.read_bytes(), state_bytes)
+        self.assertEqual(station.output_order, [])
+        self.assertEqual(station.blackbody_calls, 0)
+        self.assertEqual(station.capture_calls, 0)
+
+    def test_p08_engineering_top_level_op_npz_is_never_the_source(self):
+        """A complete decoy at state['op_npz'] must never override published.p07 evidence."""
+        self.enable_rfpn_plugin(self.rfpn_plugin_snapshot())
+        state = self.temp / "eng-decoysource.json"
+        out = self.temp / "eng-decoysource-out"
+        argv, p07 = self.hil_p07_evidence(state=state, out=out)
+        published_path = Path(artifacts.read_state_commit(state)[0]["p07"]["op_npz"])
+        with np.load(published_path) as data:
+            published_v1_mean = float(np.mean(data["v1_mean"]))
+        published_bytes = published_path.read_bytes()
+
+        # A *complete* alternate NPZ (all four arrays + valid metadata) at the top-level pointer.
+        seed_station, seed_provider = self.hil_station_provider()
+        seed_ctx = common.build_context(argv, station=seed_station, provider=seed_provider,
+                                        log=lambda _message: None, purpose_id="p08")
+        decoy = self.temp / "eng-decoy-complete.npz"
+        self.seed_operating_point(
+            decoy, seed_ctx, integration_us=1000, gpol_v=1.0,
+            v1_mean=np.full((8, 8), 2000.0), v2_mean=np.full((8, 8), 2100.0),
+            vm_mean=np.full((8, 8), 2050.0), vm_noise=np.full((8, 8), 1.0))
+        seed_ctx.state.set("op_npz", str(decoy))
+        seed_ctx.state.save()
+
+        station, provider = self.hil_station_provider()
+        summary = common.run_purpose("p08", purpose_module("p08").TITLE,
+                                     purpose_module("p08").run, list(argv),
+                                     station=station, provider=provider)
+        self.assertEqual(summary["status"], "ok", summary)
+        self.assertEqual(Path(summary["operating_point_cache"]["op_npz"]), published_path)
+        self.assertEqual(summary["mean_v1_dn"], round(published_v1_mean, 4))
+        self.assertNotEqual(summary["mean_v1_dn"], 2000.0, "不得使用顶层 state['op_npz'] 指针")
+        self.assertEqual(summary["rfpn_tn"]["source_measurement_id"],
+                         p07["cache"]["measurement_id"])
+        self.assertEqual(published_path.read_bytes(), published_bytes)
+        self.assertTrue(decoy.is_file(), "顶层诱饵不是来源，也不得被删除/改写")
+
+    def test_p08_engineering_requires_a_published_p07_commit(self):
+        self.enable_rfpn_plugin(self.rfpn_plugin_snapshot())
+        state = self.temp / "eng-no-p07.json"
+        out = self.temp / "eng-no-p07-out"
+        argv = self.hil_argv(out, state)
+        seed_station, seed_provider = self.hil_station_provider()
+        ctx = common.build_context(argv, station=seed_station, provider=seed_provider,
+                                   log=lambda _message: None, purpose_id="p08")
+        op_npz = self.temp / "eng-no-p07-complete.npz"
+        self.seed_operating_point(
+            op_npz, ctx, integration_us=1000, gpol_v=1.0,
+            v1_mean=np.full((8, 8), 1000.0), v2_mean=np.full((8, 8), 1100.0),
+            vm_mean=np.full((8, 8), 1050.0), vm_noise=np.full((8, 8), 10.0))
+        ctx.state.update({"op_npz": str(op_npz), "Gpol0": 1.0, "Tint0": 1000})
+        ctx.state.save()
+        state_bytes = state.read_bytes()
+        self.assertNotIn("p07", artifacts.read_state_commit(state)[0],
+                         "fixture 必须没有 published.p07 提交")
+
+        station, provider = self.hil_station_provider()
+        with self.assertRaises(common.BlackbodyPreflightError):
+            common.run_purpose("p08", purpose_module("p08").TITLE,
+                               purpose_module("p08").run, list(argv),
+                               station=station, provider=provider)
+        self.assertEqual(state.read_bytes(), state_bytes)
+        self.assertEqual(station.output_order, [])
+        self.assertEqual(station.blackbody_calls, 0)
+        self.assertEqual(station.init_calls, 0)
+        self.assertEqual(station.capture_calls, 0)
+
+    def test_p08_engineering_rejects_record_npz_measurement_mismatch(self):
+        self.enable_rfpn_plugin(self.rfpn_plugin_snapshot())
+        state = self.temp / "eng-id-mismatch.json"
+        out = self.temp / "eng-id-mismatch-out"
+        argv, _p07, op_path = self.hil_p07_fixture(
+            state=state, out=out,
+            arrays={"v1_mean": np.full((8, 8), 1000.0),
+                    "v2_mean": np.full((8, 8), 1100.0),
+                    "vm_mean": np.full((8, 8), 1050.0),
+                    "vm_noise": np.full((8, 8), 10.0)},
+            measurement_id="a" * 32)
+        with np.load(op_path) as data:
+            payload = {key: np.array(data[key]) for key in data.files if key != "meta_json"}
+            meta = json.loads(str(data["meta_json"].item()))
+        meta["measurement_id"] = "b" * 32
+        np.savez_compressed(op_path, **payload, meta_json=np.array(json.dumps(meta)))
+        tampered_bytes = op_path.read_bytes()
+        state_bytes = state.read_bytes()
+
+        station, provider = self.hil_station_provider()
+        with self.assertRaises(common.BlackbodyPreflightError):
+            common.run_purpose("p08", purpose_module("p08").TITLE,
+                               purpose_module("p08").run, list(argv),
+                               station=station, provider=provider)
+        self.assertEqual(state.read_bytes(), state_bytes)
+        self.assertEqual(op_path.read_bytes(), tampered_bytes)
+        self.assertEqual(station.output_order, [])
+        self.assertEqual(station.capture_calls, 0)
+
+    def test_p08_engineering_rejects_all_declared_measurement_id_conflicts(self):
+        self.enable_rfpn_plugin(self.rfpn_plugin_snapshot())
+        state = self.temp / "eng-id-cache-conflict.json"
+        out = self.temp / "eng-id-cache-conflict-out"
+        argv, _p07, _op_path = self.hil_p07_fixture(
+            state=state, out=out,
+            arrays={"v1_mean": np.full((8, 8), 1000.0),
+                    "v2_mean": np.full((8, 8), 1100.0),
+                    "vm_mean": np.full((8, 8), 1050.0),
+                    "vm_noise": np.full((8, 8), 10.0)},
+            measurement_id="a" * 32)
+        published = artifacts.read_state_commit(state)[0]["p07"]
+        summary_path = Path(published["summary_json"])
+        payload = json.loads(summary_path.read_text(encoding="utf-8"))
+        self.assertEqual(payload["cache"]["measurement_id"], "a" * 32)
+        self.assertEqual(payload["cache"]["meta"]["measurement_id"], "a" * 32)
+        payload["cache"]["meta"]["measurement_id"] = "b" * 32
+        summary_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        summary_bytes = summary_path.read_bytes()
+        state_bytes = state.read_bytes()
+
+        station, provider = self.hil_station_provider()
+        with self.assertRaises(common.BlackbodyPreflightError) as raised:
+            common.run_purpose("p08", purpose_module("p08").TITLE,
+                               purpose_module("p08").run, list(argv),
+                               station=station, provider=provider)
+        self.assertIn("测量身份不一致", str(raised.exception))
+        self.assertEqual(state.read_bytes(), state_bytes)
+        self.assertEqual(summary_path.read_bytes(), summary_bytes)
+        self.assertEqual(station.output_order, [])
+        self.assertEqual(station.capture_calls, 0)
+
+    def test_p08_engineering_rejects_npz_meta_condition_tamper(self):
+        """The formal summary/cache.meta conditions are expected; the NPZ alone cannot win."""
+        self.enable_rfpn_plugin(self.rfpn_plugin_snapshot())
+        state = self.temp / "eng-npz-condition-tamper.json"
+        out = self.temp / "eng-npz-condition-tamper-out"
+        argv, _p07 = self.hil_p07_evidence(state=state, out=out)
+        published = artifacts.read_state_commit(state)[0]["p07"]
+        op_path = Path(published["op_npz"])
+        with np.load(op_path) as data:
+            payload = {key: np.array(data[key]) for key in data.files if key != "meta_json"}
+            meta = json.loads(str(data["meta_json"].item()))
+        meta["integration_us"] = 8765
+        np.savez_compressed(op_path, **payload, meta_json=np.array(json.dumps(meta)))
+        tampered_bytes = op_path.read_bytes()
+        state_bytes = state.read_bytes()
+
+        station, provider = self.hil_station_provider()
+        with self.assertRaises(common.BlackbodyPreflightError) as raised:
+            common.run_purpose("p08", purpose_module("p08").TITLE,
+                               purpose_module("p08").run, list(argv),
+                               station=station, provider=provider)
+        self.assertIn("integration_us", str(raised.exception))
+        self.assertEqual(state.read_bytes(), state_bytes, "拒绝不得改写已发布状态")
+        self.assertEqual(op_path.read_bytes(), tampered_bytes, "拒绝不得改写输入证据")
+        self.assertEqual(station.output_order, [])
+        self.assertEqual(station.blackbody_calls, 0)
+        self.assertEqual(station.capture_calls, 0)
+
+    def test_p08_engineering_rejects_summary_cache_condition_contradiction(self):
+        self.enable_rfpn_plugin(self.rfpn_plugin_snapshot())
+        state = self.temp / "eng-summary-condition.json"
+        out = self.temp / "eng-summary-condition-out"
+        argv, _p07, _op_path = self.hil_p07_fixture(
+            state=state, out=out,
+            arrays={"v1_mean": np.full((8, 8), 1000.0),
+                    "v2_mean": np.full((8, 8), 1100.0),
+                    "vm_mean": np.full((8, 8), 1050.0),
+                    "vm_noise": np.full((8, 8), 10.0)})
+        published = artifacts.read_state_commit(state)[0]["p07"]
+        summary_path = Path(published["summary_json"])
+        payload = json.loads(summary_path.read_text(encoding="utf-8"))
+        self.assertEqual(payload["integration_us"], 1000)
+        self.assertEqual(payload["cache"]["meta"]["integration_us"], 1000)
+        payload["integration_us"] = 9000  # independent summary declaration now contradicts cache.meta
+        summary_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        summary_bytes = summary_path.read_bytes()
+        state_bytes = state.read_bytes()
+
+        station, provider = self.hil_station_provider()
+        with self.assertRaises(common.BlackbodyPreflightError) as raised:
+            common.run_purpose("p08", purpose_module("p08").TITLE,
+                               purpose_module("p08").run, list(argv),
+                               station=station, provider=provider)
+        self.assertIn("integration_us", str(raised.exception))
+        self.assertEqual(state.read_bytes(), state_bytes)
+        self.assertEqual(summary_path.read_bytes(), summary_bytes)
+        self.assertEqual(station.output_order, [])
+        self.assertEqual(station.capture_calls, 0)
+
+    def test_p08_engineering_rejects_record_summary_op_path_mismatch(self):
+        self.enable_rfpn_plugin(self.rfpn_plugin_snapshot())
+        state = self.temp / "eng-op-path-mismatch.json"
+        out = self.temp / "eng-op-path-mismatch-out"
+        argv, _p07, _op_path = self.hil_p07_fixture(
+            state=state, out=out,
+            arrays={"v1_mean": np.full((8, 8), 1000.0),
+                    "v2_mean": np.full((8, 8), 1100.0),
+                    "vm_mean": np.full((8, 8), 1050.0),
+                    "vm_noise": np.full((8, 8), 10.0)})
+        published = artifacts.read_state_commit(state)[0]["p07"]
+        summary_path = Path(published["summary_json"])
+        payload = json.loads(summary_path.read_text(encoding="utf-8"))
+        other = Path(published["attempt_dir"]) / "other_operating_point.npz"
+        payload["cache"]["operating_point_npz"] = str(other)
+        summary_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        summary_bytes = summary_path.read_bytes()
+        state_bytes = state.read_bytes()
+
+        station, provider = self.hil_station_provider()
+        with self.assertRaises(common.BlackbodyPreflightError) as raised:
+            common.run_purpose("p08", purpose_module("p08").TITLE,
+                               purpose_module("p08").run, list(argv),
+                               station=station, provider=provider)
+        self.assertIn("op_npz", str(raised.exception))
+        self.assertEqual(state.read_bytes(), state_bytes)
+        self.assertEqual(summary_path.read_bytes(), summary_bytes)
+        self.assertEqual(station.output_order, [])
+        self.assertEqual(station.capture_calls, 0)
+
+    def test_p08_engineering_same_context_reexecution_revalidates_and_keeps_old_evidence(self):
+        self.enable_rfpn_plugin(self.rfpn_plugin_snapshot())
+        state = self.temp / "eng-same-ctx.json"
+        out = self.temp / "eng-same-ctx-out"
+        argv, _p07 = self.hil_p07_evidence(state=state, out=out)
+        module = purpose_module("p08")
+        station, provider = self.hil_station_provider()
+        ctx = common.build_context(argv, station=station, provider=provider,
+                                   log=lambda _message: None, purpose_id="p08")
+        real_preflight = common._analysis_preflight
+        calls = []
+
+        def counting_preflight(current_ctx, purpose_id):
+            calls.append(purpose_id)
+            return real_preflight(current_ctx, purpose_id)
+
+        with patch.object(common, "_analysis_preflight", side_effect=counting_preflight):
+            first = common.execute_purpose("p08", module.TITLE, module.run, ctx)
+            self.assertEqual(first["status"], "ok", first)
+            published = dict(artifacts.read_state_commit(state)[0]["p08"])
+            state_bytes = state.read_bytes()
+            kb_path = Path(published["kb_npz"])
+            tn_path = Path(published["attempt_dir"]) / published["rfpn_tn_npz"]
+            kb_bytes, tn_bytes = kb_path.read_bytes(), tn_path.read_bytes()
+
+            op_path = Path(artifacts.read_state_commit(state)[0]["p07"]["op_npz"])
+            with np.load(op_path) as data:
+                payload = {key: np.array(data[key]) for key in data.files
+                           if key != "meta_json"}
+                meta = json.loads(str(data["meta_json"].item()))
+            meta["integration_us"] = 8765
+            np.savez_compressed(op_path, **payload, meta_json=np.array(json.dumps(meta)))
+            tampered_bytes = op_path.read_bytes()
+
+            with self.assertRaises(common.BlackbodyPreflightError):
+                common.execute_purpose("p08", module.TITLE, module.run, ctx)
+        self.assertEqual(calls, ["p08", "p08"],
+                         "同一 ctx 第二次直接执行必须重新预检，不能吃旧快照")
+        self.assertEqual(state.read_bytes(), state_bytes)
+        self.assertEqual(artifacts.read_state_commit(state)[0]["p08"], published)
+        self.assertEqual(kb_path.read_bytes(), kb_bytes)
+        self.assertEqual(tn_path.read_bytes(), tn_bytes)
+        self.assertEqual(op_path.read_bytes(), tampered_bytes)
+        self.assertEqual(station.output_order, [])
+
+    def test_p08_engineering_preflight_credential_is_invalidated_by_other_purposes(self):
+        self.enable_rfpn_plugin(self.rfpn_plugin_snapshot())
+        state = self.temp / "eng-interleaved.json"
+        out = self.temp / "eng-interleaved-out"
+        argv, _p07 = self.hil_p07_evidence(state=state, out=out)
+        module = purpose_module("p08")
+        station, provider = self.hil_station_provider()
+        ctx = common.build_context(argv, station=station, provider=provider,
+                                   log=lambda _message: None, purpose_id="p08")
+        self.assertTrue(common.purpose_preflight(ctx, "p08")["ok"])
+        self.assertTrue(ctx.offline_analysis)
+        self.assertIsNone(common.purpose_preflight(ctx, "p13"),
+                          "p13 maintenance preflight 仍应始终允许")
+        self.assertFalse(ctx.offline_analysis)
+        with patch.object(common, "sim_blackbody_device",
+                          side_effect=AssertionError("交错预检后不得启动仿真黑体")):
+            first = common.execute_purpose("p08", module.TITLE, module.run, ctx)
+        self.assertEqual(first["status"], "ok", first)
+        self.assertTrue(first["meta"]["offline_analysis"])
+        self.assertEqual(station.output_order, [], "交错场景不得上下电")
+        self.assertEqual(station.blackbody_calls, 0)
+        self.assertEqual(station.capture_calls, 0)
+        self.assertEqual(station.init_calls, 0)
+        self.assertEqual(station.execution_tokens, [], "离线 P08 不得 reserve Station")
+        self.assertEqual(station.teardown_tokens, [])
+        self.assertEqual(station.stop_requests, 0)
+        published = dict(artifacts.read_state_commit(state)[0]["p08"])
+        published_dir = Path(published["attempt_dir"])
+        state_bytes = state.read_bytes()
+        p08_bytes = {path.name: path.read_bytes()
+                     for path in published_dir.glob("*") if path.is_file()}
+
+        # A second interleaving with invalidated evidence must refuse before any Station/power use.
+        self.assertTrue(common.purpose_preflight(ctx, "p08")["ok"])
+        self.assertIsNone(common.purpose_preflight(ctx, "p13"))
+        op_path = Path(artifacts.read_state_commit(state)[0]["p07"]["op_npz"])
+        with np.load(op_path) as data:
+            payload = {key: np.array(data[key]) for key in data.files if key != "meta_json"}
+            meta = json.loads(str(data["meta_json"].item()))
+        meta["integration_us"] = 8765
+        np.savez_compressed(op_path, **payload, meta_json=np.array(json.dumps(meta)))
+        tampered_bytes = op_path.read_bytes()
+        with patch.object(common, "sim_blackbody_device",
+                          side_effect=AssertionError("无效预检后不得启动仿真黑体")):
+            with self.assertRaises(common.BlackbodyPreflightError):
+                common.execute_purpose("p08", module.TITLE, module.run, ctx)
+        self.assertEqual(station.output_order, [])
+        self.assertEqual(station.blackbody_calls, 0)
+        self.assertEqual(station.capture_calls, 0)
+        self.assertEqual(station.init_calls, 0)
+        self.assertEqual(station.execution_tokens, [])
+        self.assertEqual(station.teardown_tokens, [])
+        self.assertEqual(station.stop_requests, 0)
+        self.assertEqual(state.read_bytes(), state_bytes)
+        self.assertEqual(artifacts.read_state_commit(state)[0]["p08"], published)
+        self.assertEqual({path.name: path.read_bytes()
+                          for path in published_dir.glob("*") if path.is_file()}, p08_bytes)
+        self.assertEqual(op_path.read_bytes(), tampered_bytes)
+
+    def test_p08_engineering_supports_relative_out_dir_and_state_file(self):
+        self.enable_rfpn_plugin(self.rfpn_plugin_snapshot())
+        base = Path(self.enterContext(tempfile.TemporaryDirectory(dir=Path.cwd())))
+        relative = base.relative_to(Path.cwd())
+        state = relative / "relative-state.json"
+        out = relative / "relative-out"
+        argv, _p07 = self.hil_p07_evidence(state=state, out=out)
+        record = artifacts.read_state_commit(state)[0]["p07"]
+        self.assertFalse(Path(record["op_npz"]).is_absolute(),
+                         "relative --out-dir 的 record.op_npz 应保持写入方的相对约定")
+        summary_payload = json.loads(Path(record["summary_json"])
+                                     .read_text(encoding="utf-8"))
+        cache_op = Path(summary_payload["cache"]["operating_point_npz"])
+        self.assertFalse(cache_op.is_absolute())
+        self.assertEqual(cache_op.name, Path(record["op_npz"]).name)
+
+        station, provider = self.hil_station_provider()
+        summary = common.run_purpose("p08", purpose_module("p08").TITLE,
+                                     purpose_module("p08").run, list(argv),
+                                     station=station, provider=provider)
+        self.assertEqual(summary["status"], "ok", summary)
+        self.assertEqual(Path(summary["operating_point_cache"]["op_npz"]).resolve(),
+                         Path(record["op_npz"]).resolve())
+        self.assertEqual(summary["source"], "state_npz")
+
+    def test_p08_engineering_revalidates_each_execution_without_duplicate_npz_read(self):
+        self.enable_rfpn_plugin(self.rfpn_plugin_snapshot())
+        state = self.temp / "eng-revalidate.json"
+        out = self.temp / "eng-revalidate-out"
+        argv, _p07 = self.hil_p07_evidence(state=state, out=out)
+        published_path = Path(artifacts.read_state_commit(state)[0]["p07"]["op_npz"])
+        real_load = np.load
+        for execution in (1, 2):
+            opened = []
+
+            def counting_load(file, *args, **kwargs):
+                try:
+                    path = Path(file).resolve()
+                except TypeError:
+                    path = None
+                opened.append(path)
+                return real_load(file, *args, **kwargs)
+
+            station, provider = self.hil_station_provider()
+            with patch.object(np, "load", side_effect=counting_load):
+                summary = common.run_purpose("p08", purpose_module("p08").TITLE,
+                                             purpose_module("p08").run, list(argv),
+                                             station=station, provider=provider)
+            self.assertEqual(summary["status"], "ok", summary)
+            self.assertEqual(sum(1 for path in opened if path == published_path), 1,
+                             f"第 {execution} 次执行应只读取一次 P07 NPZ")
+
+    def test_p08_engineering_native_failures_and_cancel_keep_published_evidence(self):
+        self.enable_rfpn_plugin(self.rfpn_plugin_snapshot())
+        state = self.temp / "eng-fail.json"
+        out = self.temp / "eng-fail-out"
+        argv, _p07 = self.hil_p07_evidence(state=state, out=out)
+        station, provider = self.hil_station_provider()
+        good = common.run_purpose("p08", purpose_module("p08").TITLE,
+                                  purpose_module("p08").run, list(argv),
+                                  station=station, provider=provider)
+        self.assertEqual(good["status"], "ok", good)
+        published = dict(artifacts.read_state_commit(state)[0]["p08"])
+        kb_path = Path(published["kb_npz"])
+        kb_bytes = kb_path.read_bytes()
+        tn_path = Path(published["attempt_dir"]) / published["rfpn_tn_npz"]
+        tn_bytes = tn_path.read_bytes()
+        state_bytes = state.read_bytes()
+
+        # (a) real native failure: opt-in enabled but the plugin file is absent.  The path
+        # deliberately contains a cancellation-looking substring: only a real SdkCallError with
+        # status IR_CANCELLED may ever be translated.
+        missing = self.temp / "missing (8) [IR_CANCELLED].dll"
+        with patch.dict(os.environ, {"IR_APP_RFPN_TN_PLUGIN": str(missing)}):
+            failing_station, failing_provider = self.hil_station_provider()
+            with self.assertRaises(FileNotFoundError) as raised:
+                common.run_purpose("p08", purpose_module("p08").TITLE,
+                                   purpose_module("p08").run, list(argv),
+                                   station=failing_station, provider=failing_provider)
+            self.assertNotIsInstance(raised.exception, common.PurposeCancelledError)
+            self.assertEqual(failing_station.output_order, [])
+        self.assertEqual(state.read_bytes(), state_bytes, "原生失败不得推进发布状态")
+        self.assertEqual(artifacts.read_state_commit(state)[0]["p08"], published)
+        self.assertEqual(kb_path.read_bytes(), kb_bytes)
+        self.assertEqual(tn_path.read_bytes(), tn_bytes)
+        attempts = sorted((Path(out) / "p08" / "attempts").glob("attempt_*"))
+        failed = json.loads((attempts[-1] / "summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(failed["status"], "error")
+        self.assertIn("rfpn_tn 插件文件不存在", failed.get("error", ""))
+
+    def test_p08_engineering_cancel_during_publication_keeps_previous_evidence(self):
+        self.enable_rfpn_plugin(self.rfpn_plugin_snapshot())
+        state = self.temp / "eng-late-cancel.json"
+        out = self.temp / "eng-late-cancel-out"
+        argv, _p07 = self.hil_p07_evidence(state=state, out=out)
+        station, provider = self.hil_station_provider()
+        good = common.run_purpose("p08", purpose_module("p08").TITLE,
+                                  purpose_module("p08").run, list(argv),
+                                  station=station, provider=provider)
+        self.assertEqual(good["status"], "ok", good)
+        published = dict(artifacts.read_state_commit(state)[0]["p08"])
+        kb_path = Path(published["kb_npz"])
+        tn_path = Path(published["attempt_dir"]) / published["rfpn_tn_npz"]
+        kb_bytes, tn_bytes = kb_path.read_bytes(), tn_path.read_bytes()
+        state_bytes = state.read_bytes()
+
+        import threading
+        cancel_event = threading.Event()
+        real_build = common.build_context
+        captured = {}
+
+        def build_then_arm_write(*args, **kwargs):
+            ctx = real_build(*args, **kwargs)
+            original_write = ctx.write
+            armed = {"done": False}
+
+            def write_then_cancel(*write_args, **write_kwargs):
+                written = original_write(*write_args, **write_kwargs)
+                if not armed["done"]:
+                    armed["done"] = True
+                    candidate = Path(written["attempt_dir"])
+                    captured["ctx"] = ctx
+                    captured["candidate_dir"] = candidate
+                    captured["summary_bytes"] = (candidate / "summary.json").read_bytes()
+                    captured["npz_bytes"] = {path.name: path.read_bytes()
+                                             for path in candidate.glob("*.npz")}
+                    cancel_event.set()  # cancel after the successful candidate is fully archived
+                return written
+
+            ctx.write = write_then_cancel
+            return ctx
+
+        station2, provider2 = self.hil_station_provider()
+        with patch.object(common, "build_context", side_effect=build_then_arm_write):
+            with self.assertRaises(common.PurposeCancelledError) as raised:
+                common.run_purpose("p08", purpose_module("p08").TITLE,
+                                   purpose_module("p08").run, list(argv),
+                                   station=station2, provider=provider2,
+                                   cancel_event=cancel_event)
+        self.assertEqual(state.read_bytes(), state_bytes, "发布前取消不得推进状态")
+        published_now = dict(artifacts.read_state_commit(state)[0]["p08"])
+        self.assertEqual(published_now, published)
+        resolved_dir, _summary_path, _record, source = artifacts.resolve_committed(
+            state, "p08", purpose_dir=Path(out) / "p08")
+        self.assertEqual(source, "state_commit")
+        self.assertEqual(Path(resolved_dir), Path(published["attempt_dir"]))
+        self.assertEqual(kb_path.read_bytes(), kb_bytes, "旧 NUC 证据必须字节不变")
+        self.assertEqual(tn_path.read_bytes(), tn_bytes, "旧工程 NPZ 必须字节不变")
+
+        attempts = sorted((Path(out) / "p08" / "attempts").glob("attempt_*"))
+        candidate = Path(captured["candidate_dir"])
+        diagnostic_dir = attempts[-1]
+        self.assertNotEqual(diagnostic_dir, candidate)
+        self.assertFalse(list(Path(out).rglob("cancelled.json")), "不得引入旁车协议")
+        # The first candidate stays byte-identical and unpublished.
+        self.assertEqual((candidate / "summary.json").read_bytes(), captured["summary_bytes"])
+        for name, data in captured["npz_bytes"].items():
+            self.assertEqual((candidate / name).read_bytes(), data)
+        candidate_summary = json.loads(captured["summary_bytes"].decode("utf-8"))
+        self.assertEqual(candidate_summary["status"], "ok")
+        self.assertTrue(candidate_summary["publication_eligible"])
+        self.assertFalse(candidate_summary.get("published", False))
+        self.assertNotEqual(str(candidate), published["attempt_dir"])
+
+        # A real diagnostic attempt with a standard summary.json (no NPZ, no sidecar).
+        self.assertEqual({path.name for path in diagnostic_dir.iterdir()},
+                         {"summary.json", "report.md"})
+        diagnostic = json.loads((diagnostic_dir / "summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(diagnostic["status"], "cancelled")
+        self.assertFalse(diagnostic["publication_eligible"])
+        self.assertEqual(diagnostic["candidate_attempt_id"], candidate.name)
+        self.assertEqual(raised.exception.summary, diagnostic)
+        self.assertEqual(captured["ctx"].last_summary, diagnostic)
+
+    def test_p08_engineering_zero_tn_and_cancel_archive_diagnostics_without_publishing(self):
+        self.enable_rfpn_plugin(self.rfpn_plugin_snapshot())
+
+        def seeded_case(name, *, noise_value):
+            state = self.temp / f"eng-{name}.json"
+            out = self.temp / f"eng-{name}-out"
+            v1 = np.full((8, 8), 1000.0)
+            v2 = np.full((8, 8), 1100.0)
+            vm = np.full((8, 8), 1050.0)
+            noise = np.full((8, 8), float(noise_value))
+            argv, _p07, _op_path = self.hil_p07_fixture(
+                state=state, out=out,
+                arrays={"v1_mean": v1, "v2_mean": v2, "vm_mean": vm, "vm_noise": noise})
+            return state, out, argv, state.read_bytes()
+
+        # (b) real native failure: a zero temporal RMS is rejected by the plugin itself.
+        state, out, argv, state_bytes = seeded_case("zero-tn", noise_value=0.0)
+        station, provider = self.hil_station_provider()
+        with self.assertRaises(RuntimeError) as raised:
+            common.run_purpose("p08", purpose_module("p08").TITLE,
+                               purpose_module("p08").run, list(argv),
+                               station=station, provider=provider)
+        self.assertNotIsInstance(raised.exception, common.PurposeCancelledError)
+        self.assertEqual(station.output_order, [])
+        self.assertEqual(state.read_bytes(), state_bytes, "零 TN 失败不得发布状态")
+        attempts = sorted((Path(out) / "p08" / "attempts").glob("attempt_*"))
+        failed = json.loads((attempts[-1] / "summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(failed["status"], "error")
+        self.assertIn("temporal-noise RMS is zero", failed.get("error", ""))
+
+        # (c) a real IR_CANCELLED is translated to PurposeCancelledError and archived.
+        import threading
+        state, out, argv, state_bytes = seeded_case("cancel", noise_value=10.0)
+        cancel_event = threading.Event()
+        cancel_event.set()
+        station, provider = self.hil_station_provider()
+        with self.assertRaises(common.PurposeCancelledError):
+            common.run_purpose("p08", purpose_module("p08").TITLE,
+                               purpose_module("p08").run, list(argv),
+                               station=station, provider=provider,
+                               cancel_event=cancel_event)
+        self.assertEqual(station.output_order, [])
+        self.assertEqual(state.read_bytes(), state_bytes, "取消不得发布状态")
+        attempts = sorted((Path(out) / "p08" / "attempts").glob("attempt_*"))
+        cancelled = json.loads((attempts[-1] / "summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(cancelled["status"], "cancelled")
+        self.assertTrue(cancelled.get("cancelled"))
+
+    def test_p08_engineering_negative_noise_pixels_are_masked(self):
+        self.enable_rfpn_plugin(self.rfpn_plugin_snapshot())
+        state = self.temp / "eng-negative-noise.json"
+        out = self.temp / "eng-negative-noise-out"
+        noise = np.full((8, 8), 10.0)
+        noise[:4] = -1.0
+        argv, _p07, _op_path = self.hil_p07_fixture(
+            state=state, out=out,
+            arrays={"v1_mean": np.full((8, 8), 1000.0),
+                    "v2_mean": np.full((8, 8), 1100.0),
+                    "vm_mean": np.full((8, 8), 1050.0),
+                    "vm_noise": noise})
+        station, provider = self.hil_station_provider()
+        summary = common.run_purpose("p08", purpose_module("p08").TITLE,
+                                     purpose_module("p08").run, list(argv),
+                                     station=station, provider=provider)
+        self.assertEqual(summary["status"], "ok", summary)
+        published = artifacts.read_state_commit(state)[0]["p08"]
+        tn_path = Path(published["attempt_dir"]) / published["rfpn_tn_npz"]
+        with np.load(tn_path) as data:
+            mask = np.array(data["valid_mask"])
+        self.assertEqual(int(mask[:4].sum()), 0, "负噪声像元必须被最终 mask 排除")
+        self.assertEqual(int(mask[4:].sum()), 32)
+        self.assertEqual(summary["rfpn_tn"]["metrics"]["valid_count"], 32)
+
+    def test_p08_without_engineering_opt_in_keeps_the_original_two_map_path(self):
+        with patch.dict(os.environ, {"IR_APP_RFPN_TN_PLUGIN": ""}):
+            op_npz = self.temp / "legacy-op.npz"
+            ctx, _station, _out, _state = self.make_ctx(
+                seed_state={"op_npz": str(op_npz), "Gpol0": 1.0, "Tint0": 1000})
+            self.seed_operating_point(op_npz, ctx, integration_us=1000, gpol_v=1.0,
+                                      v1_mean=np.full((4, 4), 1000.0),
+                                      v2_mean=np.full((4, 4), 1100.0))
+            summary = common.execute_purpose("p08", purpose_module("p08").TITLE,
+                                             purpose_module("p08").run, ctx)
+        self.assertEqual(summary["status"], "ok")
+        self.assertEqual(summary["source"], "state_npz")
+        self.assertNotIn("rfpn_tn", summary)
+        self.assertNotIn("rfpn_tn_npz", summary.get("cache", {}))
+        self.assertTrue(Path(summary["cache"]["kb_npz"]).is_file())
 
     def test_p12_flicker_uses_ir_flicker_detect(self):
         ctx, _station, out, _state = self.make_ctx(seed_state={"Gpol0": 1.0, "Tint0": 1000})

@@ -639,3 +639,185 @@ def map_summary(analysis_dll, map_f64, *, valid_mask=None, roi=None, percentile_
         "percentile_span": float(summary.percentile_span),
         "valid_count": int(summary.valid_count),
     }
+
+
+# --------------------------------------------------------------------------- standalone metric plugin
+def run_rfpn_tn(libs, plugin_path, mean_map, noise_map, valid_mask, *, cancel_event=None):
+    """Run the engineering-only ``plugin:ir_quality.rfpn_tn`` through the SDK standalone host.
+
+    This is a thin wrapper, not a plugin registry: one explicit plugin file and one method.  The
+    host exports live on ``libs.station``; the plugin itself links only ``IR_analysis``.  All
+    inputs are caller-owned, C-contiguous and aligned; misaligned views are copied because the
+    host rejects unaligned F64 by contract.  A native ``SdkCallError`` (including
+    ``IR_CANCELLED``) is propagated unchanged so the Purpose layer keeps ownership of its
+    mapping.  A duck-typed ``cancel_event.is_set()`` fault is different: the ctypes probe fails
+    closed and reports ``IR_COMPUTATION_FAILED`` instead of pretending the operator cancelled.
+    """
+    import ctypes as c
+    from pathlib import Path
+
+    from sdk_binding import (
+        IRMetricHostInput,
+        IRMetricHostMap,
+        IRMetricHostMask,
+        IRMetricHostOptions,
+        IRMetricHostRunOptions,
+        IRMetricHostRunResult,
+        IRMetricHostScalar,
+        IRMetricHostCancel,
+        IRGeometry,
+        IRSlotView,
+        IR_COMPUTATION_FAILED,
+        IR_PLUGIN_SLOT_BYTE_MASK,
+        IR_PLUGIN_SLOT_DOUBLE_MAP,
+        IR_TYPE_F64,
+        IR_TYPE_U8,
+        SdkCallError,
+        array_view,
+    )
+
+    plugin = Path(plugin_path).resolve()
+    if not plugin.is_file():
+        raise FileNotFoundError(f"rfpn_tn 插件文件不存在: {plugin}")
+
+    mean = np.require(mean_map, dtype=np.float64, requirements=("C", "A"))
+    noise = np.require(noise_map, dtype=np.float64, requirements=("C", "A"))
+    mask = np.require(valid_mask, dtype=np.uint8, requirements=("C", "A"))
+    if mean.ndim != 2 or mean.size == 0:
+        raise ValueError(f"mean_map 必须为非空二维矩阵，实际 shape={mean.shape}")
+    rows, cols = mean.shape
+    if noise.shape != (rows, cols):
+        raise ValueError(f"noise_map 维度不一致: {noise.shape} != {(rows, cols)}")
+    if mask.shape != (rows, cols):
+        raise ValueError(f"valid_mask 维度不一致: {mask.shape} != {(rows, cols)}")
+
+    station = getattr(libs, "station", None)
+    if station is None:
+        raise AttributeError("libs.station 缺失：独立 metric host 由 IR_station 导出")
+    close_host = station.IR_MetricHostClose  # direct void export; missing export must fail loudly
+
+    def _view(array, dtype_code, slot_kind):
+        return IRSlotView(
+            slot_kind,
+            array_view(array.ctypes.data, dtype_code, cols, rows,
+                       frames=1, byte_size=array.nbytes),
+            0, None, None, 0)
+
+    def _input(key, array, dtype_code, slot_kind):
+        return IRMetricHostInput(
+            c.sizeof(IRMetricHostInput), key.encode("utf-8"),
+            _view(array, dtype_code, slot_kind), 0)
+
+    inputs = (IRMetricHostInput * 3)(
+        _input("mean_map", mean, IR_TYPE_F64, IR_PLUGIN_SLOT_DOUBLE_MAP),
+        _input("noise_map", noise, IR_TYPE_F64, IR_PLUGIN_SLOT_DOUBLE_MAP),
+        _input("valid_mask", mask, IR_TYPE_U8, IR_PLUGIN_SLOT_BYTE_MASK))
+
+    residual_map = np.empty((rows, cols), dtype=np.float64)
+    outlier_mask = np.empty((rows, cols), dtype=np.uint8)
+    # These arrays are the caller-owned output buffers; the host copies its own scratch into
+    # them only after a fully successful run. Keep every array alive until the C call returns.
+    maps = (IRMetricHostMap * 1)(IRMetricHostMap(
+        b"residual_map", residual_map.ctypes.data_as(P(D)), cols, rows,
+        residual_map.nbytes))
+    masks = (IRMetricHostMask * 1)(IRMetricHostMask(
+        b"outlier_mask", outlier_mask.ctypes.data_as(P(U8)), cols, rows,
+        outlier_mask.nbytes))
+
+    scalar_specs = ((b".hf_rfpn_dn", b"DN"), (b".tn_rms_dn", b"DN"),
+                    (b".ratio", b"1"), (b".valid_count", b"pixel"))
+    scalars = (IRMetricHostScalar * len(scalar_specs))(
+        *[IRMetricHostScalar(key, unit, 0.0) for key, unit in scalar_specs])
+
+    if cancel_event is not None and not callable(getattr(cancel_event, "is_set", None)):
+        raise TypeError("cancel_event 必须提供 is_set() 方法")
+
+    cancel_failures = []
+
+    def _probe(_ctx):
+        if cancel_event is None:
+            return 0
+        try:
+            return 1 if cancel_event.is_set() else 0
+        except BaseException as exc:  # noqa: BLE001 - ctypes callbacks must never throw
+            cancel_failures.append(exc)
+            return 1
+
+    def _probe_failure(cause, host_error=None):
+        suffix = ""
+        if host_error is not None:
+            suffix = (f"; host call failed closed ({host_error.function} "
+                      f"status {host_error.status})")
+        return SdkCallError(
+            "cancel_event.is_set", IR_COMPUTATION_FAILED,
+            f"cancel_event.is_set() raised {type(cause).__name__}: {cause}{suffix}")
+
+    # Keep the CFUNCTYPE alive for the whole host call: the host borrows both the callback and
+    # the caller-owned buffers only for this invocation.
+    cancel_callback = IRMetricHostCancel(_probe)
+
+    run = IRMetricHostRunOptions()
+    run.struct_size = c.sizeof(IRMetricHostRunOptions)
+    run.method_name = b"plugin:ir_quality.rfpn_tn"
+    run.params_json = b"{}"
+    run.geometry = IRGeometry(cols, rows, 0)
+    run.inputs = inputs
+    run.input_count = len(inputs)
+    run.maps = maps
+    run.map_capacity = len(maps)
+    run.masks = masks
+    run.mask_capacity = len(masks)
+    run.scalars = scalars
+    run.scalar_capacity = len(scalars)
+    run.max_bytes = 0
+    run.is_cancelled = cancel_callback
+    run.cancel_ctx = None
+
+    result = IRMetricHostRunResult()
+    result.struct_size = c.sizeof(IRMetricHostRunResult)
+
+    options = IRMetricHostOptions()
+    options.struct_size = c.sizeof(IRMetricHostOptions)
+    options.plugin_utf8_path = str(plugin).encode("utf-8")
+    host = c.c_void_p()
+    try:
+        try:
+            call_sdk(station, "IR_MetricHostOpen", c.byref(options), c.byref(host))
+            if not host.value:
+                raise RuntimeError("IR_MetricHostOpen 返回了空句柄")
+            call_sdk(station, "IR_MetricHostRun", host, c.byref(run), c.byref(result))
+        except SdkCallError as error:
+            if cancel_failures:
+                raise _probe_failure(cancel_failures[0], error) from error
+            raise
+        if cancel_failures:
+            raise _probe_failure(cancel_failures[0])
+    finally:
+        # Void export: call it directly, never through the error-buffer convention.
+        close_host(host)
+
+    if (result.maps_written, result.masks_written, result.scalars_written) != (1, 1, 4):
+        raise RuntimeError(
+            "IR_MetricHostRun 未发布完整结果: "
+            f"maps={result.maps_written}, masks={result.masks_written}, "
+            f"scalars={result.scalars_written}; 期望 1/1/4")
+
+    values = [float(scalars[index].value) for index in range(len(scalar_specs))]
+    if not all(np.isfinite(values[:3])):
+        raise RuntimeError(f"rfpn_tn 标量非有限: {values[:3]}")
+    valid_count = values[3]
+    if not np.isfinite(valid_count) or valid_count < 0.0 or valid_count != int(valid_count):
+        raise RuntimeError(f"rfpn_tn valid_count 不是非负整数: {valid_count}")
+
+    return {
+        "method": "plugin:ir_quality.rfpn_tn",
+        "plugin_path": str(plugin),
+        "metrics": {
+            "hf_rfpn_dn": values[0],
+            "tn_rms_dn": values[1],
+            "ratio": values[2],
+            "valid_count": int(valid_count),
+        },
+        "residual_map": residual_map,
+        "outlier_mask": outlier_mask,
+    }
