@@ -22,7 +22,7 @@ from app import (C, DEFAULT_STATION, PurposeCancelledError, RoleOwnership, Stati
 from bench import Bench, read_profile, sdk_connection_payload
 from sdk_binding import default_sdk_dir
 import hil_accept_step4
-from hil_accept_step4 import build_native_cli_station, run_case_a_it6332a_cli
+from hil_accept_step4 import build_native_cli_station, run_case_a_it6332a_station
 from powers import PowerRoleBinding
 
 SDK_ROOT = Path(os.environ.get("IR_SDK_ROOT") or (Path(__file__).resolve().parents[3] / "dll_frame"))
@@ -736,21 +736,87 @@ class Step3StateAndDiagnostics(unittest.TestCase):
                     ])
                 summary = json.loads(summary_path.read_text(encoding="utf-8"))
                 self.assertEqual(summary["mode"], "case_a_it6332a_readonly")
-                cli_res = summary["case_a_it6332a_cli"]
-                self.assertEqual(cli_res["check_returncode"], 0)
-                self.assertEqual(cli_res["cli_result"]["run_status"], "COMPLETED")
-                self.assertEqual(cli_res["cli_result"]["cleanup_status"], 0)
-                self.assertEqual(set(cli_res["station_schema"]["devices"].keys()), {"it6332a_main", "dmm_main"})
-                run_step_types = [s["type"] for s in cli_res["run_recipe"]["steps"]]
-                self.assertEqual(run_step_types, ["power_read", "power_read", "dmm_read", "capture"])
+                res = summary["case_a_it6332a_station"]
+                self.assertEqual(res["engine"], "station")
+                self.assertFalse(res["leases_created"], "只读验收不得建立软件租约")
+                self.assertEqual(res["channels"], {"detector_power": 1, "cooler_power": 2})
+                self.assertEqual(res["capture"]["status"], "ok")
+                self.assertGreater(res["capture"]["valid_frames"], 0)
+                self.assertEqual(res["enabled_before"], res["enabled_after"],
+                                 "两轨使能状态起止必须一致")
+                self.assertEqual([res["enabled_before"][r] for r in
+                                  ("detector_power", "cooler_power")], [False, False])
+                self.assertEqual(res["archived"]["status"], "ok")
+                self.assertFalse(res["archived"]["raw_archived"])
+                self.assertIsNotNone(res["dmm_before_capture_v"], "DMM 必须在采集前读回")
                 self.assertEqual(it_ctrl.output, [False, False, False])
+                # No native Recipe field may be fabricated by the Station path.
+                for legacy in ("cli_result", "run_status", "cleanup_status", "run_recipe"):
+                    self.assertNotIn(legacy, res, f"Station 结果不得伪造 {legacy}")
 
-                # Reject mismatched devices in run_case_a_it6332a_cli
+                # Reject mismatched power roles before opening the station
                 bad_it_cfg = copy.deepcopy(cfg)
                 bad_it_cfg["roles"]["cooler_power"]["device"] = "udp6730_main"
                 bad_it_cfg["roles"]["cooler_power"]["channel"] = 1
                 with self.assertRaisesRegex(ValueError, "同一物理实例"):
-                    run_case_a_it6332a_cli(bad_it_cfg, Path(tmp), raw_replay=raw_dir)
+                    run_case_a_it6332a_station(bad_it_cfg, Path(tmp), raw_dir)
+
+                # A shared *managed* role (any third power role) is refused, not re-scoped.
+                third_cfg = copy.deepcopy(cfg)
+                third_cfg["devices"]["it6332a_main"]["shared"] = True
+                third_cfg["roles"]["heater_power"] = {"device": "it6332a_main", "channel": 3,
+                                                      "mode": "managed"}
+                third_cfg["roles"]["detector_power"]["mode"] = "attach"
+                third_cfg["roles"]["cooler_power"]["mode"] = "attach"
+                before_third = copy.deepcopy(third_cfg)
+                with self.assertRaisesRegex(RuntimeError, "heater_power.*attach"):
+                    run_case_a_it6332a_station(third_cfg, Path(tmp), raw_dir)
+                self.assertEqual(third_cfg, before_third, "拒绝不得改写调用方 cfg")
+
+                # An unknown/missing ``enabled`` readback fails closed instead of reading as False.
+                class _NoEnabledBench:
+                    def __init__(self, inner):
+                        self._inner = inner
+
+                    def __getattr__(self, name):
+                        return getattr(self._inner, name)
+
+                    def read_power(self, *_args):
+                        return {"voltage": 0.0, "current": 0.0}
+
+                import shutil
+                from bench import Bench as _Bench
+                replay_ok = Path(tmp) / "replay_ok"
+                shutil.copytree(raw_dir, replay_ok)
+                fake = _NoEnabledBench(_Bench({"sdk_dir": str(SDK_BIN_DIR),
+                                               "raw_source": str(replay_ok), "camera": "FX3"}))
+                with self.assertRaisesRegex(RuntimeError, "布尔 enabled"):
+                    run_case_a_it6332a_station(copy.deepcopy(cfg), Path(tmp), replay_ok, bench=fake)
+
+                # A close() failure after a successful run is a real failure (no PASS).
+                class _CloseFails:
+                    def __init__(self, inner):
+                        self._inner = inner
+
+                    def __getattr__(self, name):
+                        return getattr(self._inner, name)
+
+                    def close(self, *_args, **_kwargs):
+                        self._inner.close()  # release the replay handles, then fail
+                        raise OSError("close failed")
+
+                replay_close = Path(tmp) / "replay_close"
+                shutil.copytree(raw_dir, replay_close)
+                ok_bench = _Bench({"sdk_dir": str(SDK_BIN_DIR), "raw_source": str(replay_close),
+                                   "camera": "FX3"})
+                # Station.close aggregates into RuntimeError; either way it must surface, not PASS.
+                with self.assertRaisesRegex(RuntimeError, "close failed"):
+                    run_case_a_it6332a_station(copy.deepcopy(cfg), Path(tmp), replay_close,
+                                               bench=_CloseFails(ok_bench))
+                # The inner Bench was closed *before* the simulated failure: no camera handle and
+                # no leaked replay file handle may survive into later tests.
+                self.assertEqual(getattr(ok_bench, "handles", {}), {},
+                                 f"底层句柄未释放: {getattr(ok_bench, 'handles', None)}")
 
                 # Native CLI capability check for UDP6730 (no IR_POWER_CAP_SET -> --check=10 / IR_UNSUPPORTED)
                 udp_station = build_native_cli_station(cfg, raw_dir, ("udp6730_main",))

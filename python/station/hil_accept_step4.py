@@ -343,94 +343,124 @@ def run_case_a_mock_power_write(cfg: dict, out_root: Path,
         return run_once(replay)
 
 
-def run_case_a_it6332a_cli(cfg: dict, out_root: Path, raw_replay: Path | None = None) -> dict:
-    """Run read-only native CLI Case A for a shared multi-channel IT6332A (check power_set capability, run read-only)."""
-    with raw_replay_source(raw_replay) as replay:
-        return _run_case_a_it6332a_cli(cfg, out_root, replay)
 
+def run_case_a_it6332a_station(cfg: dict, out_root: Path, raw_replay: Path,
+                               bench=None) -> dict:
+    """Case A IT6332A read-only acceptance through the formal ``Station``/``Bench`` path.
 
-def _run_case_a_it6332a_cli(cfg: dict, out_root: Path, raw_replay: Path) -> dict:
-    cli_exe = Path(cfg["sdk_dir"]) / "ir_run_recipe.exe"
+    Contract (unchanged): one shared IT6332A instance, two distinct channels, product rails
+    read-only, RAW16 replay for the frames, optional DMM read **before** the capture.
+
+    Safety rules:
+    * the caller's ``cfg`` is never mutated (a deep copy is adapted);
+    * **every** power role must be safe for a read-only run: a shared device must already be
+      ``attach`` (the run then takes no software lease) - a shared ``managed``/``manual`` role is
+      refused with an explicit error instead of silently changing its authority;
+    * pass/fail uses the **strict boolean** ``enabled`` only; the other readings are recorded and
+      may legitimately drift (no setpoint contract exists on this path);
+    * the original exception is propagated; ``close()`` failures never mask it.
+    """
+    from copy import deepcopy
+
     roles = cfg["roles"]
-    det_role = roles["detector_power"]
-    cool_role = roles["cooler_power"]
+    det_role, cool_role = roles["detector_power"], roles["cooler_power"]
     if det_role["device"] != cool_role["device"]:
         raise ValueError(
             f"IT6332A Case A 要求 detector_power 与 cooler_power 共用同一物理实例，"
-            f"当前为 {det_role['device']!r} 与 {cool_role['device']!r}"
-        )
+            f"当前为 {det_role['device']!r} 与 {cool_role['device']!r}")
     shared_dev_id = det_role["device"]
     if cfg["devices"][shared_dev_id]["driver"] != "it6332a":
-        raise ValueError(f"IT6332A Case A 要求驱动为 'it6332a'，当前为 {cfg['devices'][shared_dev_id]['driver']!r}")
+        raise ValueError(
+            f"IT6332A Case A 要求驱动为 'it6332a'，当前为 "
+            f"{cfg['devices'][shared_dev_id]['driver']!r}")
     if det_role["channel"] == cool_role["channel"]:
-        raise ValueError(f"IT6332A Case A 要求两路角色使用不同通道，当前均为 CH{det_role['channel']}")
+        raise ValueError(
+            f"IT6332A Case A 要求两路角色使用不同通道，当前均为 CH{det_role['channel']}")
 
-    dmm_role = roles.get("dmm")
-    ids = [shared_dev_id]
-    if dmm_role:
-        ids.append(dmm_role["device"])
-    station_obj = build_native_cli_station(cfg, raw_replay, tuple(dict.fromkeys(ids)))
+    station_cfg = deepcopy(cfg)
+    station_cfg["raw_source"] = str(raw_replay)
+    station_cfg["allow_simulated_capture"] = True
+    station_cfg["capture_requires_detector_power"] = False
+    station_cfg["output_dir"] = str(Path(out_root) / "case_a_it6332a_station")
 
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp_path = Path(tmp)
-        st_path = tmp_path / "station_it6332a_cli.json"
-        st_path.write_text(json.dumps(station_obj, indent=2), encoding="utf-8")
+    station = Station(station_cfg, lambda _message: None)
+    result = {"engine": "station",
+              "channels": {"detector_power": det_role["channel"],
+                           "cooler_power": cool_role["channel"]}}
 
-        check_steps = [
-            {"id": "det_set", "type": "power_set", "device": shared_dev_id,
-             "channel": det_role["channel"], "voltage_v": 12.0, "current_limit_a": 2.0},
-            {"id": "cool_set", "type": "power_set", "device": shared_dev_id,
-             "channel": cool_role["channel"], "voltage_v": 12.0, "current_limit_a": 2.0},
-            {"id": "cap", "type": "capture", "frames": 1, "frame_timeout_ms": 2000, "output": "batch"},
-        ]
-        check_rec_path = tmp_path / "check_it6332a_set.json"
-        check_rec_path.write_text(
-            json.dumps({"schemav": 1, "recipe_id": "hil-case-a-it6332a-check", "limits": [], "steps": check_steps}),
-            encoding="utf-8",
-        )
-        check_proc = subprocess.run(
-            [str(cli_exe), "--check", "--station", str(st_path), "--recipe", str(check_rec_path)],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-        )
-        _require(check_proc.returncode == 0,
-                 f"--check IT6332A expected 0 (IR_OK), got {check_proc.returncode}: {check_proc.stderr}")
+    def _rail_enabled(role, reading):
+        value = reading.get("enabled") if isinstance(reading, dict) else None
+        if type(value) is not bool:  # noqa: E721 - bool identity is the contract
+            raise RuntimeError(
+                f"{role} 读回缺少布尔 enabled 字段（实际 {value!r}）；只读验收拒绝未知状态")
+        return value
 
-        run_steps = [
-            {"id": "det_rd", "type": "power_read", "device": shared_dev_id, "channel": det_role["channel"]},
-            {"id": "cool_rd", "type": "power_read", "device": shared_dev_id, "channel": cool_role["channel"]},
-        ]
-        if dmm_role:
-            run_steps.append({"id": "dmm_rd", "type": "dmm_read", "device": dmm_role["device"],
-                              "mode": "diode", "set_mode": False})
-        run_steps.append({"id": "cap", "type": "capture", "frames": 2, "frame_timeout_ms": 2000, "output": "batch"})
-
-        run_rec = {"schemav": 1, "recipe_id": "hil-case-a-it6332a-readonly", "limits": [], "steps": run_steps}
-        run_rec_path = tmp_path / "run_it6332a_cli.json"
-        run_rec_path.write_text(json.dumps(run_rec), encoding="utf-8")
-        cli_out = out_root / "case_a_it6332a_out"
-        run_proc = subprocess.run(
-            [str(cli_exe), "--run", "--station", str(st_path), "--recipe", str(run_rec_path), "--output", str(cli_out)],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-        )
-        _require(run_proc.returncode == 0,
-                 f"IT6332A CLI --run failed ({run_proc.returncode}): {run_proc.stdout}\n{run_proc.stderr}")
-        cli_result = json.loads((cli_out / "result.json").read_text(encoding="utf-8"))
-        _require(cli_result["run_status"] == "COMPLETED" and cli_result["cleanup_status"] == 0,
-                 f"IT6332A CLI result is not COMPLETED/0: {cli_result.get('run_status')}/"
-                 f"{cli_result.get('cleanup_status')}")
-    return {
-        "check_returncode": check_proc.returncode,
-        "station_schema": station_obj,
-        "run_recipe": run_rec,
-        "cli_result": cli_result,
-    }
+    try:
+        devices_cfg = station_cfg.get("devices") or {}
+        # A read-only run must be lease-free on *every* production power role.  A shared ``managed``
+        # role would take a software write lease inside ``Station.run``, so it is refused instead of
+        # being silently re-scoped.  ``Station.power_roles()`` is the real enumeration (no hardware).
+        for role_name, role_cfg in station.power_roles().items():
+            device_id = (role_cfg or {}).get("device")
+            if device_id is None or not (devices_cfg.get(device_id) or {}).get("shared"):
+                continue
+            mode = (role_cfg or {}).get("mode", "managed")
+            if mode != "attach":
+                raise RuntimeError(
+                    f"Case A 只读验收要求共享电源角色 {role_name} 为 attach 模式，当前为 {mode!r}；"
+                    "拒绝在共享 managed 角色上运行（会建立软件写租约）。请显式改为 attach 后重试")
+        if bench is not None:
+            station.sdk = bench
+        rails_before = {role: station.supply(role).read()
+                        for role in ("detector_power", "cooler_power")}
+        enabled_before = {role: _rail_enabled(role, reading) for role, reading in rails_before.items()}
+        result["rails_before"] = rails_before
+        dmm_role = (station_cfg.get("roles") or {}).get("dmm")
+        # Optional DMM: only read through the historical diode (``set_mode=False``) semantics.
+        result["dmm_before_capture_v"] = station.read_dmm() if dmm_role else None
+        _pixels, report, attempt = station.run(
+            [], {**station_cfg["settings"], "frames": 2, "discard": 0},
+            station_cfg["profile"], point_id="case_a_it6332a_readonly",
+            run_id="case_a_it6332a_readonly", archive_raw=False)
+        rails_after = {role: station.supply(role).read()
+                       for role in ("detector_power", "cooler_power")}
+        result.update({
+            "rails_after": rails_after,
+            "enabled_before": enabled_before,
+            "enabled_after": {role: _rail_enabled(role, rails_after[role])
+                              for role in rails_after},
+            "capture": {"status": report.get("status"),
+                        "valid_frames": report.get("valid_frames"),
+                        "attempt": str(attempt)},
+            "archived": json.loads((attempt / "result.json").read_text(encoding="utf-8")),
+        })
+        _require(result["capture"]["status"] == "ok"
+                 and result["capture"]["valid_frames"] == 2,
+                 f"Station Case A 采集失败: {result['capture']}")
+        # Only the strict boolean is a pass gate: the analogue readings may drift.
+        _require(result["enabled_before"] == result["enabled_after"],
+                 f"Case A 不得改变产品电源使能状态: {result['enabled_before']} -> "
+                 f"{result['enabled_after']}")
+        _require(not any(station.power_lease_held(role)
+                         for role in station.power_roles()),
+                 "Case A 只读运行不得持有软件写租约")
+        result["leases_created"] = False
+    except BaseException as primary_error:
+        try:
+            station.close()
+        except Exception as close_error:  # recorded only; the primary error wins
+            primary_error.add_note(f"Station close also failed: {close_error}")
+        raise
+    else:
+        station.close()  # a failure here is a real, unmasked failure (non-zero exit)
+    return result
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--station", default=str(DEFAULT_STATION), help="Path to station config JSON")
     parser.add_argument("--case-a-it6332a", action="store_true",
-                        help="Run read-only native CLI Case A acceptance for a shared multi-channel IT6332A")
+                        help="Run only the read-only Station Case A for a multi-channel IT6332A")
     parser.add_argument("--raw-source", default=None, help="Optional RAW16 replay directory override")
     args = parser.parse_args(argv)
 
@@ -448,12 +478,14 @@ def main(argv=None):
 
     if args.case_a_it6332a:
         raw_replay = Path(args.raw_source) if args.raw_source else None
-        res = run_case_a_it6332a_cli(cfg, hil_root, raw_replay=raw_replay)
+        with raw_replay_source(raw_replay) as replay:
+            res = run_case_a_it6332a_station(cfg, hil_root, replay)
         summary = {
             "started_utc": started_utc,
+            # The read-only semantics are unchanged; the engine is now the Station/Bench path.
             "mode": "case_a_it6332a_readonly",
             "station": str(Path(args.station).resolve()),
-            "case_a_it6332a_cli": res,
+            "case_a_it6332a_station": res,
             "finished_utc": datetime.now(timezone.utc).isoformat(),
             "total_duration_sec": round(time.monotonic() - t0_mono, 2),
         }

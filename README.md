@@ -77,7 +77,7 @@ $env:QT_QPA_PLATFORM="offscreen"
 & D:\CS\py\.venv_3_12\Scripts\python.exe python/station/app.py --smoke
 ```
 
-针对共享多路 `it6332a` 的原生 CLI 只读验收（仅 `--check` 校验 `power_set` 能力，实际 `--run` 只读两路通道与可选 DMM/RAW）：
+两路共用一台 `it6332a` 时，可用 `--case-a-it6332a` 单独执行只读验收。共享电源角色必须配置为 `attach`。Station/Bench 读取两轨输出状态和可选 DMM，回放两帧 RAW16，并复核两轨输出状态。结果归档为 `result.json`，汇总字段为 `hil_summary.json` 中的 `case_a_it6332a_station`。
 
 ```powershell
 & D:\CS\py\.venv_3_12\Scripts\python.exe python/station/hil_accept_step4.py --station station.example.json --case-a-it6332a

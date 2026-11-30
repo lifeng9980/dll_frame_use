@@ -1256,7 +1256,9 @@ cd D:\ProjectFile\ProjectFile_QDL\sln\module\dll_frame_use
 & D:\CS\py\.venv_3_12\Scripts\python.exe python/station/hil_accept_step4.py
 ```
 
-脚本按 **初始只读快照 → Case A（原生 CLI 能力拦截 + 只读读回；产品电源**不**切换）→ Case A-mock（纯模拟通用电源写验收）→ Case B1（双路切电与恢复）→ Case B2（模拟黑体失稳与重达稳时序）→ Case B3（10 批 × 100 帧保电实采）→ Case B4（`finally` 恢复初始供电并写 `hil_summary.json`）** 自动执行。
+默认脚本依次执行初始只读快照、原生 CLI Case A、模拟电源写验收和 Case B。Case B 验证双路切电与恢复、模拟黑体失稳后重新达稳，以及 10 批 × 100 帧保电实采，最后恢复初始供电并写入 `hil_summary.json`。
+
+使用 `--case-a-it6332a` 时，只执行 Station/Bench 双通道只读验收。共享电源角色必须为 `attach`。可选 DMM 在 RAW16 回放前读回，两帧回放后再核对两路输出状态。此模式在 `hil_summary.json` 中写入 `case_a_it6332a_station`。
 
 ## 6.5 典型故障排查表
 
