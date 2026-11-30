@@ -1864,6 +1864,262 @@ class PurposeTests(unittest.TestCase):
             module.run(strict_ctx)
 
 
+class MetricHostPurposeAcceptance(unittest.TestCase):
+    """Opt-in acceptance: a real v2 metric plugin consumed by a real purpose run.
+
+    Opt in with ``IR_APP_PLUGIN_HOST=1``.  When enabled, a missing plugin file, a missing official
+    ``IR_MetricHost*`` export, or a missing synthetic RAW fixture is a **failure**, never a skip:
+    this proves the SDK standalone host can be consumed from the App, so a silent green would be a
+    false claim.
+
+    Scope: only the standalone host is exercised (no Recipe, no production CLI switch, no
+    publication hook).  Frames and stamps come from a real synthetic RAW16 replay through
+    ``Bench.capture``; the scalar travels through the normal ``execute_purpose`` body result into
+    the existing attempt/summary archive and the existing ``published.<purpose>`` index.
+    """
+
+    METHOD = "plugin:example.mean_dn"
+    SCALAR_KEY = ".mean_dn"
+
+    def setUp(self):
+        self.temp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.profile = self.temp / "profile.jsonc"
+        self.profile.write_text('{"schema_version":1,"detector":{"id":"test"}}', encoding="utf-8")
+        self.replay = self._write_replay()
+
+    # ------------------------------------------------------------------ fixtures
+    def _write_replay(self):
+        """Two RAW16 4x4 frames with a known mean (100 DN) plus their metadata rows."""
+        replay = self.temp / "replay"
+        replay.mkdir()
+        frames = np.full((2, 4, 4), 100, dtype="<u2")
+        frames.tofile(replay / "frames.raw")
+        header = ("frame_index,width,height,stride_bytes,pixel_format,bit_depth,endianness,"
+                  "sequence,timestamp_ns,time_origin,lost_frames")
+        rows = [header,
+                "0,4,4,8,RAW16_LE,16,little,1,20000000,1,0",
+                "1,4,4,8,RAW16_LE,16,little,2,40000000,1,0"]
+        (replay / "frames.csv").write_text(chr(10).join(rows) + chr(10), encoding="utf-8")
+        return replay
+
+    def _require_opt_in(self):
+        if os.environ.get("IR_APP_PLUGIN_HOST") != "1":
+            self.skipTest("opt-in: 设置 IR_APP_PLUGIN_HOST=1 启用 SDK 插件宿主验收")
+
+    def _plugin_path(self):
+        explicit = os.environ.get("IRSDK_PLUGIN_PATH")
+        if explicit:
+            path = Path(explicit)
+            self.assertTrue(path.is_file(), f"IRSDK_PLUGIN_PATH 不存在: {path}")
+            return path
+        candidates = [SDK_BIN_DIR / "plugins" / name
+                      for name in ("ir_test_plugin_mean_dn.dll", "example_mean_dn.dll",
+                                   "ir_test_plugin_mean_dn.so", "example_mean_dn.so")]
+        for path in candidates:
+            if path.is_file():
+                return path
+        self.fail(f"启用后必须存在 v2 夹具插件（examined: {[str(c) for c in candidates]}）；"
+                  "不接受 skip 或无插件冒充通过")
+
+    def _libs(self):
+        import irsdk
+
+        libs = irsdk.load_sdk(str(SDK_BIN_DIR))
+        missing = [name for name in ("IR_MetricHostOpen", "IR_MetricHostClose", "IR_MetricHostRun")
+                   if not hasattr(libs.station, name)]
+        if missing:
+            self.fail(f"当前 IR_station 未导出 {missing}（SDK 独立宿主构建未就绪）；"
+                      "启用后不得以 skip 掩盖")
+        return irsdk, libs
+
+    def _open_host(self, irsdk, libs, plugin_path):
+        import ctypes as c
+
+        options = irsdk.IRMetricHostOptions()
+        options.struct_size = c.sizeof(irsdk.IRMetricHostOptions)
+        options.plugin_utf8_path = str(plugin_path).encode("utf-8")
+        host = c.c_void_p()
+        # call_sdk owns the err buffer and raises SdkCallError on failure.
+        irsdk.call_sdk(libs.station, "IR_MetricHostOpen", c.byref(options), c.byref(host))
+        self.assertTrue(host.value, "IR_MetricHostOpen 必须返回句柄")
+        self.addCleanup(libs.station.IR_MetricHostClose, host)  # void export
+        return host
+
+    def _capture_frames_and_stamps(self):
+        """Real synthetic RAW16 replay through the production capture path."""
+        bench = Bench({"sdk_dir": str(SDK_BIN_DIR), "raw_source": str(self.replay),
+                       "camera": "FX3"})
+        self.addCleanup(bench.close)
+        pixels, stamps, summary, _mono = bench.capture(2, 0)
+        self.assertEqual(int(summary[0]), 100.0, "合成 RAW 的两帧均值应为 100 DN")
+        self.assertEqual(len(stamps), 2)
+        return np.ascontiguousarray(pixels, dtype=np.uint16), stamps
+
+    def _run_mean_dn(self, irsdk, libs, host, frames, stamps, *, geometry=None,
+                     include_slot=True, cancelled=False, unit=b"DN"):
+        """One host run; returns ``(status_or_None, scalar, result, error)`` without hand err I/O."""
+        import ctypes as c
+
+        frame_count, height, width = frames.shape
+        view = irsdk.IRSlotView()
+        view.slot_kind = irsdk.IR_PLUGIN_SLOT_BATCH
+        view.array = irsdk.array_view(frames.ctypes.data, irsdk.IR_TYPE_U16, width, height,
+                                      frames=frame_count, byte_size=frames.nbytes)
+        view.valid_bits = 16
+        view.stamps = c.cast(stamps, c.POINTER(irsdk.IRFrameStamp))
+
+        item = irsdk.IRMetricHostInput()
+        item.struct_size = c.sizeof(irsdk.IRMetricHostInput)
+        item.io_key = b"frames"
+        item.view = view
+        item.stamp_capacity = frame_count
+        inputs = (irsdk.IRMetricHostInput * 1)(item) if include_slot else None
+
+        scalar = irsdk.IRMetricHostScalar()
+        scalar.io_key = self.SCALAR_KEY.encode("utf-8")
+        scalar.unit = unit
+        scalars = (irsdk.IRMetricHostScalar * 1)(scalar)
+
+        def probe(_ctx):
+            return 1 if cancelled else 0
+
+        probe_cb = irsdk.IRMetricHostCancel(probe)
+        run = irsdk.IRMetricHostRunOptions()
+        run.struct_size = c.sizeof(irsdk.IRMetricHostRunOptions)
+        run.method_name = self.METHOD.encode("utf-8")
+        run.params_json = None
+        geo = geometry or (width, height, 16)
+        run.geometry.width = geo[0]
+        run.geometry.height = geo[1]
+        run.geometry.valid_bits = geo[2]
+        run.inputs = inputs
+        run.input_count = 1 if include_slot else 0
+        run.scalars = scalars
+        run.scalar_capacity = 1
+        run.max_bytes = 0
+        run.is_cancelled = probe_cb
+        run.cancel_ctx = None
+
+        result = irsdk.IRMetricHostRunResult()
+        result.struct_size = c.sizeof(irsdk.IRMetricHostRunResult)
+        try:
+            irsdk.call_sdk(libs.station, "IR_MetricHostRun", host, c.byref(run),
+                           c.byref(result))
+        except irsdk.SdkCallError as error:
+            return error.status, scalars[0].value, result, str(error)
+        return None, scalars[0].value, result, ""
+
+    def _ctx(self):
+        out = self.temp / "out"
+        state = self.temp / "state.json"
+        argv = ["--target", "sim-fpa", "--power-wait-s", "0", "--out-dir", str(out),
+                "--state-file", str(state), "--sdk-dir", str(SDK_BIN_DIR),
+                "--frames", "2", "--discard", "0"]
+        bench = Bench({"sdk_dir": str(SDK_BIN_DIR), "raw_source": str(self.replay),
+                       "camera": "FX3"})
+        station = FakeStation(make_config(self.temp, self.profile), bench)
+        provider = common.SimProvider(SDK_BIN_DIR)
+        ctx = common.build_context(argv, station=station, provider=provider,
+                                   log=lambda _message: None)
+        self.addCleanup(ctx.station.close)
+        self.addCleanup(provider.close)
+        return ctx, out, state
+
+    # ------------------------------------------------------------------ tests
+    def test_example_mean_dn_scalar_flows_through_the_purpose_archive(self):
+        self._require_opt_in()
+        irsdk, libs = self._libs()
+        host = self._open_host(irsdk, libs, self._plugin_path())
+        frames, stamps = self._capture_frames_and_stamps()
+
+        status, value, result, text = self._run_mean_dn(irsdk, libs, host, frames, stamps)
+        self.assertIsNone(status, text)
+        self.assertEqual(result.scalars_written, 1)
+        self.assertAlmostEqual(value, 100.0, places=9)
+
+        # Real rejection, not a fabricated one: same batch, mismatched geometry.
+        bad_status, bad_value, bad_result, bad_text = self._run_mean_dn(
+            irsdk, libs, host, frames, stamps, geometry=(frames.shape[2] + 1,
+                                                         frames.shape[1], 16))
+        self.assertEqual(bad_status, irsdk.IR_BAD_ARGUMENT, bad_text)
+        self.assertEqual(bad_result.scalars_written, 0)
+        self.assertEqual(bad_value, 0.0)
+
+        # Missing required input slot is also a native rejection.
+        slot_status, _slot_value, slot_result, slot_text = self._run_mean_dn(
+            irsdk, libs, host, frames, stamps, include_slot=False)
+        self.assertEqual(slot_status, irsdk.IR_BAD_ARGUMENT, slot_text)
+        self.assertEqual(slot_result.scalars_written, 0)
+
+        # Deterministic synchronous cancellation (host polls the probe on the calling thread).
+        cancel_status, cancel_value, cancel_result, cancel_text = self._run_mean_dn(
+            irsdk, libs, host, frames, stamps, cancelled=True)
+        self.assertEqual(cancel_status, irsdk.IR_CANCELLED, cancel_text)
+        self.assertEqual(cancel_result.scalars_written, 0)
+        self.assertEqual(cancel_value, 0.0)
+
+        ctx, out, state = self._ctx()
+
+        def body(_ctx):
+            status, scalar, _result, text = self._run_mean_dn(irsdk, libs, host, frames, stamps)
+            if status is not None:
+                raise RuntimeError(f"metric host failed: {status} {text}")
+            return {"status": "ok", "mean_dn_dn": scalar,
+                    "external_metrics": {"key": self.METHOD, "unit": "DN", "value": scalar}}
+
+        summary = common.execute_purpose("p11", "plugin host acceptance", body, ctx)
+        attempt = Path(summary["attempt_dir"])
+        published = artifacts.read_state_commit(state)[0]
+        self.assertIn("p11", published)
+        archive_path = attempt / "summary.json"
+        archive_bytes = archive_path.read_bytes()
+        archived = json.loads(archive_bytes)
+        self.assertEqual(archived["mean_dn_dn"], 100.0)
+        self.assertEqual(archived["external_metrics"]["unit"], "DN")
+        resolved_dir, resolved_summary, _record, source = artifacts.resolve_committed(
+            state, "p11", purpose_dir=out / "p11")
+        self.assertEqual(Path(resolved_dir), attempt)
+        self.assertEqual(Path(resolved_summary), archive_path)
+        self.assertEqual(source, "state_commit")
+        version_after_success = published["p11"]
+        state_bytes = state.read_bytes()
+
+        def failing_body(_ctx):
+            status, _value, _result, text = self._run_mean_dn(
+                irsdk, libs, host, frames, stamps,
+                geometry=(frames.shape[2] + 1, frames.shape[1], 16))
+            self.assertEqual(status, irsdk.IR_BAD_ARGUMENT, text)
+            raise RuntimeError(f"IR_BAD_ARGUMENT ({status}): {text}")
+
+        with self.assertRaises(RuntimeError):
+            common.execute_purpose("p11", "plugin host failure", failing_body, ctx)
+        failure_state = artifacts.read_state_commit(state)[0]
+        self.assertEqual(failure_state["p11"], version_after_success, "失败不得推进发布索引")
+        self.assertEqual(state.read_bytes(), state_bytes, "失败不得改写共享状态")
+        failed_attempts = sorted((out / "p11" / "attempts").glob("attempt_*"))
+        latest_failed = json.loads((failed_attempts[-1] / "summary.json")
+                                   .read_text(encoding="utf-8"))
+        self.assertEqual(latest_failed["status"], "error", "失败 attempt 必须留下诊断")
+        self.assertEqual(archive_path.read_bytes(), archive_bytes, "失败不得改写旧证据")
+
+        def cancelled_body(_ctx):
+            status, _value, _result, text = self._run_mean_dn(
+                irsdk, libs, host, frames, stamps, cancelled=True)
+            self.assertEqual(status, irsdk.IR_CANCELLED, text)
+            raise common.PurposeCancelledError(f"IR_CANCELLED ({status}): {text}")
+
+        with self.assertRaises(common.PurposeCancelledError):
+            common.execute_purpose("p11", "plugin host cancel", cancelled_body, ctx)
+        cancel_state = artifacts.read_state_commit(state)[0]
+        self.assertEqual(cancel_state["p11"], version_after_success, "取消不得推进发布索引")
+        self.assertEqual(state.read_bytes(), state_bytes, "取消不得改写共享状态")
+        cancel_attempts = sorted((out / "p11" / "attempts").glob("attempt_*"))
+        latest_cancel = json.loads((cancel_attempts[-1] / "summary.json")
+                                   .read_text(encoding="utf-8"))
+        self.assertEqual(latest_cancel["status"], "cancelled", "取消 attempt 必须留下诊断")
+        self.assertEqual(archive_path.read_bytes(), archive_bytes, "取消不得改写旧证据")
+
+
 class PurposeStateFileContract(unittest.TestCase):
     """An existing state file is authoritative input: corruption must never be swallowed."""
 
