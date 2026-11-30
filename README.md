@@ -77,6 +77,8 @@ $env:QT_QPA_PLATFORM="offscreen"
 & D:\CS\py\.venv_3_12\Scripts\python.exe python/station/app.py --smoke
 ```
 
+默认产品 Case A（DP100/UDP6730 或任意探测器/制冷机电源组合）由 Station 只读路径执行：读取两轨输出状态（严格布尔 `enabled`）、采集前读回 DMM（必须配置 DMM 角色）、回放固定两帧 RAW16，复核两轨状态未变且未持写租约；汇总字段为 `hil_summary.json` 中的 `case_a_station`，不再调用原生 Recipe CLI，也不伪造 `COMPLETED`/`cleanup_status`。
+
 两路共用一台 `it6332a` 时，可用 `--case-a-it6332a` 单独执行只读验收。共享电源角色必须配置为 `attach`。Station/Bench 读取两轨输出状态和可选 DMM，回放两帧 RAW16，并复核两轨输出状态。结果归档为 `result.json`，汇总字段为 `hil_summary.json` 中的 `case_a_it6332a_station`。
 
 ```powershell

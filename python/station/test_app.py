@@ -2651,26 +2651,112 @@ class CaseAProductPowerReadOnly(unittest.TestCase):
         return (patch.object(hil, "subprocess", FakeSubprocess),
                 patch.object(hil, "Station", FakeStation))
 
-    def test_case_a_run_recipe_has_no_power_write_and_rails_are_unchanged(self):
+    def test_default_case_a_runs_through_station_without_a_recipe_cli(self):
+        """Default product Case A: distinct DP100/UDP6730 rails, DMM before the capture, no Recipe."""
         import hil_accept_step4 as hil
+        from bench import Bench
+
         temp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         cfg = self._config(temp)
-        replay = self._replay(temp)
-        recipes, runs = [], []
-        sub_patch, station_patch = self._patches(temp, recipes, runs)
-        with sub_patch, station_patch:
-            result = hil.run_case_a_cli(cfg, Path(temp) / "out", raw_replay=replay)
+        cfg["profile"] = _ensure_profile(temp, str(Path(temp) / "detector.jsonc"))
+        cfg["settings"] = {"frames": 2, "discard": 0}
 
-        run_recipes = [recipe for recipe, argv in zip(recipes, runs) if "--run" in argv]
-        self.assertEqual(len(run_recipes), 1)
-        step_types = [step["type"] for step in run_recipes[0]["steps"]]
-        self.assertNotIn("power_output", step_types, "产品电源禁止 native 写")
-        self.assertNotIn("power_set", step_types, "产品电源禁止 native 写")
-        self.assertEqual(step_types, ["power_read", "power_read", "dmm_read", "capture"])
-        self.assertEqual(result["contract"], "read_only_product_power")
-        self.assertEqual(result["rails_before"], result["rails_after"])
-        self.assertNotIn("power_output", step_types, "产品电源禁止 native 写（含 off_after_run）")
-        self.assertNotIn("power_set", step_types)
+        replay = Path(temp) / "replay_station"
+        replay.mkdir()
+        (replay / "frames.raw").write_bytes(bytes(16))  # two 2x2 RAW16 frames
+        header = ("frame_index,width,height,stride_bytes,pixel_format,bit_depth,endianness,"
+                  "sequence,timestamp_ns,time_origin,lost_frames")
+        rows = [header,
+                "0,2,2,4,RAW16_LE,16,little,1,20000000,1,0",
+                "1,2,2,4,RAW16_LE,16,little,2,40000000,1,0"]
+        (replay / "frames.csv").write_text(chr(10).join(rows) + chr(10), encoding="utf-8")
+
+        bench = Bench({"sdk_dir": str(SDK_BIN_DIR), "raw_source": str(replay), "camera": "FX3"})
+        self.addCleanup(bench.close)
+        order, state = [], {"capture_started": False}
+
+        def read_power(_device_id, _cfg, channel):
+            order.append(("power", channel))
+            return {"enabled": False, "voltage": 0.0, "current": 0.0}
+
+        def read_dmm(_device_id, _cfg):
+            # The historical CLI read the DMM *before* any frame was captured; keep that order.
+            assert state["capture_started"] is False, "DMM 必须在采集之前读回"
+            order.append(("dmm", None))
+            return 0.6125
+
+        bench.read_power = read_power
+        bench.read_dmm = read_dmm
+        original_start = bench.start_camera
+
+        def start_camera(*args, **kwargs):
+            state["capture_started"] = True
+            return original_start(*args, **kwargs)
+
+        bench.start_camera = start_camera
+
+        recipes, runs = [], []
+        sub_patch, _station_patch = self._patches(temp, recipes, runs)
+        with (sub_patch, patch.dict(os.environ, {"IR_RAW_SOURCE_DIR": ""}),
+              patch.object(hil, "write_synthetic_raw_replay", return_value=replay) as make_replay):
+            result = hil.run_case_a_station(cfg, Path(temp) / "out", bench=bench)
+        make_replay.assert_called_once()
+
+        self.assertEqual(recipes, [], "默认 Case A 不得生成产品 Recipe")
+        self.assertEqual([argv for argv in runs if "--run" in argv], [],
+                         "默认 Case A 不得调用原生 CLI")
+        self.assertEqual(result["engine"], "station")
+        self.assertNotIn("cli_result", result, "不得伪造 Recipe 结果")
+        self.assertNotIn("run_status", result)
+        self.assertEqual(result["channels"], {"detector_power": 1, "cooler_power": 1})
+        self.assertEqual(result["enabled_before"],
+                         {"detector_power": False, "cooler_power": False})
+        self.assertEqual(result["enabled_before"], result["enabled_after"])
+        self.assertEqual(result["dmm_before_capture_v"], 0.6125, "采集前必须读回 DMM")
+        self.assertFalse(result["leases_created"])
+        self.assertEqual(result["capture"]["status"], "ok")
+        self.assertEqual(result["capture"]["valid_frames"], 2)
+        self.assertEqual(result["archived"]["valid_frames"], 2)
+        self.assertFalse(result["archived"]["raw_archived"])
+        dmm_index = [index for index, call in enumerate(order) if call[0] == "dmm"]
+        self.assertEqual(len(dmm_index), 1, order)
+        self.assertEqual([call[0] for call in order[:2]], ["power", "power"], order)
+        self.assertLess(dmm_index[0], 3, order)
+
+    def test_default_case_a_rejection_does_not_start_case_b_restoration(self):
+        import hil_accept_step4 as hil
+
+        temp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        cfg = self._config(temp)
+        rail = {"enabled": False, "set_voltage": 12.0, "set_current": 2.0}
+        with (patch.object(hil, "USE_ROOT", temp),
+              patch.object(hil, "load_station", return_value=cfg),
+              patch.object(hil, "git_head", return_value="test"),
+              patch.object(hil, "Station") as station_factory,
+              patch.object(hil, "run_case_a_station", side_effect=RuntimeError("Case A refused")),
+              patch.object(hil, "run_case_a_mock_power_write") as mock_write):
+            snapshot = station_factory.return_value
+            snapshot.telemetry.return_value = {"detector_power": rail, "cooler_power": rail,
+                                               "dmm": 0.6125}
+            with self.assertRaisesRegex(RuntimeError, "Case A refused"):
+                hil.main([])
+        station_factory.assert_called_once()
+        snapshot.close.assert_called_once()
+        snapshot.output.assert_not_called()
+        mock_write.assert_not_called()
+
+    def test_default_case_a_requires_a_dmm_role(self):
+        import hil_accept_step4 as hil
+
+        temp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        cfg = self._config(temp)
+        cfg["profile"] = _ensure_profile(temp, str(Path(temp) / "detector.jsonc"))
+        cfg["settings"] = {"frames": 2, "discard": 0}
+        cfg["roles"].pop("dmm")
+        before = copy.deepcopy(cfg)
+        with self.assertRaisesRegex(RuntimeError, "DMM 角色"):
+            hil.run_case_a_station(cfg, Path(temp) / "out", self._replay(temp))
+        self.assertEqual(cfg, before, "拒绝不得改写调用方 cfg")
 
     def test_native_power_write_is_accepted_only_against_the_mock_plugin(self):
         import hil_accept_step4 as hil
