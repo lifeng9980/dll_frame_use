@@ -70,6 +70,33 @@ def test_preview_does_not_consume_measurement_frames(sdk, tmp_path):
         np.testing.assert_array_equal(second.pixels, expected[1:])
 
 
+def test_preview_reuses_sdk_buffer_and_publishes_independent_frames(sdk, tmp_path, monkeypatch):
+    expected = raw_fixture(tmp_path / "raw")
+    with CaptureSession(sdk, CaptureSource.raw_replay(tmp_path / "raw")) as capture:
+        capture.start()
+        allocate = capture._allocate
+        allocations = []
+
+        def track(frames):
+            allocation = allocate(frames)
+            allocations.append(allocation[0])
+            return allocation
+
+        monkeypatch.setattr(capture, "_allocate", track)
+        assert capture.preview() is None
+        capture.read_batch(1)
+        first = capture.preview()
+        assert capture.preview() is None
+        capture.read_batch(1)
+        second = capture.preview()
+
+        assert len(allocations) == 3  # One preview buffer and two independent batch reads.
+        assert not np.shares_memory(first.pixels, second.pixels)
+        assert not first.pixels.flags.writeable
+        np.testing.assert_array_equal(first.pixels, expected[:1])
+        np.testing.assert_array_equal(second.pixels, expected[1:2])
+
+
 @pytest.mark.parametrize("sequences,lost", [((10, 12, 13), None), ((10, 11, 12), {1: 1})])
 def test_gap_never_returns_formal_batch(sdk, tmp_path, sequences, lost):
     expected = raw_fixture(tmp_path / "raw", sequences=sequences, lost=lost)

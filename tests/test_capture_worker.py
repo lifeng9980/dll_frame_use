@@ -6,12 +6,12 @@ import json
 import os
 from pathlib import Path
 from threading import Event, Thread, get_ident
-from time import monotonic
+from time import monotonic, sleep
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from PySide6 import QtTest, QtWidgets
+from PySide6 import QtCore, QtTest, QtWidgets
 
 from irworkbench.capture import CapturedBatch, FrameStamp
 from irworkbench.config import CaptureConfig, StationConfig
@@ -96,6 +96,8 @@ def controller_factory(app):
     controllers = []
     def create(backend='fx3', stale_ms=1000):
         camera = Camera()
+        # Feed readiness tests explicitly; real owner ticks return no synthetic evidence.
+        camera.preview = lambda: None
         controller = module.CaptureController(config(backend, stale_ms=stale_ms),
             sdk_loader=lambda prefix: SDK, session_factory=lambda sdk, source: camera)
         readiness, stopped, failures = [], [], []
@@ -104,7 +106,7 @@ def controller_factory(app):
         controller.failed.connect(lambda op, text: failures.append((op, text)))
         controllers.append((controller, stopped))
         wait_for(lambda: readiness)
-        controller._timer.stop()
+        controller._set_preview_enabled(False)
         return controller, camera, readiness, stopped, failures
     yield create
     for controller, stopped in controllers:
@@ -134,9 +136,9 @@ def test_fx3_requires_three_advancing_snapshots_and_acquire_enforces_readiness(c
     assert controller.acquire(tmp_path, {}) is False
 
 
-@pytest.mark.parametrize('bad', [None, frame(3), frame(2), frame(4, timestamp=300),
+@pytest.mark.parametrize('bad', [frame(3), frame(2), frame(4, timestamp=300),
     frame(4, fields=0), frame(4, fields=1 | 4, lost=1)])
-def test_duplicate_regressing_empty_or_invalid_preview_revokes_readiness(controller_factory, tmp_path, bad):
+def test_regressing_or_invalid_new_preview_revokes_readiness(controller_factory, tmp_path, bad):
     controller, _, ready, _, _ = controller_factory()
     feed(controller, 1, 2, 3)
     assert ready[-1]
@@ -147,6 +149,52 @@ def test_duplicate_regressing_empty_or_invalid_preview_revokes_readiness(control
     assert ready[-1] is False
     feed(controller, 12)
     assert ready[-1] is True
+
+
+def test_fx3_polling_samples_faster_than_the_50_hz_source(controller_factory):
+    controller, camera, _, _, _ = controller_factory()
+    samples = []
+    def observe_tick():
+        # Inspect Qt timer properties on its owner thread, never mutate it from GUI.
+        timer = controller._worker._preview_timer
+        samples.append((monotonic(), get_ident(),
+                        QtCore.QThread.currentThread() == timer.thread(),
+                        timer.interval(), timer.timerType()))
+    camera.preview = observe_tick
+    controller._set_preview_enabled(True)
+    try:
+        deadline = monotonic() + 4
+        while len(samples) < 12 and monotonic() < deadline:
+            QtWidgets.QApplication.processEvents()
+            sleep(.002)
+        assert len(samples) >= 12
+    finally:
+        controller._set_preview_enabled(False)
+    assert len({sample[1] for sample in samples}) == 1
+    assert samples[0][1] != get_ident()
+    assert all(sample[2] and 0 < sample[3] <= 10
+               and sample[4] == QtCore.Qt.TimerType.PreciseTimer for sample in samples)
+    assert np.median(np.diff([sample[0] for sample in samples])) < .020
+
+
+def test_unchanged_snapshot_neither_displays_nor_renews_readiness(controller_factory, monkeypatch):
+    controller, _, ready, _, _ = controller_factory(stale_ms=80)
+    clock = [10.]
+    monkeypatch.setattr(module, "monotonic", lambda: clock[0])
+    previews = []
+    controller.previewed.connect(previews.append)
+    feed(controller, 1, 2, 3)
+    assert ready[-1]
+
+    clock[0] += 0.04
+    controller._preview_result(None)
+    assert ready[-1]
+    assert len(previews) == 3
+
+    clock[0] += 0.05
+    controller._preview_result(None)
+    assert not ready[-1]
+    assert len(previews) == 3
 
 
 def test_sequence_validity_bits_and_unknown_clock_follow_sdk_contract(controller_factory):
@@ -222,7 +270,7 @@ def test_configuration_barrier_rejects_acquire_old_inflight_and_ack_baseline(con
     assert ready[-1] is False
     clock[0]=11.
     assert controller.set_configuration_active(False) is True
-    controller._timer.stop()
+    controller._set_preview_enabled(False)
     for seq in (7,8,9):
         controller._preview_result(frame(seq),10.5)  # started before the final ACK
     assert ready[-1] is False
@@ -276,7 +324,7 @@ def test_completed_batch_rejects_older_or_equal_previews_before_rebuilding_ready
     feed(controller,1,2,3)
     previews.clear()
     controller._completed(tmp_path,frame(50))
-    controller._timer.stop()
+    controller._set_preview_enabled(False)
     feed(controller,4,5,6,50)
     assert previews==[]
     assert ready[-1] is False
@@ -293,7 +341,7 @@ def test_completed_floor_requires_comparable_sequence_and_newer_same_clock(contr
     previews=[]
     controller.previewed.connect(previews.append)
     controller._completed(tmp_path,frame(50))
-    controller._timer.stop()
+    controller._set_preview_enabled(False)
     controller._preview_result(snapshot)
     assert previews==[]
     assert ready[-1] is False
@@ -303,7 +351,7 @@ def test_restart_clears_completed_batch_floor_for_new_sequence_epoch(controller_
     controller,_,ready,_,_=controller_factory()
     controller._completed(tmp_path,frame(50))
     controller._opened()
-    controller._timer.stop()
+    controller._set_preview_enabled(False)
     feed(controller,1,2,3)
     assert ready[-1] is True
 

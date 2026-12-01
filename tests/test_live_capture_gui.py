@@ -85,7 +85,10 @@ def test_main_window_archives_two_rounds_in_one_station_session(window, tmp_path
         assert record["batches"][0]["frames"] == 4
         np.testing.assert_array_equal(
             np.fromfile(record_path.parent / "frames.raw", dtype="<u2"), expected.ravel())
-        np.testing.assert_array_equal(window.image_view.getImage().getData(), expected[-1])
+        wait_for(lambda: window.live_canvas.current_frame is not None
+                 and np.array_equal(window.live_canvas.current_frame, expected[-1]))
+        assert not window.live_canvas.current_frame.flags.writeable
+        assert window.live_canvas.current_frame.flags.owndata
         assert window.station_panel is panel
         assert not panel.is_stopped
 

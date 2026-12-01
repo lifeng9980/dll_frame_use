@@ -28,7 +28,7 @@ class _Round:
 class _CaptureWorker(QtCore.QObject):
     opened = QtCore.Signal()
     invalidated = QtCore.Signal()
-    previewed = QtCore.Signal(object, float)
+    preview_available = QtCore.Signal()
     released = QtCore.Signal(bool)
     completed = QtCore.Signal(object, object)
     failed = QtCore.Signal(str, str)
@@ -44,6 +44,14 @@ class _CaptureWorker(QtCore.QObject):
         self._closing = Event()
         self._closed = False
         self._round_lock = Lock()
+        self._preview_lock = Lock()
+        self._preview_generation = 0
+        self._preview_enabled = False
+        self._preview_timer = None
+        self._latest_preview = self._preview_error = None
+        self._last_observed_stamp = None
+        self._preview_fault = self._notified = False
+        self._ticks = self._snapshots = self._overwrites = self._notifications = 0
 
     @QtCore.Slot()
     def open(self):
@@ -64,18 +72,104 @@ class _CaptureWorker(QtCore.QObject):
             self.close()
         else:
             if not self._closing.is_set():
+                self._preview_timer = QtCore.QTimer(self)
+                self._preview_timer.setTimerType(QtCore.Qt.TimerType.PreciseTimer)
+                self._preview_timer.setInterval(200 if self._options.backend == "raw_replay" else 5)
+                self._preview_timer.timeout.connect(self.preview)
                 self.opened.emit()
+
+    def set_preview_enabled(self, enabled):
+        # Synchronous gate; timer and SDK calls remain on the owner thread.
+        with self._preview_lock:
+            if enabled == self._preview_enabled:
+                return False
+            self._preview_enabled = enabled
+            self._preview_generation += 1
+            self._latest_preview = self._preview_error = None
+            self._last_observed_stamp = None
+            self._preview_fault = False
+            # Keep a wakeup already queued until the GUI drains it.
+            return True
+
+    @QtCore.Slot()
+    def sync_preview_timer(self):
+        with self._preview_lock:
+            enabled = self._preview_enabled and not self._closing.is_set()
+        if self._preview_timer is not None:
+            if enabled and not self._preview_timer.isActive():
+                self._preview_timer.start()
+            elif not enabled:
+                self._preview_timer.stop()
+
+    def take_preview(self):
+        with self._preview_lock:
+            value = self._latest_preview, self._preview_error, self._preview_fault
+            self._latest_preview = self._preview_error = None
+            self._preview_fault = self._notified = False
+            return value
+
+    def preview_metrics(self):
+        with self._preview_lock:
+            return dict(worker_ticks=self._ticks, snapshots=self._snapshots,
+                        overwrites=self._overwrites, notifications=self._notifications,
+                        pending_frames=int(self._latest_preview is not None),
+                        pending_notifications=int(self._notified))
+
+    def _snapshot_fault(self, result):
+        # A superseded bad snapshot must still revoke GUI readiness.
+        if self._options.backend == "raw_replay":
+            return False
+        binding = self._sdk.binding
+        if len(result.stamps) != 1 or result.pixels.shape[0] != 1:
+            return True
+        stamp = result.stamps[0]
+        flags = (binding.IR_HAS_SEQUENCE, binding.IR_HAS_DRIVER_SEQUENCE)
+        if (not stamp.fields & (flags[0] | flags[1])
+                or (stamp.fields & binding.IR_HAS_LOSS and stamp.lost_frames)):
+            return True
+        old, self._last_observed_stamp = self._last_observed_stamp, stamp
+        if old is None:
+            return False
+        common = old.fields & stamp.fields
+        return (not common & (flags[0] | flags[1])
+                or any(common & flag and getattr(stamp, key) <= getattr(old, key)
+                       for flag, key in zip(flags, ("sequence", "driver_sequence")))
+                or old.time_origin != stamp.time_origin
+                or (stamp.time_origin != binding.IR_TIME_UNKNOWN and stamp.timestamp_ns <= old.timestamp_ns))
 
     @QtCore.Slot()
     def preview(self):
-        frame = None
-        observed_at = monotonic()
+        with self._preview_lock:
+            if not self._preview_enabled or self._closing.is_set():
+                return
+            generation = self._preview_generation
+            observed_at = monotonic()
+            self._ticks += 1
+        frame = error = None
         try:
-            if not self._closing.is_set():
-                frame = self._session.preview()
-        except Exception as error:
-            self.failed.emit("preview", str(error))
-        self.previewed.emit(frame, observed_at)
+            frame = self._session.preview()
+        except Exception as exc:
+            error = str(exc)
+        if frame is None and error is None:
+            return
+        with self._preview_lock:
+            if generation != self._preview_generation or self._closing.is_set():
+                return
+            previous = self._latest_preview
+            if error is not None:
+                self._preview_error = error
+                self._latest_preview = None
+            else:
+                self._snapshots += 1
+                self._preview_fault |= self._snapshot_fault(frame)
+                self._overwrites += int(previous is not None)
+                self._latest_preview = frame, observed_at
+            notify = not self._notified
+            if notify:
+                self._notified = True
+                self._notifications += 1
+        if notify:
+            self.preview_available.emit()
 
     def cancel(self, round_request):
         # Only this method runs outside the owner thread. The short lock excludes
@@ -117,6 +211,7 @@ class _CaptureWorker(QtCore.QObject):
 
     @QtCore.Slot(object)
     def record(self, round_request):
+        self._preview_timer.stop()
         options = self._options
         archive = None
         try:
@@ -180,6 +275,9 @@ class _CaptureWorker(QtCore.QObject):
         if self._closed:
             return
         self._closed = True
+        if self._preview_timer is not None:
+            self._preview_timer.stop()
+        self.set_preview_enabled(False)
         self.invalidated.emit()
         released = True
         if self._session is not None:
@@ -209,7 +307,7 @@ class CaptureController(QtCore.QObject):
     completed = QtCore.Signal(object, object)
     failed = QtCore.Signal(str, str)
     stopped = QtCore.Signal()
-    _peek = QtCore.Signal()
+    _sync_preview = QtCore.Signal()
     _record = QtCore.Signal(object)
     _close = QtCore.Signal()
 
@@ -228,26 +326,22 @@ class CaptureController(QtCore.QObject):
         self._configuration_fence = None
         self._needs_baseline = False
         self._closing = False
-        self._preview_pending = False
         self._round = None
         self._freshness_timer = QtCore.QTimer(self)
         self._freshness_timer.setSingleShot(True)
         self._freshness_timer.setTimerType(QtCore.Qt.TimerType.PreciseTimer)
         self._freshness_timer.timeout.connect(self._expire_readiness)
-        self._timer = QtCore.QTimer(self)
-        self._timer.setInterval(200)
-        self._timer.timeout.connect(self._poll_preview)
         self._thread = QtCore.QThread(self)
         self._worker = _CaptureWorker(config, sdk_loader, session_factory)
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.open)
-        self._peek.connect(self._worker.preview, QtCore.Qt.ConnectionType.QueuedConnection)
+        self._sync_preview.connect(self._worker.sync_preview_timer, QtCore.Qt.ConnectionType.QueuedConnection)
         self._record.connect(self._worker.record, QtCore.Qt.ConnectionType.QueuedConnection)
         self._close.connect(self._worker.close, QtCore.Qt.ConnectionType.QueuedConnection)
         self._worker.opened.connect(self._opened)
         self._worker.invalidated.connect(self._source_invalidated)
         self._worker.released.connect(self._released)
-        self._worker.previewed.connect(self._preview_result)
+        self._worker.preview_available.connect(self._drain_preview, QtCore.Qt.ConnectionType.QueuedConnection)
         self._worker.completed.connect(self._completed)
         self._worker.failed.connect(self._failed)
         self._worker.closed.connect(self._thread.quit, QtCore.Qt.ConnectionType.DirectConnection)
@@ -262,7 +356,7 @@ class CaptureController(QtCore.QObject):
                 or not self._source_opened or not self._is_ready):
             return False
         self._round = _Round(Path(destination), dict(metadata))
-        self._timer.stop()
+        self._set_preview_enabled(False)
         self._invalidate_readiness()
         self._record.emit(self._round)
         return True
@@ -280,7 +374,7 @@ class CaptureController(QtCore.QObject):
         if self._closing or self._round is not None or active == self._configuration_active:
             return False
         self._configuration_active = active
-        self._timer.stop()
+        self._set_preview_enabled(False)
         self._invalidate_readiness()
         if not active:
             self._configuration_fence = monotonic()
@@ -294,7 +388,6 @@ class CaptureController(QtCore.QObject):
     def close(self):
         if not self._closing:
             self._closing = True
-            self._timer.stop()
             self._source_invalidated()
             self._worker.request_close(self._round)
             self._close.emit()
@@ -312,6 +405,7 @@ class CaptureController(QtCore.QObject):
 
     @QtCore.Slot()
     def _source_invalidated(self):
+        self._set_preview_enabled(False)
         self._source_opened = False
         self._last_stamp = self._batch_stamp = None
         self._invalidate_readiness()
@@ -336,16 +430,28 @@ class CaptureController(QtCore.QObject):
             self._last_stamp = self._batch_stamp = None
             self._source_opened = True
             self._invalidate_readiness()
-            self._set_ready(self._raw_replay and self._round is None and not self._configuration_active)
-            if self._round is None and not self._configuration_active:
-                self._timer.start()
+            self._resume_preview()
+
+    def _set_preview_enabled(self, enabled):
+        if self._worker.set_preview_enabled(enabled):
+            self._sync_preview.emit()
+
+    def preview_metrics(self):
+        """Worker ticks count calls to CaptureSession.preview, not painted frames."""
+        return self._worker.preview_metrics()
 
     @QtCore.Slot()
-    def _poll_preview(self):
-        if (self._source_opened and not self._closing and not self._configuration_active
-                and self._round is None and not self._preview_pending):
-            self._preview_pending = True
-            self._peek.emit()
+    def _drain_preview(self):
+        preview, error, fault = self._worker.take_preview()
+        if (self._closing or self._configuration_active or not self._source_opened
+                or self._round is not None):
+            return
+        if fault:
+            self._invalidate_readiness()
+        if error is not None:
+            self._failed("preview", error)
+        if preview is not None:
+            self._preview_result(*preview)
 
     def _newer_than(self, previous, stamp):
         binding = self._worker._sdk.binding
@@ -362,7 +468,6 @@ class CaptureController(QtCore.QObject):
 
     @QtCore.Slot(object, float)
     def _preview_result(self, result, observed_at=None):
-        self._preview_pending = False
         if (self._closing or self._configuration_active or not self._source_opened
                 or self._round is not None):
             return
@@ -383,8 +488,11 @@ class CaptureController(QtCore.QObject):
                     self.previewed.emit(result.pixels[0])
             return
         self._expire_readiness()
-        observed_at = monotonic() if observed_at is None else observed_at
-        if result is None or monotonic() - observed_at >= self._stale_s:
+        if result is None:
+            # Faster polling normally sees the same SDK snapshot multiple times.
+            # Only an advancing frame renews the independent freshness deadline.
+            return
+        if monotonic() - observed_at >= self._stale_s:
             self._invalidate_readiness()
             return
         binding = self._worker._sdk.binding
@@ -427,9 +535,14 @@ class CaptureController(QtCore.QObject):
         self.previewed.emit(result.pixels[0])
 
     def _resume_preview(self):
-        if not self._closing and not self._configuration_active and self._source_opened:
+        if self._can_preview():
             self._set_ready(self._raw_replay)
-            self._timer.start()
+            if self._can_preview():
+                self._set_preview_enabled(True)
+
+    def _can_preview(self):
+        return (not self._closing and not self._configuration_active and self._source_opened
+                and self._round is None)
 
     @QtCore.Slot(object, object)
     def _completed(self, path, batch):
@@ -452,7 +565,6 @@ class CaptureController(QtCore.QObject):
 
     @QtCore.Slot()
     def _finished(self):
-        self._timer.stop()
         self._source_invalidated()
         if not self._thread.wait(0):
             QtCore.QTimer.singleShot(10, self, self._finished)

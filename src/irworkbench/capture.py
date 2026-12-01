@@ -53,6 +53,11 @@ class FrameStamp:
     reserved: int
 
 
+def _copy_stamp(stamp):
+    return FrameStamp(stamp.sequence, stamp.driver_sequence, stamp.timestamp_ns,
+                      stamp.lost_frames, stamp.fields, stamp.time_origin, stamp.reserved)
+
+
 @dataclass(frozen=True)
 class CapturedBatch:
     pixels: np.ndarray  # owned, read-only array, axes: frames, height, width
@@ -85,6 +90,7 @@ class CaptureSession:
         self._opened = False
         self._running = False
         self._info = None
+        self._preview_buffer = None
         self._last_batch: FrameStamp | None = None
         self._last_preview: FrameStamp | None = None
         self._cancel_lock = threading.RLock()
@@ -150,27 +156,29 @@ class CaptureSession:
 
     @staticmethod
     def _result(pixels, stamps, batch) -> CapturedBatch:
-        copied = tuple(FrameStamp(s.sequence, s.driver_sequence, s.timestamp_ns,
-                                 s.lost_frames, s.fields, s.time_origin, s.reserved)
-                       for s in stamps[:batch.pixels.frames])
+        copied = tuple(_copy_stamp(stamp) for stamp in stamps[:batch.pixels.frames])
         pixels.flags.writeable = False
         return CapturedBatch(pixels, copied, batch.valid_bits)
 
     def preview(self) -> CapturedBatch | None:
         """Nonconsuming snapshot; None before first frame or when snapshot is unchanged."""
         self._require_running()
-        pixels, stamps, batch = self._allocate(1)
+        if self._preview_buffer is None:
+            self._preview_buffer = self._allocate(1)
+        pixels, stamps, batch = self._preview_buffer
+        batch.pixels.frames = 1  # Restore the input capacity after the previous read.
         self._call("IR_TryReadLatestFrame", c.byref(batch))
         if batch.pixels.frames == 0:
             return None
         if batch.pixels.frames != 1:
             raise CaptureIntegrityError("SDK preview returned an invalid frame count")
-        result = self._result(pixels, stamps, batch)
-        stamp = result.stamps[0]
+        stamp = _copy_stamp(stamps[0])
         if stamp == self._last_preview:
             return None
+        snapshot = pixels.copy()
+        snapshot.flags.writeable = False
         self._last_preview = stamp
-        return result
+        return CapturedBatch(snapshot, (stamp,), batch.valid_bits)
 
     def _validate_stamps(self, stamps):
         binding = self.sdk.binding
@@ -253,9 +261,7 @@ class CaptureSession:
             completed = max(0, min(frames, batch.pixels.frames)) if read_started else 0
             evidence = pixels[:completed].copy()
             evidence.flags.writeable = False
-            copied = tuple(FrameStamp(s.sequence, s.driver_sequence, s.timestamp_ns,
-                                     s.lost_frames, s.fields, s.time_origin, s.reserved)
-                           for s in stamps[:completed])
+            copied = tuple(_copy_stamp(stamp) for stamp in stamps[:completed])
             diagnostic = CaptureDiagnostics(stage, frames, completed, discard_frames,
                                             discarded.value, evidence, copied, batch.valid_bits)
             self.last_diagnostics = error.diagnostics = diagnostic
@@ -310,6 +316,7 @@ class CaptureSession:
             finally:
                 self._opened = self._running = False
                 self._info = None
+                self._preview_buffer = None
                 self._last_batch = self._last_preview = None
                 self._owner = None
             if len(errors) == 1:

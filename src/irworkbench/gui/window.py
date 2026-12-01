@@ -7,6 +7,7 @@ from PySide6 import QtCore, QtGui, QtUiTools, QtWidgets
 from silx.gui.plot import ImageView, Plot1D, Plot2D, StackView
 
 from irworkbench.storage import dataset_keys, load_dataset
+from .live_canvas import LiveCanvas
 
 
 _SCAN_POWER_ERROR = "扫描需要制冷机和探测器两路供电的有效回读。"
@@ -28,6 +29,7 @@ class _WindowLoader(QtUiTools.QUiLoader):
 
 def _load_ui(name, parent=None, loader=None):
     loader = loader or QtUiTools.QUiLoader()
+    loader.registerCustomWidget(LiveCanvas)
     with as_file(files(__package__).joinpath(name)) as path:
         source = QtCore.QFile(str(path))
         if not source.open(QtCore.QIODevice.OpenModeFlag.ReadOnly):
@@ -86,6 +88,13 @@ class WorkbenchWindow(QtWidgets.QMainWindow):
             for name in ("shapeLabel", "dtypeLabel", "keyLabel")
         }
         self._create_views()
+        self.live_canvas = self.findChild(LiveCanvas, "liveCanvas")
+        self._imaging_views = self.findChild(QtWidgets.QStackedWidget, "imagingViews")
+        self._live_shape = None
+        self.live_canvas.pixel_hovered.connect(self._live_pixel_hovered)
+        self.findChild(QtWidgets.QCheckBox, "liveAutoLevels").toggled.connect(self._live_levels_changed)
+        for name in ("liveLowSpin", "liveHighSpin"):
+            self.findChild(QtWidgets.QDoubleSpinBox, name).valueChanged.connect(self._live_levels_changed)
         self._bind_actions()
         self._bind_analysis()
         self.statusBar().showMessage("离线 · 未打开数据")
@@ -405,6 +414,10 @@ class WorkbenchWindow(QtWidgets.QMainWindow):
         self._capture_close_error = None
         self.current_data = self.current_path = None
         self.image_view.setImage(None)
+        self.live_canvas.clear()
+        self.live_canvas.reset_metrics()
+        self._live_shape = None
+        self._imaging_views.setCurrentIndex(1)
         self._path_field.setText(f"{self._station_config.capture.backend}：{self._station_config.capture.name}")
         self._path_field.setToolTip(self._path_field.text())
         for name, text in self._empty_metadata.items():
@@ -472,19 +485,37 @@ class WorkbenchWindow(QtWidgets.QMainWindow):
         if self._capture is None or self._capture_stopping:
             return
         try:
-            self.image_view.setImage(frame, copy=False, resetzoom=not self._capture_ready)
-            self.image_view.show()
-            self.findChild(QtWidgets.QLabel, "shapeLabel").setText(f"尺寸：{' × '.join(map(str, frame.shape))}")
-            self.findChild(QtWidgets.QLabel, "dtypeLabel").setText(f"类型：{frame.dtype}")
+            self.live_canvas.submit_frame(frame)
+            signature = (frame.shape, frame.dtype)
+            if signature != self._live_shape:
+                self._live_shape = signature
+                self.findChild(QtWidgets.QLabel, "shapeLabel").setText(f"尺寸：{' × '.join(map(str, frame.shape))}")
+                self.findChild(QtWidgets.QLabel, "dtypeLabel").setText(f"类型：{frame.dtype}")
         except Exception as error:
             self._message(f"无法显示采集图像：{error}")
+
+    def _live_pixel_hovered(self, pixel):
+        text = "像素：—" if pixel is None else f"X={pixel[0]} Y={pixel[1]} DN={pixel[2]}"
+        self.findChild(QtWidgets.QLabel, "livePixelLabel").setText(text)
+
+    def _live_levels_changed(self, *args):
+        automatic = self.findChild(QtWidgets.QCheckBox, "liveAutoLevels").isChecked()
+        low = self.findChild(QtWidgets.QDoubleSpinBox, "liveLowSpin")
+        high = self.findChild(QtWidgets.QDoubleSpinBox, "liveHighSpin")
+        low.setEnabled(not automatic)
+        high.setEnabled(not automatic)
+        try:
+            self.live_canvas.set_levels() if automatic else self.live_canvas.set_levels(low.value(), high.value())
+        except ValueError as error:
+            self._message(f"灰度范围无效：{error}")
 
     @QtCore.Slot(object, object)
     def _capture_completed(self, directory, batch):
         self._capture_pending = False
         self.station_panel.set_batch_active(False)
-        self._show_capture_frame(batch.pixels[-1])
         frames, height, width = batch.pixels.shape
+        # The canvas detaches this slice from multi-frame acquisition storage.
+        self._show_capture_frame(batch.pixels[-1])
         self._set_capture_note(f"已归档 {frames} 帧 · {width}×{height} · {batch.pixels.dtype}")
         self._message(f"批次已保存：{directory}")
         self._refresh_capture_controls()
@@ -519,6 +550,7 @@ class WorkbenchWindow(QtWidgets.QMainWindow):
             return
         self._capture_release_unknown = not controller.native_released
         controller.deleteLater()
+        self.live_canvas.clear()
         self._capture_ready = self._capture_pending = self._capture_stopping = False
         if self._scan is not None:
             self._scan.source_stopped(self._capture_close_error or "Scan capture source stopped")
@@ -538,6 +570,7 @@ class WorkbenchWindow(QtWidgets.QMainWindow):
             self.close()
 
     def _restore_offline(self):
+        self._imaging_views.setCurrentIndex(0)
         snapshot, self._offline_snapshot = self._offline_snapshot, None
         self.open_action.setEnabled(True)
         if snapshot is None:

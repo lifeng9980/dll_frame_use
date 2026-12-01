@@ -24,7 +24,21 @@
         <item><widget class="QPushButton" name="acquireButton"><property name="enabled"><bool>false</bool></property><property name="text"><string>采集并保存…</string></property></widget></item>
         <item><widget class="QPushButton" name="cancelCaptureButton"><property name="enabled"><bool>false</bool></property><property name="text"><string>取消批次</string></property></widget></item>
        </layout></item>
-       <item><widget class="QWidget" name="imagePlaceholder" native="true"><layout class="QVBoxLayout" name="imageLayout"><property name="leftMargin"><number>0</number></property><property name="topMargin"><number>0</number></property><property name="rightMargin"><number>0</number></property><property name="bottomMargin"><number>0</number></property></layout></widget></item>
+       <item><widget class="QStackedWidget" name="imagingViews">
+        <widget class="QWidget" name="imagePlaceholder"><layout class="QVBoxLayout" name="imageLayout"><property name="leftMargin"><number>0</number></property><property name="topMargin"><number>0</number></property><property name="rightMargin"><number>0</number></property><property name="bottomMargin"><number>0</number></property></layout></widget>
+        <widget class="QWidget" name="livePage"><layout class="QVBoxLayout" name="liveLayout" stretch="1,0">
+         <property name="leftMargin"><number>0</number></property><property name="topMargin"><number>0</number></property><property name="rightMargin"><number>0</number></property><property name="bottomMargin"><number>0</number></property>
+         <item><widget class="LiveCanvas" name="liveCanvas"><property name="minimumSize"><size><width>160</width><height>120</height></size></property><property name="toolTip"><string>实时灰度预览 · 鼠标查看原始 DN · 保持纵横比</string></property></widget></item>
+         <item><layout class="QHBoxLayout" name="liveControls">
+          <item><widget class="QCheckBox" name="liveAutoLevels"><property name="text"><string>自动灰度</string></property><property name="checked"><bool>true</bool></property></widget></item>
+          <item><widget class="QLabel" name="liveLowLabel"><property name="text"><string>下限 DN</string></property></widget></item>
+          <item><widget class="QDoubleSpinBox" name="liveLowSpin"><property name="enabled"><bool>false</bool></property><property name="decimals"><number>0</number></property><property name="maximum"><double>4294967295.000000000000000</double></property></widget></item>
+          <item><widget class="QLabel" name="liveHighLabel"><property name="text"><string>上限 DN</string></property></widget></item>
+          <item><widget class="QDoubleSpinBox" name="liveHighSpin"><property name="enabled"><bool>false</bool></property><property name="decimals"><number>0</number></property><property name="maximum"><double>4294967295.000000000000000</double></property><property name="value"><double>65535.000000000000000</double></property></widget></item>
+          <item><widget class="QLabel" name="livePixelLabel"><property name="sizePolicy"><sizepolicy hsizetype="Ignored" vsizetype="Preferred"><horstretch>1</horstretch><verstretch>0</verstretch></sizepolicy></property><property name="text"><string>像素：—</string></property></widget></item>
+         </layout></item>
+        </layout></widget>
+       </widget></item>
       </layout>
      </widget>
      <widget class="QWidget" name="scanPage">
@@ -101,6 +115,9 @@
   <action name="devicesDockAction"><property name="checkable"><bool>true</bool></property><property name="checked"><bool>true</bool></property><property name="text"><string>设备</string></property></action>
   <action name="datasetDockAction"><property name="checkable"><bool>true</bool></property><property name="checked"><bool>true</bool></property><property name="text"><string>数据</string></property></action>
  </widget>
+ <customwidgets>
+  <customwidget><class>LiveCanvas</class><extends>QWidget</extends><header>irworkbench.gui.live_canvas</header></customwidget>
+ </customwidgets>
  <resources/>
  <connections/>
 </ui>
