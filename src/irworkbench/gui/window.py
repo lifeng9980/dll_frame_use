@@ -309,6 +309,8 @@ class WorkbenchWindow(QtWidgets.QMainWindow):
                 cancel=capture.cancel, metadata={**panel.capture_context(), "station_id": self._station_config.station_id,
                     "dut": profile.model,
                     "measurement_class": "live" if self._station_config.capture.backend == "fx3" else "replay"}, parent=self,
+                power_evidence=(getattr(panel.controller, "power_evidence", None)
+                                if self._station_config.capture.backend == "fx3" else None),
             )
             self._scan.progress.connect(self._scan_progress)
             self._scan.point_completed.connect(self._scan_point_completed)
@@ -401,7 +403,13 @@ class WorkbenchWindow(QtWidgets.QMainWindow):
             self._message("工位操作仍在进行或会话正在关闭。")
             return
         try:
-            controller = CaptureController(self._station_config, self)
+            dependencies = {}
+            if self._station_config.capture.backend == "fx3":
+                for name in ("power_evidence", "ownership"):
+                    value = getattr(panel.controller, name, None)
+                    if value is not None:
+                        dependencies[name] = value
+            controller = CaptureController(self._station_config, self, **dependencies)
         except Exception as error:
             panel.unlock_power_after_capture()
             self._message(f"无法创建采集控制器：{error}")
@@ -462,7 +470,10 @@ class WorkbenchWindow(QtWidgets.QMainWindow):
             raise RuntimeError("探测器操作仍在进行，无法开始正式采集。")
         accepted = False
         try:
-            if self._scan is not None and not self._scan_power_ready(panel._state):
+            # Replay scans retain their existing detector-control precondition.
+            # Live rounds archive any power rejection at the owner read boundary.
+            if (self._scan is not None and self._station_config.capture.backend == "raw_replay"
+                    and not self._scan_power_ready(panel._state)):
                 raise RuntimeError(_SCAN_POWER_ERROR)
             accepted = self._capture.acquire(destination, {**panel.capture_context(), **metadata})
         finally:

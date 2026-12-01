@@ -10,7 +10,9 @@ from time import monotonic
 from PySide6 import QtCore
 
 from irworkbench.capture import CaptureSession, CaptureSource
+from irworkbench.power import PowerEvidence
 from irworkbench.sdk import load_installed_sdk
+from irworkbench.station_ownership import StationOwnership, signed_open_failure
 from irworkbench.storage import RunArchive
 
 
@@ -23,6 +25,7 @@ class _Round:
     committed: bool = False
     terminal: bool = False
     stop_requested: bool = False
+    power: object = None
 
 
 class _CaptureWorker(QtCore.QObject):
@@ -34,12 +37,18 @@ class _CaptureWorker(QtCore.QObject):
     failed = QtCore.Signal(str, str)
     closed = QtCore.Signal()
 
-    def __init__(self, config, sdk_loader, session_factory):
+    def __init__(self, config, sdk_loader, session_factory, *, ownership=None, owns_ownership=True,
+                 power_evidence=None):
         super().__init__()
         self._config = config
         self._options = config.capture
         self._sdk_loader = sdk_loader
         self._session_factory = session_factory
+        self._power = (power_evidence or PowerEvidence(config.power)) if self._options.backend == "fx3" else None
+        self.ownership = ownership if ownership is not None else StationOwnership()
+        self._owns_ownership = owns_ownership
+        self._capture_lease = None
+        self._opening_release_unknown = False
         self._sdk = self._session = None
         self._closing = Event()
         self._closed = False
@@ -62,8 +71,22 @@ class _CaptureWorker(QtCore.QObject):
                 if self._closing.is_set():
                     return
                 source = CaptureSource(options.backend, options.name, options.valid_bits)
-                self._session = self._session_factory(self._sdk, source)
-                self._session.open()
+                if options.backend == "fx3":
+                    self._capture_lease = self.ownership.reserve("fx3")
+                try:
+                    self._session = self._session_factory(self._sdk, source)
+                    self._session.open()
+                except BaseException as error:
+                    if self._capture_lease is not None:
+                        if signed_open_failure(error, self._sdk) and getattr(self._session, "native_released", False):
+                            self._capture_lease.failed()
+                        else:
+                            self._capture_lease.unknown(f"Capture open/release unconfirmed: {error}")
+                            self._opening_release_unknown = True
+                        self._capture_lease = None
+                    raise
+                if self._capture_lease is not None:
+                    self._capture_lease.opened()
                 # Open can block. A close requested while it ran must never start it.
                 if not self._closing.is_set():
                     self._session.start()
@@ -178,9 +201,9 @@ class _CaptureWorker(QtCore.QObject):
             if round_request.committed or round_request.terminal or round_request.cancelled:
                 return False
             round_request.cancelled = True
-            if round_request.reading:
-                self._session.request_stop()
+            if round_request.reading and not round_request.stop_requested:
                 round_request.stop_requested = True
+                self._session.request_stop()
             return True
 
     def request_close(self, round_request):
@@ -188,10 +211,24 @@ class _CaptureWorker(QtCore.QObject):
         if round_request is not None:
             self.cancel(round_request)
 
+    def _power_failed(self, round_request):
+        # Serialize stop with the owner marking the read finished. A late power
+        # notification must never stop the next round or alter manual commit.
+        with self._round_lock:
+            if round_request.reading and not round_request.stop_requested:
+                round_request.stop_requested = True
+                try:
+                    self._session.request_stop()
+                except Exception:
+                    pass  # The latched power fault still prevents any publication.
+
     def _read(self, round_request):
         with self._round_lock:
             if round_request.cancelled:
                 raise CancelledError("Cancelled before reading frames")
+            if round_request.power is not None:
+                round_request.power.check("pre-read")
+                round_request.power.stage = "reading"
             round_request.reading = True
         try:
             options = self._options
@@ -207,6 +244,8 @@ class _CaptureWorker(QtCore.QObject):
                 round_request.terminal = True
                 raise CancelledError("Cancelled before archiving the batch")
             round_request.committed = True
+        if round_request.power is not None:
+            round_request.power.check("staging")
         return batch
 
     @QtCore.Slot(object)
@@ -225,15 +264,31 @@ class _CaptureWorker(QtCore.QObject):
                 "timeout_ms": options.timeout_ms,
                 "requested_discard_frames": options.discard_frames,
             })
+            if self._power is not None:
+                if round_request.power is None:
+                    round_request.power = self._power.begin()
+                round_request.power.watch(lambda: self._power_failed(round_request))
             batch = self._read(round_request)
-            archive.add_batch(batch, sdk=self._sdk)
-            archive.finish("completed")
+            if round_request.power is None:
+                archive.add_batch(batch, sdk=self._sdk)
+                archive.finish("completed")
+            else:
+                with archive.batch_transaction():
+                    archive.add_batch(batch, sdk=self._sdk)
+                    round_request.power.check("publishing")
+                    archive.finish("completed", details={"power_evidence": round_request.power.report()},
+                                   publication=round_request.power.publication)
         except Exception as error:
+            if round_request.power is not None:
+                round_request.power.close()
             self._report_failure(round_request, archive, error)
         else:
             with self._round_lock:
                 round_request.terminal = True
             self.completed.emit(archive.directory, batch)
+        finally:
+            if round_request.power is not None:
+                round_request.power.close()
 
     def _report_failure(self, round_request, archive, error):
         # Freeze before terminal archive I/O: a late UI cancel cannot change an
@@ -243,7 +298,13 @@ class _CaptureWorker(QtCore.QObject):
             stopped = round_request.stop_requested
         cancelled = isinstance(error, CancelledError) or (
             self._sdk is not None and getattr(error, "status", None) == self._sdk.binding.IR_CANCELLED)
+        power_report = None if round_request.power is None else round_request.power.report()
+        power_fault = None if power_report is None else power_report["fault"]
+        if power_fault is not None:
+            cancelled = False
         message = str(error)
+        if power_fault is not None and power_fault["reason"] not in message:
+            message += f". Power: {power_fault['reason']}"
         diagnostic = getattr(error, "diagnostics", None)
         if diagnostic is not None:
             message += (f" ({diagnostic.stage}: {diagnostic.completed_frames}/{diagnostic.requested_frames} frames,"
@@ -251,7 +312,8 @@ class _CaptureWorker(QtCore.QObject):
         status = "cancelled" if cancelled else "failed"
         if archive is not None:
             try:
-                archive.finish(status, diagnostic=message)
+                archive.finish(status, diagnostic=message,
+                               details={} if power_report is None else {"power_evidence": power_report})
             except Exception as storage_error:
                 message += f". Writing terminal record failed: {storage_error}"
             message += f" [{archive.directory}]"
@@ -279,16 +341,25 @@ class _CaptureWorker(QtCore.QObject):
             self._preview_timer.stop()
         self.set_preview_enabled(False)
         self.invalidated.emit()
-        released = True
+        released = not self._opening_release_unknown
         if self._session is not None:
             try:
                 self._session.close()
+                released = released and getattr(self._session, "native_released", True)
             except Exception as error:
                 released = False
                 self.failed.emit("close", f"{error}. Native capture source release is uncertain; "
                                  "do not retry this source's close. Restart the process if a new open is busy.")
             finally:
                 self._session = None
+        if self._capture_lease is not None:
+            if released:
+                self._capture_lease.released()
+            else:
+                self._capture_lease.unknown("Native capture release is unconfirmed")
+            self._capture_lease = None
+        if self._owns_ownership:
+            self.ownership.finish()
         self.released.emit(released)
         self.closed.emit()
 
@@ -311,7 +382,8 @@ class CaptureController(QtCore.QObject):
     _record = QtCore.Signal(object)
     _close = QtCore.Signal()
 
-    def __init__(self, config, parent=None, *, sdk_loader=load_installed_sdk, session_factory=CaptureSession):
+    def __init__(self, config, parent=None, *, sdk_loader=load_installed_sdk, session_factory=CaptureSession,
+                 ownership=None, power_evidence=None):
         super().__init__(parent)
         self.native_released = False
         self._raw_replay = config.capture.backend == "raw_replay"
@@ -332,7 +404,8 @@ class CaptureController(QtCore.QObject):
         self._freshness_timer.setTimerType(QtCore.Qt.TimerType.PreciseTimer)
         self._freshness_timer.timeout.connect(self._expire_readiness)
         self._thread = QtCore.QThread(self)
-        self._worker = _CaptureWorker(config, sdk_loader, session_factory)
+        self._worker = _CaptureWorker(config, sdk_loader, session_factory, ownership=ownership,
+                                      owns_ownership=ownership is None, power_evidence=power_evidence)
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.open)
         self._sync_preview.connect(self._worker.sync_preview_timer, QtCore.Qt.ConnectionType.QueuedConnection)
@@ -356,6 +429,8 @@ class CaptureController(QtCore.QObject):
                 or not self._source_opened or not self._is_ready):
             return False
         self._round = _Round(Path(destination), dict(metadata))
+        if self._worker._power is not None:
+            self._round.power = self._worker._power.begin()
         self._set_preview_enabled(False)
         self._invalidate_readiness()
         self._record.emit(self._round)

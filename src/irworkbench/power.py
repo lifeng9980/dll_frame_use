@@ -1,7 +1,12 @@
 """Supply interlocks driven by verified readbacks in the station worker."""
 
 from collections import deque
+from contextlib import contextmanager
+from copy import deepcopy
+from dataclasses import asdict
+from datetime import datetime, timezone
 from math import isfinite
+from threading import Event, RLock, Thread, current_thread
 from time import monotonic as monotonic_time, sleep
 
 from .config import PowerChannel, PowerConfig
@@ -29,6 +34,173 @@ def _healthy_on(role, reading):
     return (reading is not None and reading["output_enabled"] is True and _matches_setting(role, reading)
             and abs(reading["measured_v"] - role.voltage_v) <= role.voltage_tolerance_v
             and abs(reading["measured_a"]) <= role.max_current_a)
+
+
+def healthy_readback(role, reading):
+    """Use the configured supply limits, rejecting missing/nonfinite numeric fields."""
+    try:
+        fields = ("setpoint_v", "current_limit_a", "measured_v", "measured_a")
+        return (reading is not None and all(type(reading.get(key)) in (int, float)
+                and isfinite(reading[key]) for key in fields) and _healthy_on(role, reading))
+    except (TypeError, ValueError, KeyError, OverflowError):
+        return False
+
+
+class MeasurementPowerError(PowerInterlockError):
+    pass
+
+
+class PowerEvidence:
+    """Station-owned observations; consumers neither read devices nor renew evidence.
+
+    A short shared lock orders observation changes and final record publication.
+    Round faults survive subsequent healthy readbacks. All ages use one host clock.
+    """
+
+    def __init__(self, config, *, clock=monotonic_time, utc=None):
+        self.config = config
+        self.clock = clock
+        self.utc = utc or (lambda: datetime.now(timezone.utc).isoformat())
+        self._lock = RLock()
+        self._samples = {}
+        self._initialized = False
+        self._reason = "Detector has not been initialized"
+        self._rounds = set()
+
+    def _snapshot(self):
+        now = self.clock()
+        channels = {}
+        reason = None
+        for name in ("detector", "cooler"):
+            role = getattr(self.config, name, None)
+            sample = self._samples.get(name)
+            channels[name] = {"configuration": None if role is None else asdict(role),
+                              "observation": deepcopy(sample)}
+            if role is None or sample is None:
+                reason = reason or f"Missing {name} supply evidence"
+            elif sample["error"]:
+                reason = reason or f"{name}: {sample['error']}"
+            elif now > sample["valid_until"]:
+                reason = reason or f"{name} supply evidence expired"
+        if not self._initialized:
+            reason = reason or self._reason
+        return {"observed_at": now, "observed_utc": self.utc(), "units": {"voltage": "V", "current": "A"},
+                "initialized": self._initialized, "channels": channels, "reason": reason}
+
+    def peek(self):
+        with self._lock:
+            return self._snapshot()
+
+    def _check_rounds(self):
+        for token in tuple(self._rounds):
+            token._check()
+            token._wake.set()
+
+    def observe(self, device_id, channel, reading, *, error=None):
+        with self._lock:
+            # Check the OLD deadline before replacing evidence, including timer stalls.
+            self._check_rounds()
+            if self.config is None:
+                return
+            for name in ("detector", "cooler"):
+                role = getattr(self.config, name)
+                if (role.device_id, role.channel) != (device_id, channel):
+                    continue
+                previous = self._samples.get(name, {})
+                now = self.clock()
+                values = None if reading is None else {
+                    key: reading.get(key) for key in ("output_enabled", "setpoint_v", "current_limit_a", "measured_v", "measured_a")}
+                # JSON diagnostic records must also remain writable for invalid numbers.
+                if values is not None:
+                    values = {key: value if isinstance(value, (str, bool, type(None))) or
+                              (type(value) in (int, float) and isfinite(value)) else repr(value)
+                              for key, value in values.items()}
+                self._samples[name] = {
+                    "sequence": previous.get("sequence", 0) + 1, "values": values,
+                    "observed_at": now, "observed_utc": self.utc(),
+                    "valid_until": now + self.config.sample_max_age_ms / 1000,
+                    "error": error or (None if healthy_readback(role, reading) else "Supply readback outside configured limits"),
+                }
+            self._check_rounds()
+
+    def set_initialized(self, initialized, reason="Detector is not ready"):
+        with self._lock:
+            self._check_rounds()
+            self._initialized = initialized
+            self._reason = reason
+            self._check_rounds()
+
+    def begin(self):
+        with self._lock:
+            token = _PowerRound(self)
+            self._rounds.add(token)
+            token._check()
+            return token
+
+
+class _PowerRound:
+    def __init__(self, evidence):
+        self.evidence = evidence
+        self.stage = "pre-read"
+        self.fault = None
+        self.published = False
+        self._done = Event()
+        self._wake = Event()
+        self._watcher = None
+
+    def _check(self):
+        if not self.published and self.fault is None:
+            snapshot = self.evidence._snapshot()
+            if snapshot["reason"]:
+                self.fault = {"stage": self.stage, **snapshot}
+        return self.fault
+
+    def check(self, stage=None):
+        with self.evidence._lock:
+            if stage is not None:
+                self.stage = stage
+            if self._check() is not None:
+                raise MeasurementPowerError(self.fault["reason"])
+
+    def watch(self, on_fault):
+        def supervise():
+            while not self._done.is_set():
+                try:
+                    self.check()
+                except MeasurementPowerError:
+                    on_fault()
+                    return
+                self._wake.wait(.02)
+                self._wake.clear()
+        self._watcher = Thread(target=supervise, name="measurement-power-deadline", daemon=True)
+        self._watcher.start()
+
+    def report(self):
+        with self.evidence._lock:
+            self._check()
+            return {**self.evidence._snapshot(), "fault": deepcopy(self.fault)}
+
+    @contextmanager
+    def publication(self):
+        # Long writes happen before this boundary, with round rollback still armed.
+        with self.evidence._lock:
+            self.check("publishing")
+            # This is the publication decision. Later power events govern the next
+            # round; never expose completed and then relabel it because time passed.
+            self.published = True
+            try:
+                yield
+            except BaseException:
+                self.published = False
+                raise
+
+    def close(self):
+        self._done.set()
+        self._wake.set()
+        if self._watcher is not None and self._watcher is not current_thread():
+            self._watcher.join()
+        with self.evidence._lock:
+            self.evidence._rounds.discard(self)
 
 
 class PowerInterlock:

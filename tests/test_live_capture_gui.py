@@ -156,8 +156,14 @@ def test_cancelled_batch_keeps_live_telemetry_and_allows_another_round(window, t
             self.connected = False
 
     create_controller = capture_worker.CaptureController
-    monkeypatch.setattr(capture_worker, "CaptureController", lambda config, parent: create_controller(
-        config, parent=parent, sdk_loader=lambda prefix: sdk, session_factory=Camera))
+    from test_capture_worker import healthy_power
+
+    def create_capture(config, parent, **kwargs):
+        kwargs["power_evidence"] = healthy_power()
+        return create_controller(config, parent=parent, sdk_loader=lambda prefix: sdk,
+                                 session_factory=Camera, **kwargs)
+
+    monkeypatch.setattr(capture_worker, "CaptureController", create_capture)
     configuration = tmp_path / "station.json"
     configuration.write_text(json.dumps({
         "station_id": "capture-fault", "access": "exclusive_direct", "sdk_prefix": str(sdk_prefix),
@@ -218,8 +224,9 @@ class FakeCapture(QtCore.QObject):
     failed = QtCore.Signal(str, str)
     stopped = QtCore.Signal()
 
-    def __init__(self, config, parent=None):
+    def __init__(self, config, parent=None, *, ownership=None, power_evidence=None):
         super().__init__(parent)
+        self.power_evidence = power_evidence
         self.rounds = []
         self.close_calls = 0
         self.native_released = True
@@ -247,6 +254,8 @@ def fake_live(window, monkeypatch):
     cfg = config(True)
     cfg.capture = SimpleNamespace(backend="fx3", name="fake-camera", frames=3)
     panel = StationPanel(cfg, window, controller_factory=FakeController)
+    from test_capture_worker import healthy_power
+    panel.controller.power_evidence = healthy_power()
     panel.controller.updated.emit(state(["meter", "ps"], polling=True, recording=True), ())
     panel.show()
     window.station_panel, window._station_config = panel, cfg
@@ -264,6 +273,26 @@ def fake_live(window, monkeypatch):
     window._capture_release_unknown = False
     panel.unlock_power_after_capture()
     panel.controller.stopped.emit()
+
+
+@pytest.mark.parametrize('scanning', [False, True])
+def test_manual_and_scan_share_owner_evidence_and_delegate_live_rejection(fake_live, tmp_path, scanning):
+    window, panel = fake_live
+    window._toggle_capture()
+    capture = window._capture
+    assert capture.power_evidence is panel.controller.power_evidence
+    capture.ready.emit(True)
+    panel.controller.power_evidence.observe('supply', 1, None, error='supply disconnected')
+    if scanning:
+        window._scan = SimpleNamespace(stopping=False)
+    try:
+        assert window._request_batch(tmp_path, {})
+        assert capture.rounds[-1][0] == tmp_path
+        assert panel._batch_active
+    finally:
+        window._scan = None
+        window._capture_pending = False
+        panel.set_batch_active(False)
 
 
 def test_capture_guard_blocks_session_termination_and_releases_after_stop(fake_live):
@@ -308,7 +337,7 @@ def test_archive_picker_revalidates_session_and_ready(fake_live, monkeypatch, tm
 def test_capture_constructor_failure_releases_session_guard(fake_live, monkeypatch):
     from irworkbench.gui import capture_worker
     window, panel = fake_live
-    def broken(*args):
+    def broken(*args, **kwargs):
         raise RuntimeError("construction failure")
     monkeypatch.setattr(capture_worker, "CaptureController", broken)
     window._toggle_capture()

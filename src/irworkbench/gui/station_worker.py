@@ -12,9 +12,10 @@ from time import monotonic
 from PySide6 import QtCore
 
 from irworkbench.detector import Detector, DetectorProfile, DetectorStateError
-from irworkbench.power import PowerInterlock, _healthy_on
+from irworkbench.power import PowerEvidence, PowerInterlock, healthy_readback
 from irworkbench.sdk import load_installed_sdk
 from irworkbench.station import Station
+from irworkbench.station_ownership import StationOwnership, uncertain_close, signed_open_failure
 from irworkbench.telemetry import Telemetry, TelemetryCsv
 
 
@@ -109,12 +110,16 @@ class _StationWorker(QtCore.QObject):
     closed = QtCore.Signal()
 
     def __init__(self, config, sdk_loader, station_factory, *, detector_factory=Detector,
-                 profile_loader=DetectorProfile.from_files, guard=None):
+                 profile_loader=DetectorProfile.from_files, guard=None, ownership=None, power_evidence=None):
         super().__init__()
         self._config = config
         self._sdk_loader = sdk_loader
         self._station_factory = station_factory
         self._guard = guard or _CommandGuard()
+        self.power_evidence = power_evidence or PowerEvidence(config.power, clock=lambda: monotonic())
+        self.ownership = ownership if ownership is not None else StationOwnership()
+        self._instrument_leases = {}
+        self._detector_lease = None
         self._sdk_loaded = False
         self._sdk = None
         self._detector_factory, self._profile_loader = detector_factory, profile_loader
@@ -197,6 +202,8 @@ class _StationWorker(QtCore.QObject):
         detector_state = "closed" if self._detector is None else self._detector.state
         if self._detector_fault and detector_state != "closed":
             detector_state = "uncertain"
+        self.power_evidence.set_initialized(detector_state == "ready" and power_ready,
+                                            "Detector initialization or continuous supply evidence is not ready")
         state = StationState(self._connected(), self._polling, self._recorder is not None,
                              self._recording_path, detector_state,
                              () if self._detector is None else self._detector.ack_history,
@@ -218,7 +225,28 @@ class _StationWorker(QtCore.QObject):
             self._station = self._station_factory(self._load_sdk(), self._config)
             if self._config.power is not None:
                 self._power = PowerInterlock(self._station, self._config.power, read=self._sample)
-        self._station.connect(device_id)
+        if self._station.is_connected(device_id):
+            return
+        reservation = self.ownership.reserve(f"instrument:{device_id}")
+        try:
+            self._station.connect(device_id)
+        except BaseException as error:
+            if signed_open_failure(error, self._sdk):
+                reservation.failed()
+            else:
+                reservation.unknown(f"Instrument open was not confirmed: {error}")
+            raise
+        reservation.opened()
+        self._instrument_leases[device_id] = reservation
+
+    def _settle_instruments(self, error=None):
+        for device_id, reservation in tuple(self._instrument_leases.items()):
+            if not self._station.is_connected(device_id):
+                if error is not None and uncertain_close(error, self._sdk):
+                    reservation.unknown(f"Instrument release unconfirmed: {error}")
+                else:
+                    reservation.released()
+                del self._instrument_leases[device_id]
 
     def _clear_device(self, device_id):
         if self._config.power is not None and device_id in {self._config.power.detector.device_id,
@@ -235,9 +263,14 @@ class _StationWorker(QtCore.QObject):
             raise RuntimeError("Close the detector control handle before disconnecting station monitoring")
         if device_id not in self._connected():
             raise RuntimeError(f"Device is disconnected: {device_id}")
+        error = None
         try:
             self._station.disconnect(device_id)
+        except BaseException as exc:
+            error = exc
+            raise
         finally:
+            self._settle_instruments(error)
             self._clear_device(device_id)
 
     def _sample(self, device_id, channel):
@@ -247,8 +280,10 @@ class _StationWorker(QtCore.QObject):
             values = self._station.read(device_id, channel)
         except Exception as error:
             self._telemetry.failure(device_id, channel, str(error))
+            self.power_evidence.observe(device_id, channel, None, error=str(error))
             raise
         self._telemetry.success(device_id, channel, values)
+        self.power_evidence.observe(device_id, channel, values)
         return values
 
     def _read(self, device_id, channel=None):
@@ -310,10 +345,12 @@ class _StationWorker(QtCore.QObject):
                 self._telemetry.failure(device_id, channel, str(error))
             raise
         self._telemetry.success(device_id, channel, values)
+        self.power_evidence.observe(device_id, channel, values)
         self._observe_detector_power(device_id, channel, values)
         return values
 
     def _invalidate_detector_power(self):
+        self.power_evidence.set_initialized(False, "Detector supply evidence lost or control closed")
         self._power_observations.clear()
         self._detector_settings.clear()
         if self._detector is not None and self._detector.state == "ready":
@@ -334,14 +371,7 @@ class _StationWorker(QtCore.QObject):
         if role is None:
             return
         self._expire_detector_power()
-        fields = ("setpoint_v", "current_limit_a", "measured_v", "measured_a")
-        healthy = False
-        try:
-            healthy = (reading is not None and all(type(reading.get(key)) in (int, float)
-                       and math.isfinite(reading[key]) for key in fields) and _healthy_on(role, reading))
-        except (TypeError, ValueError, KeyError, OverflowError):
-            pass
-        if not healthy:
+        if not healthy_readback(role, reading):
             self._invalidate_detector_power()
             return
         now = monotonic()
@@ -391,11 +421,21 @@ class _StationWorker(QtCore.QObject):
         cfg = self._config.detector
         if operation == "detector_close":
             if self._detector is not None:
+                error = None
                 try:
                     self._detector.close()
+                except BaseException as exc:
+                    error = exc
+                    raise
                 finally:
                     self._invalidate_detector_power()
                     if not self._detector.is_open:
+                        if self._detector_lease is not None:
+                            if error is not None and uncertain_close(error, self._sdk):
+                                self._detector_lease.unknown(f"Detector release unconfirmed: {error}")
+                            else:
+                                self._detector_lease.released()
+                            self._detector_lease = None
                         self._detector_fault = False
             return None
         if cfg is None:
@@ -406,7 +446,19 @@ class _StationWorker(QtCore.QObject):
                 profile = self._profile_loader(cfg.profile, cfg.features)
                 self._detector = self._detector_factory(self._load_sdk(), cfg.connection, profile,
                                                        power_ready=self._check_detector_power)
-            self._detector.open()
+            if self._detector.is_open:
+                return None
+            reservation = self.ownership.reserve("detector")
+            try:
+                self._detector.open()
+            except BaseException as error:
+                if signed_open_failure(error, self._sdk):
+                    reservation.failed()
+                else:
+                    reservation.unknown(f"Detector open was not confirmed: {error}")
+                raise
+            reservation.opened()
+            self._detector_lease = reservation
             return None
         if self._detector is None or not self._detector.is_open:
             raise DetectorStateError("Explicitly open the detector before initializing or setting parameters")
@@ -536,17 +588,21 @@ class _StationWorker(QtCore.QObject):
             self.failed.emit("recording", str(error))
         if self._station is not None:
             connected = self._connected()
+            close_error = None
             try:
                 self._station.close()
             except Exception as error:
+                close_error = error
                 if self._connected():
                     self._snapshot_timer.start()
                     raise
                 self.failed.emit("disconnect", str(error))
             finally:
+                self._settle_instruments(close_error)
                 for device_id in connected:
                     self._clear_device(device_id)
         self._closing = True
+        self.ownership.finish()
         self.closed.emit()
 
 
@@ -560,11 +616,13 @@ class StationController(QtCore.QObject):
     _request = QtCore.Signal(str, object)
 
     def __init__(self, config, parent=None, *, sdk_loader=load_installed_sdk, station_factory=Station,
-                 detector_factory=Detector, profile_loader=DetectorProfile.from_files):
+                 detector_factory=Detector, profile_loader=DetectorProfile.from_files, ownership=None):
         super().__init__(parent)
         self._closing = False
         self._stopped = False
         self._guard = _CommandGuard()
+        self.power_evidence = PowerEvidence(config.power, clock=lambda: monotonic())
+        self.ownership = ownership if ownership is not None else StationOwnership()
         self._stale_s = config.stale_ms / 1000
         self._snapshot = None
         self._expiry_timer = QtCore.QTimer(self)
@@ -573,7 +631,8 @@ class StationController(QtCore.QObject):
         self._expiry_timer.timeout.connect(self._publish_latest)
         self._thread = QtCore.QThread(self)
         self._worker = _StationWorker(config, sdk_loader, station_factory, detector_factory=detector_factory,
-                                      profile_loader=profile_loader, guard=self._guard)
+                                      profile_loader=profile_loader, guard=self._guard,
+                                      ownership=self.ownership, power_evidence=self.power_evidence)
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.start)
         self._request.connect(self._worker.dispatch, QtCore.Qt.ConnectionType.QueuedConnection)

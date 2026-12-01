@@ -32,13 +32,16 @@ class ScanRunner(QtCore.QObject):
     point_completed = QtCore.Signal(float, float)
     finished = QtCore.Signal(str, object, str)
 
-    def __init__(self, plan, destination, *, profile, submit, acquire, cancel, metadata, parent=None):
+    def __init__(self, plan, destination, *, profile, submit, acquire, cancel, metadata, parent=None,
+                 power_evidence=None):
         super().__init__(parent)
         self.plan = plan
         self._destination = destination
         self._profile = profile
         self._submit, self._acquire, self._cancel = submit, acquire, cancel
         self._metadata = metadata
+        self._power = power_evidence
+        self._power_fault = None
         self._archive = None
         self._phase = "idle"
         self._operation = None
@@ -107,7 +110,12 @@ class ScanRunner(QtCore.QObject):
         self._try_capture()
 
     def station_power_lost(self, reason):
-        if self._phase in ("settling", "waiting"):
+        if self._power_fault is None and self._power is not None:
+            self._power_fault = {**self._power.peek(), "stage": self._phase, "reason": reason}
+        if self._phase in ("configuring", "capturing"):
+            # Wait for the accepted owner operation before releasing its guards.
+            self._source_error = reason
+        elif self._phase in ("settling", "waiting"):
             self._finish("failed", reason)
 
     def _wait_elapsed(self):
@@ -169,7 +177,9 @@ class ScanRunner(QtCore.QObject):
         if self._phase == "finished":
             return
         self._index += 1
-        if self._stop_error:
+        if self._source_error is not None:
+            self._finish("failed", self._source_error)
+        elif self._stop_error:
             self._finish("failed", self._stop_error)
         elif self._stop_requested:
             self._finish("cancelled", "Scan stopped after the current capture completed")
@@ -180,7 +190,9 @@ class ScanRunner(QtCore.QObject):
 
     def capture_failed(self, operation, reason):
         if self._phase == "capturing" and operation in ("record", "cancel"):
-            if self._stop_error:
+            if self._source_error is not None:
+                self._finish("failed", f"{self._source_error}. {reason}")
+            elif self._stop_error:
                 self._finish("failed", f"{self._stop_error}. {reason}")
             else:
                 self._finish("cancelled" if operation == "cancel" else "failed", reason)
@@ -209,7 +221,9 @@ class ScanRunner(QtCore.QObject):
         self._phase = "finished"
         self._timer.stop()
         try:
-            self._archive.finish(status, diagnostic=reason or None)
+            details = {} if self._power is None else {
+                "power_evidence": {**self._power.peek(), "fault": self._power_fault}}
+            self._archive.finish(status, diagnostic=reason or None, details=details)
         except Exception as error:
             status = "failed"
             reason = f"{reason}. " if reason else ""

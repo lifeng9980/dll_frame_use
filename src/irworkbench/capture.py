@@ -89,6 +89,9 @@ class CaptureSession:
         self._owner: int | None = None
         self._opened = False
         self._running = False
+        # No source before open; after a failed CloseFrames this stays False even
+        # when local ownership is retired and a later close is a no-op.
+        self.native_released = True
         self._info = None
         self._preview_buffer = None
         self._last_batch: FrameStamp | None = None
@@ -120,6 +123,7 @@ class CaptureSession:
                    self.source.valid_bits, c.byref(info))
         self._owner = threading.get_ident()
         self._opened = True
+        self.native_released = False
         self._info = info
         try:
             if info.data_type not in (binding.IR_TYPE_U16, binding.IR_TYPE_U32):
@@ -314,6 +318,7 @@ class CaptureSession:
                     "consumption is unknown. Do not retry close; restart the process if a new open is busy.")
                 errors.append(error)
             finally:
+                self.native_released = not errors
                 self._opened = self._running = False
                 self._info = None
                 self._preview_buffer = None

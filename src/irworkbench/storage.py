@@ -1,7 +1,7 @@
 """Read source data without conversion and archive individual experiments."""
 
 import csv
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime, timezone
 from decimal import Decimal
 import json
@@ -205,20 +205,57 @@ class RunArchive:
             "status": "running", "batches": [],
         }
         self._curve_fields: tuple[str, ...] = ()
+        self._batch_rollback = None
+        self._batch_staging = None
+        self._batch_promotions = []
         self._save_record(self._record)
 
     def _check_open(self) -> None:
         if self._record["status"] != "running":
             raise RuntimeError("The experiment archive is closed")
 
-    def _save_record(self, record: dict) -> None:
+    def _save_record(self, record: dict, *, publication=None) -> None:
         record_path = self.directory / "record.json"
         temporary = self.directory / ".record.json.tmp"
         try:
             temporary.write_text(json.dumps(record, ensure_ascii=False, allow_nan=False, indent=2) + "\n", encoding="utf-8")
-            temporary.replace(record_path)
+            with nullcontext() if publication is None else publication():
+                if record["status"] == "completed" and self._batch_staging is not None:
+                    for staged, target in self._batch_promotions:
+                        if not target.parent.exists():
+                            target.parent.mkdir()
+                            self._batch_rollback.callback(target.parent.rmdir)
+                        self._batch_rollback.callback(target.unlink, missing_ok=True)
+                        staged.replace(target)
+                    for child in self._batch_staging.iterdir():
+                        child.rmdir()
+                    self._batch_staging.rmdir()
+                temporary.replace(record_path)
         finally:
             temporary.unlink(missing_ok=True)
+
+    @contextmanager
+    def batch_transaction(self):
+        """Keep owned-file rollback armed through the terminal publication boundary."""
+        self._check_open()
+        if self._batch_rollback is not None:
+            raise RuntimeError("A batch transaction is already active")
+        original = self._record
+        with ExitStack() as rollback:
+            self._batch_rollback = rollback
+            self._batch_staging = Path(tempfile.mkdtemp(prefix=".batch-", dir=self.directory))
+            rollback.callback(lambda path=self._batch_staging: path.exists() and path.rmdir())
+            try:
+                yield
+            except BaseException:
+                self._record = original
+                raise
+            else:
+                rollback.pop_all()
+            finally:
+                self._batch_rollback = None
+                self._batch_staging = None
+                self._batch_promotions = []
 
     def add_batch(
         self, batch: "CapturedBatch", *, sdk: "InstalledSdk", stem: str = "frames", save_pixels: bool = True,
@@ -240,7 +277,9 @@ class RunArchive:
         frames, height, width = pixels.shape
         data_type = "u16" if pixels.dtype.itemsize == 2 else "u32"
         # The SDK reads a fixed frames.csv beside each RAW file.
-        directory = self.directory if stem == "frames" else self.directory / stem
+        public_directory = self.directory if stem == "frames" else self.directory / stem
+        base = self.directory if self._batch_staging is None else self._batch_staging
+        directory = base if stem == "frames" else base / stem
         raw_path = directory / "frames.raw"
         index_path = directory / "frames.csv"
         ir = sdk.binding
@@ -249,8 +288,8 @@ class RunArchive:
             "observed_frame_hz": observed_hz, "observed_time_origin": observed_origin,
             "frames": frames, "width": width, "height": height, "data_type": data_type,
             "valid_bits": batch.valid_bits,
-            "raw": raw_path.relative_to(self.directory).as_posix() if save_pixels else None,
-            "stamps": index_path.relative_to(self.directory).as_posix(),
+            "raw": (public_directory / raw_path.name).relative_to(self.directory).as_posix() if save_pixels else None,
+            "stamps": (public_directory / index_path.name).relative_to(self.directory).as_posix(),
             "lost_frames_reported": sum(stamp.lost_frames for stamp in batch.stamps
                                         if stamp.fields & ir.IR_HAS_LOSS),
             "sdk_replay_timestamp_rounding_possible": save_pixels and any(
@@ -261,21 +300,27 @@ class RunArchive:
         record = {**self._record, "sdk_build_id": sdk.build_id,
                   "batches": [*self._record["batches"], entry]}
         with ExitStack() as cleanup:
-            if directory != self.directory:
+            if directory != base:
                 directory.mkdir()
-                cleanup.callback(directory.rmdir)
+                cleanup.callback(lambda path=directory: path.exists() and path.rmdir())
             if save_pixels:
                 with raw_path.open("xb") as stream:
-                    cleanup.callback(raw_path.unlink)
+                    cleanup.callback(raw_path.unlink, missing_ok=True)
                     pixels.astype(_RAW_TYPES[data_type], copy=False).tofile(stream)
             with index_path.open("x", encoding="utf-8", newline="") as stream:
-                cleanup.callback(index_path.unlink)
+                cleanup.callback(index_path.unlink, missing_ok=True)
                 _write_frame_index(stream, batch, sdk)
-            # Keep rollback armed until the running record registers these files.
-            # A later terminal write failure then leaves a fully registered batch.
-            self._save_record(record)
+            if self._batch_staging is None:
+                self._save_record(record)
+            else:
+                if save_pixels:
+                    self._batch_promotions.append((raw_path, public_directory / raw_path.name))
+                self._batch_promotions.append((index_path, public_directory / index_path.name))
             self._record = record
-            cleanup.pop_all()
+            if self._batch_rollback is not None:
+                self._batch_rollback.callback(cleanup.pop_all().close)
+            else:
+                cleanup.pop_all()
 
     def append_curve(self, values: dict) -> None:
         self._check_open()
@@ -289,7 +334,8 @@ class RunArchive:
             writer.writerow(values)
         self._curve_fields = fields
 
-    def finish(self, status: str, *, diagnostic: str | None = None, details: dict | None = None) -> dict:
+    def finish(self, status: str, *, diagnostic: str | None = None, details: dict | None = None,
+               publication=None) -> dict:
         self._check_open()
         if status not in ("completed", "failed", "cancelled"):
             raise ValueError("Invalid terminal experiment status")
@@ -299,6 +345,9 @@ class RunArchive:
         }
         if diagnostic is not None:
             record["diagnostic"] = diagnostic
-        self._save_record(record)
+        if publication is None:
+            self._save_record(record)
+        else:
+            self._save_record(record, publication=publication)
         self._record = record
         return record

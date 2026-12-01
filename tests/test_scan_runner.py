@@ -137,3 +137,25 @@ def test_stop_during_capture_waits_for_terminal_result(rig):
     assert outcomes[0][0] == "cancelled"
     assert "IR_CANCELLED" in outcomes[0][2]
     assert len([call for call in calls if call[0] == "submit"]) == 1
+
+
+@pytest.mark.parametrize('phase', ['configuring', 'capturing'])
+def test_power_loss_waits_for_owner_terminal_and_never_adds_a_bad_curve_row(rig, phase):
+    build, plan, calls, points, outcomes = rig
+    run = build(replace(plan, settle_ms=0))
+    run.start()
+    if phase == 'capturing':
+        run.configuration_completed('detector_set_tint')
+        run.source_ready(True)
+        wait_for(lambda: calls[-1][0] == 'acquire')
+    run.station_power_lost('supply evidence expired')
+    assert not outcomes
+    assert run.stopping
+    if phase == 'capturing':
+        run.capture_failed('cancel', 'native stopped')
+    else:
+        run.configuration_completed('detector_set_tint')
+    assert outcomes[0][0] == 'failed'
+    assert not points
+    assert not (outcomes[0][1] / 'curves.csv').exists()
+    assert len([call for call in calls if call[0] == 'submit']) == 1

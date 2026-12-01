@@ -757,3 +757,38 @@ def test_slow_gate_records_after_observation_without_inventing_intermediate_samp
     assert float(second["age_s"]) == 0
     assert first["sequence"] == second["sequence"] == "1"
     assert rig.updates[-1][0].detector_power_ready
+
+
+def test_shared_measurement_evidence_uses_owner_reads_and_requires_reinitialize(detector_controller):
+    rig = detector_controller
+    detector_ready(rig)
+    evidence = rig.worker.power_evidence
+    assert evidence is rig.worker._worker.power_evidence
+    before = len(rig.stations[0].calls)
+    snapshot = evidence.peek()
+    assert snapshot['initialized'] and snapshot['reason'] is None
+    for role in ('detector', 'cooler'):
+        sample = snapshot['channels'][role]['observation']
+        assert sample['values']['measured_v'] == 12.
+        assert sample['values']['measured_a'] == .1
+        assert sample['valid_until'] == pytest.approx(rig.now[0] + .2)
+    evidence.peek()
+    assert len(rig.stations[0].calls) == before
+    token = evidence.begin()
+    try:
+        rig.stations[0].reading[2]['measured_a'] = 5.
+        submit_and_wait(rig, 'read', 'supply', 2)
+        fault = token.report()['fault']
+        assert fault['channels']['cooler']['observation']['values']['measured_a'] == 5.
+        assert fault['reason']
+        rig.stations[0].reading[2]['measured_a'] = .1
+        submit_and_wait(rig, 'read', 'supply', 2)
+        assert token.report()['fault'] == fault
+        assert not evidence.peek()['initialized']
+        submit_and_wait(rig, 'detector_close')
+        submit_and_wait(rig, 'detector_open')
+        submit_and_wait(rig, 'detector_initialize')
+        assert evidence.peek()['reason'] is None
+        assert token.report()['fault'] == fault
+    finally:
+        token.close()

@@ -1,6 +1,8 @@
 """Capture controller contracts: synthetic cameras plus the frozen SDK RAW backend."""
 
 from concurrent.futures import CancelledError
+from contextlib import nullcontext
+from dataclasses import replace
 import csv
 import json
 import os
@@ -14,7 +16,8 @@ import pytest
 from PySide6 import QtCore, QtTest, QtWidgets
 
 from irworkbench.capture import CapturedBatch, FrameStamp
-from irworkbench.config import CaptureConfig, StationConfig
+from irworkbench.config import CaptureConfig, StationConfig, PowerChannel, PowerConfig
+from irworkbench.power import PowerEvidence
 from irworkbench.gui import capture_worker as module
 from irworkbench.sdk import DEFAULT_SDK_PREFIX, load_installed_sdk
 
@@ -24,6 +27,22 @@ BINDING = SimpleNamespace(IR_HAS_SEQUENCE=1, IR_HAS_DRIVER_SEQUENCE=2, IR_HAS_LO
                           IR_TIME_UNKNOWN=0, IR_TIME_SOURCE=1, IR_TIME_HOST=2,
                           IR_TIME_RECORDED_MONOTONIC=3, IR_TIME_RECORDED_RELATIVE=4, IR_CANCELLED=8)
 SDK = SimpleNamespace(binding=BINDING, build_id='test-sdk')
+
+
+def healthy_power(*, clock=monotonic, max_age_ms=60000):
+    role = PowerChannel('supply', 1, 12, 2, .15, .1, 1.9, .01)
+    power = PowerConfig(role, replace(role, channel=2), 0, max_age_ms, 10, .3, 1, .3, 1, .02)
+    evidence = PowerEvidence(power, clock=clock)
+    for channel in (1, 2):
+        evidence.observe('supply', channel, dict(output_enabled=True, setpoint_v=12.,
+                         current_limit_a=2., measured_v=12., measured_a=.1))
+    evidence.set_initialized(True)
+    return evidence
+
+
+class ArchiveTransaction:
+    def batch_transaction(self):
+        return nullcontext()
 
 
 def config(backend='fx3', name='fake', stale_ms=1000):
@@ -99,7 +118,8 @@ def controller_factory(app):
         # Feed readiness tests explicitly; real owner ticks return no synthetic evidence.
         camera.preview = lambda: None
         controller = module.CaptureController(config(backend, stale_ms=stale_ms),
-            sdk_loader=lambda prefix: SDK, session_factory=lambda sdk, source: camera)
+            sdk_loader=lambda prefix: SDK, session_factory=lambda sdk, source: camera,
+            power_evidence=healthy_power())
         readiness, stopped, failures = [], [], []
         controller.ready.connect(readiness.append)
         controller.stopped.connect(lambda: stopped.append(True))
@@ -420,7 +440,8 @@ def test_async_cancel_restarts_on_owner_thread_and_rebuilds_readiness(app,tmp_pa
         def close(self):
             assert get_ident()==self.owner
             super().close()
-    controller=module.CaptureController(config(),sdk_loader=lambda prefix:SDK,session_factory=StreamingCamera)
+    controller=module.CaptureController(config(),sdk_loader=lambda prefix:SDK,session_factory=StreamingCamera,
+                                        power_evidence=healthy_power())
     ready,failures,done,stopped=[],[],[],[]
     controller.ready.connect(ready.append)
     controller.failed.connect(lambda op,text:failures.append((op,text)))
@@ -493,10 +514,11 @@ def test_controller_rejects_acquire_before_open_completes_and_after_stop(app, tm
 @pytest.fixture
 def worker(app, monkeypatch):
     camera = Camera()
-    instance = module._CaptureWorker(config(), lambda prefix: SDK, lambda sdk, source: camera)
+    instance = module._CaptureWorker(config(), lambda prefix: SDK, lambda sdk, source: camera,
+                                     power_evidence=healthy_power())
     instance.open()
     terminals, failures = [], []
-    class Archive:
+    class Archive(ArchiveTransaction):
         def __init__(self, destination, kind, metadata):
             self.directory = Path(destination)
         def add_batch(self, batch, sdk):
@@ -610,7 +632,7 @@ def test_archive_commit_and_failure_terminal_both_reject_cancel(worker,tmp_path,
     instance,camera,terminals,failures=worker
     request=module._Round(tmp_path,{})
     attempts=[]
-    class Archive:
+    class Archive(ArchiveTransaction):
         directory=tmp_path
         def __init__(self,*args):
             pass
