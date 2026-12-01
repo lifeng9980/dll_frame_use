@@ -1,0 +1,190 @@
+{
+  "_doc": "V5 读取入口: irworkbench.gui.clean_window.CleanWorkbenchWindow.load_builtin_profile('tc002a_operator.json')；产线/操作员精简运行方案，隐藏底层原子控制与脚本入口，不含本机路径。",
+  "schema_version": 2,
+  "layout_id": "tc002a_operator",
+  "role": "operator",
+  "power_policy": {
+    "cooler_startup_min_a": 0.1,
+    "cooler_startup_samples": 3,
+    "cooler_stable_max_a": 0.3,
+    "cooler_stable_samples": 5,
+    "cooler_stable_variation_a": 0.02,
+    "detector_off_max_a": 0.01,
+    "off_delay_ms": 5000,
+    "sample_max_age_ms": 4000
+  },
+  "pages": [
+    {
+      "id": "operator_run",
+      "title": "1. 运行监控与成像",
+      "widgets": [
+        {
+          "id": "op_connect",
+          "kind": "button",
+          "title": "🔌 连接工位",
+          "x": 16,
+          "y": 16,
+          "w": 125,
+          "h": 44,
+          "bind": { "action": "station_connect_all" }
+        },
+        {
+          "id": "op_cooler_on",
+          "kind": "button",
+          "title": "❄ 制冷机上电",
+          "x": 150,
+          "y": 16,
+          "w": 125,
+          "h": 44,
+          "bind": { "action": "station_cooler_on" }
+        },
+        {
+          "id": "op_det_on",
+          "kind": "button",
+          "title": "⚡ 探测器上电",
+          "x": 284,
+          "y": 16,
+          "w": 125,
+          "h": 44,
+          "bind": { "action": "station_detector_on" }
+        },
+        {
+          "id": "op_det_init",
+          "kind": "button",
+          "title": "⚙ 初始化探测器",
+          "x": 418,
+          "y": 16,
+          "w": 135,
+          "h": 44,
+          "bind": { "action": "detector_initialize" }
+        },
+        {
+          "id": "op_prev",
+          "kind": "button",
+          "title": "📷 开启实时预览",
+          "x": 562,
+          "y": 16,
+          "w": 135,
+          "h": 44,
+          "bind": { "action": "capture_start_preview" }
+        },
+        {
+          "id": "op_batch",
+          "kind": "button",
+          "title": "📸 正式采一批",
+          "x": 706,
+          "y": 16,
+          "w": 130,
+          "h": 44,
+          "bind": { "action": "capture_acquire_batch" }
+        },
+        {
+          "id": "op_stop",
+          "kind": "button",
+          "title": "⏹ 停止",
+          "x": 845,
+          "y": 16,
+          "w": 100,
+          "h": 44,
+          "bind": { "action": "stop" }
+        },
+        {
+          "id": "kpi_mean",
+          "kind": "kpi",
+          "title": "最新均值 (DN)",
+          "x": 960,
+          "y": 12,
+          "w": 155,
+          "h": 92,
+          "bind": { "metric": "mean_dn" }
+        },
+        {
+          "id": "kpi_n3d",
+          "kind": "kpi",
+          "title": "3D 噪声 Δtotal",
+          "x": 1125,
+          "y": 12,
+          "w": 155,
+          "h": 92,
+          "bind": { "metric": "noise3d_total" }
+        },
+        {
+          "id": "p2d",
+          "kind": "plot2d",
+          "title": "实时热像 (silx Plot2D)",
+          "x": 16,
+          "y": 116,
+          "w": 630,
+          "h": 420,
+          "bind": {}
+        },
+        {
+          "id": "p1d",
+          "kind": "plot1d",
+          "title": "实时出数曲线 (silx Plot1D)",
+          "x": 658,
+          "y": 116,
+          "w": 622,
+          "h": 420,
+          "bind": {}
+        }
+      ]
+    },
+    {
+      "id": "operator_power_log",
+      "title": "2. 供电与安全下电",
+      "widgets": [
+        {
+          "id": "op_det_close",
+          "kind": "button",
+          "title": "🔒 关闭探测器",
+          "x": 16,
+          "y": 16,
+          "w": 140,
+          "h": 44,
+          "bind": { "action": "detector_close" }
+        },
+        {
+          "id": "op_det_off",
+          "kind": "button",
+          "title": "⚡ 探测器断电",
+          "x": 168,
+          "y": 16,
+          "w": 140,
+          "h": 44,
+          "bind": { "action": "station_detector_off" }
+        },
+        {
+          "id": "op_cooler_off",
+          "kind": "button",
+          "title": "❄ 制冷机断电",
+          "x": 320,
+          "y": 16,
+          "w": 140,
+          "h": 44,
+          "bind": { "action": "station_cooler_off" }
+        },
+        {
+          "id": "op_disconnect",
+          "kind": "button",
+          "title": "🔌 断开工位",
+          "x": 472,
+          "y": 16,
+          "w": 140,
+          "h": 44,
+          "bind": { "action": "station_disconnect_all" }
+        },
+        {
+          "id": "op_log",
+          "kind": "log",
+          "title": "运行与工位日志",
+          "x": 16,
+          "y": 76,
+          "w": 1060,
+          "h": 440,
+          "bind": {}
+        }
+      ]
+    }
+  ]
+}

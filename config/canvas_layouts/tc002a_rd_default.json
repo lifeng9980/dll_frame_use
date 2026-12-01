@@ -1,0 +1,297 @@
+{
+  "_doc": "V5 读取入口: irworkbench.gui.clean_window.CleanWorkbenchWindow.load_layout_file()；支持 schema_version=2 多分页裁剪与自定义上电策略，不含本机路径。",
+  "schema_version": 2,
+  "layout_id": "tc002a_rd_default",
+  "role": "rd_debug",
+  "power_policy": {
+    "cooler_startup_min_a": 0.1,
+    "cooler_startup_samples": 3,
+    "cooler_stable_max_a": 0.3,
+    "cooler_stable_samples": 5,
+    "cooler_stable_variation_a": 0.02,
+    "detector_off_max_a": 0.01,
+    "off_delay_ms": 5000,
+    "sample_max_age_ms": 4000,
+    "note": "参考前一版 PowerConfig 参数化；可按不同 DUT 规程或自定义上电按钮覆盖，不设代码硬门槛。"
+  },
+  "pages": [
+    {
+      "id": "power_init",
+      "title": "1. 供电与初始化",
+      "widgets": [
+        {
+          "id": "btn_connect",
+          "kind": "button",
+          "title": "🔌 连接工位",
+          "x": 16,
+          "y": 16,
+          "w": 135,
+          "h": 44,
+          "bind": { "action": "station_connect_all" }
+        },
+        {
+          "id": "btn_cooler_on",
+          "kind": "button",
+          "title": "❄ 制冷机上电",
+          "x": 162,
+          "y": 16,
+          "w": 135,
+          "h": 44,
+          "bind": { "action": "station_cooler_on" }
+        },
+        {
+          "id": "btn_cooler_off",
+          "kind": "button",
+          "title": "❄ 制冷机断电",
+          "x": 308,
+          "y": 16,
+          "w": 135,
+          "h": 44,
+          "bind": { "action": "station_cooler_off" }
+        },
+        {
+          "id": "btn_det_on",
+          "kind": "button",
+          "title": "⚡ 探测器上电",
+          "x": 454,
+          "y": 16,
+          "w": 135,
+          "h": 44,
+          "bind": { "action": "station_detector_on" }
+        },
+        {
+          "id": "btn_det_off",
+          "kind": "button",
+          "title": "⚡ 探测器断电",
+          "x": 600,
+          "y": 16,
+          "w": 135,
+          "h": 44,
+          "bind": { "action": "station_detector_off" }
+        },
+        {
+          "id": "btn_custom_pwr",
+          "kind": "button",
+          "title": "⚙ 自定义电源动作",
+          "x": 746,
+          "y": 16,
+          "w": 150,
+          "h": 44,
+          "bind": {
+            "action": "station_custom_power",
+            "role": "detector",
+            "enabled": true,
+            "note": "可在此自定义目标角色与上电顺序"
+          }
+        },
+        {
+          "id": "btn_det_open",
+          "kind": "button",
+          "title": "🔓 打开探测器",
+          "x": 16,
+          "y": 72,
+          "w": 135,
+          "h": 44,
+          "bind": { "action": "detector_open" }
+        },
+        {
+          "id": "btn_det_init",
+          "kind": "button",
+          "title": "⚙ 初始化探测器",
+          "x": 162,
+          "y": 72,
+          "w": 145,
+          "h": 44,
+          "bind": { "action": "detector_initialize" }
+        },
+        {
+          "id": "btn_det_close",
+          "kind": "button",
+          "title": "🔒 关闭探测器",
+          "x": 318,
+          "y": 72,
+          "w": 135,
+          "h": 44,
+          "bind": { "action": "detector_close" }
+        },
+        {
+          "id": "btn_disconnect",
+          "kind": "button",
+          "title": "🔌 断开工位",
+          "x": 464,
+          "y": 72,
+          "w": 135,
+          "h": 44,
+          "bind": { "action": "station_disconnect_all" }
+        },
+        {
+          "id": "log1",
+          "kind": "log",
+          "title": "运行与工位日志",
+          "x": 16,
+          "y": 132,
+          "w": 1040,
+          "h": 390,
+          "bind": {}
+        }
+      ]
+    },
+    {
+      "id": "live_imaging",
+      "title": "2. 实时成像与调参",
+      "widgets": [
+        {
+          "id": "btn_cap_prev",
+          "kind": "button",
+          "title": "📷 开启实时预览",
+          "x": 16,
+          "y": 16,
+          "w": 145,
+          "h": 44,
+          "bind": { "action": "capture_start_preview" }
+        },
+        {
+          "id": "btn_cap_batch",
+          "kind": "button",
+          "title": "📸 正式采一批",
+          "x": 172,
+          "y": 16,
+          "w": 140,
+          "h": 44,
+          "bind": { "action": "capture_acquire_batch" }
+        },
+        {
+          "id": "btn_det_tint",
+          "kind": "button",
+          "title": "⏱ 设置 Tint",
+          "x": 324,
+          "y": 16,
+          "w": 135,
+          "h": 44,
+          "bind": {
+            "action": "detector_set_tint",
+            "integration_us": 1000.0,
+            "frame_hz": 50.0,
+            "empty_us": 200.0
+          }
+        },
+        {
+          "id": "btn_cap_stop",
+          "kind": "button",
+          "title": "⏹ 关闭预览",
+          "x": 470,
+          "y": 16,
+          "w": 130,
+          "h": 44,
+          "bind": { "action": "capture_stop_preview" }
+        },
+        {
+          "id": "kpi_mean",
+          "kind": "kpi",
+          "title": "最新均值 (DN)",
+          "x": 620,
+          "y": 12,
+          "w": 175,
+          "h": 92,
+          "bind": { "metric": "mean_dn" }
+        },
+        {
+          "id": "kpi_n3d",
+          "kind": "kpi",
+          "title": "3D 噪声 Δtotal",
+          "x": 808,
+          "y": 12,
+          "w": 175,
+          "h": 92,
+          "bind": { "metric": "noise3d_total" }
+        },
+        {
+          "id": "p2d",
+          "kind": "plot2d",
+          "title": "实时热像 (silx Plot2D)",
+          "x": 16,
+          "y": 116,
+          "w": 520,
+          "h": 390,
+          "bind": {}
+        },
+        {
+          "id": "p1d",
+          "kind": "plot1d",
+          "title": "实时出数曲线 (silx Plot1D)",
+          "x": 548,
+          "y": 116,
+          "w": 510,
+          "h": 390,
+          "bind": {}
+        }
+      ]
+    },
+    {
+      "id": "script_analysis",
+      "title": "3. 脚本与离线分析",
+      "widgets": [
+        {
+          "id": "btn_drift",
+          "kind": "button",
+          "title": "▶ 5h 温漂 (SDK)",
+          "x": 16,
+          "y": 16,
+          "w": 160,
+          "h": 44,
+          "bind": { "action": "step", "step_id": "hm615_drift_replay" }
+        },
+        {
+          "id": "btn_py",
+          "kind": "button",
+          "title": "▶ Python 脚本",
+          "x": 188,
+          "y": 16,
+          "w": 150,
+          "h": 44,
+          "bind": { "action": "python_script", "code": "" }
+        },
+        {
+          "id": "btn_stop",
+          "kind": "button",
+          "title": "⏹ 停止",
+          "x": 350,
+          "y": 16,
+          "w": 110,
+          "h": 44,
+          "bind": { "action": "stop" }
+        },
+        {
+          "id": "p2d_off",
+          "kind": "plot2d",
+          "title": "分析热像 (silx Plot2D)",
+          "x": 16,
+          "y": 74,
+          "w": 520,
+          "h": 320,
+          "bind": {}
+        },
+        {
+          "id": "p1d_off",
+          "kind": "plot1d",
+          "title": "分析趋势曲线 (silx Plot1D)",
+          "x": 548,
+          "y": 74,
+          "w": 510,
+          "h": 320,
+          "bind": {}
+        },
+        {
+          "id": "log_off",
+          "kind": "log",
+          "title": "分析与脚本日志",
+          "x": 16,
+          "y": 404,
+          "w": 1042,
+          "h": 120,
+          "bind": {}
+        }
+      ]
+    }
+  ]
+}
