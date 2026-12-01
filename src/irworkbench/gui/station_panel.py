@@ -234,7 +234,24 @@ class StationPanel(QtWidgets.QDialog):
                 "telemetry_csv": self._recording_path if self._state.recording else None,
                 "telemetry_before": snapshot}
 
+    def _refresh_cooler_status(self):
+        label = self._find(QtWidgets.QLabel, "coolerStatusLabel")
+        power = self.config.power
+        label.setVisible(power is not None)
+        if power is None:
+            return
+        text = getattr(self._state, "cooler_status", "") or "制冷机联锁：等待状态读回"
+        missing = list(dict.fromkeys(role.device_id for role in (power.cooler, power.detector)
+                                    if role.device_id not in self._state.connected))
+        if missing:
+            if "两路电源" not in text:
+                text += "；请先连接两路电源，待连接：" + "、".join(missing)
+        elif not self._state.polling and "开始轮询" not in text:
+            text += "；请点击“开始轮询”以取得连续读回"
+        label.setText(text)
+
     def _refresh_controls(self):
+        self._refresh_cooler_status()
         device_id = self.devices.currentData()
         connected = device_id in self._state.connected
         ready = (not self._closing and not self.is_stopped and self._pending is None
@@ -244,6 +261,10 @@ class StationPanel(QtWidgets.QDialog):
         limits = getattr(device, "connection", {})
         has_range = limits.get("min_setpoint_c") is not None and limits.get("max_setpoint_c") is not None
         power_enabled = connected and bool(roles) and not self._capture_owns_power_guard
+        on = self._find(QtWidgets.QPushButton, "powerOnButton")
+        on.setText("制冷机上电／接管" if "cooler" in roles else "开启所选输出")
+        on.setToolTip("已上电时可显式接管，再由连续读回验证启动与稳定条件。"
+                      if "cooler" in roles else "")
         self._find(QtWidgets.QLabel, "powerRoleLabel").setText(
             "供电角色：" + ", ".join(roles) if roles else "未配置供电角色，输出控制禁用")
         self._find(QtWidgets.QLabel, "deviceStatusLabel").setText(

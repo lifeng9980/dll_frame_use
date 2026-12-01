@@ -436,6 +436,163 @@ def test_pair_must_still_be_fresh_after_slow_second_read(detector_controller):
     assert not rig.updates[-1][0].detector_power_ready
 
 
+@pytest.mark.parametrize("channel,enabled", [(2, True), (3, True), (1, "yes")])
+def test_rejected_power_request_preserves_ready_and_settings(detector_controller, channel, enabled):
+    rig = detector_controller
+    detector_ready(rig)
+    before = rig.updates[-1][0]
+    submit_and_wait(rig, "set_power_output", "supply", channel, enabled, success=False)
+    after = rig.updates[-1][0]
+    assert after.detector_state == "ready"
+    assert after.detector_power_ready
+    assert after.detector_settings == before.detector_settings
+    assert rig.worker.power_evidence.peek()["initialized"]
+    assert not [call for call in rig.stations[0].calls if call[0] == "output"]
+
+
+def test_healthy_repeated_detector_on_preserves_initialized_state(detector_controller, monkeypatch):
+    rig = detector_controller
+    detector_ready(rig)
+    before = rig.updates[-1][0]
+    station = rig.stations[0]
+    evidence = rig.worker.power_evidence
+    previous_seq = evidence.peek()["channels"]["detector"]["observation"]["sequence"]
+    detector_read_at = rig.now[0]
+    read = station.read
+
+    def read_with_delay(name, channel):
+        if channel == 2:
+            rig.now[0] += .05
+        return read(name, channel)
+
+    monkeypatch.setattr(station, "read", read_with_delay)
+    call_count = len(station.calls)
+    submit_and_wait(rig, "set_power_output", "supply", 1, True)
+    assert {call[2] for call in station.calls[call_count:] if call[0] == "read"} == {1, 2}
+    after = rig.updates[-1][0]
+    assert after.detector_state == "ready" and after.detector_power_ready
+    assert after.detector_settings == before.detector_settings
+    assert rig.worker.power_evidence.peek()["initialized"]
+    assert not [call for call in rig.stations[0].calls if call[0] == "output"]
+    detector_sample = evidence.peek()["channels"]["detector"]["observation"]
+    assert detector_sample["sequence"] == previous_seq + 1
+    assert detector_sample["observed_at"] == detector_read_at
+
+
+@pytest.mark.parametrize("channel", [1, 2])
+@pytest.mark.parametrize("bad", [dict(measured_v=3.0), dict(measured_a=math.nan),
+                                 TimeoutError("guard read failed")],
+                         ids=["unhealthy", "nonfinite", "failed"])
+def test_power_guard_read_invalidates_initialized_state(detector_controller, channel, bad):
+    rig = detector_controller
+    detector_ready(rig)
+    if isinstance(bad, Exception):
+        rig.stations[0].reading[channel] = bad
+    else:
+        rig.stations[0].reading[channel].update(bad)
+    submit_and_wait(rig, "set_power_output", "supply", 1, True, success=False)
+    after = rig.updates[-1][0]
+    assert after.detector_state == "uncertain"
+    assert not after.detector_power_ready and not after.detector_settings
+    assert not rig.worker.power_evidence.peek()["initialized"]
+    assert not [call for call in rig.stations[0].calls if call[0] == "output"]
+
+
+@pytest.mark.parametrize("write_fails", [False, True], ids=["confirmed", "unknown"])
+def test_actual_power_write_invalidates_before_driver_call(detector_controller, monkeypatch, write_fails):
+    rig = detector_controller
+    detector_ready(rig)
+    submit_and_wait(rig, "detector_close")
+    worker, station = rig.worker._worker, rig.stations[0]
+    # Retain healthy supply observations, including the detector pair, before the write.
+    submit_and_wait(rig, "read", "supply", 1)
+    submit_and_wait(rig, "read", "supply", 2)
+    assert worker._power_observations
+    original = station.set_power_output
+    entered = []
+
+    def write(*args):
+        assert not worker._power_observations
+        assert not worker._detector_settings
+        assert not worker.power_evidence.peek()["initialized"]
+        entered.append(args)
+        result = original(*args)
+        if write_fails:
+            raise TimeoutError("output changed but reply lost")
+        return result
+
+    monkeypatch.setattr(station, "set_power_output", write)
+    submit_and_wait(rig, "set_power_output", "supply", 1, False, success=not write_fails)
+    assert entered == [("supply", 1, False)]
+    assert not rig.updates[-1][0].detector_power_ready
+    assert not rig.worker.power_evidence.peek()["initialized"]
+    if write_fails:
+        assert not worker._power_observations
+        assert "reply lost" in rig.errors[-1][1]
+
+
+def test_supply_output_requires_both_configured_devices_connected(detector_controller):
+    rig = detector_controller
+    submit_and_wait(rig, "connect", "supply")
+    worker = rig.worker._worker
+    other = DeviceConfig("udp6730", {}, channels=(1,))
+    worker._config = replace(rig.config,
+        devices={**rig.config.devices, "cooler": other},
+        power=replace(rig.config.power, cooler=replace(rig.config.power.cooler, device_id="cooler", channel=1)))
+    before = list(rig.stations[0].calls)
+    submit_and_wait(rig, "set_power_output", "supply", 1, True, success=False)
+    assert "两路" in rig.errors[-1][1] and "cooler" in rig.errors[-1][1]
+    assert rig.stations[0].calls == before
+
+
+def test_cooler_status_is_published_to_station_state(detector_controller):
+    rig = detector_controller
+    submit_and_wait(rig, "connect", "supply")
+    status = rig.updates[-1][0].cooler_status
+    assert isinstance(status, str)
+    assert "未接纳" in status and "制冷机上电／接管" in status
+    assert "启动 0/1" in status and "稳定 0/1" in status
+    assert "0.3 A" in status and "0.02 A" in status
+    assert "phase" not in status and "{" not in status
+
+
+def test_real_cooler_phases_are_formatted_and_expire_without_new_reads(detector_controller):
+    rig = detector_controller
+    submit_and_wait(rig, "connect", "supply")
+    worker, station = rig.worker._worker, rig.stations[0]
+    # Observe actual domain transitions with the same controlled clock as the worker.
+    from irworkbench.power import PowerInterlock
+    worker._power = PowerInterlock(station,
+        replace(rig.config.power, startup_samples=2, stable_samples=2),
+        monotonic=lambda: rig.now[0], read=worker._sample, before_write=worker._invalidate_detector_power)
+    station.reading[1].update(output_enabled=False, measured_v=0.0, measured_a=0.0)
+    station.reading[2]["measured_a"] = .5
+    submit_and_wait(rig, "set_power_output", "supply", 2, True)
+    assert "启动验证中" in rig.updates[-1][0].cooler_status
+    assert "启动 1/2" in rig.updates[-1][0].cooler_status
+    rig.now[0] += .02
+    submit_and_wait(rig, "read", "supply", 2)
+    assert "稳定采样中" in rig.updates[-1][0].cooler_status
+    assert "启动 2/2" in rig.updates[-1][0].cooler_status
+    station.reading[2]["measured_a"] = .2
+    for count in (1, 2):
+        rig.now[0] += .02
+        submit_and_wait(rig, "read", "supply", 2)
+        assert f"稳定 {count}/2" in rig.updates[-1][0].cooler_status
+    assert "电流已稳定" in rig.updates[-1][0].cooler_status
+    before = list(station.calls)
+    rig.now[0] += .201
+    submit_and_wait(rig, "stop_polling")  # Publish current status without taking a new sample.
+    stale = rig.updates[-1][0].cooler_status
+    assert "过期" in stale and "重新读取" in stale
+    assert "电流已稳定" not in stale and "稳定 0/2" in stale
+    assert "200 ms" in stale and "0.201 s" in stale
+    assert station.calls == before
+    station.reading[2].update(output_enabled=False, measured_v=0.0, measured_a=0.0)
+    submit_and_wait(rig, "read", "supply", 2)
+    assert "已关闭" in rig.updates[-1][0].cooler_status
+
+
 def test_com_handle_blocks_off_disconnect_and_retained_close(detector_controller):
     rig = detector_controller
     detector_ready(rig)

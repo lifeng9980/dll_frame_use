@@ -33,6 +33,28 @@ class StationState:
     detector_boot_remaining_ms: int | None = None
     detector_busy: bool = False
     detector_power_expires_at: float | None = None
+    cooler_status: str = ""
+
+
+def _cooler_status_text(status):
+    phase = status["phase"]
+    title = {"unverified": "未接纳/未验证", "off": "已关闭", "startup": "启动验证中",
+             "stabilizing": "稳定采样中", "stable": "电流已稳定", "stale": "读回已过期"}.get(
+                 phase, "状态未知")
+    age = status["sample_age_s"]
+    age_text = "暂无" if age is None else f"{age:.3f} s"
+    text = (f"制冷机：{title}\n"
+            f"启动 {status['startup_samples']}/{status['startup_required_samples']}"
+            f"（>{status['startup_min_a']:g} A）；"
+            f"稳定 {status['stable_samples']}/{status['stable_required_samples']}"
+            f"（<{status['stable_max_a']:g} A，波动≤{status['stable_variation_a']:g} A）\n"
+            f"采样间隔 ≥{status['sample_interval_ms']} ms；"
+            f"读回有效期 {status['sample_max_age_ms']} ms；样本年龄 {age_text}")
+    if phase == "stale":
+        text += "\n请重新读取并确认两路供电。"
+    if phase in ("unverified", "off", "stale") or status["explicit_acceptance_required"]:
+        text += "\n确认探测器 OFF 后，选择制冷机并点“制冷机上电／接管”。"
+    return text
 
 
 class _CommandGuard:
@@ -208,7 +230,8 @@ class _StationWorker(QtCore.QObject):
                              self._recording_path, detector_state,
                              () if self._detector is None else self._detector.ack_history,
                              MappingProxyType(dict(self._detector_settings)), power_ready, remaining,
-                             self._detector_busy, expires)
+                             self._detector_busy, expires,
+                             _cooler_status_text(self._power.cooler_status) if self._power is not None else "")
         observed_at = monotonic()
         self.updated.emit(state, self._telemetry.snapshot(), observed_at)
 
@@ -224,7 +247,8 @@ class _StationWorker(QtCore.QObject):
         if self._station is None:
             self._station = self._station_factory(self._load_sdk(), self._config)
             if self._config.power is not None:
-                self._power = PowerInterlock(self._station, self._config.power, read=self._sample)
+                self._power = PowerInterlock(self._station, self._config.power, read=self._sample,
+                                             write=self._write_supply, before_write=self._invalidate_detector_power)
         if self._station.is_connected(device_id):
             return
         reservation = self.ownership.reserve(f"instrument:{device_id}")
@@ -276,14 +300,22 @@ class _StationWorker(QtCore.QObject):
     def _sample(self, device_id, channel):
         if device_id not in self._connected():
             raise RuntimeError(f"Device is disconnected: {device_id}")
+        return self._device_readback(self._station.read, device_id, channel)
+
+    def _write_supply(self, device_id, channel, enabled):
+        return self._device_readback(self._station.set_power_output, device_id, channel, enabled)
+
+    def _device_readback(self, operation, device_id, channel, *args):
         try:
-            values = self._station.read(device_id, channel)
+            values = operation(device_id, channel, *args)
+            self._telemetry.success(device_id, channel, values)
         except Exception as error:
             self._telemetry.failure(device_id, channel, str(error))
             self.power_evidence.observe(device_id, channel, None, error=str(error))
+            self._observe_detector_power(device_id, channel, None)
             raise
-        self._telemetry.success(device_id, channel, values)
         self.power_evidence.observe(device_id, channel, values)
+        self._observe_detector_power(device_id, channel, values)
         return values
 
     def _read(self, device_id, channel=None):
@@ -300,7 +332,6 @@ class _StationWorker(QtCore.QObject):
             if self._power is not None:
                 self._power.observe(device_id, channel, None)
             raise
-        self._observe_detector_power(device_id, channel, values)
         if self._power is not None:
             self._power.observe(device_id, channel, values)
         return values
@@ -333,21 +364,15 @@ class _StationWorker(QtCore.QObject):
     def _set_power_output(self, device_id, channel, enabled):
         if self._config.power is None:
             raise RuntimeError("Supply output requires configured cooler and detector roles")
-        if device_id not in self._connected():
+        connected = self._connected()
+        missing = {role.device_id for role in (self._config.power.detector, self._config.power.cooler)} - connected
+        if missing:
+            raise RuntimeError("请先连接制冷机和探测器两路电源，再操作输出。未连接：" + ", ".join(sorted(missing)))
+        if device_id not in connected:
             raise RuntimeError(f"Device is disconnected: {device_id}")
         if enabled is False and self._detector is not None and self._detector.is_open:
             raise RuntimeError("Close the detector control handle before switching off a supply")
-        self._invalidate_detector_power()
-        try:
-            values = self._power.set_output(device_id, channel, enabled)
-        except Exception as error:
-            if (device_id, channel) in self._sources:
-                self._telemetry.failure(device_id, channel, str(error))
-            raise
-        self._telemetry.success(device_id, channel, values)
-        self.power_evidence.observe(device_id, channel, values)
-        self._observe_detector_power(device_id, channel, values)
-        return values
+        return self._power.set_output(device_id, channel, enabled)
 
     def _invalidate_detector_power(self):
         self.power_evidence.set_initialized(False, "Detector supply evidence lost or control closed")

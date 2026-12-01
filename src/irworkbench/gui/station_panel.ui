@@ -7,6 +7,7 @@
   <property name="minimumSize"><size><width>760</width><height>480</height></size></property>
   <layout class="QVBoxLayout" name="panelLayout">
    <item><widget class="QLabel" name="stationLabel"><property name="text"><string>工位</string></property></widget></item>
+   <item><widget class="QLabel" name="coolerStatusLabel"><property name="text"><string>制冷机联锁：等待状态读回</string></property><property name="wordWrap"><bool>true</bool></property><property name="textInteractionFlags"><set>Qt::TextSelectableByMouse</set></property></widget></item>
    <item><widget class="QTabWidget" name="stationTabs">
     <widget class="QWidget" name="controlPage"><attribute name="title"><string>仪器与状态</string></attribute>
      <layout class="QVBoxLayout" name="controlLayout">

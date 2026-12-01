@@ -127,7 +127,7 @@ def test_scan_page_runs_two_tint_points_and_keeps_station_open(window, scan_page
     assert stop.isEnabled()
     canvas = window.scan_plot.getWidgetHandle()
     terminal_images = []
-    window._scan.finished.connect(lambda *_: terminal_images.append(canvas.grab().toImage()))
+    window._scan.finished.connect(lambda *_: terminal_images.append(np.asarray(canvas.buffer_rgba()).copy()))
     assert not button("acquireButton").isEnabled()
     assert not panel.findChild(QtWidgets.QPushButton, "setPhaseButton").isEnabled()
     panel._submit("detector_set_phase", 80)
@@ -146,7 +146,8 @@ def test_scan_page_runs_two_tint_points_and_keeps_station_open(window, scan_page
     assert left < 1000 < 5000 < right
     QtWidgets.QApplication.processEvents()
     [terminal_image] = terminal_images
-    assert terminal_image == canvas.grab().toImage(), "Scan ended before rendering its last curve point"
+    np.testing.assert_array_equal(terminal_image, np.asarray(canvas.buffer_rgba()),
+                                  err_msg="Scan ended before rendering its last curve point")
     for row, expected in zip(rows, (pixels[1:3], pixels[4:6])):
         child = record.parent / row["capture"]
         meta = json.loads((child / "record.json").read_text(encoding="utf-8"))

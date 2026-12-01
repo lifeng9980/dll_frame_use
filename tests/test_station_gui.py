@@ -417,6 +417,80 @@ def test_capture_context_ages_at_snapshot_and_excludes_stale_values(panel, monke
     assert datetime.fromisoformat(context["telemetry_snapshot_utc"]).utcoffset() is not None
 
 
+@pytest.mark.parametrize("progress", [
+    "制冷机：启动 1/3，稳定 0/4",
+    "制冷机：启动 3/3，稳定 2/4",
+    "制冷机：启动 3/3，稳定 4/4，已就绪",
+])
+def test_cooler_progress_displays_worker_counts_once_without_hiding_errors(panel, progress):
+    panel.config.power = config(power=True).power
+    reported = state(["ps"], polling=True)
+    reported.cooler_status = progress
+    panel.controller.updated.emit(reported, ())
+    panel.controller.failed.emit("read", "设备超时")
+    panel.controller.updated.emit(reported, ())
+    label = child(panel, QtWidgets.QLabel, "coolerStatusLabel")
+    assert label is not None
+    assert not label.isHidden()
+    assert label.text() == progress
+    assert "设备超时" in child(panel, QtWidgets.QLabel, "operationLabel").text()
+
+
+def test_cooler_progress_guides_missing_supply_then_polling_without_repetition(panel):
+    panel.config.power = config(power=True).power
+    panel.config.power.cooler.device_id = "cooler"
+    reported = state(["ps"])
+    reported.cooler_status = "制冷机：尚未接管"
+    panel.controller.updated.emit(reported, ())
+    label = child(panel, QtWidgets.QLabel, "coolerStatusLabel")
+    assert label is not None
+    assert "两路电源" in label.text() and "cooler" in label.text()
+    assert "开始轮询" not in label.text()
+    reported.connected = frozenset(["ps", "cooler"])
+    panel.controller.updated.emit(reported, ())
+    assert label.text().count("开始轮询") == 1
+    click(panel, "startPollingButton")
+    assert panel.controller.calls[-1] == ("start_polling",)
+    panel.controller.completed.emit("start_polling", None)
+    reported.cooler_status = "制冷机：启动 1/3，稳定 0/4；请点击“开始轮询”"
+    panel.controller.updated.emit(reported, ())
+    assert label.text().count("开始轮询") == 1
+    reported.polling = True
+    reported.cooler_status = "制冷机：启动 2/3，稳定 0/4"
+    panel.controller.updated.emit(reported, ())
+    assert label.text() == reported.cooler_status
+
+
+def test_healthy_on_cooler_can_be_explicitly_taken_over_on_same_output(panel):
+    panel.config.power = config(power=True).power
+    choose(panel, "ps")
+    panel.channels.setCurrentIndex(panel.channels.findData(2))
+    reported = state(["ps"], polling=True)
+    reported.cooler_status = "制冷机：已上电，尚未接管"
+    panel.controller.updated.emit(reported, (sample("ps", 2, values={"output_enabled": True}),))
+    on = child(panel, QtWidgets.QPushButton, "powerOnButton")
+    assert "接管" in on.text()
+    assert on.isEnabled()
+    assert panel.controller.calls == []
+    click(panel, "powerOnButton")
+    assert panel.controller.calls == [("set_power_output", "ps", 2, True)]
+    panel.controller.completed.emit("set_power_output", None)
+    reported.cooler_status = "制冷机：启动 3/3，稳定 4/4，已就绪"
+    panel.controller.updated.emit(reported, ())
+    assert on.isEnabled()
+    click(panel, "powerOnButton")
+    assert panel.controller.calls[-1] == ("set_power_output", "ps", 2, True)
+    panel.controller.completed.emit("set_power_output", None)
+    panel.channels.setCurrentIndex(panel.channels.findData(1))
+    assert "接管" not in on.text()
+
+
+def test_cooler_progress_hidden_without_power_roles(panel):
+    label = child(panel, QtWidgets.QLabel, "coolerStatusLabel")
+    assert label is not None
+    assert label.isHidden()
+
+
 def test_real_controller_dmm_poll_csv_and_close_with_fake_station(app, tmp_path, monkeypatch):
     import csv
     import json

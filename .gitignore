@@ -1,6 +1,7 @@
 __pycache__/
 runs/
 station.local.json
+AGENTS.local.md
 .vscode/
 build-*/
 drivers/*/build*/
@@ -12,3 +13,4 @@ drivers/*/build*/
 /data/
 /output/
 /config/station.local.jsonc
+/tmp/
