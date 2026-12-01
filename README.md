@@ -1,6 +1,6 @@
 # IR Research Workbench
 
-红外探测器研发测试工作台。V5 在 `feat/research-workbench` 开发，应用入口为 `irworkbench`。当前支持独立仪器、遥测、手动帧采集、单变量扫描和离线分析。旧生产工位的运行和接入说明随 `main` 分支保留。
+红外探测器研发测试工作台。`main` 以 V5 的 `src/irworkbench/` 为唯一上位机开发基线，应用入口为 `irworkbench`。当前支持独立仪器、遥测、手动帧采集、单变量扫描和离线分析。旧生产工位的程序、配置、测试及接入说明完整保存在 [`legacy` 分支](https://github.com/lifeng9980/dll_frame_use/tree/legacy)，冻结提交为 `4db008a3963a40ffd2e309a972abbc01f18b89a7`。
 
 ## 安装与启动
 
@@ -105,4 +105,10 @@ python -m pytest -q
 python -m irworkbench --smoke
 ```
 
-阶段范围、验收清单及工位要求见 [2026-11-30 V5 开发目标](docs/2026-11-30-v5.md)。
+阶段范围、验收清单及工位要求见 [2026-11-30 V5 开发目标](docs/2026-11-30-v5.md)。开发和独立审查遵循 [AGENTS.md](AGENTS.md)。
+
+## 旧版参考与迁移
+
+`legacy` 保留旧 `python/station/`、P01–P13 及配套配置和验证脚本，供查阅已实现的流程和历史证据。现场运行数据、厂商 DLL、已构建驱动和本地配置继续保留在原有位置。后续需求在 V5 中按用途逐项实现，记录输入、单位、取消与恢复语义、归档及独立验证。迁移模板见 V5-S07。
+
+`drivers/dp100_bridge/` 和 `plugins/` 保留可复用的外部驱动与算法插件，`config/features/` 保留 V5 使用的探测器描述符。V5-S03 工位互斥、V5-S04 时序和 V5-S05 预览保留原有规格编号，界面与核心的边界见 V5-S06。
