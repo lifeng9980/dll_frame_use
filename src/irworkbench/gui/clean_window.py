@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from PySide6.QtCore import QObject, QThread, QTimer, Signal
+from PySide6.QtCore import QEventLoop, QObject, QThread, QTimer, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -33,22 +33,21 @@ from PySide6.QtWidgets import (
 )
 
 from ..config import StationConfig, load_station_config
-from ..steps import PythonScriptStep, StepContext, StepRegistry, TestStep, default_registry
+from ..runtime import (
+    CommandRegistry,
+    CommandSpec,
+    DataStore,
+    ParamSpec,
+    resolve_command_binding,
+    resolve_kpi_source,
+    resolve_plot1d_binding,
+    resolve_plot2d_source,
+)
+from ..steps import PythonScriptStep, StepCancelled, StepContext, StepRegistry, TestStep, default_registry
 from .capture_worker import CaptureController
 from .design_canvas import CanvasItem, DesignCanvas
 from .script_dialog import ScriptEditorDialog
 from .station_worker import StationController
-
-DEFAULT_POWER_POLICY: dict[str, Any] = {
-    "cooler_startup_min_a": 0.1,
-    "cooler_startup_samples": 3,
-    "cooler_stable_max_a": 0.3,
-    "cooler_stable_samples": 5,
-    "cooler_stable_variation_a": 0.02,
-    "detector_off_max_a": 0.01,
-    "off_delay_ms": 5000,
-    "sample_max_age_ms": 4000,
-}
 
 STATION_ACTIONS = (
     "step",
@@ -126,7 +125,7 @@ def default_canvas_layout() -> list[dict[str, Any]]:
 
 
 class _StepWorker(QObject):
-    """Background step runner with producer-side bounded single-slot frame replacement."""
+    """Background step runner with producer-side bounded single-slot frame replacement per source."""
 
     frame_available = Signal()
     point_ready = Signal(dict)
@@ -141,45 +140,59 @@ class _StepWorker(QObject):
         self._hist = ctx_hist
         self._stop_flag = threading.Event()
         self._frame_lock = threading.Lock()
-        self._latest_frame: np.ndarray | None = None
+        self._latest_images: dict[str, np.ndarray] = {}
         self._frame_notified = False
         self.dropped_preview_frames = 0
 
     def request_stop(self) -> None:
         self._stop_flag.set()
 
-    def push_frame(self, img: Any) -> None:
+    def push_image(self, source_id: str, img: Any) -> None:
         arr = np.asarray(img)
         should_notify = False
         with self._frame_lock:
-            if self._latest_frame is not None:
+            if source_id in self._latest_images:
                 self.dropped_preview_frames += 1
-            self._latest_frame = arr
+            self._latest_images[source_id] = arr
             if not self._frame_notified:
                 self._frame_notified = True
                 should_notify = True
         if should_notify:
             self.frame_available.emit()
 
-    def take_frame(self) -> np.ndarray | None:
+    def push_frame(self, img: Any) -> None:
+        self.push_image("capture.latest_raw", img)
+
+    def take_images(self) -> dict[str, np.ndarray]:
         with self._frame_lock:
-            frame = self._latest_frame
-            self._latest_frame = None
+            images = dict(self._latest_images)
+            self._latest_images.clear()
             self._frame_notified = False
-            return frame
+            return images
+
+    def take_frame(self) -> np.ndarray | None:
+        return self.take_images().get("capture.latest_raw")
 
     def run(self) -> None:
         ctx = StepContext(
             vars=self._vars,
             history=self._hist,
             on_frame=self.push_frame,
+            on_image=self.push_image,
             on_point=lambda row: self.point_ready.emit(row),
             on_log=lambda msg: self.log_ready.emit(msg),
             is_stopped=self._stop_flag.is_set,
         )
         try:
             self._step.run(ctx, self._params)
-            self.finished.emit("COMPLETED")
+            if self._stop_flag.is_set():
+                self.log_ready.emit("[CANCELLED] 步骤已取消")
+                self.finished.emit("CANCELLED")
+            else:
+                self.finished.emit("COMPLETED")
+        except StepCancelled as exc:
+            self.log_ready.emit(f"[CANCELLED] {exc}")
+            self.finished.emit("CANCELLED")
         except Exception as exc:
             self.log_ready.emit(f"[ERROR] {exc}")
             self.finished.emit("ERROR")
@@ -213,24 +226,29 @@ class CleanWorkbenchWindow(QMainWindow):
         self._capture_batch_active = False
         self._detector_fenced = False
         self._capture_release_unknown = False
-        self.power_policy: dict[str, Any] = dict(DEFAULT_POWER_POLICY)
         self._layout_id: str = "tc002a_rd_default"
+        self._active_role: str = "rd_debug"
         self._design_mode_active = bool(design_mode)
         self._pages: list[dict[str, Any]] = []
         self._rendered_frames = 0
         self._coalesced_frames = 0
-        self._dirty_plot_canvases: set[int] = set()
+        self._dirty_sources_by_canvas: dict[int, set[str]] = {}
+        self._dirty_plot1d_canvases: set[int] = set()
+        self._last_point_row: dict[str, Any] | None = None
+        self._event_ordinal = 0
+
+        self.data_store = DataStore()
+        self.command_registry = CommandRegistry()
+        self._register_builtin_commands()
 
         self.shared_vars: dict[str, Any] = {}
         self.shared_history: list[dict[str, Any]] = []
-        self._series_x: list[float] = []
-        self._series_y: dict[str, list[float]] = {}
         self._thread: QThread | None = None
         self._worker: _StepWorker | None = None
         self._next_id = 1
         self._syncing_props = False
 
-        self._pending_image: np.ndarray | None = None
+        self._pending_images: dict[str, np.ndarray] = {}
         self._frame_timer = QTimer(self)
         self._frame_timer.setSingleShot(True)
         self._frame_timer.setInterval(33)
@@ -475,7 +493,7 @@ class CleanWorkbenchWindow(QMainWindow):
         self.act_rename_page = m_eng.addAction("重命名当前页...", lambda: self.rename_current_page())
         self.act_del_page = m_eng.addAction("删除当前页", self.remove_current_page)
         m_eng.addSeparator()
-        m_eng.addAction("打开独立脚本窗口...", self._open_standalone_script)
+        self.act_script_window = m_eng.addAction("打开独立脚本窗口...", self._open_standalone_script)
 
         m_station = mb.addMenu("工位(&S)")
         m_station.addAction("连接工位并轮询", self._connect_station)
@@ -540,15 +558,29 @@ class CleanWorkbenchWindow(QMainWindow):
         self._refresh_statusbar()
         return c
 
-    def load_pages(self, pages: list[dict[str, Any]], *, layout_id: str = "custom") -> None:
+    def load_pages(
+        self,
+        pages: list[dict[str, Any]],
+        *,
+        layout_id: str = "custom",
+        role: str = "rd_debug",
+    ) -> None:
         self._layout_id = layout_id
+        self._active_role = role or "rd_debug"
         self.tab_widget.blockSignals(True)
         while self.tab_widget.count() > 0:
             self.tab_widget.removeTab(0)
         for p in self._pages:
             p["scroll"].deleteLater()
         self._pages.clear()
-        self._dirty_plot_canvases.clear()
+        self._dirty_sources_by_canvas.clear()
+        self._dirty_plot1d_canvases.clear()
+        if hasattr(self, "act_design_mode"):
+            self.act_design_mode.setEnabled(self._active_role == "rd_debug")
+        if hasattr(self, "act_script_window"):
+            self.act_script_window.setEnabled(self._active_role == "rd_debug")
+        if self._active_role != "rd_debug" and self._design_mode_active:
+            self.set_design_mode(False)
         for idx, page in enumerate(pages):
             title = str(page.get("title") or f"页 {idx + 1}")
             pid = str(page.get("id") or f"page_{idx + 1}")
@@ -579,7 +611,8 @@ class CleanWorkbenchWindow(QMainWindow):
         if not (0 <= idx < len(self._pages)):
             return False
         page = self._pages.pop(idx)
-        self._dirty_plot_canvases.discard(id(page["canvas"]))
+        self._dirty_sources_by_canvas.pop(id(page["canvas"]), None)
+        self._dirty_plot1d_canvases.discard(id(page["canvas"]))
         self.tab_widget.removeTab(idx)
         page["scroll"].deleteLater()
         self._refresh_statusbar()
@@ -589,17 +622,34 @@ class CleanWorkbenchWindow(QMainWindow):
         if self._pages:
             active = self.canvas
             self._on_canvas_selection(active.selected_item)
-            if self._pending_image is not None:
+            if self._pending_images:
                 self._flush_pending_image()
-                self._dirty_plot_canvases.discard(id(active))
-            elif id(active) in self._dirty_plot_canvases:
-                self._dirty_plot_canvases.discard(id(active))
+            dirty_sources = self._dirty_sources_by_canvas.pop(id(active), set())
+            if dirty_sources:
+                rendered_any = False
                 for it in active.items:
-                    if it.spec["kind"] == "plot2d" and getattr(it, "_last_image", None) is not None:
-                        it.update_image(it._last_image)
+                    if it.spec["kind"] == "plot2d":
+                        src = resolve_plot2d_source(it.spec.get("bind"))
+                        if src in dirty_sources:
+                            _, img = self.data_store.get_image(src)
+                            if img is not None:
+                                it.update_image(img)
+                                rendered_any = True
+                if rendered_any:
+                    self._rendered_frames += 1
+            if id(active) in self._dirty_plot1d_canvases:
+                self._dirty_plot1d_canvases.discard(id(active))
+                self._render_plot1d_items(active.items, self._last_point_row or {})
         self._refresh_statusbar()
 
     def set_design_mode(self, enabled: bool) -> None:
+        if enabled and self._active_role != "rd_debug":
+            if hasattr(self, "act_design_mode"):
+                self.act_design_mode.blockSignals(True)
+                self.act_design_mode.setChecked(False)
+                self.act_design_mode.blockSignals(False)
+            self._on_station_failed("permission", "操作员模式禁止进入工程设计模式")
+            return
         # Switching modes preserves active station connection and polling!
         self._design_mode_active = enabled
         for c in self.all_canvases():
@@ -1001,6 +1051,8 @@ class CleanWorkbenchWindow(QMainWindow):
         item.spec["w"], item.spec["h"] = self.sp_w.value(), self.sp_h.value()
         bind = dict(item.spec.get("bind") or {})
         if item.spec["kind"] == "button":
+            bind.pop("command", None)
+            bind.pop("args", None)
             bind["action"] = self.cmb_action.currentText()
             bind["step_id"] = self.cmb_step.currentData()
             bind["role"] = self.cmb_power_role.currentText()
@@ -1012,11 +1064,15 @@ class CleanWorkbenchWindow(QMainWindow):
             bind["phase_ns"] = self.sp_phase_ns.value()
             bind["serial_cmd"] = self.ed_serial.text()
         elif item.spec["kind"] == "kpi":
+            bind.pop("source", None)
             bind["metric"] = self.cmb_metric.currentText()
         item.spec["bind"] = bind
         item.sync_from_spec()
 
     def _open_standalone_script(self) -> None:
+        if self._active_role != "rd_debug":
+            self._on_station_failed("permission", "操作员模式禁止打开脚本窗口")
+            return
         ScriptEditorDialog(
             shared_vars=self.shared_vars,
             shared_history=self.shared_history,
@@ -1043,70 +1099,118 @@ class CleanWorkbenchWindow(QMainWindow):
             bind["code"] = dlg.code()
             self._on_canvas_selection(item)
 
+    def _register_builtin_commands(self) -> None:
+        reg = self.command_registry
+        reg.register(CommandSpec("station.connect_all", "连接工位并轮询"), lambda _a: self._connect_station())
+        reg.register(CommandSpec("station.disconnect_all", "断开工位（保电）"), lambda _a: self._disconnect_station())
+        reg.register(
+            CommandSpec(
+                "power.enable",
+                "电源角色开关",
+                params=(
+                    ParamSpec("role", "str", default="detector", choices=("cooler", "detector")),
+                    ParamSpec("enabled", "bool", default=True),
+                ),
+            ),
+            lambda a: self._dispatch_power_role(str(a["role"]), bool(a["enabled"])),
+        )
+        reg.register(
+            CommandSpec(
+                "power.custom",
+                "自定义电源动作",
+                params=(
+                    ParamSpec("role", "str", default="detector", choices=("cooler", "detector")),
+                    ParamSpec("enabled", "bool", default=True),
+                ),
+                role_scope="rd_debug",
+            ),
+            lambda a: self._dispatch_power_role(str(a["role"]), bool(a["enabled"])),
+        )
+        reg.register(CommandSpec("detector.open", "打开探测器"), lambda _a: self._dispatch_detector_action("detector_open"))
+        reg.register(CommandSpec("detector.initialize", "初始化探测器"), lambda _a: self._dispatch_detector_action("detector_initialize"))
+        reg.register(CommandSpec("detector.close", "关闭探测器"), lambda _a: self._dispatch_detector_action("detector_close"))
+        reg.register(
+            CommandSpec(
+                "detector.set_timing",
+                "设置积分时间与帧频",
+                params=(
+                    ParamSpec("integration_us", "float", default=1000.0, unit="us"),
+                    ParamSpec("frame_hz", "float", default=50.0, unit="Hz"),
+                    ParamSpec("empty_us", "float", default=200.0, unit="us"),
+                ),
+            ),
+            lambda a: self._dispatch_detector_action("detector_set_tint", a["integration_us"], a["frame_hz"], a["empty_us"]),
+        )
+        reg.register(
+            CommandSpec("detector.set_gpol", "设置 GPOL", params=(ParamSpec("gpol_v", "float", default=3.0, unit="V"),)),
+            lambda a: self._dispatch_detector_action("detector_set_gpol", a["gpol_v"]),
+        )
+        reg.register(
+            CommandSpec("detector.set_phase", "设置 Phase", params=(ParamSpec("phase_ns", "float", default=0.0, unit="ns"),)),
+            lambda a: self._dispatch_detector_action("detector_set_phase", a["phase_ns"]),
+        )
+        reg.register(CommandSpec("capture.start_preview", "开启实时预览"), lambda _a: self._start_capture_preview())
+        reg.register(CommandSpec("capture.stop_preview", "关闭实时预览"), lambda _a: self._stop_capture_preview())
+        reg.register(CommandSpec("capture.acquire", "正式采一批"), lambda _a: self._acquire_capture_batch())
+        reg.register(
+            CommandSpec("serial.cmd", "串口测试命令", params=(ParamSpec("serial_cmd", "str", default=""),), role_scope="rd_debug"),
+            lambda a: self.append_log(f"[串口 TX] {a.get('serial_cmd', '')} -> [ACK≠物理证据]"),
+        )
+        reg.register(
+            CommandSpec("python.script", "执行 Python 脚本", params=(ParamSpec("code", "str", default=""),), role_scope="rd_debug"),
+            self._run_python_script_cmd,
+        )
+        reg.register(CommandSpec("runner.stop", "停止当前任务"), lambda _a: self._stop_active_tasks())
+        reg.register(
+            CommandSpec("step.run", "执行注册步骤", params=(ParamSpec("step_id", "str", default="hm615_drift_replay"),)),
+            self._run_registered_step_cmd,
+        )
+
+    def _run_python_script_cmd(self, args: dict[str, Any]) -> None:
+        step = PythonScriptStep()
+        code = str(args.get("code") or step.default_params["code"])
+        self._start_worker(step, {"code": code})
+
+    def _run_registered_step_cmd(self, args: dict[str, Any]) -> None:
+        step_id = str(args.get("step_id") or "hm615_drift_replay")
+        if step_id == "python_script" and self._active_role != "rd_debug":
+            raise PermissionError("python_script requires rd_debug role")
+        step = self.registry.get(step_id)
+        self._start_worker(step, dict(step.default_params))
+
+    def _stop_active_tasks(self) -> None:
+        if self._worker is not None:
+            self._worker.request_stop()
+            self.append_log("已发送步骤停止请求...")
+        if self.capture_controller is not None:
+            if self._capture_batch_active:
+                self.capture_controller.cancel()
+                self.append_log("已发送采批取消请求...")
+            else:
+                self._stop_capture_preview()
+
     def _on_canvas_action(self, item: CanvasItem) -> None:
         bind = item.spec.get("bind") or {}
-        act = bind.get("action", "step")
-        if act == "stop":
-            if self._worker is not None:
-                self._worker.request_stop()
-                self.append_log("已发送步骤停止请求...")
-            if self.capture_controller is not None:
-                if self._capture_batch_active:
-                    self.capture_controller.cancel()
-                    self.append_log("已发送采批取消请求...")
-                else:
-                    self._stop_capture_preview()
-            return
-        if act == "station_connect_all":
-            self._connect_station(); return
-        if act == "station_disconnect_all":
-            self._disconnect_station(); return
-        if act == "station_cooler_on":
-            self._dispatch_power_role("cooler", True); return
-        if act == "station_cooler_off":
-            self._dispatch_power_role("cooler", False); return
-        if act == "station_detector_on":
-            self._dispatch_power_role("detector", True); return
-        if act == "station_detector_off":
-            self._dispatch_power_role("detector", False); return
-        if act == "station_custom_power":
-            self._dispatch_power_role(str(bind.get("role", "detector")), bool(bind.get("enabled", True))); return
-        if act in ("detector_open", "detector_initialize", "detector_close"):
-            self._dispatch_detector_action(act); return
-        if act == "detector_set_tint":
-            self._dispatch_detector_action(
-                act,
-                float(bind.get("integration_us", 1000.0)),
-                float(bind.get("frame_hz", 50.0)),
-                float(bind.get("empty_us", 200.0)),
-            ); return
-        if act == "detector_set_gpol":
-            self._dispatch_detector_action(act, float(bind.get("gpol_v", 3.0))); return
-        if act == "detector_set_phase":
-            self._dispatch_detector_action(act, float(bind.get("phase_ns", 0.0))); return
-        if act == "capture_start_preview":
-            self._start_capture_preview(); return
-        if act == "capture_stop_preview":
-            self._stop_capture_preview(); return
-        if act == "capture_acquire_batch":
-            self._acquire_capture_batch(); return
-        if act == "serial_cmd":
-            self.append_log(f"[串口 TX] {bind.get('serial_cmd', '')} -> [ACK≠物理证据]")
-            return
-        if act == "python_script":
-            step = PythonScriptStep()
-            self._start_worker(step, {"code": bind.get("code") or step.default_params["code"]})
-            return
-        step = self.registry.get(bind.get("step_id") or "hm615_drift_replay")
-        self._start_worker(step, dict(step.default_params))
+        try:
+            cmd_id, args = resolve_command_binding(bind)
+            self.command_registry.execute(
+                cmd_id,
+                args,
+                role=self._active_role,
+                state_provider=self.data_store.get_state,
+            )
+        except PermissionError as exc:
+            self._on_station_failed("permission", str(exc))
+        except Exception as exc:
+            self._on_station_failed("command", str(exc))
 
     def _start_worker(self, step: TestStep, params: dict[str, Any]) -> None:
         if self._thread is not None:
             self.append_log("已有任务正在运行，请先停止。")
             return
-        self._series_x.clear()
-        self._series_y.clear()
-        for it in self.canvas.items:
+        self.data_store.clear_series()
+        self._event_ordinal = 0
+        for it in self.all_items():
             if it.spec["kind"] == "plot1d":
                 it.plot1d.clear()
         self.append_log(f"开始执行: {step.name}")
@@ -1126,9 +1230,8 @@ class CleanWorkbenchWindow(QMainWindow):
     def _drain_worker_frame(self) -> None:
         if self._worker is None:
             return
-        frame = self._worker.take_frame()
-        if frame is not None:
-            self.update_image(frame)
+        for source_id, frame in self._worker.take_images().items():
+            self.update_image(frame, source_id=source_id)
 
     def _on_finished(self, status: str) -> None:
         if self._thread is not None:
@@ -1136,7 +1239,12 @@ class CleanWorkbenchWindow(QMainWindow):
             self._thread.wait(2000)
             self._thread = None
             self._worker = None
-        col = "#16a34a" if status == "COMPLETED" else "#dc2626"
+        if status == "COMPLETED":
+            col = "#16a34a"
+        elif status == "CANCELLED":
+            col = "#d97706"
+        else:
+            col = "#dc2626"
         self.lbl_status.setText(f"● {status}")
         self.lbl_status.setStyleSheet(f"font-weight:700; color:{col};")
 
@@ -1145,10 +1253,12 @@ class CleanWorkbenchWindow(QMainWindow):
             if it.spec["kind"] == "log" and hasattr(it, "log_box"):
                 it.log_box.appendPlainText(msg)
 
-    def update_image(self, img: np.ndarray) -> None:
-        if self._pending_image is not None:
+    def update_image(self, img: np.ndarray, source_id: str = "capture.latest_raw") -> None:
+        arr = np.asarray(img)
+        self.data_store.publish_image(source_id, arr)
+        if source_id in self._pending_images:
             self._coalesced_frames += 1
-        self._pending_image = np.asarray(img)
+        self._pending_images[source_id] = arr
         if not self._frame_timer.isActive():
             self._flush_pending_image()
             self._frame_timer.start()
@@ -1156,61 +1266,114 @@ class CleanWorkbenchWindow(QMainWindow):
             self._refresh_statusbar()
 
     def _flush_pending_image(self) -> None:
-        if self._pending_image is None:
+        if not self._pending_images:
             return
-        img = self._pending_image
-        self._pending_image = None
+        batch = dict(self._pending_images)
+        self._pending_images.clear()
         active = self.canvas
-        for c in self.all_canvases():
-            if c is active:
-                for it in c.items:
-                    if it.spec["kind"] == "plot2d":
-                        it.update_image(img)
-            else:
-                has_p2d = False
-                for it in c.items:
-                    if it.spec["kind"] == "plot2d":
-                        it._last_image = img
-                        has_p2d = True
-                if has_p2d:
-                    self._dirty_plot_canvases.add(id(c))
-        self._rendered_frames += 1
+        rendered_any = False
+        for source_id, img in batch.items():
+            for c in self.all_canvases():
+                if c is active:
+                    dirty_set = self._dirty_sources_by_canvas.get(id(c))
+                    if dirty_set is not None:
+                        dirty_set.discard(source_id)
+                    for it in c.items:
+                        if it.spec["kind"] == "plot2d" and resolve_plot2d_source(it.spec.get("bind")) == source_id:
+                            it.update_image(img)
+                            rendered_any = True
+                else:
+                    matched = False
+                    for it in c.items:
+                        if it.spec["kind"] == "plot2d" and resolve_plot2d_source(it.spec.get("bind")) == source_id:
+                            it._last_image = img
+                            matched = True
+                    if matched:
+                        self._dirty_sources_by_canvas.setdefault(id(c), set()).add(source_id)
+        if rendered_any:
+            self._rendered_frames += 1
         self._refresh_statusbar()
 
+    def _render_plot1d_items(self, items: list[CanvasItem], row: dict[str, Any]) -> None:
+        for it in items:
+            if it.spec["kind"] != "plot1d" or not hasattr(it, "plot1d"):
+                continue
+            bind = it.spec.get("bind") or {}
+            px_key, series_specs = resolve_plot1d_binding(bind)
+            plotted_y: set[str] = set()
+            for s in series_specs:
+                xs, ys = self.data_store.get_series(px_key, s["y"])
+                if not xs and px_key != "run.ordinal":
+                    xs, ys = self.data_store.get_series("run.ordinal", s["y"])
+                if xs:
+                    it.plot1d.addCurve(xs, ys, legend=s.get("label") or s["y"])
+                    plotted_y.add(s["y"])
+            if "value" in row and not bind.get("series"):
+                metric_name = str(row.get("source") or row.get("name") or "Metric")
+                if metric_name not in plotted_y:
+                    x_key = "run.elapsed_s" if "elapsed_s" in row else "run.ordinal"
+                    xs, ys = self.data_store.get_series(x_key, metric_name)
+                    if xs:
+                        it.plot1d.addCurve(xs, ys, legend=metric_name)
+
     def append_point(self, row: dict[str, Any]) -> None:
-        x = float(row.get("ordinal", len(self._series_x) + 1))
-        self._series_x.append(x)
-        for it in self.all_items():
-            if it.spec["kind"] == "kpi" and hasattr(it, "kpi_val"):
-                key = (it.spec.get("bind") or {}).get("metric", "mean_dn")
-                if key in row:
-                    it.kpi_val.setText(str(row[key]))
-            elif it.spec["kind"] == "plot1d" and hasattr(it, "plot1d"):
-                if "value" in row:
-                    name = str(row.get("name", "Metric"))
-                    self._series_y.setdefault(name, []).append(float(row["value"]))
-                    it.plot1d.addCurve(self._series_x, self._series_y[name], legend=name)
-                elif "noise3d_total" in row:
-                    for key, label in (("noise3d_total", "Δtotal"), ("noise3d_t", "Δt"), ("temporal_noise_dn", "TN")):
-                        if key in row:
-                            self._series_y.setdefault(label, []).append(float(row[key]))
-                            it.plot1d.addCurve(self._series_x, self._series_y[label], legend=label)
+        self._event_ordinal += 1
+        self._last_point_row = dict(row)
+        x_ord = float(row.get("ordinal", self._event_ordinal))
+        y_map: dict[str, float] = {}
+        for src_id, row_key in (
+            ("analysis.mean_dn", "mean_dn"),
+            ("analysis.noise3d.total", "noise3d_total"),
+            ("analysis.noise3d.temporal", "noise3d_t"),
+            ("analysis.temporal_noise_dn", "temporal_noise_dn"),
+        ):
+            if row_key in row:
+                val = float(row[row_key])
+                y_map[src_id] = val
+                self.data_store.publish_scalar(src_id, row[row_key])
+        if "value" in row:
+            metric_name = str(row.get("source") or row.get("name") or "Metric")
+            val = float(row["value"])
+            y_map[metric_name] = val
+            self.data_store.publish_scalar(metric_name, row["value"])
+        if y_map:
+            self.data_store.append_event("run.ordinal", x_ord, y_map)
+            if "elapsed_s" in row:
+                self.data_store.append_event("run.elapsed_s", float(row["elapsed_s"]), y_map)
+
+        active = self.canvas
+        for c in self.all_canvases():
+            for it in c.items:
+                bind = it.spec.get("bind") or {}
+                if it.spec["kind"] == "kpi" and hasattr(it, "kpi_val") and bind:
+                    try:
+                        src = resolve_kpi_source(bind)
+                    except Exception:
+                        continue
+                    val = self.data_store.get_scalar(src)
+                    if val is not None:
+                        it.kpi_val.setText(str(val))
+            if c is active:
+                self._render_plot1d_items(c.items, row)
+            elif any(it.spec["kind"] == "plot1d" for it in c.items):
+                self._dirty_plot1d_canvases.add(id(c))
 
     def load_layout_file(self, path: Path | str) -> None:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
         if isinstance(data, dict) and "pages" in data:
-            if isinstance(data.get("power_policy"), dict):
-                self.power_policy = dict(DEFAULT_POWER_POLICY) | data["power_policy"]
-            self.load_pages(data["pages"], layout_id=str(data.get("layout_id", "custom")))
+            self.load_pages(
+                data["pages"],
+                layout_id=str(data.get("layout_id", "custom")),
+                role=str(data.get("role", "operator")),
+            )
         elif isinstance(data, dict) and "widgets" in data:
-            if isinstance(data.get("power_policy"), dict):
-                self.power_policy = dict(DEFAULT_POWER_POLICY) | data["power_policy"]
             self.load_pages(
                 [{"id": "main", "title": str(data.get("layout_id", "主画布")), "widgets": data["widgets"]}],
                 layout_id=str(data.get("layout_id", "custom")),
+                role=str(data.get("role", "operator")),
             )
         elif isinstance(data, list):
-            self.load_pages([{"id": "main", "title": "主画布", "widgets": data}], layout_id="custom")
+            self.load_pages([{"id": "main", "title": "主画布", "widgets": data}], layout_id="custom", role="operator")
         else:
             raise ValueError("Unsupported canvas layout JSON format")
 
@@ -1218,7 +1381,7 @@ class CleanWorkbenchWindow(QMainWindow):
         payload = {
             "schema_version": 2,
             "layout_id": self._layout_id,
-            "power_policy": dict(self.power_policy),
+            "role": self._active_role,
             "pages": [
                 {"id": p["id"], "title": p["title"], "widgets": p["canvas"].export_layout()}
                 for p in self._pages
@@ -1238,11 +1401,39 @@ class CleanWorkbenchWindow(QMainWindow):
             self.load_layout_file(path)
             self.append_log(f"已加载画布方案: {path}")
 
+    @staticmethod
+    def _wait_signal_briefly(sig: Any, timeout_ms: int = 2000) -> None:
+        if sig is None or not hasattr(sig, "connect"):
+            return
+        loop = QEventLoop()
+        timer = QTimer()
+        timer.setSingleShot(True)
+        timer.timeout.connect(loop.quit)
+        sig.connect(loop.quit)
+        timer.start(timeout_ms)
+        loop.exec()
+        timer.stop()
+
     def closeEvent(self, event) -> None:
+        self._frame_timer.stop()
+        if self._worker is not None and self._thread is not None:
+            self._worker.request_stop()
+            self._thread.quit()
+            if self._thread.wait(5000):
+                self._thread = None
+                self._worker = None
         if self.capture_controller is not None:
-            self.capture_controller.close()
+            cap = self.capture_controller
+            stopped_sig = getattr(cap, "stopped", None)
+            cap.close()
+            if self.capture_controller is not None:
+                self._wait_signal_briefly(stopped_sig, 2000)
         if self._owns_controller and self.station_controller is not None:
-            self.station_controller.close()
+            ctrl = self.station_controller
+            stopped_sig = getattr(ctrl, "stopped", None)
+            accepted = ctrl.close()
+            if accepted is not False:
+                self._wait_signal_briefly(stopped_sig, 2000)
         super().closeEvent(event)
 
 

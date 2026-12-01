@@ -15,7 +15,7 @@ from irworkbench.config import CaptureConfig, DeviceConfig, PowerChannel, PowerC
 from irworkbench.gui.clean_window import _StepWorker, create_clean_window
 from irworkbench.gui.design_canvas import DesignCanvas
 from irworkbench.gui.script_dialog import ScriptEditorDialog
-from irworkbench.steps import PythonScriptStep, StepContext, StepRegistry, default_registry
+from irworkbench.steps import PythonScriptStep, StepContext, StepRegistry, TestStep, default_registry
 
 
 class _FakeStationController(QObject):
@@ -182,18 +182,18 @@ def test_script_editor_dialog_runs_code(monkeypatch):
     app.processEvents()
 
 
-def test_reference_canvas_config_loads_and_preserves_power_policy(monkeypatch):
+def test_reference_canvas_config_loads_without_power_policy(monkeypatch):
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     app = QApplication.instance() or QApplication(["test"])
     cfg_path = Path(__file__).resolve().parents[1] / "config" / "canvas_layouts" / "tc002a_rd_default.json"
     assert cfg_path.is_file()
     raw_text = cfg_path.read_text(encoding="utf-8")
     assert "D:\\" not in raw_text and "C:\\" not in raw_text
+    assert '"power_policy"' not in raw_text
 
     win = create_clean_window(StepRegistry(), station_config=_sample_station_config(), station_controller=_FakeStationController())
     win.load_layout_file(cfg_path)
-    assert win.power_policy["cooler_stable_max_a"] == 0.3
-    assert win.power_policy["cooler_stable_samples"] == 5
+    assert win._active_role == "rd_debug"
     assert win.tab_widget.count() == 3
     assert any((it.spec.get("bind") or {}).get("action") == "station_custom_power" for it in win.all_items())
     win.close()
@@ -501,5 +501,197 @@ def test_runtime_mode_hides_all_designer_chrome_and_switches_profiles(monkeypatc
     # Switching back to R&D profile restores 3 pages
     win.load_builtin_profile("tc002a_rd_default.json")
     assert win.tab_widget.count() == 3
+    win.close()
+    app.processEvents()
+
+
+def test_runtime_and_steps_have_no_qt_or_gui_imports():
+    code = (
+        "import sys, irworkbench.steps, irworkbench.runtime; "
+        "assert 'PySide6' not in sys.modules; "
+        "assert 'silx' not in sys.modules; "
+        "assert 'irworkbench.gui' not in sys.modules"
+    )
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+
+
+def test_command_registry_extensible_without_window_dispatch_edits(monkeypatch):
+    from irworkbench.runtime import CommandSpec, ParamSpec
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication(["test"])
+    win = create_clean_window(StepRegistry(), station_config=_sample_station_config(), station_controller=_FakeStationController())
+
+    seen: list[dict] = []
+    win.command_registry.register(
+        CommandSpec("blackbody.set_target", "设置黑体目标温度", params=(ParamSpec("temp_c", "float", default=25.0, unit="°C"),)),
+        lambda args: seen.append(args),
+    )
+    win.canvas.add_item(
+        {
+            "id": "btn_bb",
+            "kind": "button",
+            "title": "设置黑体 35°C",
+            "x": 20,
+            "y": 20,
+            "w": 120,
+            "h": 40,
+            "bind": {"command": "blackbody.set_target", "args": {"temp_c": 35.0}},
+        }
+    )
+    btn_bb = next(it for it in win.canvas.items if it.spec["id"] == "btn_bb")
+    win._on_canvas_action(btn_bb)
+    assert seen == [{"temp_c": 35.0}]
+    win.close()
+    app.processEvents()
+
+
+def test_multi_plot2d_independent_sources_and_multi_plot1d_no_duplication(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication(["test"])
+    win = create_clean_window(StepRegistry(), station_config=_sample_station_config(), station_controller=_FakeStationController())
+    win.load_pages(
+        [
+            {
+                "id": "multi_src",
+                "title": "多源测试",
+                "widgets": [
+                    {"id": "p2d_raw", "kind": "plot2d", "title": "RAW", "x": 10, "y": 10, "w": 200, "h": 180, "bind": {"source": "capture.latest_raw"}},
+                    {"id": "p2d_rfpn", "kind": "plot2d", "title": "RFPN", "x": 220, "y": 10, "w": 200, "h": 180, "bind": {"source": "analysis.rfpn.map"}},
+                    {"id": "p1d_a", "kind": "plot1d", "title": "Curve A", "x": 10, "y": 200, "w": 200, "h": 180, "bind": {"x": "run.ordinal", "series": [{"y": "analysis.noise3d.total", "label": "Δtotal"}]}},
+                    {"id": "p1d_b", "kind": "plot1d", "title": "Curve B", "x": 220, "y": 200, "w": 200, "h": 180, "bind": {"x": "run.ordinal", "series": [{"y": "analysis.noise3d.total", "label": "Δtotal"}]}},
+                ],
+            }
+        ],
+        layout_id="multi_test",
+    )
+    win.update_image(np.full((4, 4), 111, dtype=np.uint16), source_id="capture.latest_raw")
+    win.update_image(np.full((4, 4), 222, dtype=np.uint16), source_id="analysis.rfpn.map")
+    win._flush_pending_image()
+
+    p2d_raw = next(it for it in win.canvas.items if it.spec["id"] == "p2d_raw")
+    p2d_rfpn = next(it for it in win.canvas.items if it.spec["id"] == "p2d_rfpn")
+    assert p2d_raw._last_image is not None and int(p2d_raw._last_image[0, 0]) == 111
+    assert p2d_rfpn._last_image is not None and int(p2d_rfpn._last_image[0, 0]) == 222
+
+    win.append_point({"ordinal": 1, "noise3d_total": 1.25})
+    win.append_point({"ordinal": 2, "noise3d_total": 1.50})
+    xs, ys = win.data_store.get_series("run.ordinal", "analysis.noise3d.total")
+    assert xs == [1.0, 2.0]
+    assert ys == [1.25, 1.50]
+    win.close()
+    app.processEvents()
+
+
+def test_step_worker_cancelled_terminal_state_and_operator_role_gate(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication(["test"])
+
+    class _SlowStopStep(TestStep):
+        step_id = "slow_stop"
+        name = "Slow Stop"
+
+        def run(self, ctx: StepContext, params: dict) -> dict:
+            ctx.is_stopped = lambda: True
+            from irworkbench.steps import StepCancelled
+            if ctx.is_stopped():
+                raise StepCancelled("cancelled by test")
+            return {}
+
+    worker = _StepWorker(_SlowStopStep(), {}, {}, [])
+    statuses: list[str] = []
+    worker.finished.connect(statuses.append)
+    worker.run()
+    assert statuses == ["CANCELLED"]
+
+    win = create_clean_window(StepRegistry(), station_config=_sample_station_config(), station_controller=_FakeStationController())
+    win.load_builtin_profile("tc002a_operator.json")
+    assert win._active_role == "operator"
+    win.canvas.add_item(
+        {
+            "id": "sneaky_py",
+            "kind": "button",
+            "title": "Sneaky Script",
+            "x": 10,
+            "y": 10,
+            "w": 100,
+            "h": 40,
+            "bind": {"command": "python.script", "args": {"code": "print('nope')"}},
+        }
+    )
+    sneaky = next(it for it in win.canvas.items if it.spec["id"] == "sneaky_py")
+    win._on_canvas_action(sneaky)
+    assert "权限" in win.lbl_interlock.text() or "operator" in win.lbl_interlock.text() or "R&D" in win.lbl_interlock.text()
+
+    # Operator cannot bypass via step.run(step_id='python_script'), set_design_mode(True), or unknown role
+    win.canvas.add_item(
+        {
+            "id": "sneaky_step_py",
+            "kind": "button",
+            "title": "Sneaky Step",
+            "x": 10,
+            "y": 60,
+            "w": 100,
+            "h": 40,
+            "bind": {"command": "step.run", "args": {"step_id": "python_script"}},
+        }
+    )
+    sneaky_step = next(it for it in win.canvas.items if it.spec["id"] == "sneaky_step_py")
+    win._on_canvas_action(sneaky_step)
+    assert "python_script" in win.lbl_interlock.text() or "R&D" in win.lbl_interlock.text()
+
+    win.set_design_mode(True)
+    assert win._design_mode_active is False
+
+    import pytest
+    with pytest.raises(PermissionError):
+        win.command_registry.execute("serial.cmd", {"serial_cmd": "AT"}, role="guest")
+
+    win.close()
+    app.processEvents()
+
+
+def test_builtin_profiles_all_bindings_valid_and_hidden_plot1d_deferred(monkeypatch):
+    from irworkbench.runtime import resolve_command_binding, resolve_kpi_source, resolve_plot1d_binding
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication(["test"])
+    win = create_clean_window(StepRegistry(), station_config=_sample_station_config(), station_controller=_FakeStationController())
+
+    for profile in ("tc002a_operator.json", "tc002a_rd_default.json"):
+        win.load_builtin_profile(profile)
+        for it in win.all_items():
+            bind = it.spec.get("bind") or {}
+            if it.spec["kind"] == "button":
+                cmd_id, args = resolve_command_binding(bind)
+                assert cmd_id in win.command_registry._specs, (profile, it.spec["id"], cmd_id)
+                win.command_registry.validate_args(cmd_id, args)
+            elif it.spec["kind"] == "kpi" and bind:
+                src = resolve_kpi_source(bind)
+                assert src in ("analysis.mean_dn", "analysis.noise3d.total", "analysis.noise3d.temporal", "analysis.temporal_noise_dn")
+            elif it.spec["kind"] == "plot1d":
+                x_key, series = resolve_plot1d_binding(bind)
+                assert x_key == "run.ordinal" and len(series) >= 1
+
+        # append_point works without error and updates KPIs while deferring hidden Plot1D redraw
+        win.tab_widget.setCurrentIndex(0)
+        win.append_point({"ordinal": 1, "mean_dn": 4321.5, "noise3d_total": 1.75, "noise3d_t": 1.1, "temporal_noise_dn": 0.9})
+        kpi_mean = next(it for it in win.all_items() if it.spec["id"] == "kpi_mean")
+        assert kpi_mean.kpi_val.text() == "4321.5"
+
+    # Empty KPI bind does not crash append_point, and _apply_props_to_selected clears stale command/source
+    win.load_builtin_profile("tc002a_rd_default.json")
+    win.set_design_mode(True)
+    win.canvas.add_item({"id": "empty_kpi", "kind": "kpi", "title": "Empty", "x": 10, "y": 10, "w": 80, "h": 50, "bind": {}})
+    win.append_point({"ordinal": 2, "mean_dn": 5000.0})
+
+    btn_conn = next(it for it in win.all_items() if it.spec["id"] == "btn_connect")
+    win.canvas._on_select(btn_conn)
+    idx = win.cmb_action.findText("detector_open")
+    win.cmb_action.setCurrentIndex(idx)
+    assert "command" not in btn_conn.spec["bind"]
+    assert resolve_command_binding(btn_conn.spec["bind"])[0] == "detector.open"
+
     win.close()
     app.processEvents()

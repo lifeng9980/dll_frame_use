@@ -7,6 +7,10 @@ from pathlib import Path
 from typing import Any, Callable
 
 
+class StepCancelled(Exception):
+    """Raised when a running TestStep is cancelled via ctx.is_stopped()."""
+
+
 @dataclass
 class StepContext:
     """Shared execution context passed to every TestStep."""
@@ -15,6 +19,7 @@ class StepContext:
     vars: dict[str, Any] = field(default_factory=dict)
     history: list[dict[str, Any]] = field(default_factory=list)
     on_frame: Callable[[Any], None] = lambda _img: None
+    on_image: Callable[[str, Any], None] | None = None
     on_point: Callable[[dict[str, Any]], None] = lambda _row: None
     on_log: Callable[[str], None] = lambda _msg: None
     on_progress: Callable[[int, int], None] = lambda _cur, _tot: None

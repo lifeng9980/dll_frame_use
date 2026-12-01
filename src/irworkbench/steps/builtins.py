@@ -12,7 +12,7 @@ import numpy as np
 
 from ..analysis import frame_statistics, noise3d, noise3d_blind_pixels
 from ..sdk import load_installed_sdk
-from .base import StepContext, TestStep
+from .base import StepCancelled, StepContext, TestStep
 
 DEFAULT_D1_DIR = Path(
     r"E:\HM615Data\产品级测试\2511-09\温漂\1_环温20C_BB20C_帧频25Hz_Int37ms_5h测试\run_20260922_084654_534\int37000us_bb20p000C"
@@ -63,10 +63,16 @@ class Hm615DriftReplayStep(TestStep):
         blind_mask = None
         calib = None
         if use_nuc and calib_dir.is_dir():
+            if ctx.is_stopped():
+                raise StepCancelled("HM615 drift replay cancelled")
             bb20 = sorted((calib_dir / "int37000us_bb20p000C").glob("burst_*"))[0]
             bb35 = sorted((calib_dir / "int37000us_bb35p000C").glob("burst_*"))[0]
             s20 = frame_statistics(sdk, _load_u16_burst(bb20, 100, 512, 640))
+            if ctx.is_stopped():
+                raise StepCancelled("HM615 drift replay cancelled")
             s35 = frame_statistics(sdk, _load_u16_burst(bb35, 100, 512, 640))
+            if ctx.is_stopped():
+                raise StepCancelled("HM615 drift replay cancelled")
             low_m, high_m, low_n = (s20.mean_map, s35.mean_map, s20.noise_map) if s35.mean_dn >= s20.mean_dn else (s35.mean_map, s20.mean_map, s35.noise_map)
             calib = noise3d_blind_pixels(
                 sdk, low_m, high_m, low_n,
@@ -80,12 +86,16 @@ class Hm615DriftReplayStep(TestStep):
         for idx, bdir in enumerate(burst_dirs, start=1):
             if ctx.is_stopped():
                 ctx.on_log("Stopped by user.")
-                break
+                raise StepCancelled("HM615 drift replay cancelled")
             frames = _load_u16_burst(bdir, 100, 512, 640)
             stats = frame_statistics(sdk, frames)
             img = stats.mean_map
+            if ctx.on_image is not None:
+                ctx.on_image("analysis.org.mean_map", stats.mean_map)
             if calib is not None:
                 img = calib.k_map * (img - calib.offset_reference_map) + calib.b_avg_dn
+                if ctx.on_image is not None:
+                    ctx.on_image("analysis.nuc.corrected", img)
             ctx.on_frame(img)
 
             n3d = noise3d(sdk, frames, blind_mask=blind_mask)
@@ -96,13 +106,18 @@ class Hm615DriftReplayStep(TestStep):
                 "temporal_noise_dn": round(stats.temporal_noise_dn, 4),
                 "noise3d_total": round(n3d.total_dn, 4),
                 "noise3d_t": round(n3d.components_dn["t"], 4),
+                "noise3d_basis": "raw_with_blind_mask",
             }
             ctx.history.append(row)
             ctx.on_point(row)
             ctx.on_progress(idx, total)
             ctx.on_log(f"[{idx}/{total}] {bdir.name}: mean={row['mean_dn']} DN, Δtotal={row['noise3d_total']}")
             if interval_s > 0 and idx < total:
-                time.sleep(interval_s)
+                deadline = time.monotonic() + interval_s
+                while time.monotonic() < deadline:
+                    if ctx.is_stopped():
+                        raise StepCancelled("HM615 drift replay cancelled")
+                    time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
 
         return {"completed": len(ctx.history), "total": total}
 
@@ -125,6 +140,8 @@ class PythonScriptStep(TestStep):
     }
 
     def run(self, ctx: StepContext, params: dict[str, Any]) -> dict[str, Any]:
+        if ctx.is_stopped():
+            raise StepCancelled("Python script cancelled")
         code = str(params.get("code") or self.default_params["code"])
         env: dict[str, Any] = {
             "np": np,
@@ -132,6 +149,7 @@ class PythonScriptStep(TestStep):
             "vars": ctx.vars,
             "history": ctx.history,
             "emit_metric": ctx.emit_metric,
+            "is_stopped": ctx.is_stopped,
         }
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
@@ -140,4 +158,6 @@ class PythonScriptStep(TestStep):
         if out:
             for line in out.splitlines():
                 ctx.on_log(line)
+        if ctx.is_stopped():
+            raise StepCancelled("Python script cancelled")
         return {"stdout": out, "vars": dict(ctx.vars)}

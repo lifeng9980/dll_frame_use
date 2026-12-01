@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from .base import StepContext, StepRegistry, TestStep
+from .base import StepCancelled, StepContext, StepRegistry, TestStep
 from .builtins import Hm615DriftReplayStep, PythonScriptStep
 
 __all__ = [
+    "StepCancelled",
     "StepContext",
     "TestStep",
     "StepRegistry",

@@ -1,18 +1,8 @@
 {
-  "_doc": "V5 读取入口: irworkbench.gui.clean_window.CleanWorkbenchWindow.load_builtin_profile('tc002a_operator.json')；产线/操作员精简运行方案，隐藏底层原子控制与脚本入口，不含本机路径。",
+  "_doc": "V5 读取入口: irworkbench.gui.clean_window.CleanWorkbenchWindow.load_builtin_profile('tc002a_operator.json')；产线/操作员精简运行方案，隐藏底层原子控制与脚本入口，不含本机路径与安全策略。",
   "schema_version": 2,
   "layout_id": "tc002a_operator",
   "role": "operator",
-  "power_policy": {
-    "cooler_startup_min_a": 0.1,
-    "cooler_startup_samples": 3,
-    "cooler_stable_max_a": 0.3,
-    "cooler_stable_samples": 5,
-    "cooler_stable_variation_a": 0.02,
-    "detector_off_max_a": 0.01,
-    "off_delay_ms": 5000,
-    "sample_max_age_ms": 4000
-  },
   "pages": [
     {
       "id": "operator_run",
@@ -26,7 +16,7 @@
           "y": 16,
           "w": 125,
           "h": 44,
-          "bind": { "action": "station_connect_all" }
+          "bind": { "command": "station.connect_all", "args": {}, "action": "station_connect_all" }
         },
         {
           "id": "op_cooler_on",
@@ -36,7 +26,7 @@
           "y": 16,
           "w": 125,
           "h": 44,
-          "bind": { "action": "station_cooler_on" }
+          "bind": { "command": "power.enable", "args": { "role": "cooler", "enabled": true }, "action": "station_cooler_on" }
         },
         {
           "id": "op_det_on",
@@ -46,7 +36,7 @@
           "y": 16,
           "w": 125,
           "h": 44,
-          "bind": { "action": "station_detector_on" }
+          "bind": { "command": "power.enable", "args": { "role": "detector", "enabled": true }, "action": "station_detector_on" }
         },
         {
           "id": "op_det_init",
@@ -56,7 +46,7 @@
           "y": 16,
           "w": 135,
           "h": 44,
-          "bind": { "action": "detector_initialize" }
+          "bind": { "command": "detector.initialize", "args": {}, "action": "detector_initialize" }
         },
         {
           "id": "op_prev",
@@ -66,7 +56,7 @@
           "y": 16,
           "w": 135,
           "h": 44,
-          "bind": { "action": "capture_start_preview" }
+          "bind": { "command": "capture.start_preview", "args": {}, "action": "capture_start_preview" }
         },
         {
           "id": "op_batch",
@@ -76,7 +66,7 @@
           "y": 16,
           "w": 130,
           "h": 44,
-          "bind": { "action": "capture_acquire_batch" }
+          "bind": { "command": "capture.acquire", "args": {}, "action": "capture_acquire_batch" }
         },
         {
           "id": "op_stop",
@@ -86,7 +76,7 @@
           "y": 16,
           "w": 100,
           "h": 44,
-          "bind": { "action": "stop" }
+          "bind": { "command": "runner.stop", "args": {}, "action": "stop" }
         },
         {
           "id": "kpi_mean",
@@ -96,7 +86,7 @@
           "y": 12,
           "w": 155,
           "h": 92,
-          "bind": { "metric": "mean_dn" }
+          "bind": { "source": "analysis.mean_dn", "metric": "mean_dn" }
         },
         {
           "id": "kpi_n3d",
@@ -106,7 +96,7 @@
           "y": 12,
           "w": 155,
           "h": 92,
-          "bind": { "metric": "noise3d_total" }
+          "bind": { "source": "analysis.noise3d.total", "metric": "noise3d_total" }
         },
         {
           "id": "p2d",
@@ -116,7 +106,7 @@
           "y": 116,
           "w": 630,
           "h": 420,
-          "bind": {}
+          "bind": { "source": "capture.latest_raw" }
         },
         {
           "id": "p1d",
@@ -126,7 +116,13 @@
           "y": 116,
           "w": 622,
           "h": 420,
-          "bind": {}
+          "bind": {
+            "x": "run.ordinal",
+            "series": [
+              { "y": "analysis.mean_dn", "label": "Mean DN" },
+              { "y": "analysis.noise3d.total", "label": "Δtotal" }
+            ]
+          }
         }
       ]
     },
@@ -142,7 +138,7 @@
           "y": 16,
           "w": 140,
           "h": 44,
-          "bind": { "action": "detector_close" }
+          "bind": { "command": "detector.close", "args": {}, "action": "detector_close" }
         },
         {
           "id": "op_det_off",
@@ -152,7 +148,7 @@
           "y": 16,
           "w": 140,
           "h": 44,
-          "bind": { "action": "station_detector_off" }
+          "bind": { "command": "power.enable", "args": { "role": "detector", "enabled": false }, "action": "station_detector_off" }
         },
         {
           "id": "op_cooler_off",
@@ -162,7 +158,7 @@
           "y": 16,
           "w": 140,
           "h": 44,
-          "bind": { "action": "station_cooler_off" }
+          "bind": { "command": "power.enable", "args": { "role": "cooler", "enabled": false }, "action": "station_cooler_off" }
         },
         {
           "id": "op_disconnect",
@@ -172,7 +168,7 @@
           "y": 16,
           "w": 140,
           "h": 44,
-          "bind": { "action": "station_disconnect_all" }
+          "bind": { "command": "station.disconnect_all", "args": {}, "action": "station_disconnect_all" }
         },
         {
           "id": "op_log",
