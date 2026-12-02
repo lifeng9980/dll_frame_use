@@ -16,7 +16,7 @@
           "y": 16,
           "w": 135,
           "h": 44,
-          "bind": { "command": "station.connect_all", "args": {}, "action": "station_connect_all" }
+          "bind": {"command":"station.connect_all","args":{}}
         },
         {
           "id": "btn_cooler_on",
@@ -26,7 +26,7 @@
           "y": 16,
           "w": 135,
           "h": 44,
-          "bind": { "command": "power.enable", "args": { "role": "cooler", "enabled": true }, "action": "station_cooler_on" }
+          "bind": {"command":"power.enable","args":{"role":"cooler","enabled":true}}
         },
         {
           "id": "btn_cooler_off",
@@ -36,7 +36,7 @@
           "y": 16,
           "w": 135,
           "h": 44,
-          "bind": { "command": "power.enable", "args": { "role": "cooler", "enabled": false }, "action": "station_cooler_off" }
+          "bind": {"command":"power.enable","args":{"role":"cooler","enabled":false}}
         },
         {
           "id": "btn_det_on",
@@ -46,7 +46,7 @@
           "y": 16,
           "w": 135,
           "h": 44,
-          "bind": { "command": "power.enable", "args": { "role": "detector", "enabled": true }, "action": "station_detector_on" }
+          "bind": {"command":"power.enable","args":{"role":"detector","enabled":true}}
         },
         {
           "id": "btn_det_off",
@@ -56,7 +56,7 @@
           "y": 16,
           "w": 135,
           "h": 44,
-          "bind": { "command": "power.enable", "args": { "role": "detector", "enabled": false }, "action": "station_detector_off" }
+          "bind": {"command":"power.enable","args":{"role":"detector","enabled":false}}
         },
         {
           "id": "btn_custom_pwr",
@@ -66,14 +66,7 @@
           "y": 16,
           "w": 150,
           "h": 44,
-          "bind": {
-            "command": "power.custom",
-            "args": { "role": "detector", "enabled": true },
-            "action": "station_custom_power",
-            "role": "detector",
-            "enabled": true,
-            "note": "可在此自定义目标角色与上电顺序"
-          }
+          "bind": {"command":"power.custom","args":{"role":"detector","enabled":true}}
         },
         {
           "id": "btn_det_open",
@@ -83,7 +76,7 @@
           "y": 72,
           "w": 135,
           "h": 44,
-          "bind": { "command": "detector.open", "args": {}, "action": "detector_open" }
+          "bind": {"command":"detector.open","args":{}}
         },
         {
           "id": "btn_det_init",
@@ -93,7 +86,7 @@
           "y": 72,
           "w": 145,
           "h": 44,
-          "bind": { "command": "detector.initialize", "args": {}, "action": "detector_initialize" }
+          "bind": {"command":"detector.initialize","args":{}}
         },
         {
           "id": "btn_det_close",
@@ -103,7 +96,7 @@
           "y": 72,
           "w": 135,
           "h": 44,
-          "bind": { "command": "detector.close", "args": {}, "action": "detector_close" }
+          "bind": {"command":"detector.close","args":{}}
         },
         {
           "id": "btn_disconnect",
@@ -113,7 +106,7 @@
           "y": 72,
           "w": 135,
           "h": 44,
-          "bind": { "command": "station.disconnect_all", "args": {}, "action": "station_disconnect_all" }
+          "bind": {"command":"station.disconnect_all","args":{}}
         },
         {
           "id": "log1",
@@ -139,7 +132,7 @@
           "y": 16,
           "w": 145,
           "h": 44,
-          "bind": { "command": "capture.start_preview", "args": {}, "action": "capture_start_preview" }
+          "bind": {"command":"capture.start_preview","args":{}}
         },
         {
           "id": "btn_cap_batch",
@@ -149,7 +142,7 @@
           "y": 16,
           "w": 140,
           "h": 44,
-          "bind": { "command": "capture.acquire", "args": {}, "action": "capture_acquire_batch" }
+          "bind": {"command":"capture.acquire","args":{}}
         },
         {
           "id": "btn_det_tint",
@@ -159,14 +152,7 @@
           "y": 16,
           "w": 135,
           "h": 44,
-          "bind": {
-            "command": "detector.set_timing",
-            "args": { "integration_us": 1000.0, "frame_hz": 50.0, "empty_us": 200.0 },
-            "action": "detector_set_tint",
-            "integration_us": 1000.0,
-            "frame_hz": 50.0,
-            "empty_us": 200.0
-          }
+          "bind": {"command":"detector.set_timing","args":{"integration_us":1000,"frame_hz":50,"empty_us":200}}
         },
         {
           "id": "btn_cap_stop",
@@ -176,7 +162,7 @@
           "y": 16,
           "w": 130,
           "h": 44,
-          "bind": { "command": "capture.stop_preview", "args": {}, "action": "capture_stop_preview" }
+          "bind": {"command":"capture.stop_preview","args":{}}
         },
         {
           "id": "kpi_mean",
@@ -186,7 +172,7 @@
           "y": 12,
           "w": 175,
           "h": 92,
-          "bind": { "source": "analysis.mean_dn", "metric": "mean_dn" }
+          "bind": {"source":"analysis.mean_dn"}
         },
         {
           "id": "kpi_n3d",
@@ -196,7 +182,7 @@
           "y": 12,
           "w": 175,
           "h": 92,
-          "bind": { "source": "analysis.noise3d.total", "metric": "noise3d_total" }
+          "bind": {"source":"analysis.noise3d.total"}
         },
         {
           "id": "p2d",
@@ -239,7 +225,7 @@
           "y": 16,
           "w": 160,
           "h": 44,
-          "bind": { "command": "step.run", "args": { "step_id": "hm615_drift_replay" }, "action": "step", "step_id": "hm615_drift_replay" }
+          "bind": {"command":"step.run","args":{"step_id":"hm615_drift_replay"}}
         },
         {
           "id": "btn_py",
@@ -249,7 +235,7 @@
           "y": 16,
           "w": 150,
           "h": 44,
-          "bind": { "command": "python.script", "args": { "code": "" }, "action": "python_script", "code": "" }
+          "bind": {"command":"python.script","args":{"code":""}}
         },
         {
           "id": "btn_stop",
@@ -259,7 +245,7 @@
           "y": 16,
           "w": 110,
           "h": 44,
-          "bind": { "command": "runner.stop", "args": {}, "action": "stop" }
+          "bind": {"command":"runner.stop","args":{}}
         },
         {
           "id": "p2d_off",

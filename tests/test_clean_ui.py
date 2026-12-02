@@ -151,10 +151,10 @@ def test_design_canvas_layout_and_mode_switch(monkeypatch):
     app = QApplication.instance() or QApplication(["test"])
     canvas = DesignCanvas()
     canvas.add_item(
-        {"id": "b1", "kind": "button", "title": "测试按钮", "x": 40, "y": 50, "w": 160, "h": 50, "bind": {"action": "stop"}}
+        {"id": "b1", "kind": "button", "title": "测试按钮", "x": 40, "y": 50, "w": 160, "h": 50, "bind": {"command": "runner.stop", "args": {}}}
     )
     exported = canvas.export_layout()
-    assert len(exported) == 1 and exported[0]["x"] == 40 and exported[0]["bind"]["action"] == "stop"
+    assert len(exported) == 1 and exported[0]["x"] == 40 and exported[0]["bind"]["command"] == "runner.stop"
 
     canvas.set_design_mode(False)
     assert canvas._design_mode is False
@@ -191,11 +191,11 @@ def test_reference_canvas_config_loads_without_power_policy(monkeypatch):
     assert "D:\\" not in raw_text and "C:\\" not in raw_text
     assert '"power_policy"' not in raw_text
 
-    win = create_clean_window(StepRegistry(), station_config=_sample_station_config(), station_controller=_FakeStationController())
+    win = create_clean_window(StepRegistry(), station_config=_sample_station_config(), station_controller=_FakeStationController(), design_mode=True)
     win.load_layout_file(cfg_path)
-    assert win._active_role == "rd_debug"
+    assert win._trusted_role == "rd_debug"
     assert win.tab_widget.count() == 3
-    assert any((it.spec.get("bind") or {}).get("action") == "station_custom_power" for it in win.all_items())
+    assert any((it.spec.get("bind") or {}).get("command") == "power.custom" for it in win.all_items())
     win.close()
     app.processEvents()
 
@@ -212,13 +212,13 @@ def test_bounded_single_slot_preview_drops_stale_frames(monkeypatch):
 
     worker.frame_available.connect(_on_avail)
     for idx in range(50):
-        worker.push_frame(np.full((4, 4), idx, dtype=np.uint16))
+        worker.push_image("capture.latest_raw", np.full((4, 4), idx, dtype=np.uint16))
 
     assert signals == 1
     assert worker.dropped_preview_frames == 49
-    latest = worker.take_frame()
+    latest = worker.take_images().get("capture.latest_raw")
     assert latest is not None and int(latest[0, 0]) == 49
-    assert worker.take_frame() is None
+    assert worker.take_images() == {}
 
 
 def test_clean_window_station_lifecycle_and_interlock_reason(monkeypatch):
@@ -269,13 +269,13 @@ def test_clean_window_station_lifecycle_and_interlock_reason(monkeypatch):
     assert "请先连接制冷机和探测器两路电源" in win.lbl_interlock.text()
 
     # Custom power button, completion readback log, & per-device disconnect
-    custom_item = next(it for it in win.canvas.items if it.spec["kind"] == "button")
-    custom_item.spec["bind"] = {"action": "station_custom_power", "role": "cooler", "enabled": True}
+    custom_item = next(it for it in win.all_items() if it.spec["kind"] == "button")
+    custom_item.spec["bind"] = {"command": "power.enable", "args": {"role": "cooler", "enabled": True}}
     win._on_canvas_action(custom_item)
     assert ("set_power_output", "cooler_udp6730", 1, True) in ctrl.calls
 
     ctrl.completed.emit("set_power_output", {"output_enabled": True, "measured_v": 12.0, "measured_a": 0.23})
-    log_items = [it for it in win.canvas.items if it.spec["kind"] == "log"]
+    log_items = [it for it in win.all_items() if it.spec["kind"] == "log"]
     assert any("ON 12.00V / 0.230A" in it.log_box.toPlainText() for it in log_items)
 
     win._disconnect_station()
@@ -294,7 +294,12 @@ def test_direct_power_off_requires_explicit_confirmation(monkeypatch):
     win = create_clean_window(StepRegistry(), station_config=_sample_station_config(), station_controller=ctrl)
 
     monkeypatch.setattr(QMessageBox, "question", lambda *a, **kw: QMessageBox.StandardButton.No)
-    btn_off = next(it for it in win.canvas.items if (it.spec.get("bind") or {}).get("action") == "station_detector_off")
+    btn_off = next(
+        it for it in win.all_items()
+        if (it.spec.get("bind") or {}).get("command") == "power.enable"
+        and ((it.spec.get("bind") or {}).get("args") or {}).get("role") == "detector"
+        and ((it.spec.get("bind") or {}).get("args") or {}).get("enabled") is False
+    )
     win._on_canvas_action(btn_off)
     assert ("set_power_output", "detector_dp100", 1, False) not in ctrl.calls
 
@@ -327,11 +332,11 @@ def test_detector_actions_and_capture_configuration_fence(monkeypatch):
     assert len(caps) == 1
     cap = caps[0]
 
-    btn_tint = next(it for it in win.canvas.items if it.spec["kind"] == "button")
-    btn_tint.spec["bind"] = {"action": "detector_set_tint", "integration_us": 2500.0, "frame_hz": 50.0, "empty_us": 300.0}
+    btn_tint = next(it for it in win.all_items() if it.spec["kind"] == "button")
+    btn_tint.spec["bind"] = {"command": "detector.set_timing", "args": {"integration_us": 2500, "frame_hz": 50, "empty_us": 300}}
     win._on_canvas_action(btn_tint)
     assert ("set_configuration_active", True) in cap.calls
-    assert ("detector_set_tint", 2500.0, 50.0, 300.0) in ctrl.calls
+    assert ("detector_set_tint", 2500, 50, 300) in ctrl.calls
 
     ctrl.completed.emit("detector_set_tint", None)
     assert ("set_configuration_active", False) in cap.calls
@@ -403,7 +408,7 @@ def test_capture_preview_batch_and_native_release_gate(monkeypatch, tmp_path):
 def test_multipage_tabs_save_load_and_menu_statusbar(monkeypatch, tmp_path):
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     app = QApplication.instance() or QApplication(["test"])
-    win = create_clean_window(StepRegistry(), station_config=_sample_station_config(), station_controller=_FakeStationController())
+    win = create_clean_window(StepRegistry(), station_config=_sample_station_config(), station_controller=_FakeStationController(), design_mode=True)
 
     assert win.tab_widget.count() == 3
     menus = [a.text() for a in win.menuBar().actions()]
@@ -432,7 +437,7 @@ def test_multipage_tabs_save_load_and_menu_statusbar(monkeypatch, tmp_path):
 def test_hidden_tab_plot2d_skips_redraw_until_visible(monkeypatch):
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     app = QApplication.instance() or QApplication(["test"])
-    win = create_clean_window(StepRegistry(), station_config=_sample_station_config(), station_controller=_FakeStationController())
+    win = create_clean_window(StepRegistry(), station_config=_sample_station_config(), station_controller=_FakeStationController(), design_mode=True)
 
     # Active tab is Page 0 (power_init); Page 1 (live_imaging) holds p2d
     win.tab_widget.setCurrentIndex(0)
@@ -464,44 +469,44 @@ def test_hidden_tab_plot2d_skips_redraw_until_visible(monkeypatch):
 def test_runtime_mode_hides_all_designer_chrome_and_switches_profiles(monkeypatch):
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     app = QApplication.instance() or QApplication(["test"])
-    win = create_clean_window(StepRegistry(), station_config=_sample_station_config(), station_controller=_FakeStationController())
+    win = create_clean_window(StepRegistry(), station_config=_sample_station_config(), station_controller=_FakeStationController(), design_mode=False)
 
-    # Default startup is clean Runtime Mode
+    # Default startup is clean Operator Runner Mode
     assert win._design_mode_active is False
+    assert win._trusted_role == "operator"
     assert win.toolbox.isHidden()
     assert win.prop_box.isHidden()
     assert win.design_toolbar.isHidden()
     assert win._tab_corner.isHidden()
-    assert win.act_design_mode.isChecked() is False
+    assert win.act_design_mode.isEnabled() is False
 
-    # Entering Design Mode reveals all 4 designer chrome widgets
-    win.set_design_mode(True)
-    assert win._design_mode_active is True
-    assert not win.toolbox.isHidden()
-    assert not win.prop_box.isHidden()
-    assert not win.design_toolbar.isHidden()
-    assert not win._tab_corner.isHidden()
-    assert win.act_design_mode.isChecked() is True
-
-    # Exiting Design Mode hides them again
-    win.set_design_mode(False)
-    assert win.toolbox.isHidden()
-    assert win.prop_box.isHidden()
-    assert win.design_toolbar.isHidden()
-    assert win._tab_corner.isHidden()
-
-    # Switching to Operator profile loads 2 clean pages with no R&D clutter
-    win.load_builtin_profile("tc002a_operator.json")
-    assert win.tab_widget.count() == 2
-    actions = {(it.spec.get("bind") or {}).get("action") for it in win.all_items()}
-    assert "station_custom_power" not in actions
-    assert "serial_cmd" not in actions
-    assert "python_script" not in actions
-
-    # Switching back to R&D profile restores 3 pages
+    # Operator cannot self-elevate to Design Mode even by loading an R&D layout
     win.load_builtin_profile("tc002a_rd_default.json")
-    assert win.tab_widget.count() == 3
+    assert win._trusted_role == "operator"
+    win.set_design_mode(True)
+    assert win._design_mode_active is False
     win.close()
+    app.processEvents()
+
+    # Designer startup (design_mode=True) unlocks designer chrome and profile switching
+    dwin = create_clean_window(StepRegistry(), station_config=_sample_station_config(), station_controller=_FakeStationController(), design_mode=True)
+    assert dwin._design_mode_active is True
+    assert dwin._trusted_role == "rd_debug"
+    assert not dwin.toolbox.isHidden()
+    assert not dwin.prop_box.isHidden()
+    assert not dwin.design_toolbar.isHidden()
+    assert not dwin._tab_corner.isHidden()
+
+    dwin.load_builtin_profile("tc002a_operator.json")
+    assert dwin.tab_widget.count() == 2
+    commands = {(it.spec.get("bind") or {}).get("command") for it in dwin.all_items()}
+    assert "power.custom" not in commands
+    assert "serial.cmd" not in commands
+    assert "python.script" not in commands
+
+    dwin.load_builtin_profile("tc002a_rd_default.json")
+    assert dwin.tab_widget.count() == 3
+    dwin.close()
     app.processEvents()
 
 
@@ -605,9 +610,8 @@ def test_step_worker_cancelled_terminal_state_and_operator_role_gate(monkeypatch
     worker.run()
     assert statuses == ["CANCELLED"]
 
-    win = create_clean_window(StepRegistry(), station_config=_sample_station_config(), station_controller=_FakeStationController())
-    win.load_builtin_profile("tc002a_operator.json")
-    assert win._active_role == "operator"
+    win = create_clean_window(StepRegistry(), station_config=_sample_station_config(), station_controller=_FakeStationController(), design_mode=False)
+    assert win._trusted_role == "operator"
     win.canvas.add_item(
         {
             "id": "sneaky_py",
@@ -652,12 +656,12 @@ def test_step_worker_cancelled_terminal_state_and_operator_role_gate(monkeypatch
     app.processEvents()
 
 
-def test_builtin_profiles_all_bindings_valid_and_hidden_plot1d_deferred(monkeypatch):
-    from irworkbench.runtime import resolve_command_binding, resolve_kpi_source, resolve_plot1d_binding
+def test_builtin_profiles_all_bindings_valid_and_designer_roundtrip(monkeypatch, tmp_path):
+    from irworkbench.runtime import CommandSpec, ParamSpec, resolve_command_binding, resolve_kpi_source, resolve_plot1d_binding, validate_layout_schema
 
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     app = QApplication.instance() or QApplication(["test"])
-    win = create_clean_window(StepRegistry(), station_config=_sample_station_config(), station_controller=_FakeStationController())
+    win = create_clean_window(StepRegistry(), station_config=_sample_station_config(), station_controller=_FakeStationController(), design_mode=True)
 
     for profile in ("tc002a_operator.json", "tc002a_rd_default.json"):
         win.load_builtin_profile(profile)
@@ -674,24 +678,244 @@ def test_builtin_profiles_all_bindings_valid_and_hidden_plot1d_deferred(monkeypa
                 x_key, series = resolve_plot1d_binding(bind)
                 assert x_key == "run.ordinal" and len(series) >= 1
 
-        # append_point works without error and updates KPIs while deferring hidden Plot1D redraw
         win.tab_widget.setCurrentIndex(0)
         win.append_point({"ordinal": 1, "mean_dn": 4321.5, "noise3d_total": 1.75, "noise3d_t": 1.1, "temporal_noise_dn": 0.9})
         kpi_mean = next(it for it in win.all_items() if it.spec["id"] == "kpi_mean")
         assert kpi_mean.kpi_val.text() == "4321.5"
 
-    # Empty KPI bind does not crash append_point, and _apply_props_to_selected clears stale command/source
-    win.load_builtin_profile("tc002a_rd_default.json")
-    win.set_design_mode(True)
-    win.canvas.add_item({"id": "empty_kpi", "kind": "kpi", "title": "Empty", "x": 10, "y": 10, "w": 80, "h": 50, "bind": {}})
-    win.append_point({"ordinal": 2, "mean_dn": 5000.0})
+    # P0 Designer round-trip: dynamic command & args survive title edit + save + reload losslessly
+    win.command_registry.register(
+        CommandSpec("blackbody.set_target", "设置黑体温度", params=(ParamSpec("temp_c", "float", default=25.0, unit="°C"),)),
+        lambda _a: None,
+    )
+    win.canvas.add_item({"id": "bb_btn", "kind": "button", "title": "黑体 35C", "x": 10, "y": 10, "w": 120, "h": 40, "bind": {"command": "blackbody.set_target", "args": {"temp_c": 35.0}}})
+    bb_btn = next(it for it in win.canvas.items if it.spec["id"] == "bb_btn")
+    win.canvas._on_select(bb_btn)
+    win.prop_box.ed_title.setText("黑体目标 35°C")
+    win.prop_box.ed_title.editingFinished.emit()
+    saved = tmp_path / "roundtrip.json"
+    win.save_layout_file(saved)
+    win.load_layout_file(saved)
+    reloaded = next(it for it in win.all_items() if it.spec["id"] == "bb_btn")
+    assert reloaded.spec["title"] == "黑体目标 35°C"
+    assert reloaded.spec["bind"] == {"command": "blackbody.set_target", "args": {"temp_c": 35.0}}
 
-    btn_conn = next(it for it in win.all_items() if it.spec["id"] == "btn_connect")
-    win.canvas._on_select(btn_conn)
-    idx = win.cmb_action.findText("detector_open")
-    win.cmb_action.setCurrentIndex(idx)
-    assert "command" not in btn_conn.spec["bind"]
-    assert resolve_command_binding(btn_conn.spec["bind"])[0] == "detector.open"
+    # P1 Strict schema validation rejects duplicate IDs & unknown commands
+    import pytest
+    from irworkbench.runtime import BindingValidationError
+    with pytest.raises(BindingValidationError):
+        validate_layout_schema([{"id": "dup", "kind": "kpi", "bind": {"source": "analysis.mean_dn"}}, {"id": "dup", "kind": "kpi", "bind": {"source": "analysis.mean_dn"}}], win.command_registry)
+    with pytest.raises(BindingValidationError):
+        validate_layout_schema([{"id": "bad_cmd", "kind": "button", "bind": {"command": "no.such.cmd"}}], win.command_registry)
 
+    win.close()
+    app.processEvents()
+
+
+def test_p0_int_timing_contract_state_binding_strict_x_and_async_close(monkeypatch):
+    import threading
+    import time
+    from irworkbench.runtime import BindingValidationError
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication(["test"])
+    ctrl = _FakeStationController()
+    win = create_clean_window(StepRegistry(), station_config=_sample_station_config(), station_controller=ctrl, design_mode=False)
+
+    # P0 int timing contract: validate_args produces strict ints accepted by Detector._integer
+    args = win.command_registry.validate_args("detector.set_timing", {"integration_us": 5000, "frame_hz": 50, "empty_us": 200})
+    assert all(type(args[k]) is int for k in ("integration_us", "frame_hz", "empty_us"))
+    import pytest
+    with pytest.raises(BindingValidationError):
+        win.command_registry.validate_args("detector.set_timing", {"integration_us": 5000.5, "frame_hz": 50, "empty_us": 200})
+
+    # P1 State binding: capture.acquire disabled & rejected until capability is True
+    acq_btn = next(it for it in win.all_items() if (it.spec.get("bind") or {}).get("command") == "capture.acquire")
+    assert acq_btn.inner_widget.isEnabled() is False
+    with pytest.raises(RuntimeError):
+        win.command_registry.execute("capture.acquire", {}, role="rd_debug", state_provider=win.data_store.get_state)
+
+    # P1 Strict x_key no-fallback & cross-run clear_run_data
+    win.load_pages([
+        {"id": "p", "title": "P", "widgets": [
+            {"id": "p1d_elapsed", "kind": "plot1d", "title": "Elapsed", "x": 10, "y": 10, "w": 200, "h": 150, "bind": {"x": "run.elapsed_s", "series": [{"y": "analysis.noise3d.total", "label": "Δtotal"}]}},
+            {"id": "kpi_m", "kind": "kpi", "title": "M", "x": 220, "y": 10, "w": 100, "h": 60, "bind": {"source": "analysis.noise3d.total"}},
+        ]}
+    ])
+    win.append_point({"ordinal": 1, "noise3d_total": 2.5})
+    p1d_el = next(it for it in win.all_items() if it.spec["id"] == "p1d_elapsed")
+    assert p1d_el.plot1d.getAllCurves() == []
+    win.data_store.clear_run_data("next_run")
+    assert win.data_store.get_scalar("analysis.noise3d.total") is None
+
+    # P0 Async closeEvent waits for blocking _StepWorker instead of dropping running QThread
+    gate = threading.Event()
+    class _BlockingStep(TestStep):
+        step_id = "blocking_step"
+        name = "Blocking"
+        def run(self, ctx: StepContext, params: dict) -> dict:
+            while not ctx.is_stopped():
+                time.sleep(0.02)
+            gate.wait(2.0)
+            return {}
+
+    win._start_worker(_BlockingStep(), {})
+    win.show()
+    win.close()
+    assert win._closing is True
+    assert win._close_confirmed is False
+    assert win._thread is not None and win._thread.isRunning()
+    gate.set()
+    for _ in range(50):
+        app.processEvents()
+        if win._close_confirmed:
+            break
+        time.sleep(0.02)
+    assert win._close_confirmed is True
+    assert win._thread is None
+
+
+def test_r1_r2_adversarial_fixes(monkeypatch, tmp_path):
+    import dataclasses
+    import time
+    import pytest
+    from irworkbench.runtime import (
+        BindingValidationError,
+        CommandSpec,
+        DataStore,
+        ParamSpec,
+        validate_layout_schema,
+    )
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication(["test"])
+
+    # F2: strict schema validation rejects malformed pages/widgets/kind/bind
+    for bad in (
+        {"pages": ["not-a-dict"]},
+        {"pages": [{"id": "p", "widgets": "not-a-list"}]},
+        [{"id": "x", "kind": "unknown_widget", "bind": {}}],
+        [{"id": "x", "kind": "kpi", "bind": "not-a-dict"}],
+    ):
+        with pytest.raises(BindingValidationError):
+            validate_layout_schema(bad)
+
+    # F3 & F4: DataStore NaN/inf invalidation, stale run_id rejection, and clear_run_data analysis.* image cleanup
+    ds = DataStore()
+    ds.clear_run_data("run_a")
+    s_nan = ds.publish_scalar("analysis.mean_dn", float("nan"), run_id="run_a")
+    assert s_nan.quality == "invalid"
+    assert ds.get_scalar("analysis.mean_dn") is None
+    ds.publish_scalar("analysis.mean_dn", 123.0, run_id="run_a")
+    s_stale = ds.publish_scalar("analysis.mean_dn", 999.0, run_id="old_run")
+    assert s_stale.quality == "stale"
+    assert ds.get_scalar("analysis.mean_dn") == 123.0
+    ds.publish_image("analysis.org.mean_map", np.ones((2, 2), dtype=np.float32))
+    ds.publish_image("capture.latest_raw", np.ones((2, 2), dtype=np.uint16))
+    ds.clear_run_data("run_b")
+    assert ds.get_image("analysis.org.mean_map")[1] is None
+    assert ds.get_image("capture.latest_raw")[1] is not None
+
+    # V2-06: explicit None arg raises BindingValidationError instead of falling back to default
+    ctrl = _FakeStationController()
+    win = create_clean_window(StepRegistry(), station_config=_sample_station_config(), station_controller=ctrl, design_mode=True)
+    with pytest.raises(BindingValidationError):
+        win.command_registry.validate_args("detector.set_timing", {"integration_us": None, "frame_hz": 50, "empty_us": 200})
+
+    # F1: PropertyInspector preserves untouched args (high-precision float, large int, None, extra keys)
+    win.command_registry.register(
+        CommandSpec(
+            "test.roundtrip",
+            "Test Roundtrip",
+            params=(
+                ParamSpec("fine", "float", default=0.1),
+                ParamSpec("big", "int", default=1),
+                ParamSpec("opt", "str", default="x"),
+            ),
+        ),
+        lambda **_kw: None,
+    )
+    orig_bind = {"command": "test.roundtrip", "args": {"fine": 0.123456789, "big": 2500000, "opt": None, "extra": {"k": 1}}}
+    win.load_pages([{"id": "p", "title": "P", "widgets": [{"id": "b1", "kind": "button", "title": "Old", "x": 10, "y": 10, "w": 100, "h": 40, "bind": dict(orig_bind)}]}])
+    item = win.all_items()[0]
+    win.canvas._on_select(item)
+    win.prop_box.ed_title.setText("New Title")
+    win.prop_box.ed_title.editingFinished.emit()
+    assert item.spec["title"] == "New Title"
+    assert item.spec["bind"]["args"] == orig_bind["args"]
+
+    # F5: generic value row with bind={"x": "run.elapsed_s"} strictly uses px_key
+    win.load_pages([{"id": "p", "title": "P", "widgets": [{"id": "p1d", "kind": "plot1d", "title": "G", "x": 10, "y": 10, "w": 200, "h": 150, "bind": {"x": "run.elapsed_s"}}]}])
+    win.append_point({"ordinal": 1, "source": "custom.m", "value": 42.0})
+    p1d = next(it for it in win.all_items() if it.spec["id"] == "p1d")
+    assert p1d.plot1d.getAllCurves() == []
+    win.append_point({"ordinal": 2, "elapsed_s": 1.5, "source": "custom.m", "value": 43.0})
+    assert len(p1d.plot1d.getAllCurves()) == 1
+
+    # V2-05 & V2-07: raw_replay allows capture.acquire without live power; fx3+power blocks when state is None; operator disables rd_debug
+    base_cfg = _sample_station_config()
+    cfg_replay = dataclasses.replace(base_cfg, capture=dataclasses.replace(base_cfg.capture, backend="raw_replay"))
+    win_op = create_clean_window(StepRegistry(), station_config=cfg_replay, station_controller=ctrl, design_mode=False)
+    win_op.load_pages([
+        {"id": "p", "title": "P", "widgets": [
+            {"id": "btn_acq", "kind": "button", "title": "Acq", "x": 10, "y": 10, "w": 100, "h": 40, "bind": {"command": "capture.acquire", "args": {}}},
+            {"id": "btn_dbg", "kind": "button", "title": "Dbg", "x": 120, "y": 10, "w": 100, "h": 40, "bind": {"command": "serial.cmd", "args": {"serial_cmd": "VER?"}}},
+        ]}
+    ], layout_id="tc002a_operator")
+    win_op.capture_controller = object()
+    win_op._capture_ready = True
+    win_op._last_station_state = None
+    win_op._trusted_role = "operator"
+    win_op._sync_capabilities()
+    btn_acq = next(it for it in win_op.all_items() if it.spec["id"] == "btn_acq")
+    btn_dbg = next(it for it in win_op.all_items() if it.spec["id"] == "btn_dbg")
+    assert btn_acq.inner_widget.isEnabled() is True
+    assert btn_dbg.inner_widget.isEnabled() is False
+
+    win_op.station_config = _sample_station_config()
+    win_op._sync_capabilities()
+    assert btn_acq.inner_widget.isEnabled() is False
+
+    # V2-04: BaseException in _StepWorker finishes cleanly
+    class _BaseExc(BaseException):
+        pass
+
+    class _BaseExcStep(TestStep):
+        step_id = "base_exc_step"
+        name = "BaseExc"
+        def run(self, ctx: StepContext, params: dict) -> dict:
+            raise _BaseExc("fatal-non-exception")
+
+    win_op._start_worker(_BaseExcStep(), {})
+    for _ in range(50):
+        app.processEvents()
+        if win_op._thread is None:
+            break
+        time.sleep(0.02)
+    assert win_op._thread is None
+    assert "ERROR" in win_op.lbl_status.text()
+
+    # V2-01 & V2-03: in-flight detector close delays confirmation and disables buttons immediately
+    win_op._detector_fenced = True
+    win_op.capture_controller = None
+    win_op.show()
+    win_op.close()
+    assert win_op._closing is True
+    assert win_op._close_confirmed is False
+    assert btn_acq.inner_widget.isEnabled() is False
+    ctrl.completed.emit("detector_set_timing", {})
+    app.processEvents()
+    assert win_op._close_confirmed is True
+
+    # V2-02: unknown capture release exits cleanly without calling guarded station_controller.close()
+    ctrl2 = _FakeStationController()
+    ctrl2.calls.clear()
+    win_unk = create_clean_window(StepRegistry(), station_config=_sample_station_config(), station_controller=ctrl2, design_mode=False)
+    win_unk._owns_controller = True
+    win_unk._capture_release_unknown = True
+    win_unk.show()
+    win_unk.close()
+    app.processEvents()
+    assert ("close",) not in ctrl2.calls
     win.close()
     app.processEvents()

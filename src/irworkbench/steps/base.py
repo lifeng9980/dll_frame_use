@@ -18,8 +18,7 @@ class StepContext:
     sdk_prefix: Path | None = None
     vars: dict[str, Any] = field(default_factory=dict)
     history: list[dict[str, Any]] = field(default_factory=list)
-    on_frame: Callable[[Any], None] = lambda _img: None
-    on_image: Callable[[str, Any], None] | None = None
+    publish_image: Callable[[str, Any], None] = lambda _src, _img: None
     on_point: Callable[[dict[str, Any]], None] = lambda _row: None
     on_log: Callable[[str], None] = lambda _msg: None
     on_progress: Callable[[int, int], None] = lambda _cur, _tot: None

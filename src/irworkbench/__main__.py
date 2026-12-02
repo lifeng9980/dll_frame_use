@@ -7,7 +7,8 @@ from collections.abc import Sequence
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="IR Research Workbench")
     parser.add_argument("--smoke", action="store_true", help="Show the window and exit after startup")
-    parser.add_argument("--design", action="store_true", help="Start directly in engineering design mode")
+    parser.add_argument("--design", action="store_true", help="Start in engineering Designer mode (R&D)")
+    parser.add_argument("--run", nargs="?", const="", default=None, help="Start in Runner mode (optional layout JSON path)")
     parser.add_argument("--legacy-window", action="store_true", help="Open the previous monolithic window")
     args = parser.parse_args(argv)
 
@@ -21,7 +22,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         window = create_window()
     else:
         from .gui.clean_window import create_clean_window
-        window = create_clean_window(design_mode=args.design)
+        design_mode = bool(args.design and args.run is None)
+        window = create_clean_window(design_mode=design_mode)
+        if args.run:
+            window.load_layout_file(args.run)
     window.show()
     if args.smoke:
         QTimer.singleShot(0, application.quit)

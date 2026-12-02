@@ -14,93 +14,22 @@ _DEFAULT_PLOT1D_SERIES: tuple[dict[str, str], ...] = (
     {"y": "analysis.temporal_noise_dn", "label": "TN"},
 )
 
-_LEGACY_KPI_METRIC_MAP: dict[str, str] = {
-    "mean_dn": "analysis.mean_dn",
-    "noise3d_total": "analysis.noise3d.total",
-    "noise3d_t": "analysis.noise3d.temporal",
-    "temporal_noise_dn": "analysis.temporal_noise_dn",
-}
-
 
 def resolve_command_binding(
     bind: Mapping[str, Any] | None,
 ) -> tuple[str, dict[str, Any]]:
-    """Resolve declarative or legacy action binding into (command_id, args)."""
-    if not isinstance(bind, Mapping) or not bind:
-        raise BindingValidationError("Command binding must be a non-empty mapping")
-
-    if "command" in bind and bind["command"]:
-        command_id = str(bind["command"])
-        raw_args = bind.get("args")
-        if raw_args is None:
-            return (command_id, {})
-        if not isinstance(raw_args, Mapping):
-            raise BindingValidationError(
-                f"Binding 'args' for command {command_id!r} must be a mapping"
-            )
-        return (command_id, dict(raw_args))
-
-    action = bind.get("action")
-    if not action:
+    """Resolve pure declarative command binding {'command': str, 'args': dict}."""
+    if not isinstance(bind, Mapping) or not bind.get("command"):
+        raise BindingValidationError("Command binding must contain non-empty 'command'")
+    command_id = str(bind["command"])
+    raw_args = bind.get("args")
+    if raw_args is None:
+        return (command_id, {})
+    if not isinstance(raw_args, Mapping):
         raise BindingValidationError(
-            "Command binding must contain 'command' or 'action'"
+            f"Binding 'args' for command {command_id!r} must be a mapping"
         )
-    action_str = str(action)
-
-    static_map: dict[str, tuple[str, dict[str, Any]]] = {
-        "station_connect_all": ("station.connect_all", {}),
-        "station_disconnect_all": ("station.disconnect_all", {}),
-        "station_cooler_on": ("power.enable", {"role": "cooler", "enabled": True}),
-        "station_cooler_off": ("power.enable", {"role": "cooler", "enabled": False}),
-        "station_detector_on": ("power.enable", {"role": "detector", "enabled": True}),
-        "station_detector_off": (
-            "power.enable",
-            {"role": "detector", "enabled": False},
-        ),
-        "detector_open": ("detector.open", {}),
-        "detector_initialize": ("detector.initialize", {}),
-        "detector_close": ("detector.close", {}),
-        "capture_start_preview": ("capture.start_preview", {}),
-        "capture_stop_preview": ("capture.stop_preview", {}),
-        "capture_acquire_batch": ("capture.acquire", {}),
-        "stop": ("runner.stop", {}),
-    }
-    if action_str in static_map:
-        cmd, args = static_map[action_str]
-        return (cmd, dict(args))
-
-    if action_str == "station_custom_power":
-        return (
-            "power.custom",
-            {
-                "role": bind.get("role", "detector"),
-                "enabled": bool(bind.get("enabled", True)),
-            },
-        )
-    if action_str == "detector_set_tint":
-        return (
-            "detector.set_timing",
-            {
-                "integration_us": float(bind.get("integration_us", 1000.0)),
-                "frame_hz": float(bind.get("frame_hz", 50.0)),
-                "empty_us": float(bind.get("empty_us", 200.0)),
-            },
-        )
-    if action_str == "detector_set_gpol":
-        return ("detector.set_gpol", {"gpol_v": float(bind.get("gpol_v", 3.0))})
-    if action_str == "detector_set_phase":
-        return ("detector.set_phase", {"phase_ns": float(bind.get("phase_ns", 0.0))})
-    if action_str == "python_script":
-        return ("python.script", {"code": str(bind.get("code", ""))})
-    if action_str == "serial_cmd":
-        return ("serial.cmd", {"serial_cmd": str(bind.get("serial_cmd", ""))})
-    if action_str == "step":
-        return (
-            "step.run",
-            {"step_id": str(bind.get("step_id") or "hm615_drift_replay")},
-        )
-
-    raise BindingValidationError(f"Unknown legacy binding action: {action_str!r}")
+    return (command_id, dict(raw_args))
 
 
 def resolve_plot2d_source(bind: Mapping[str, Any] | None) -> str:
@@ -113,46 +42,93 @@ def resolve_plot2d_source(bind: Mapping[str, Any] | None) -> str:
 def resolve_plot1d_binding(
     bind: Mapping[str, Any] | None,
 ) -> tuple[str, list[dict[str, str]]]:
-    """Resolve 1D trend plot (x_key, series_list) from binding config."""
-    x_key = _DEFAULT_PLOT1D_X_KEY
-    series_list = [dict(item) for item in _DEFAULT_PLOT1D_SERIES]
-
+    """Resolve 1D trend plot (x_key, series_list) from declarative binding config."""
+    if not bind:
+        return (_DEFAULT_PLOT1D_X_KEY, [dict(item) for item in _DEFAULT_PLOT1D_SERIES])
     if not isinstance(bind, Mapping):
-        return (x_key, series_list)
+        raise BindingValidationError("Plot1D binding must be a mapping")
 
-    if bind.get("x"):
-        x_key = str(bind["x"])
-
+    x_key = str(bind["x"]) if bind.get("x") else _DEFAULT_PLOT1D_X_KEY
     raw_series = bind.get("series")
-    if isinstance(raw_series, Sequence) and not isinstance(raw_series, (str, bytes)):
-        parsed: list[dict[str, str]] = []
-        for entry in raw_series:
-            if not isinstance(entry, Mapping) or not entry.get("y"):
-                raise BindingValidationError(
-                    "Each plot1d series entry must be a mapping with 'y'"
-                )
-            y_key = str(entry["y"])
-            label = str(entry.get("label") or y_key)
-            parsed.append({"y": y_key, "label": label})
-        if parsed:
-            series_list = parsed
+    if raw_series is None:
+        return (x_key, [dict(item) for item in _DEFAULT_PLOT1D_SERIES])
+    if not isinstance(raw_series, Sequence) or isinstance(raw_series, (str, bytes)):
+        raise BindingValidationError("Plot1D 'series' must be a sequence of mappings")
 
-    return (x_key, series_list)
+    parsed: list[dict[str, str]] = []
+    for entry in raw_series:
+        if not isinstance(entry, Mapping) or not entry.get("y"):
+            raise BindingValidationError(
+                "Each plot1d series entry must be a mapping with 'y'"
+            )
+        y_key = str(entry["y"])
+        label = str(entry.get("label") or y_key)
+        parsed.append({"y": y_key, "label": label})
+    if not parsed:
+        raise BindingValidationError("Plot1D 'series' must not be empty")
+    return (x_key, parsed)
 
 
 def resolve_kpi_source(bind: Mapping[str, Any] | None) -> str:
-    """Resolve KPI scalar source ID from declarative 'source' or legacy 'metric'."""
-    if not isinstance(bind, Mapping) or not bind:
-        raise BindingValidationError("KPI binding must be a non-empty mapping")
+    """Resolve KPI scalar source ID from declarative {'source': str}."""
+    if not isinstance(bind, Mapping) or not bind.get("source"):
+        raise BindingValidationError("KPI binding must contain non-empty 'source'")
+    return str(bind["source"])
 
-    if bind.get("source"):
-        return str(bind["source"])
 
-    metric = bind.get("metric")
-    if metric:
-        metric_str = str(metric)
-        if metric_str in _LEGACY_KPI_METRIC_MAP:
-            return _LEGACY_KPI_METRIC_MAP[metric_str]
-        raise BindingValidationError(f"Unknown legacy KPI metric: {metric_str!r}")
+_VALID_WIDGET_KINDS = frozenset({"button", "kpi", "plot1d", "plot2d", "log"})
 
-    raise BindingValidationError("KPI binding must contain 'source' or 'metric'")
+
+def validate_layout_schema(data: Any, command_registry: Any | None = None) -> None:
+    """Validate layout JSON structure, unique widget IDs, and declarative bindings."""
+    if isinstance(data, Mapping) and "pages" in data:
+        pages = data["pages"]
+        if not isinstance(pages, Sequence) or isinstance(pages, (str, bytes)):
+            raise BindingValidationError("Layout 'pages' must be a list")
+        widgets_iter: list[Any] = []
+        for p in pages:
+            if not isinstance(p, Mapping):
+                raise BindingValidationError("Each layout page must be a mapping")
+            raw_w = p.get("widgets")
+            if not isinstance(raw_w, Sequence) or isinstance(raw_w, (str, bytes)):
+                raise BindingValidationError("Each page 'widgets' must be a list")
+            widgets_iter.extend(raw_w)
+    elif isinstance(data, Mapping) and "widgets" in data:
+        raw_w = data["widgets"]
+        if not isinstance(raw_w, Sequence) or isinstance(raw_w, (str, bytes)):
+            raise BindingValidationError("Layout 'widgets' must be a list")
+        widgets_iter = list(raw_w)
+    elif isinstance(data, Sequence) and not isinstance(data, (str, bytes)):
+        widgets_iter = list(data)
+    else:
+        raise BindingValidationError("Unsupported layout schema")
+
+    seen_ids: set[str] = set()
+    for w in widgets_iter:
+        if not isinstance(w, Mapping):
+            raise BindingValidationError("Each widget must be a mapping")
+        wid = str(w.get("id") or "")
+        if not wid:
+            raise BindingValidationError("Widget 'id' must be non-empty")
+        if wid in seen_ids:
+            raise BindingValidationError(f"Duplicate widget id: {wid!r}")
+        seen_ids.add(wid)
+
+        kind = str(w.get("kind") or "")
+        if kind not in _VALID_WIDGET_KINDS:
+            raise BindingValidationError(f"Unsupported widget kind: {kind!r}")
+        raw_bind = w.get("bind")
+        if raw_bind is not None and not isinstance(raw_bind, Mapping):
+            raise BindingValidationError(f"Widget {wid!r} 'bind' must be a mapping")
+        bind = raw_bind or {}
+        if kind == "button":
+            cmd_id, args = resolve_command_binding(bind)
+            if command_registry is not None:
+                command_registry.validate_args(cmd_id, args)
+        elif kind == "kpi":
+            if bind:
+                resolve_kpi_source(bind)
+        elif kind == "plot1d":
+            resolve_plot1d_binding(bind)
+        elif kind == "plot2d":
+            resolve_plot2d_source(bind)

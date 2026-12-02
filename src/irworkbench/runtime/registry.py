@@ -116,7 +116,11 @@ class CommandRegistry:
 
         validated: dict[str, Any] = dict(raw)
         for param in spec.params:
-            if param.name in raw and raw[param.name] is not None:
+            if param.name in raw:
+                if raw[param.name] is None:
+                    raise BindingValidationError(
+                        f"Parameter {param.name!r} for {command_id!r} cannot be None"
+                    )
                 value = raw[param.name]
             elif param.default is not None:
                 value = param.default
@@ -151,9 +155,9 @@ class CommandRegistry:
                 f"Command {command_id!r} requires R&D role (current: {role})"
             )
 
-        if spec.capability_key and state_provider is not None:
-            if state_provider(spec.capability_key, None) is False:
-                reason = state_provider(f"{spec.capability_key}.reason", "")
+        if spec.capability_key:
+            if state_provider is None or state_provider(spec.capability_key, None) is not True:
+                reason = state_provider(f"{spec.capability_key}.reason", "") if state_provider is not None else ""
                 raise RuntimeError(
                     str(reason or f"Capability {spec.capability_key} is unavailable")
                 )

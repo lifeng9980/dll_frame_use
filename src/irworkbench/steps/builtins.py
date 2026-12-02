@@ -90,13 +90,10 @@ class Hm615DriftReplayStep(TestStep):
             frames = _load_u16_burst(bdir, 100, 512, 640)
             stats = frame_statistics(sdk, frames)
             img = stats.mean_map
-            if ctx.on_image is not None:
-                ctx.on_image("analysis.org.mean_map", stats.mean_map)
+            ctx.publish_image("analysis.org.mean_map", stats.mean_map)
             if calib is not None:
                 img = calib.k_map * (img - calib.offset_reference_map) + calib.b_avg_dn
-                if ctx.on_image is not None:
-                    ctx.on_image("analysis.nuc.corrected", img)
-            ctx.on_frame(img)
+                ctx.publish_image("analysis.nuc.corrected", img)
 
             n3d = noise3d(sdk, frames, blind_mask=blind_mask)
             row = {

@@ -48,3 +48,16 @@ class StateSpec:
 
     state_id: str
     description: str = ""
+
+
+@dataclass(frozen=True)
+class DataSample:
+    """Timestamped measurement sample with run identity and data quality."""
+
+    source_id: str
+    value: Any
+    unit: str = ""
+    timestamp_ns: int = 0
+    run_id: str = ""
+    sequence: int = 0
+    quality: str = "valid"

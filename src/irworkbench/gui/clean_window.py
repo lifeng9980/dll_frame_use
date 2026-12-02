@@ -1,4 +1,4 @@
-"""Visual drag-and-drop PySide6 + silx workbench window with StationController & bounded preview."""
+"""Visual multi-page PySide6 + silx workbench wired to Runtime & Station/Capture Core."""
 
 from __future__ import annotations
 
@@ -8,24 +8,19 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from PySide6.QtCore import QEventLoop, QObject, QThread, QTimer, Signal
+from PySide6.QtCore import QObject, QThread, QTimer, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
-    QComboBox,
-    QDoubleSpinBox,
     QFileDialog,
-    QFormLayout,
     QFrame,
     QGroupBox,
     QHBoxLayout,
     QInputDialog,
     QLabel,
-    QLineEdit,
     QMainWindow,
     QMessageBox,
     QPushButton,
     QScrollArea,
-    QSpinBox,
     QStatusBar,
     QTabWidget,
     QVBoxLayout,
@@ -42,86 +37,14 @@ from ..runtime import (
     resolve_kpi_source,
     resolve_plot1d_binding,
     resolve_plot2d_source,
+    validate_layout_schema,
 )
 from ..steps import PythonScriptStep, StepCancelled, StepContext, StepRegistry, TestStep, default_registry
 from .capture_worker import CaptureController
 from .design_canvas import CanvasItem, DesignCanvas
+from .inspector import PropertyInspector
 from .script_dialog import ScriptEditorDialog
 from .station_worker import StationController
-
-STATION_ACTIONS = (
-    "step",
-    "python_script",
-    "station_connect_all",
-    "station_disconnect_all",
-    "station_cooler_on",
-    "station_cooler_off",
-    "station_detector_on",
-    "station_detector_off",
-    "station_custom_power",
-    "detector_open",
-    "detector_initialize",
-    "detector_close",
-    "detector_set_tint",
-    "detector_set_gpol",
-    "detector_set_phase",
-    "capture_start_preview",
-    "capture_stop_preview",
-    "capture_acquire_batch",
-    "serial_cmd",
-    "stop",
-)
-
-
-def default_canvas_pages() -> list[dict[str, Any]]:
-    return [
-        {
-            "id": "power_init",
-            "title": "1. 供电与初始化",
-            "widgets": [
-                {"id": "btn_connect", "kind": "button", "title": "🔌 连接工位", "x": 16, "y": 16, "w": 135, "h": 44, "bind": {"action": "station_connect_all"}},
-                {"id": "btn_cooler_on", "kind": "button", "title": "❄ 制冷机上电", "x": 162, "y": 16, "w": 135, "h": 44, "bind": {"action": "station_cooler_on"}},
-                {"id": "btn_cooler_off", "kind": "button", "title": "❄ 制冷机断电", "x": 308, "y": 16, "w": 135, "h": 44, "bind": {"action": "station_cooler_off"}},
-                {"id": "btn_det_on", "kind": "button", "title": "⚡ 探测器上电", "x": 454, "y": 16, "w": 135, "h": 44, "bind": {"action": "station_detector_on"}},
-                {"id": "btn_det_off", "kind": "button", "title": "⚡ 探测器断电", "x": 600, "y": 16, "w": 135, "h": 44, "bind": {"action": "station_detector_off"}},
-                {"id": "btn_det_open", "kind": "button", "title": "🔓 打开探测器", "x": 16, "y": 72, "w": 135, "h": 44, "bind": {"action": "detector_open"}},
-                {"id": "btn_det_init", "kind": "button", "title": "⚙ 初始化探测器", "x": 162, "y": 72, "w": 145, "h": 44, "bind": {"action": "detector_initialize"}},
-                {"id": "btn_det_close", "kind": "button", "title": "🔒 关闭探测器", "x": 318, "y": 72, "w": 135, "h": 44, "bind": {"action": "detector_close"}},
-                {"id": "btn_disconnect", "kind": "button", "title": "🔌 断开工位", "x": 464, "y": 72, "w": 135, "h": 44, "bind": {"action": "station_disconnect_all"}},
-                {"id": "log1", "kind": "log", "title": "运行与工位日志", "x": 16, "y": 132, "w": 1040, "h": 390, "bind": {}},
-            ],
-        },
-        {
-            "id": "live_imaging",
-            "title": "2. 实时成像与调参",
-            "widgets": [
-                {"id": "btn_cap_prev", "kind": "button", "title": "📷 开启实时预览", "x": 16, "y": 16, "w": 145, "h": 44, "bind": {"action": "capture_start_preview"}},
-                {"id": "btn_cap_batch", "kind": "button", "title": "📸 正式采一批", "x": 172, "y": 16, "w": 140, "h": 44, "bind": {"action": "capture_acquire_batch"}},
-                {"id": "btn_det_tint", "kind": "button", "title": "⏱ 设置 Tint", "x": 324, "y": 16, "w": 135, "h": 44, "bind": {"action": "detector_set_tint", "integration_us": 1000.0, "frame_hz": 50.0, "empty_us": 200.0}},
-                {"id": "btn_cap_stop", "kind": "button", "title": "⏹ 关闭预览", "x": 470, "y": 16, "w": 130, "h": 44, "bind": {"action": "capture_stop_preview"}},
-                {"id": "kpi_mean", "kind": "kpi", "title": "最新均值 (DN)", "x": 620, "y": 12, "w": 175, "h": 92, "bind": {"metric": "mean_dn"}},
-                {"id": "kpi_n3d", "kind": "kpi", "title": "3D 噪声 Δtotal", "x": 808, "y": 12, "w": 175, "h": 92, "bind": {"metric": "noise3d_total"}},
-                {"id": "p2d", "kind": "plot2d", "title": "实时热像 (silx Plot2D)", "x": 16, "y": 116, "w": 520, "h": 390, "bind": {}},
-                {"id": "p1d", "kind": "plot1d", "title": "实时出数曲线 (silx Plot1D)", "x": 548, "y": 116, "w": 510, "h": 390, "bind": {}},
-            ],
-        },
-        {
-            "id": "script_analysis",
-            "title": "3. 脚本与离线分析",
-            "widgets": [
-                {"id": "btn_drift", "kind": "button", "title": "▶ 5h 温漂 (SDK)", "x": 16, "y": 16, "w": 160, "h": 44, "bind": {"action": "step", "step_id": "hm615_drift_replay"}},
-                {"id": "btn_py", "kind": "button", "title": "▶ Python 脚本", "x": 188, "y": 16, "w": 150, "h": 44, "bind": {"action": "python_script", "code": ""}},
-                {"id": "btn_stop", "kind": "button", "title": "⏹ 停止", "x": 350, "y": 16, "w": 110, "h": 44, "bind": {"action": "stop"}},
-                {"id": "p2d_off", "kind": "plot2d", "title": "分析热像 (silx Plot2D)", "x": 16, "y": 74, "w": 520, "h": 320, "bind": {}},
-                {"id": "p1d_off", "kind": "plot1d", "title": "分析趋势曲线 (silx Plot1D)", "x": 548, "y": 74, "w": 510, "h": 320, "bind": {}},
-                {"id": "log_off", "kind": "log", "title": "分析与脚本日志", "x": 16, "y": 404, "w": 1042, "h": 120, "bind": {}},
-            ],
-        },
-    ]
-
-
-def default_canvas_layout() -> list[dict[str, Any]]:
-    return list(default_canvas_pages()[0]["widgets"])
 
 
 class _StepWorker(QObject):
@@ -160,9 +83,6 @@ class _StepWorker(QObject):
         if should_notify:
             self.frame_available.emit()
 
-    def push_frame(self, img: Any) -> None:
-        self.push_image("capture.latest_raw", img)
-
     def take_images(self) -> dict[str, np.ndarray]:
         with self._frame_lock:
             images = dict(self._latest_images)
@@ -170,15 +90,11 @@ class _StepWorker(QObject):
             self._frame_notified = False
             return images
 
-    def take_frame(self) -> np.ndarray | None:
-        return self.take_images().get("capture.latest_raw")
-
     def run(self) -> None:
         ctx = StepContext(
             vars=self._vars,
             history=self._hist,
-            on_frame=self.push_frame,
-            on_image=self.push_image,
+            publish_image=self.push_image,
             on_point=lambda row: self.point_ready.emit(row),
             on_log=lambda msg: self.log_ready.emit(msg),
             is_stopped=self._stop_flag.is_set,
@@ -193,13 +109,13 @@ class _StepWorker(QObject):
         except StepCancelled as exc:
             self.log_ready.emit(f"[CANCELLED] {exc}")
             self.finished.emit("CANCELLED")
-        except Exception as exc:
+        except BaseException as exc:
             self.log_ready.emit(f"[ERROR] {exc}")
             self.finished.emit("ERROR")
 
 
 class CleanWorkbenchWindow(QMainWindow):
-    """Visual drag-and-drop PySide6 + silx workbench wired to StationController."""
+    """Multi-page Designer/Runner workbench wired to CommandRegistry, DataStore, Station & Capture."""
 
     def __init__(
         self,
@@ -212,7 +128,6 @@ class CleanWorkbenchWindow(QMainWindow):
         design_mode: bool = False,
     ) -> None:
         super().__init__()
-        self.setWindowTitle("IR Workbench V5 · 运行态")
         self.resize(1380, 860)
 
         self.registry = registry or default_registry()
@@ -226,8 +141,12 @@ class CleanWorkbenchWindow(QMainWindow):
         self._capture_batch_active = False
         self._detector_fenced = False
         self._capture_release_unknown = False
-        self._layout_id: str = "tc002a_rd_default"
-        self._active_role: str = "rd_debug"
+        self._closing = False
+        self._close_confirmed = False
+        self._station_stopped = False
+
+        self._trusted_role: str = "rd_debug" if design_mode else "operator"
+        self._layout_id: str = "tc002a_rd_default" if design_mode else "tc002a_operator"
         self._design_mode_active = bool(design_mode)
         self._pages: list[dict[str, Any]] = []
         self._rendered_frames = 0
@@ -246,8 +165,6 @@ class CleanWorkbenchWindow(QMainWindow):
         self._thread: QThread | None = None
         self._worker: _StepWorker | None = None
         self._next_id = 1
-        self._syncing_props = False
-
         self._pending_images: dict[str, np.ndarray] = {}
         self._frame_timer = QTimer(self)
         self._frame_timer.setSingleShot(True)
@@ -281,12 +198,17 @@ class CleanWorkbenchWindow(QMainWindow):
         self._build_ui()
         self._build_menubar()
         self._build_statusbar()
-        self.load_pages(default_canvas_pages(), layout_id="tc002a_rd_default")
+        self.load_builtin_profile("tc002a_rd_default.json" if design_mode else "tc002a_operator.json")
         self.set_design_mode(self._design_mode_active)
         if self.station_controller is not None:
             self._wire_station_controller(self.station_controller)
         self._refresh_station_labels(None, ())
+        self._sync_capabilities()
         self._refresh_statusbar()
+
+    @staticmethod
+    def _layout_dir() -> Path:
+        return Path(__file__).resolve().parents[3] / "config" / "canvas_layouts"
 
     @staticmethod
     def _try_load_station_config(path: Path | str | None) -> StationConfig | None:
@@ -312,6 +234,8 @@ class CleanWorkbenchWindow(QMainWindow):
         ctrl.updated.connect(self._on_station_updated)
         ctrl.completed.connect(self._on_station_completed)
         ctrl.failed.connect(self._on_station_failed)
+        if hasattr(ctrl, "stopped"):
+            ctrl.stopped.connect(self._on_station_stopped)
 
     def _build_ui(self) -> None:
         root = QWidget(self)
@@ -320,7 +244,6 @@ class CleanWorkbenchWindow(QMainWindow):
         outer.setContentsMargins(8, 8, 8, 8)
         outer.setSpacing(6)
 
-        # Compact Single-Row High-Contrast Top HUD Evidence Strip (Always visible in Runtime & Design Mode)
         topbar = QFrame()
         topbar.setStyleSheet("QFrame { background: #ffffff; border: 1.5px solid #cbd5e1; border-radius: 6px; }")
         ev_bar = QHBoxLayout(topbar)
@@ -340,7 +263,8 @@ class CleanWorkbenchWindow(QMainWindow):
         self.lbl_status = QLabel("● IDLE")
         self.lbl_status.setStyleSheet("font-weight:700; color:#16a34a;")
 
-        ev_bar.addWidget(self.lbl_station_devices)
+        for w in (self.lbl_station_devices,):
+            ev_bar.addWidget(w)
         ev_bar.addWidget(self.lbl_station_readback, 1)
         ev_bar.addWidget(self.lbl_detector_status)
         ev_bar.addWidget(self.lbl_interlock)
@@ -348,7 +272,6 @@ class CleanWorkbenchWindow(QMainWindow):
         ev_bar.addWidget(self.lbl_status)
         outer.addWidget(topbar)
 
-        # Designer-Only Toolbar (Hidden in Runtime Mode)
         self.design_toolbar = QFrame()
         self.design_toolbar.setStyleSheet("QFrame { background: #e0f2fe; border: 1.5px solid #7dd3fc; border-radius: 6px; }")
         dt_lay = QHBoxLayout(self.design_toolbar)
@@ -359,25 +282,24 @@ class CleanWorkbenchWindow(QMainWindow):
         btn_save = QPushButton("💾 保存方案")
         btn_load = QPushButton("📂 加载方案")
         btn_script = QPushButton("📝 脚本窗口")
-        btn_exit_design = QPushButton("▶ 退出设计模式（进入运行态）")
-        btn_exit_design.setStyleSheet("background:#16a34a; color:#fff; border-color:#15803d; font-weight:700;")
+        btn_exit = QPushButton("▶ 退出设计模式")
+        btn_exit.setStyleSheet("background:#16a34a; color:#fff; border-color:#15803d; font-weight:700;")
         btn_save.clicked.connect(self._save_layout_dialog)
         btn_load.clicked.connect(self._load_layout_dialog)
         btn_script.clicked.connect(self._open_standalone_script)
-        btn_exit_design.clicked.connect(lambda: self.set_design_mode(False))
+        btn_exit.clicked.connect(lambda: self.set_design_mode(False))
         dt_lay.addWidget(lbl_studio)
         for w in (btn_save, btn_load, btn_script):
             dt_lay.addWidget(w)
         dt_lay.addStretch(1)
-        dt_lay.addWidget(btn_exit_design)
+        dt_lay.addWidget(btn_exit)
         outer.addWidget(self.design_toolbar)
 
-        # Body: Left Palette | Center Multi-Page Tab Canvas | Right Property Inspector
         body = QHBoxLayout()
         body.setSpacing(8)
         outer.addLayout(body, 1)
 
-        self.toolbox = QGroupBox("控件箱 (点击添加到画布)")
+        self.toolbox = QGroupBox("控件箱 (点击添加)")
         self.toolbox.setFixedWidth(185)
         tl = QVBoxLayout(self.toolbox)
         for label, kind, w, h in (
@@ -396,7 +318,6 @@ class CleanWorkbenchWindow(QMainWindow):
         self.tab_widget = QTabWidget()
         self.tab_widget.setDocumentMode(True)
         self.tab_widget.currentChanged.connect(self._on_tab_changed)
-
         self._tab_corner = QWidget(self.tab_widget)
         tc_lay = QHBoxLayout(self._tab_corner)
         tc_lay.setContentsMargins(0, 0, 4, 2)
@@ -413,64 +334,8 @@ class CleanWorkbenchWindow(QMainWindow):
         self.tab_widget.setCornerWidget(self._tab_corner)
         body.addWidget(self.tab_widget, 1)
 
-        self.prop_box = QGroupBox("选中控件属性与事件绑定")
-        self.prop_box.setFixedWidth(295)
-        pl = QFormLayout(self.prop_box)
-
-        self.ed_title = QLineEdit()
-        self.sp_x = QSpinBox(); self.sp_x.setRange(0, 4000); self.sp_x.setSingleStep(10)
-        self.sp_y = QSpinBox(); self.sp_y.setRange(0, 4000); self.sp_y.setSingleStep(10)
-        self.sp_w = QSpinBox(); self.sp_w.setRange(80, 4000); self.sp_w.setSingleStep(10)
-        self.sp_h = QSpinBox(); self.sp_h.setRange(40, 4000); self.sp_h.setSingleStep(10)
-
-        self.cmb_action = QComboBox()
-        self.cmb_action.addItems(list(STATION_ACTIONS))
-        self.cmb_step = QComboBox()
-        for s in self.registry.list_steps():
-            self.cmb_step.addItem(f"{s.name} ({s.step_id})", s.step_id)
-        self.ed_serial = QLineEdit("0x50 Tint=5ms")
-        self.cmb_power_role = QComboBox()
-        self.cmb_power_role.addItems(["detector", "cooler"])
-        self.chk_power_enable = QCheckBox("开启输出 (OFF/ON)")
-        self.chk_power_enable.setChecked(True)
-        self.btn_edit_script = QPushButton("📝 打开脚本编辑器窗口…")
-        self.btn_edit_script.clicked.connect(self._edit_selected_script)
-
-        self.cmb_metric = QComboBox()
-        self.cmb_metric.addItems(["mean_dn", "noise3d_total", "noise3d_t", "temporal_noise_dn"])
-
-        self.sp_tint_us = QDoubleSpinBox(); self.sp_tint_us.setRange(1.0, 100000.0); self.sp_tint_us.setDecimals(1); self.sp_tint_us.setValue(1000.0)
-        self.sp_frame_hz = QDoubleSpinBox(); self.sp_frame_hz.setRange(1.0, 1000.0); self.sp_frame_hz.setDecimals(2); self.sp_frame_hz.setValue(50.0)
-        self.sp_empty_us = QDoubleSpinBox(); self.sp_empty_us.setRange(0.0, 50000.0); self.sp_empty_us.setDecimals(1); self.sp_empty_us.setValue(200.0)
-        self.sp_gpol_v = QDoubleSpinBox(); self.sp_gpol_v.setRange(0.0, 10.0); self.sp_gpol_v.setDecimals(3); self.sp_gpol_v.setValue(3.0)
-        self.sp_phase_ns = QDoubleSpinBox(); self.sp_phase_ns.setRange(-1000.0, 1000.0); self.sp_phase_ns.setDecimals(2); self.sp_phase_ns.setValue(0.0)
-
-        pl.addRow("标题:", self.ed_title)
-        pl.addRow("X:", self.sp_x)
-        pl.addRow("Y:", self.sp_y)
-        pl.addRow("宽 W:", self.sp_w)
-        pl.addRow("高 H:", self.sp_h)
-        pl.addRow("绑定动作:", self.cmb_action)
-        pl.addRow("绑定步骤:", self.cmb_step)
-        pl.addRow("自定义电源角色:", self.cmb_power_role)
-        pl.addRow("自定义输出:", self.chk_power_enable)
-        pl.addRow("积分时间 (us):", self.sp_tint_us)
-        pl.addRow("帧频 (Hz):", self.sp_frame_hz)
-        pl.addRow("空载时间 (us):", self.sp_empty_us)
-        pl.addRow("GPOL (V):", self.sp_gpol_v)
-        pl.addRow("Phase (ns):", self.sp_phase_ns)
-        pl.addRow("串口命令:", self.ed_serial)
-        pl.addRow("Python 脚本:", self.btn_edit_script)
-        pl.addRow("KPI 指标:", self.cmb_metric)
-
-        for w in (self.ed_title, self.ed_serial):
-            w.editingFinished.connect(self._apply_props_to_selected)
-        for sp in (self.sp_x, self.sp_y, self.sp_w, self.sp_h, self.sp_tint_us, self.sp_frame_hz, self.sp_empty_us, self.sp_gpol_v, self.sp_phase_ns):
-            sp.valueChanged.connect(self._apply_props_to_selected)
-        for cb in (self.cmb_action, self.cmb_step, self.cmb_power_role, self.cmb_metric):
-            cb.currentIndexChanged.connect(self._apply_props_to_selected)
-        self.chk_power_enable.toggled.connect(self._apply_props_to_selected)
-
+        self.prop_box = PropertyInspector(self.command_registry, on_edit_script=self._edit_selected_script, parent=self)
+        self.prop_box.item_changed.connect(lambda _it: self._sync_capabilities())
         body.addWidget(self.prop_box)
 
     def _build_menubar(self) -> None:
@@ -487,6 +352,7 @@ class CleanWorkbenchWindow(QMainWindow):
         m_eng = mb.addMenu("工程(&E)")
         self.act_design_mode = m_eng.addAction("进入设计模式")
         self.act_design_mode.setCheckable(True)
+        self.act_design_mode.setEnabled(self._trusted_role == "rd_debug")
         self.act_design_mode.toggled.connect(self.set_design_mode)
         m_eng.addSeparator()
         self.act_add_page = m_eng.addAction("新增分页...", lambda: self.add_canvas_page(f"新分页 {len(self._pages) + 1}"))
@@ -494,6 +360,7 @@ class CleanWorkbenchWindow(QMainWindow):
         self.act_del_page = m_eng.addAction("删除当前页", self.remove_current_page)
         m_eng.addSeparator()
         self.act_script_window = m_eng.addAction("打开独立脚本窗口...", self._open_standalone_script)
+        self.act_script_window.setEnabled(self._trusted_role == "rd_debug")
 
         m_station = mb.addMenu("工位(&S)")
         m_station.addAction("连接工位并轮询", self._connect_station)
@@ -514,7 +381,7 @@ class CleanWorkbenchWindow(QMainWindow):
             return
         idx = self.tab_widget.currentIndex()
         page_title = self._pages[idx]["title"] if 0 <= idx < len(self._pages) else "--"
-        self.sb_page.setText(f"方案: {self._layout_id} · 当前页: {page_title} ({len(self._pages)} 页)")
+        self.sb_page.setText(f"方案: {self._layout_id} ({self._trusted_role}) · 当前页: {page_title} ({len(self._pages)} 页)")
         self.sb_perf.setText(f"预览节流: 30Hz · 已绘 {self._rendered_frames} 帧 / 合并 {self._coalesced_frames} 帧")
 
     @property
@@ -535,12 +402,7 @@ class CleanWorkbenchWindow(QMainWindow):
             items.extend(c.items)
         return items
 
-    def add_canvas_page(
-        self,
-        title: str,
-        widgets: list[dict[str, Any]] | None = None,
-        page_id: str | None = None,
-    ) -> DesignCanvas:
+    def add_canvas_page(self, title: str, widgets: list[dict[str, Any]] | None = None, page_id: str | None = None) -> DesignCanvas:
         c = DesignCanvas()
         c.set_design_mode(self._design_mode_active)
         if widgets:
@@ -558,15 +420,8 @@ class CleanWorkbenchWindow(QMainWindow):
         self._refresh_statusbar()
         return c
 
-    def load_pages(
-        self,
-        pages: list[dict[str, Any]],
-        *,
-        layout_id: str = "custom",
-        role: str = "rd_debug",
-    ) -> None:
+    def load_pages(self, pages: list[dict[str, Any]], *, layout_id: str = "custom") -> None:
         self._layout_id = layout_id
-        self._active_role = role or "rd_debug"
         self.tab_widget.blockSignals(True)
         while self.tab_widget.count() > 0:
             self.tab_widget.removeTab(0)
@@ -575,12 +430,6 @@ class CleanWorkbenchWindow(QMainWindow):
         self._pages.clear()
         self._dirty_sources_by_canvas.clear()
         self._dirty_plot1d_canvases.clear()
-        if hasattr(self, "act_design_mode"):
-            self.act_design_mode.setEnabled(self._active_role == "rd_debug")
-        if hasattr(self, "act_script_window"):
-            self.act_script_window.setEnabled(self._active_role == "rd_debug")
-        if self._active_role != "rd_debug" and self._design_mode_active:
-            self.set_design_mode(False)
         for idx, page in enumerate(pages):
             title = str(page.get("title") or f"页 {idx + 1}")
             pid = str(page.get("id") or f"page_{idx + 1}")
@@ -589,6 +438,7 @@ class CleanWorkbenchWindow(QMainWindow):
             self.tab_widget.setCurrentIndex(0)
         self.tab_widget.blockSignals(False)
         self._on_tab_changed(self.tab_widget.currentIndex())
+        self._sync_capabilities()
 
     def rename_current_page(self, new_title: str | None = None) -> None:
         idx = self.tab_widget.currentIndex()
@@ -643,14 +493,13 @@ class CleanWorkbenchWindow(QMainWindow):
         self._refresh_statusbar()
 
     def set_design_mode(self, enabled: bool) -> None:
-        if enabled and self._active_role != "rd_debug":
+        if enabled and self._trusted_role != "rd_debug":
             if hasattr(self, "act_design_mode"):
                 self.act_design_mode.blockSignals(True)
                 self.act_design_mode.setChecked(False)
                 self.act_design_mode.blockSignals(False)
-            self._on_station_failed("permission", "操作员模式禁止进入工程设计模式")
+            self._on_station_failed("permission", "当前启动身份为操作员 (Runner)，禁止进入设计模式")
             return
-        # Switching modes preserves active station connection and polling!
         self._design_mode_active = enabled
         for c in self.all_canvases():
             c.set_design_mode(enabled)
@@ -666,21 +515,20 @@ class CleanWorkbenchWindow(QMainWindow):
             if hasattr(self, act):
                 getattr(self, act).setEnabled(enabled)
         self.setWindowTitle("IR Workbench V5 · 工程设计态" if enabled else "IR Workbench V5 · 运行态")
+        self._sync_capabilities()
 
     def load_builtin_profile(self, filename: str) -> None:
-        path = Path(__file__).resolve().parents[3] / "config" / "canvas_layouts" / filename
+        path = self._layout_dir() / filename
         if not path.is_file():
             raise FileNotFoundError(f"未找到内置岗位方案: {filename}")
         self.load_layout_file(path)
-        self.append_log(f"[PROFILE] 已切换岗位方案: {filename}")
+        self.append_log(f"[PROFILE] 已加载方案: {filename}")
 
     def _connect_station(self) -> None:
         try:
             ctrl = self._ensure_station_controller()
         except Exception as exc:
-            self.lbl_interlock.setText(f"联锁/错误: {exc}")
-            self.lbl_interlock.setStyleSheet("color:#dc2626; font-weight:700;")
-            self.append_log(f"[STATION] {exc}")
+            self._on_station_failed("connect", str(exc))
             return
         if self.station_config is not None:
             for dev_id in self.station_config.devices:
@@ -704,6 +552,7 @@ class CleanWorkbenchWindow(QMainWindow):
     def _on_station_updated(self, state: Any, samples: tuple[Any, ...]) -> None:
         self._last_station_state = state
         self._refresh_station_labels(state, samples)
+        self._sync_capabilities()
 
     def _release_detector_fence(self) -> None:
         if self._detector_fenced:
@@ -719,18 +568,16 @@ class CleanWorkbenchWindow(QMainWindow):
             "padding:3px 9px; border-radius:4px; font-weight:700; "
             "background:#dcfce7; color:#166534; border:1px solid #86efac;"
         )
-        if op == "set_power_output" and isinstance(res, dict) and (
-            "output_enabled" in res or "measured_v" in res or "measured_a" in res
-        ):
+        if op == "set_power_output" and isinstance(res, dict) and ("output_enabled" in res or "measured_v" in res or "measured_a" in res):
             out_flag = res.get("output_enabled")
             out_txt = "ON" if out_flag is True else ("OFF" if out_flag is False else "?")
-            v = res.get("measured_v")
-            a = res.get("measured_a")
-            v_txt = "--" if v is None else f"{float(v):.2f}V"
-            a_txt = "--" if a is None else f"{float(a):.3f}A"
-            self.append_log(f"[STATION OK] {op} -> {out_txt} {v_txt} / {a_txt}")
+            v, a = res.get("measured_v"), res.get("measured_a")
+            self.append_log(f"[STATION OK] {op} -> {out_txt} {'--' if v is None else f'{float(v):.2f}V'} / {'--' if a is None else f'{float(a):.3f}A'}")
         else:
             self.append_log(f"[STATION OK] {op}")
+        self._sync_capabilities()
+        if self._closing:
+            self._continue_close()
 
     def _on_station_failed(self, op: str, msg: str) -> None:
         if op.startswith("detector_"):
@@ -741,6 +588,65 @@ class CleanWorkbenchWindow(QMainWindow):
             "background:#fee2e2; color:#991b1b; border:1px solid #ef4444;"
         )
         self.append_log(f"[STATION REJECT] {op}: {msg}")
+        self._sync_capabilities()
+        if self._closing:
+            self._continue_close()
+
+    def _on_station_stopped(self) -> None:
+        self._station_stopped = True
+        if self._closing:
+            self._continue_close()
+
+    def _sync_capabilities(self) -> None:
+        state = self._last_station_state
+        pwr_ready = bool(getattr(state, "detector_power_ready", False)) if state is not None else False
+        capture_cfg = getattr(self.station_config, "capture", None) if self.station_config is not None else None
+        backend = str(getattr(capture_cfg, "backend", "") or "").lower()
+        need_live_power = (
+            self.station_config is not None
+            and getattr(self.station_config, "power", None) is not None
+            and backend == "fx3"
+        )
+        if self._closing:
+            cap_ok, cap_reason = False, "窗口正在关闭"
+        elif self.capture_controller is None:
+            cap_ok, cap_reason = False, "请先开启实时预览"
+        elif self._capture_batch_active:
+            cap_ok, cap_reason = False, "正式采集正在进行中"
+        elif self._detector_fenced:
+            cap_ok, cap_reason = False, "探测器写入保护中"
+        elif not self._capture_ready:
+            cap_ok, cap_reason = False, "等待 FX3 连续新帧就绪"
+        elif need_live_power and not pwr_ready:
+            cap_ok, cap_reason = False, "探测器供电证据未就绪"
+        else:
+            cap_ok, cap_reason = True, ""
+        self.data_store.publish_state("capability.capture.acquire.available", cap_ok)
+        self.data_store.publish_state("capability.capture.acquire.available.reason", cap_reason)
+
+        for it in self.all_items():
+            if it.spec["kind"] != "button" or not isinstance(it.inner_widget, QPushButton):
+                continue
+            cmd_id = str((it.spec.get("bind") or {}).get("command") or "")
+            if not cmd_id:
+                continue
+            try:
+                spec = self.command_registry.get(cmd_id)
+            except Exception:
+                continue
+            if self._closing:
+                it.inner_widget.setEnabled(False)
+                it.inner_widget.setToolTip("窗口正在关闭")
+                continue
+            if spec.role_scope == "rd_debug" and self._trusted_role != "rd_debug":
+                it.inner_widget.setEnabled(self._design_mode_active)
+                it.inner_widget.setToolTip("" if self._design_mode_active else "当前角色无权执行研发调试命令")
+                continue
+            if spec.capability_key:
+                avail = self.data_store.get_state(spec.capability_key, None) is True
+                reason = str(self.data_store.get_state(f"{spec.capability_key}.reason", "") or "")
+                it.inner_widget.setEnabled(avail or self._design_mode_active)
+                it.inner_widget.setToolTip("" if avail else reason)
 
     def _refresh_capture_status(self) -> str:
         if self._capture_release_unknown:
@@ -756,24 +662,17 @@ class CleanWorkbenchWindow(QMainWindow):
     def _refresh_station_labels(self, state: Any | None, samples: tuple[Any, ...]) -> None:
         if self.station_config is None:
             self.lbl_station_devices.setText("工位: 未加载配置 (离线演示)")
-            self.lbl_station_devices.setStyleSheet(
-                "padding:3px 9px; border-radius:4px; font-weight:700; background:#f1f5f9; color:#334155; border:1px solid #cbd5e1;"
-            )
+            self.lbl_station_devices.setStyleSheet("padding:3px 9px; border-radius:4px; font-weight:700; background:#f1f5f9; color:#334155; border:1px solid #cbd5e1;")
         else:
             dev_names = ", ".join(self.station_config.devices.keys())
             if state is None:
                 self.lbl_station_devices.setText(f"工位 [{self.station_config.station_id}] ({dev_names}): 未连接")
-                self.lbl_station_devices.setStyleSheet(
-                    "padding:3px 9px; border-radius:4px; font-weight:700; background:#f1f5f9; color:#334155; border:1px solid #cbd5e1;"
-                )
+                self.lbl_station_devices.setStyleSheet("padding:3px 9px; border-radius:4px; font-weight:700; background:#f1f5f9; color:#334155; border:1px solid #cbd5e1;")
             else:
                 conn = ", ".join(sorted(state.connected)) or "无"
-                poll_txt = "轮询中" if state.polling else "未轮询"
-                self.lbl_station_devices.setText(f"工位 [{self.station_config.station_id}] 已连: {conn} ({poll_txt})")
+                self.lbl_station_devices.setText(f"工位 [{self.station_config.station_id}] 已连: {conn} ({'轮询中' if state.polling else '未轮询'})")
                 bg, fg, bd = ("#dbeafe", "#1e40af", "#93c5fd") if state.connected else ("#f1f5f9", "#334155", "#cbd5e1")
-                self.lbl_station_devices.setStyleSheet(
-                    f"padding:3px 9px; border-radius:4px; font-weight:700; background:{bg}; color:{fg}; border:1px solid {bd};"
-                )
+                self.lbl_station_devices.setStyleSheet(f"padding:3px 9px; border-radius:4px; font-weight:700; background:{bg}; color:{fg}; border:1px solid {bd};")
 
         det_state = getattr(state, "detector_state", "closed") if state is not None else "closed"
         pwr_ready = bool(getattr(state, "detector_power_ready", False)) if state is not None else False
@@ -782,21 +681,15 @@ class CleanWorkbenchWindow(QMainWindow):
         pwr_txt = "供电就绪" if pwr_ready else (f"启动等待 {boot_ms}ms" if boot_ms is not None else "供电未就绪")
         ack_txt = ", ".join(f"{k}={v}" for k, v in det_settings.items())
         ack_part = f" | ACK设定(非物理读回): {ack_txt}" if ack_txt else ""
-        self.lbl_detector_status.setText(
-            f"探测器: {det_state} · {pwr_txt}{ack_part} | {self._refresh_capture_status()}"
-        )
+        self.lbl_detector_status.setText(f"探测器: {det_state} · {pwr_txt}{ack_part} | {self._refresh_capture_status()}")
         if hasattr(self, "sb_ack"):
             self.sb_ack.setText(f"ACK(非物理读回): {ack_txt or '--'}")
 
         if not samples:
             self.lbl_station_readback.setText("读回: --")
-            self.lbl_station_readback.setStyleSheet(
-                "padding:3px 9px; border-radius:4px; font-weight:700; background:#f1f5f9; color:#334155; border:1px solid #cbd5e1;"
-            )
+            self.lbl_station_readback.setStyleSheet("padding:3px 9px; border-radius:4px; font-weight:700; background:#f1f5f9; color:#334155; border:1px solid #cbd5e1;")
             return
-        parts = []
-        any_on = False
-        any_bad = False
+        parts, any_on, any_bad = [], False, False
         for s in samples:
             vals = getattr(s, "values", None) or {}
             status = getattr(s, "status", "fresh")
@@ -807,38 +700,22 @@ class CleanWorkbenchWindow(QMainWindow):
                 parts.append(f"{s.device_id}: {status} (age {age_txt})")
             elif "measured_v" in vals or "measured_a" in vals or "output_enabled" in vals:
                 out_flag = vals.get("output_enabled")
-                if out_flag is True:
-                    any_on = True
+                any_on = any_on or (out_flag is True)
                 out_txt = "ON" if out_flag is True else ("OFF" if out_flag is False else "?")
-                v = vals.get("measured_v")
-                a = vals.get("measured_a")
-                v_txt = "--" if v is None else f"{float(v):.2f}V"
-                a_txt = "--" if a is None else f"{float(a):.3f}A"
-                parts.append(f"{s.device_id}[{out_txt}]: {v_txt}/{a_txt} (age {age_txt})")
+                v, a = vals.get("measured_v"), vals.get("measured_a")
+                parts.append(f"{s.device_id}[{out_txt}]: {'--' if v is None else f'{float(v):.2f}V'}/{'--' if a is None else f'{float(a):.3f}A'} (age {age_txt})")
             elif vals:
-                summary = ", ".join(f"{k}={val}" for k, val in vals.items())
-                parts.append(f"{s.device_id}: {summary} (age {age_txt})")
+                parts.append(f"{s.device_id}: {', '.join(f'{k}={val}' for k, val in vals.items())} (age {age_txt})")
         self.lbl_station_readback.setText(" | ".join(parts) if parts else "读回: --")
-        if any_bad:
-            rb_bg, rb_fg, rb_bd = "#fee2e2", "#991b1b", "#ef4444"
-        elif any_on:
-            rb_bg, rb_fg, rb_bd = "#dcfce7", "#166534", "#4ade80"
-        else:
-            rb_bg, rb_fg, rb_bd = "#f1f5f9", "#334155", "#cbd5e1"
-        self.lbl_station_readback.setStyleSheet(
-            f"padding:3px 9px; border-radius:4px; font-weight:700; background:{rb_bg}; color:{rb_fg}; border:1px solid {rb_bd};"
-        )
+        rb_bg, rb_fg, rb_bd = ("#fee2e2", "#991b1b", "#ef4444") if any_bad else (("#dcfce7", "#166534", "#4ade80") if any_on else ("#f1f5f9", "#334155", "#cbd5e1"))
+        self.lbl_station_readback.setStyleSheet(f"padding:3px 9px; border-radius:4px; font-weight:700; background:{rb_bg}; color:{rb_fg}; border:1px solid {rb_bd};")
 
     def _confirm_power_off(self, role_name: str) -> bool:
         hold_note = "（当前“保电锁”已勾选）" if self.chk_power_hold.isChecked() else ""
-        msg = (
-            f"确认要直接关闭 {role_name} 电源输出吗？{hold_note}\n"
-            "底层 PowerInterlock 仍会校验安全顺序（如先关探测器控制口再关电源）。"
-        )
         reply = QMessageBox.question(
             self,
             "确认直接断电",
-            msg,
+            f"确认要直接关闭 {role_name} 电源输出吗？{hold_note}\n底层 PowerInterlock 仍会校验安全顺序。",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -855,8 +732,7 @@ class CleanWorkbenchWindow(QMainWindow):
         if not enabled and not self._confirm_power_off(role_name):
             self.append_log(f"[STATION] 已取消下电: {role_name}")
             return
-        ctrl = self._ensure_station_controller()
-        ctrl.submit("set_power_output", role.device_id, role.channel, enabled)
+        self._ensure_station_controller().submit("set_power_output", role.device_id, role.channel, enabled)
 
     def _dispatch_detector_action(self, operation: str, *args: Any) -> None:
         try:
@@ -872,8 +748,7 @@ class CleanWorkbenchWindow(QMainWindow):
                 self._on_station_failed(operation, "采集正在进行或关闭中，无法写入探测器")
                 return
             self._detector_fenced = True
-        accepted = ctrl.submit(operation, *args)
-        if accepted is False:
+        if ctrl.submit(operation, *args) is False:
             self._release_detector_fence()
 
     def _start_capture_preview(self) -> None:
@@ -911,12 +786,13 @@ class CleanWorkbenchWindow(QMainWindow):
         self.capture_controller = cap
         self._capture_ready = False
         cap.ready.connect(self._on_capture_ready)
-        cap.previewed.connect(self.update_image)
+        cap.previewed.connect(lambda img: self.update_image(img, source_id="capture.latest_raw"))
         cap.completed.connect(self._on_capture_completed)
         cap.failed.connect(self._on_capture_failed)
         cap.stopped.connect(self._on_capture_stopped)
         self.append_log(f"[CAPTURE] 正在打开采集源 ({self.station_config.capture.backend}: {self.station_config.capture.name})...")
         self._refresh_station_labels(self._last_station_state, ())
+        self._sync_capabilities()
 
     def _stop_capture_preview(self) -> None:
         if self.capture_controller is None:
@@ -937,20 +813,19 @@ class CleanWorkbenchWindow(QMainWindow):
             return
         destination = Path(dest_dir) if dest_dir is not None else (Path(__file__).resolve().parents[3] / "output" / "canvas-batches")
         det_settings = dict(getattr(self._last_station_state, "detector_settings", {}) or {}) if self._last_station_state else {}
-        metadata = {"source": "clean_canvas", "detector_settings": det_settings}
-        if not self.capture_controller.acquire(destination, metadata):
+        if not self.capture_controller.acquire(destination, {"source": "clean_canvas", "detector_settings": det_settings}):
             self.station_controller.set_capture_active(False)
             self._on_capture_failed("record", "CaptureController 拒绝开始正式采集")
             return
         self._capture_batch_active = True
         self.append_log(f"[CAPTURE] 开始正式采批 -> {destination}")
         self._refresh_station_labels(self._last_station_state, ())
+        self._sync_capabilities()
 
     def _on_capture_ready(self, ready: bool) -> None:
         self._capture_ready = bool(ready)
-        self.lbl_detector_status.setText(
-            self.lbl_detector_status.text().rsplit("|", 1)[0].rstrip() + f" | {self._refresh_capture_status()}"
-        )
+        self.lbl_detector_status.setText(self.lbl_detector_status.text().rsplit("|", 1)[0].rstrip() + f" | {self._refresh_capture_status()}")
+        self._sync_capabilities()
 
     def _on_capture_completed(self, path: Any, batch: Any) -> None:
         self._capture_batch_active = False
@@ -958,12 +833,13 @@ class CleanWorkbenchWindow(QMainWindow):
             self.station_controller.set_capture_active(False)
         pixels = getattr(batch, "pixels", None)
         if pixels is not None and len(pixels) > 0:
-            self.update_image(pixels[-1])
+            self.update_image(pixels[-1], source_id="capture.latest_raw")
             mean_dn = round(float(np.mean(pixels)), 2)
             self.append_point({"mean_dn": mean_dn, "name": "Mean DN", "value": mean_dn})
         self.lbl_interlock.setText("联锁: 正式采批完成")
-        self.lbl_interlock.setStyleSheet("color:#16a34a; font-weight:700;")
+        self.lbl_interlock.setStyleSheet("padding:3px 9px; border-radius:4px; font-weight:700; background:#dcfce7; color:#166534; border:1px solid #86efac;")
         self.append_log(f"[CAPTURE OK] 正式批次已归档: {path}")
+        self._sync_capabilities()
 
     def _on_capture_failed(self, op: str, msg: str) -> None:
         if op in ("record", "cancel") and self._capture_batch_active:
@@ -971,8 +847,9 @@ class CleanWorkbenchWindow(QMainWindow):
             if self.station_controller is not None:
                 self.station_controller.set_capture_active(False)
         self.lbl_interlock.setText(f"采集拒绝 ({op}): {msg}")
-        self.lbl_interlock.setStyleSheet("color:#dc2626; font-weight:700;")
+        self.lbl_interlock.setStyleSheet("padding:3px 9px; border-radius:4px; font-weight:700; background:#fee2e2; color:#991b1b; border:1px solid #ef4444;")
         self.append_log(f"[CAPTURE REJECT] {op}: {msg}")
+        self._sync_capabilities()
 
     def _on_capture_stopped(self) -> None:
         cap = self.capture_controller
@@ -987,116 +864,48 @@ class CleanWorkbenchWindow(QMainWindow):
         elif not released:
             self._capture_release_unknown = True
             self.lbl_interlock.setText("采集源释放未确认，保持工位占用直至进程退出")
-            self.lbl_interlock.setStyleSheet("color:#dc2626; font-weight:700;")
+            self.lbl_interlock.setStyleSheet("padding:3px 9px; border-radius:4px; font-weight:700; background:#fee2e2; color:#991b1b; border:1px solid #ef4444;")
             self.append_log("[CAPTURE WARN] 采集源释放未确认，保持工位锁定直至进程退出。")
         self._refresh_station_labels(self._last_station_state, ())
+        self._sync_capabilities()
+        if self._closing:
+            self._continue_close()
 
     def _add_widget(self, kind: str, title: str, w: int, h: int) -> None:
         idx = self._next_id
         self._next_id += 1
-        bind: dict[str, Any] = {"action": "python_script", "code": ""} if kind == "button" else ({"metric": "mean_dn"} if kind == "kpi" else {})
+        if kind == "button":
+            bind: dict[str, Any] = {"command": "python.script", "args": {"code": ""}}
+        elif kind == "kpi":
+            bind = {"source": "analysis.mean_dn"}
+        elif kind == "plot2d":
+            bind = {"source": "capture.latest_raw"}
+        else:
+            bind = {}
         self.canvas.add_item({"id": f"{kind}_{idx}", "kind": kind, "title": title, "x": 30 + (idx % 5) * 20, "y": 30 + (idx % 5) * 20, "w": w, "h": h, "bind": bind})
+        self._sync_capabilities()
 
     def _on_canvas_selection(self, item: CanvasItem | None) -> None:
-        self._syncing_props = True
-        try:
-            self.prop_box.setEnabled(item is not None)
-            if item is None:
-                return
-            self.ed_title.setText(item.spec["title"])
-            self.sp_x.setValue(item.x())
-            self.sp_y.setValue(item.y())
-            self.sp_w.setValue(item.width())
-            self.sp_h.setValue(item.height())
-            bind = item.spec.get("bind") or {}
-            i_act = self.cmb_action.findText(bind.get("action", "step"))
-            if i_act >= 0:
-                self.cmb_action.setCurrentIndex(i_act)
-            i_sid = self.cmb_step.findData(bind.get("step_id", ""))
-            if i_sid >= 0:
-                self.cmb_step.setCurrentIndex(i_sid)
-            i_role = self.cmb_power_role.findText(bind.get("role", "detector"))
-            if i_role >= 0:
-                self.cmb_power_role.setCurrentIndex(i_role)
-            self.chk_power_enable.setChecked(bool(bind.get("enabled", True)))
-            self.sp_tint_us.setValue(float(bind.get("integration_us", 1000.0)))
-            self.sp_frame_hz.setValue(float(bind.get("frame_hz", 50.0)))
-            self.sp_empty_us.setValue(float(bind.get("empty_us", 200.0)))
-            self.sp_gpol_v.setValue(float(bind.get("gpol_v", 3.0)))
-            self.sp_phase_ns.setValue(float(bind.get("phase_ns", 0.0)))
-            self.ed_serial.setText(bind.get("serial_cmd", "0x50 Tint=5ms"))
-            i_met = self.cmb_metric.findText(bind.get("metric", "mean_dn"))
-            if i_met >= 0:
-                self.cmb_metric.setCurrentIndex(i_met)
-        finally:
-            self._syncing_props = False
+        self.prop_box.set_item(item)
 
     def _on_canvas_geometry(self, item: CanvasItem) -> None:
-        if item is self.canvas.selected_item:
-            self._syncing_props = True
-            self.sp_x.setValue(item.x())
-            self.sp_y.setValue(item.y())
-            self.sp_w.setValue(item.width())
-            self.sp_h.setValue(item.height())
-            self._syncing_props = False
-
-    def _apply_props_to_selected(self) -> None:
-        if self._syncing_props or not self._pages:
-            return
-        item = self.canvas.selected_item
-        if item is None:
-            return
-        item.spec["title"] = self.ed_title.text()
-        item.spec["x"], item.spec["y"] = self.sp_x.value(), self.sp_y.value()
-        item.spec["w"], item.spec["h"] = self.sp_w.value(), self.sp_h.value()
-        bind = dict(item.spec.get("bind") or {})
-        if item.spec["kind"] == "button":
-            bind.pop("command", None)
-            bind.pop("args", None)
-            bind["action"] = self.cmb_action.currentText()
-            bind["step_id"] = self.cmb_step.currentData()
-            bind["role"] = self.cmb_power_role.currentText()
-            bind["enabled"] = self.chk_power_enable.isChecked()
-            bind["integration_us"] = self.sp_tint_us.value()
-            bind["frame_hz"] = self.sp_frame_hz.value()
-            bind["empty_us"] = self.sp_empty_us.value()
-            bind["gpol_v"] = self.sp_gpol_v.value()
-            bind["phase_ns"] = self.sp_phase_ns.value()
-            bind["serial_cmd"] = self.ed_serial.text()
-        elif item.spec["kind"] == "kpi":
-            bind.pop("source", None)
-            bind["metric"] = self.cmb_metric.currentText()
-        item.spec["bind"] = bind
-        item.sync_from_spec()
+        self.prop_box.sync_geometry(item)
 
     def _open_standalone_script(self) -> None:
-        if self._active_role != "rd_debug":
+        if self._trusted_role != "rd_debug":
             self._on_station_failed("permission", "操作员模式禁止打开脚本窗口")
             return
-        ScriptEditorDialog(
-            shared_vars=self.shared_vars,
-            shared_history=self.shared_history,
-            on_point=self.append_point,
-            on_log=self.append_log,
-            parent=self,
-        ).exec()
+        ScriptEditorDialog(shared_vars=self.shared_vars, shared_history=self.shared_history, on_point=self.append_point, on_log=self.append_log, parent=self).exec()
 
     def _edit_selected_script(self) -> None:
         item = self.canvas.selected_item
         if item is None:
             return
         bind = item.spec.setdefault("bind", {})
-        dlg = ScriptEditorDialog(
-            initial_code=bind.get("code", ""),
-            shared_vars=self.shared_vars,
-            shared_history=self.shared_history,
-            on_point=self.append_point,
-            on_log=self.append_log,
-            parent=self,
-        )
+        args = dict(bind.get("args") or {})
+        dlg = ScriptEditorDialog(initial_code=str(args.get("code", "")), shared_vars=self.shared_vars, shared_history=self.shared_history, on_point=self.append_point, on_log=self.append_log, parent=self)
         if dlg.exec():
-            bind["action"] = "python_script"
-            bind["code"] = dlg.code()
+            item.spec["bind"] = {"command": "python.script", "args": {"code": dlg.code()}}
             self._on_canvas_selection(item)
 
     def _register_builtin_commands(self) -> None:
@@ -1104,76 +913,37 @@ class CleanWorkbenchWindow(QMainWindow):
         reg.register(CommandSpec("station.connect_all", "连接工位并轮询"), lambda _a: self._connect_station())
         reg.register(CommandSpec("station.disconnect_all", "断开工位（保电）"), lambda _a: self._disconnect_station())
         reg.register(
-            CommandSpec(
-                "power.enable",
-                "电源角色开关",
-                params=(
-                    ParamSpec("role", "str", default="detector", choices=("cooler", "detector")),
-                    ParamSpec("enabled", "bool", default=True),
-                ),
-            ),
+            CommandSpec("power.enable", "电源角色开关", params=(ParamSpec("role", "str", default="detector", choices=("cooler", "detector")), ParamSpec("enabled", "bool", default=True))),
             lambda a: self._dispatch_power_role(str(a["role"]), bool(a["enabled"])),
         )
         reg.register(
-            CommandSpec(
-                "power.custom",
-                "自定义电源动作",
-                params=(
-                    ParamSpec("role", "str", default="detector", choices=("cooler", "detector")),
-                    ParamSpec("enabled", "bool", default=True),
-                ),
-                role_scope="rd_debug",
-            ),
+            CommandSpec("power.custom", "自定义电源动作", params=(ParamSpec("role", "str", default="detector", choices=("cooler", "detector")), ParamSpec("enabled", "bool", default=True)), role_scope="rd_debug"),
             lambda a: self._dispatch_power_role(str(a["role"]), bool(a["enabled"])),
         )
         reg.register(CommandSpec("detector.open", "打开探测器"), lambda _a: self._dispatch_detector_action("detector_open"))
         reg.register(CommandSpec("detector.initialize", "初始化探测器"), lambda _a: self._dispatch_detector_action("detector_initialize"))
         reg.register(CommandSpec("detector.close", "关闭探测器"), lambda _a: self._dispatch_detector_action("detector_close"))
         reg.register(
-            CommandSpec(
-                "detector.set_timing",
-                "设置积分时间与帧频",
-                params=(
-                    ParamSpec("integration_us", "float", default=1000.0, unit="us"),
-                    ParamSpec("frame_hz", "float", default=50.0, unit="Hz"),
-                    ParamSpec("empty_us", "float", default=200.0, unit="us"),
-                ),
-            ),
+            CommandSpec("detector.set_timing", "设置积分时间与帧频", params=(ParamSpec("integration_us", "int", default=1000, unit="us"), ParamSpec("frame_hz", "int", default=50, unit="Hz"), ParamSpec("empty_us", "int", default=200, unit="us"))),
             lambda a: self._dispatch_detector_action("detector_set_tint", a["integration_us"], a["frame_hz"], a["empty_us"]),
         )
-        reg.register(
-            CommandSpec("detector.set_gpol", "设置 GPOL", params=(ParamSpec("gpol_v", "float", default=3.0, unit="V"),)),
-            lambda a: self._dispatch_detector_action("detector_set_gpol", a["gpol_v"]),
-        )
-        reg.register(
-            CommandSpec("detector.set_phase", "设置 Phase", params=(ParamSpec("phase_ns", "float", default=0.0, unit="ns"),)),
-            lambda a: self._dispatch_detector_action("detector_set_phase", a["phase_ns"]),
-        )
+        reg.register(CommandSpec("detector.set_gpol", "设置 GPOL", params=(ParamSpec("gpol_v", "float", default=3.0, unit="V"),)), lambda a: self._dispatch_detector_action("detector_set_gpol", a["gpol_v"]))
+        reg.register(CommandSpec("detector.set_phase", "设置 Phase", params=(ParamSpec("phase_ns", "float", default=0.0, unit="ns"),)), lambda a: self._dispatch_detector_action("detector_set_phase", a["phase_ns"]))
         reg.register(CommandSpec("capture.start_preview", "开启实时预览"), lambda _a: self._start_capture_preview())
         reg.register(CommandSpec("capture.stop_preview", "关闭实时预览"), lambda _a: self._stop_capture_preview())
-        reg.register(CommandSpec("capture.acquire", "正式采一批"), lambda _a: self._acquire_capture_batch())
-        reg.register(
-            CommandSpec("serial.cmd", "串口测试命令", params=(ParamSpec("serial_cmd", "str", default=""),), role_scope="rd_debug"),
-            lambda a: self.append_log(f"[串口 TX] {a.get('serial_cmd', '')} -> [ACK≠物理证据]"),
-        )
-        reg.register(
-            CommandSpec("python.script", "执行 Python 脚本", params=(ParamSpec("code", "str", default=""),), role_scope="rd_debug"),
-            self._run_python_script_cmd,
-        )
+        reg.register(CommandSpec("capture.acquire", "正式采一批", capability_key="capability.capture.acquire.available"), lambda _a: self._acquire_capture_batch())
+        reg.register(CommandSpec("serial.cmd", "串口测试命令", params=(ParamSpec("serial_cmd", "str", default=""),), role_scope="rd_debug"), lambda a: self.append_log(f"[串口 TX] {a.get('serial_cmd', '')} -> [ACK≠物理证据]"))
+        reg.register(CommandSpec("python.script", "执行 Python 脚本", params=(ParamSpec("code", "str", default=""),), role_scope="rd_debug"), self._run_python_script_cmd)
         reg.register(CommandSpec("runner.stop", "停止当前任务"), lambda _a: self._stop_active_tasks())
-        reg.register(
-            CommandSpec("step.run", "执行注册步骤", params=(ParamSpec("step_id", "str", default="hm615_drift_replay"),)),
-            self._run_registered_step_cmd,
-        )
+        reg.register(CommandSpec("step.run", "执行注册步骤", params=(ParamSpec("step_id", "str", default="hm615_drift_replay"),)), self._run_registered_step_cmd)
 
     def _run_python_script_cmd(self, args: dict[str, Any]) -> None:
         step = PythonScriptStep()
-        code = str(args.get("code") or step.default_params["code"])
-        self._start_worker(step, {"code": code})
+        self._start_worker(step, {"code": str(args.get("code") or step.default_params["code"])})
 
     def _run_registered_step_cmd(self, args: dict[str, Any]) -> None:
         step_id = str(args.get("step_id") or "hm615_drift_replay")
-        if step_id == "python_script" and self._active_role != "rd_debug":
+        if step_id == "python_script" and self._trusted_role != "rd_debug":
             raise PermissionError("python_script requires rd_debug role")
         step = self.registry.get(step_id)
         self._start_worker(step, dict(step.default_params))
@@ -1193,12 +963,7 @@ class CleanWorkbenchWindow(QMainWindow):
         bind = item.spec.get("bind") or {}
         try:
             cmd_id, args = resolve_command_binding(bind)
-            self.command_registry.execute(
-                cmd_id,
-                args,
-                role=self._active_role,
-                state_provider=self.data_store.get_state,
-            )
+            self.command_registry.execute(cmd_id, args, role=self._trusted_role, state_provider=self.data_store.get_state)
         except PermissionError as exc:
             self._on_station_failed("permission", str(exc))
         except Exception as exc:
@@ -1208,8 +973,9 @@ class CleanWorkbenchWindow(QMainWindow):
         if self._thread is not None:
             self.append_log("已有任务正在运行，请先停止。")
             return
-        self.data_store.clear_series()
+        self.data_store.clear_run_data(run_id=step.step_id)
         self._event_ordinal = 0
+        self._last_point_row = None
         for it in self.all_items():
             if it.spec["kind"] == "plot1d":
                 it.plot1d.clear()
@@ -1236,17 +1002,15 @@ class CleanWorkbenchWindow(QMainWindow):
     def _on_finished(self, status: str) -> None:
         if self._thread is not None:
             self._thread.quit()
-            self._thread.wait(2000)
-            self._thread = None
-            self._worker = None
-        if status == "COMPLETED":
-            col = "#16a34a"
-        elif status == "CANCELLED":
-            col = "#d97706"
-        else:
-            col = "#dc2626"
+            self._thread.wait(5000)
+            if not self._thread.isRunning():
+                self._thread = None
+                self._worker = None
+        col = "#16a34a" if status == "COMPLETED" else ("#d97706" if status == "CANCELLED" else "#dc2626")
         self.lbl_status.setText(f"● {status}")
         self.lbl_status.setStyleSheet(f"font-weight:700; color:{col};")
+        if self._closing:
+            self._continue_close()
 
     def append_log(self, msg: str) -> None:
         for it in self.all_items():
@@ -1303,16 +1067,13 @@ class CleanWorkbenchWindow(QMainWindow):
             plotted_y: set[str] = set()
             for s in series_specs:
                 xs, ys = self.data_store.get_series(px_key, s["y"])
-                if not xs and px_key != "run.ordinal":
-                    xs, ys = self.data_store.get_series("run.ordinal", s["y"])
                 if xs:
                     it.plot1d.addCurve(xs, ys, legend=s.get("label") or s["y"])
                     plotted_y.add(s["y"])
             if "value" in row and not bind.get("series"):
                 metric_name = str(row.get("source") or row.get("name") or "Metric")
                 if metric_name not in plotted_y:
-                    x_key = "run.elapsed_s" if "elapsed_s" in row else "run.ordinal"
-                    xs, ys = self.data_store.get_series(x_key, metric_name)
+                    xs, ys = self.data_store.get_series(px_key, metric_name)
                     if xs:
                         it.plot1d.addCurve(xs, ys, legend=metric_name)
 
@@ -1321,20 +1082,13 @@ class CleanWorkbenchWindow(QMainWindow):
         self._last_point_row = dict(row)
         x_ord = float(row.get("ordinal", self._event_ordinal))
         y_map: dict[str, float] = {}
-        for src_id, row_key in (
-            ("analysis.mean_dn", "mean_dn"),
-            ("analysis.noise3d.total", "noise3d_total"),
-            ("analysis.noise3d.temporal", "noise3d_t"),
-            ("analysis.temporal_noise_dn", "temporal_noise_dn"),
-        ):
+        for src_id, row_key in (("analysis.mean_dn", "mean_dn"), ("analysis.noise3d.total", "noise3d_total"), ("analysis.noise3d.temporal", "noise3d_t"), ("analysis.temporal_noise_dn", "temporal_noise_dn")):
             if row_key in row:
-                val = float(row[row_key])
-                y_map[src_id] = val
+                y_map[src_id] = float(row[row_key])
                 self.data_store.publish_scalar(src_id, row[row_key])
         if "value" in row:
             metric_name = str(row.get("source") or row.get("name") or "Metric")
-            val = float(row["value"])
-            y_map[metric_name] = val
+            y_map[metric_name] = float(row["value"])
             self.data_store.publish_scalar(metric_name, row["value"])
         if y_map:
             self.data_store.append_event("run.ordinal", x_ord, y_map)
@@ -1360,32 +1114,20 @@ class CleanWorkbenchWindow(QMainWindow):
 
     def load_layout_file(self, path: Path | str) -> None:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
+        validate_layout_schema(data, self.command_registry)
         if isinstance(data, dict) and "pages" in data:
-            self.load_pages(
-                data["pages"],
-                layout_id=str(data.get("layout_id", "custom")),
-                role=str(data.get("role", "operator")),
-            )
+            self.load_pages(data["pages"], layout_id=str(data.get("layout_id", "custom")))
         elif isinstance(data, dict) and "widgets" in data:
-            self.load_pages(
-                [{"id": "main", "title": str(data.get("layout_id", "主画布")), "widgets": data["widgets"]}],
-                layout_id=str(data.get("layout_id", "custom")),
-                role=str(data.get("role", "operator")),
-            )
+            self.load_pages([{"id": "main", "title": str(data.get("layout_id", "主画布")), "widgets": data["widgets"]}], layout_id=str(data.get("layout_id", "custom")))
         elif isinstance(data, list):
-            self.load_pages([{"id": "main", "title": "主画布", "widgets": data}], layout_id="custom", role="operator")
-        else:
-            raise ValueError("Unsupported canvas layout JSON format")
+            self.load_pages([{"id": "main", "title": "主画布", "widgets": data}], layout_id="custom")
 
     def save_layout_file(self, path: Path | str) -> None:
         payload = {
             "schema_version": 2,
             "layout_id": self._layout_id,
-            "role": self._active_role,
-            "pages": [
-                {"id": p["id"], "title": p["title"], "widgets": p["canvas"].export_layout()}
-                for p in self._pages
-            ],
+            "role": self._trusted_role,
+            "pages": [{"id": p["id"], "title": p["title"], "widgets": p["canvas"].export_layout()} for p in self._pages],
         }
         Path(path).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -1401,39 +1143,51 @@ class CleanWorkbenchWindow(QMainWindow):
             self.load_layout_file(path)
             self.append_log(f"已加载画布方案: {path}")
 
-    @staticmethod
-    def _wait_signal_briefly(sig: Any, timeout_ms: int = 2000) -> None:
-        if sig is None or not hasattr(sig, "connect"):
+    def _continue_close(self) -> None:
+        if not self._closing or self._close_confirmed:
             return
-        loop = QEventLoop()
-        timer = QTimer()
-        timer.setSingleShot(True)
-        timer.timeout.connect(loop.quit)
-        sig.connect(loop.quit)
-        timer.start(timeout_ms)
-        loop.exec()
-        timer.stop()
+        if self._thread is not None and self._thread.isRunning():
+            return
+        if self._detector_fenced:
+            return
+        if self.capture_controller is not None:
+            self.capture_controller.close()
+            return
+        if self._owns_controller and self.station_controller is not None and not self._station_stopped:
+            if self._capture_release_unknown:
+                self.append_log("[CLOSE] 采集释放未确认，保留工位互斥锁定并退出窗口")
+            elif hasattr(self.station_controller, "stopped"):
+                self.station_controller.close()
+                return
+            else:
+                self.station_controller.close()
+        self._close_confirmed = True
+        self.close()
 
     def closeEvent(self, event) -> None:
+        if self._close_confirmed:
+            super().closeEvent(event)
+            return
         self._frame_timer.stop()
-        if self._worker is not None and self._thread is not None:
+        if self._worker is not None:
             self._worker.request_stop()
-            self._thread.quit()
-            if self._thread.wait(5000):
-                self._thread = None
-                self._worker = None
-        if self.capture_controller is not None:
-            cap = self.capture_controller
-            stopped_sig = getattr(cap, "stopped", None)
-            cap.close()
-            if self.capture_controller is not None:
-                self._wait_signal_briefly(stopped_sig, 2000)
-        if self._owns_controller and self.station_controller is not None:
-            ctrl = self.station_controller
-            stopped_sig = getattr(ctrl, "stopped", None)
-            accepted = ctrl.close()
-            if accepted is not False:
-                self._wait_signal_briefly(stopped_sig, 2000)
+        worker_running = self._thread is not None and self._thread.isRunning()
+        cap_active = self.capture_controller is not None
+        station_active = (
+            self._owns_controller
+            and self.station_controller is not None
+            and not self._station_stopped
+            and not self._capture_release_unknown
+            and hasattr(self.station_controller, "stopped")
+        )
+        if worker_running or cap_active or station_active or self._detector_fenced:
+            self._closing = True
+            self._sync_capabilities()
+            event.ignore()
+            self._continue_close()
+            return
+        if self._owns_controller and self.station_controller is not None and not self._capture_release_unknown:
+            self.station_controller.close()
         super().closeEvent(event)
 
 

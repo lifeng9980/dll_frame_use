@@ -204,18 +204,13 @@ class CanvasItem(QFrame):
 
     def _button_colors(self) -> tuple[str, str]:
         bind = self.spec.get("bind") or {}
-        act = str(bind.get("action", ""))
-        if act in ("station_cooler_off", "station_detector_off") or (
-            act == "station_custom_power" and bind.get("enabled") is False
-        ):
-            return "#dc2626", "#b91c1c"
-        if act in ("station_cooler_on", "station_detector_on") or (
-            act == "station_custom_power" and bind.get("enabled") is True
-        ):
-            return "#0f766e", "#0d9488"
-        if act in ("stop", "capture_stop_preview"):
+        cmd = str(bind.get("command") or "")
+        args = bind.get("args") or {}
+        if cmd in ("power.enable", "power.custom"):
+            return ("#0f766e", "#0d9488") if args.get("enabled", True) else ("#dc2626", "#b91c1c")
+        if cmd in ("runner.stop", "capture.stop_preview"):
             return "#475569", "#334155"
-        if act in ("capture_start_preview", "capture_acquire_batch"):
+        if cmd in ("capture.start_preview", "capture.acquire"):
             return "#2563eb", "#1d4ed8"
         return "#0369a1", "#0284c7"
 

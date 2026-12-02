@@ -16,7 +16,7 @@
           "y": 16,
           "w": 125,
           "h": 44,
-          "bind": { "command": "station.connect_all", "args": {}, "action": "station_connect_all" }
+          "bind": {"command":"station.connect_all","args":{}}
         },
         {
           "id": "op_cooler_on",
@@ -26,7 +26,7 @@
           "y": 16,
           "w": 125,
           "h": 44,
-          "bind": { "command": "power.enable", "args": { "role": "cooler", "enabled": true }, "action": "station_cooler_on" }
+          "bind": {"command":"power.enable","args":{"role":"cooler","enabled":true}}
         },
         {
           "id": "op_det_on",
@@ -36,7 +36,7 @@
           "y": 16,
           "w": 125,
           "h": 44,
-          "bind": { "command": "power.enable", "args": { "role": "detector", "enabled": true }, "action": "station_detector_on" }
+          "bind": {"command":"power.enable","args":{"role":"detector","enabled":true}}
         },
         {
           "id": "op_det_init",
@@ -46,7 +46,7 @@
           "y": 16,
           "w": 135,
           "h": 44,
-          "bind": { "command": "detector.initialize", "args": {}, "action": "detector_initialize" }
+          "bind": {"command":"detector.initialize","args":{}}
         },
         {
           "id": "op_prev",
@@ -56,7 +56,7 @@
           "y": 16,
           "w": 135,
           "h": 44,
-          "bind": { "command": "capture.start_preview", "args": {}, "action": "capture_start_preview" }
+          "bind": {"command":"capture.start_preview","args":{}}
         },
         {
           "id": "op_batch",
@@ -66,7 +66,7 @@
           "y": 16,
           "w": 130,
           "h": 44,
-          "bind": { "command": "capture.acquire", "args": {}, "action": "capture_acquire_batch" }
+          "bind": {"command":"capture.acquire","args":{}}
         },
         {
           "id": "op_stop",
@@ -76,7 +76,7 @@
           "y": 16,
           "w": 100,
           "h": 44,
-          "bind": { "command": "runner.stop", "args": {}, "action": "stop" }
+          "bind": {"command":"runner.stop","args":{}}
         },
         {
           "id": "kpi_mean",
@@ -86,7 +86,7 @@
           "y": 12,
           "w": 155,
           "h": 92,
-          "bind": { "source": "analysis.mean_dn", "metric": "mean_dn" }
+          "bind": {"source":"analysis.mean_dn"}
         },
         {
           "id": "kpi_n3d",
@@ -96,7 +96,7 @@
           "y": 12,
           "w": 155,
           "h": 92,
-          "bind": { "source": "analysis.noise3d.total", "metric": "noise3d_total" }
+          "bind": {"source":"analysis.noise3d.total"}
         },
         {
           "id": "p2d",
@@ -138,7 +138,7 @@
           "y": 16,
           "w": 140,
           "h": 44,
-          "bind": { "command": "detector.close", "args": {}, "action": "detector_close" }
+          "bind": {"command":"detector.close","args":{}}
         },
         {
           "id": "op_det_off",
@@ -148,7 +148,7 @@
           "y": 16,
           "w": 140,
           "h": 44,
-          "bind": { "command": "power.enable", "args": { "role": "detector", "enabled": false }, "action": "station_detector_off" }
+          "bind": {"command":"power.enable","args":{"role":"detector","enabled":false}}
         },
         {
           "id": "op_cooler_off",
@@ -158,7 +158,7 @@
           "y": 16,
           "w": 140,
           "h": 44,
-          "bind": { "command": "power.enable", "args": { "role": "cooler", "enabled": false }, "action": "station_cooler_off" }
+          "bind": {"command":"power.enable","args":{"role":"cooler","enabled":false}}
         },
         {
           "id": "op_disconnect",
@@ -168,7 +168,7 @@
           "y": 16,
           "w": 140,
           "h": 44,
-          "bind": { "command": "station.disconnect_all", "args": {}, "action": "station_disconnect_all" }
+          "bind": {"command":"station.disconnect_all","args":{}}
         },
         {
           "id": "op_log",
