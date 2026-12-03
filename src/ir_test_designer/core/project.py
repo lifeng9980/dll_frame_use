@@ -1,0 +1,429 @@
+"""Pure-Python project document model and atomic persistence for WS-Designer."""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+import json
+import os
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+
+SCHEMA_VERSION = 1
+
+DEFAULT_SCRIPT_TEMPLATE = '''"""Custom Python extension node for WS-Designer."""
+
+
+def run(ctx, inputs, params):
+    """Entry point called by the execution engine.
+
+    Args:
+        ctx: Execution context (log, progress, is_stopped).
+        inputs: Dict of resolved upstream inputs.
+        params: Dict of node parameters.
+
+    Returns:
+        Dict of output values.
+    """
+    return {"ok": True}
+'''
+
+
+def new_id(prefix: str) -> str:
+    """Generate a short, readable, stable identifier."""
+    return f"{prefix}_{uuid4().hex[:8]}"
+
+
+def _resolve_script_path(root: Path, rel_path: str) -> Path:
+    rel = Path(rel_path)
+    if rel.is_absolute():
+        raise ValueError(f"脚本路径必须为相对路径: {rel_path}")
+    target = (root / rel).resolve()
+    try:
+        target.relative_to(root)
+    except ValueError as exc:
+        raise ValueError(f"脚本路径不得越出工程目录: {rel_path}") from exc
+    return target
+
+
+@dataclass
+class WidgetSpec:
+    id: str
+    kind: str
+    title: str
+    x: int = 24
+    y: int = 24
+    w: int = 160
+    h: int = 44
+    parent_id: str = ""
+    props: dict[str, Any] = field(default_factory=dict)
+    bind: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> WidgetSpec:
+        return cls(
+            id=str(data.get("id") or new_id("w")),
+            kind=str(data.get("kind") or "label"),
+            title=str(data.get("title") or ""),
+            x=int(data.get("x", 24)),
+            y=int(data.get("y", 24)),
+            w=int(data.get("w", 160)),
+            h=int(data.get("h", 44)),
+            parent_id=str(data.get("parent_id") or ""),
+            props=dict(data.get("props") or {}),
+            bind=dict(data.get("bind") or {}),
+        )
+
+
+@dataclass
+class PageSpec:
+    id: str
+    title: str
+    widgets: list[WidgetSpec] = field(default_factory=list)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> PageSpec:
+        return cls(
+            id=str(data.get("id") or new_id("page")),
+            title=str(data.get("title") or "未命名页面"),
+            widgets=[WidgetSpec.from_dict(w) for w in (data.get("widgets") or [])],
+        )
+
+
+@dataclass
+class FlowNodeSpec:
+    id: str
+    module_id: str
+    name: str
+    params: dict[str, Any] = field(default_factory=dict)
+    execution: str = "on_prev_success"  # on_prev_success | always | on_prev_fail
+    result: str = "self"  # self | force_pass | invert
+    children: list[FlowNodeSpec] = field(default_factory=list)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> FlowNodeSpec:
+        return cls(
+            id=str(data.get("id") or new_id("node")),
+            module_id=str(data.get("module_id") or ""),
+            name=str(data.get("name") or ""),
+            params=dict(data.get("params") or {}),
+            execution=str(data.get("execution") or "on_prev_success"),
+            result=str(data.get("result") or "self"),
+            children=[cls.from_dict(c) for c in (data.get("children") or [])],
+        )
+
+
+@dataclass
+class FlowSpec:
+    id: str
+    name: str
+    group: str = "默认分组"
+    nodes: list[FlowNodeSpec] = field(default_factory=list)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> FlowSpec:
+        return cls(
+            id=str(data.get("id") or new_id("flow")),
+            name=str(data.get("name") or "未命名流程"),
+            group=str(data.get("group") or "默认分组"),
+            nodes=[FlowNodeSpec.from_dict(n) for n in (data.get("nodes") or [])],
+        )
+
+
+@dataclass
+class ScriptSpec:
+    id: str
+    name: str
+    path: str
+    entry: str = "run"
+    content: str = DEFAULT_SCRIPT_TEMPLATE
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any], *, base_dir: Path | None = None) -> ScriptSpec:
+        rel_path = str(data.get("path") or f"scripts/{data.get('id', 'script')}.py")
+        content = data.get("content")
+        if content is None and base_dir is not None:
+            candidate = _resolve_script_path(base_dir.resolve(), rel_path)
+            if not candidate.is_file():
+                raise FileNotFoundError(f"未找到工程脚本文件: {candidate}")
+            content = candidate.read_text(encoding="utf-8")
+        return cls(
+            id=str(data.get("id") or new_id("scr")),
+            name=str(data.get("name") or "脚本"),
+            path=rel_path,
+            entry=str(data.get("entry") or "run"),
+            content=DEFAULT_SCRIPT_TEMPLATE if content is None else str(content),
+        )
+
+
+@dataclass
+class ResourceSpec:
+    id: str
+    name: str
+    kind: str  # power_supply | blackbody | detector | camera | dmm
+    role: str = ""
+    params: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ResourceSpec:
+        return cls(
+            id=str(data.get("id") or new_id("res")),
+            name=str(data.get("name") or "未命名资源"),
+            kind=str(data.get("kind") or "power_supply"),
+            role=str(data.get("role") or ""),
+            params=dict(data.get("params") or {}),
+        )
+
+
+@dataclass
+class ParamSpec:
+    id: str
+    name: str
+    type: str = "float"  # str | int | float | bool
+    default: Any = 0.0
+    unit: str = ""
+    description: str = ""
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ParamSpec:
+        return cls(
+            id=str(data.get("id") or new_id("prm")),
+            name=str(data.get("name") or "param"),
+            type=str(data.get("type") or "float"),
+            default=data.get("default", 0.0),
+            unit=str(data.get("unit") or ""),
+            description=str(data.get("description") or ""),
+        )
+
+
+@dataclass
+class DutProfileSpec:
+    name: str = "default_dut"
+    detector: str = "TC002A"
+    config_path: str = ""
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> DutProfileSpec:
+        return cls(
+            name=str(data.get("name") or "default_dut"),
+            detector=str(data.get("detector") or "TC002A"),
+            config_path=str(data.get("config_path") or ""),
+        )
+
+
+@dataclass
+class ProjectSpec:
+    project_id: str
+    name: str
+    schema_version: int = SCHEMA_VERSION
+    description: str = ""
+    pages: list[PageSpec] = field(default_factory=list)
+    flows: list[FlowSpec] = field(default_factory=list)
+    subflows: list[FlowSpec] = field(default_factory=list)
+    scripts: list[ScriptSpec] = field(default_factory=list)
+    resources: list[ResourceSpec] = field(default_factory=list)
+    parameters: list[ParamSpec] = field(default_factory=list)
+    dut_profile: DutProfileSpec = field(default_factory=DutProfileSpec)
+
+    def to_manifest_dict(self) -> dict[str, Any]:
+        """Serialize project manifest (scripts store relative path, not inline body)."""
+        data = asdict(self)
+        for scr in data.get("scripts", []):
+            scr.pop("content", None)
+        return data
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any], *, base_dir: Path | None = None) -> ProjectSpec:
+        ver = int(data.get("schema_version") or SCHEMA_VERSION)
+        if ver != SCHEMA_VERSION:
+            raise ValueError(f"不支持的工程 schema_version: {ver}")
+        return cls(
+            project_id=str(data.get("project_id") or new_id("proj")),
+            name=str(data.get("name") or "未命名工程"),
+            schema_version=ver,
+            description=str(data.get("description") or ""),
+            pages=[PageSpec.from_dict(p) for p in (data.get("pages") or [])],
+            flows=[FlowSpec.from_dict(f) for f in (data.get("flows") or [])],
+            subflows=[FlowSpec.from_dict(sf) for sf in (data.get("subflows") or [])],
+            scripts=[ScriptSpec.from_dict(s, base_dir=base_dir) for s in (data.get("scripts") or [])],
+            resources=[ResourceSpec.from_dict(r) for r in (data.get("resources") or [])],
+            parameters=[ParamSpec.from_dict(p) for p in (data.get("parameters") or [])],
+            dut_profile=DutProfileSpec.from_dict(data.get("dut_profile") or {}),
+        )
+
+
+def new_default_project(name: str = "红外测试工程") -> ProjectSpec:
+    """Create a minimal, valid starter project ready for editing in Designer."""
+    flow_id = "flow_main"
+    return ProjectSpec(
+        project_id=new_id("proj"),
+        name=name,
+        description="最小 WS-1000 风格测试工程模板",
+        pages=[
+            PageSpec(
+                id="page_main",
+                title="主操作页",
+                widgets=[
+                    WidgetSpec(
+                        id="w_btn_run",
+                        kind="button",
+                        title="运行主流程",
+                        x=24,
+                        y=24,
+                        w=160,
+                        h=42,
+                        bind={"flow_id": flow_id},
+                    ),
+                    WidgetSpec(
+                        id="w_led_status",
+                        kind="status_led",
+                        title="工位状态",
+                        x=204,
+                        y=24,
+                        w=140,
+                        h=42,
+                    ),
+                    WidgetSpec(
+                        id="w_kpi_mean",
+                        kind="kpi",
+                        title="Mean DN",
+                        x=364,
+                        y=24,
+                        w=150,
+                        h=64,
+                        bind={"source": "analysis.mean_dn"},
+                    ),
+                    WidgetSpec(
+                        id="w_plot_raw",
+                        kind="plot2d",
+                        title="实时图像",
+                        x=24,
+                        y=104,
+                        w=480,
+                        h=320,
+                        bind={"source": "capture.latest_raw"},
+                    ),
+                ],
+            )
+        ],
+        flows=[
+            FlowSpec(
+                id=flow_id,
+                name="主测试流程",
+                group="默认分组",
+                nodes=[
+                    FlowNodeSpec(
+                        id="n_init",
+                        module_id="detector.init",
+                        name="探测器初始化",
+                        params={"integration_us": 5000, "frame_hz": 50},
+                    ),
+                    FlowNodeSpec(
+                        id="n_acq",
+                        module_id="capture.acquire",
+                        name="采集一批 RAW",
+                        params={"frames": 100, "discard": 12},
+                    ),
+                    FlowNodeSpec(
+                        id="n_calc",
+                        module_id="analysis.noise3d",
+                        name="Noise3D 评价",
+                    ),
+                ],
+            )
+        ],
+        subflows=[],
+        scripts=[
+            ScriptSpec(
+                id="scr_custom",
+                name="自定义计算",
+                path="scripts/custom_calc.py",
+                entry="run",
+                content=DEFAULT_SCRIPT_TEMPLATE,
+            )
+        ],
+        resources=[
+            ResourceSpec(id="res_det_pwr", name="探测器电源", kind="power_supply", role="detector_power"),
+            ResourceSpec(id="res_det", name="探测器串口", kind="detector", role="detector_ctrl"),
+            ResourceSpec(id="res_cam", name="FX3 采集卡", kind="camera", role="capture_source"),
+        ],
+        parameters=[
+            ParamSpec(id="prm_tint", name="integration_us", type="int", default=5000, unit="us", description="积分时间"),
+        ],
+        dut_profile=DutProfileSpec(name="tc002a_default", detector="TC002A"),
+    )
+
+
+def save_project(project: ProjectSpec, project_dir: Path | str) -> Path:
+    """Atomically save project.json and relative script files under project_dir."""
+    root = Path(project_dir).resolve()
+    script_targets: list[tuple[ScriptSpec, Path]] = []
+    seen_targets: set[str] = set()
+    for scr in project.scripts:
+        target = _resolve_script_path(root, scr.path)
+        target_key = os.path.normcase(str(target))
+        if target_key in seen_targets:
+            raise ValueError(f"重复的脚本路径: {scr.path}")
+        seen_targets.add(target_key)
+        if target.exists() and not target.is_file():
+            raise ValueError(f"脚本目标不是常规文件: {scr.path}")
+        script_targets.append((scr, target))
+
+    manifest_path = root / "project.json"
+    if manifest_path.exists() and not manifest_path.is_file():
+        raise ValueError(f"工程清单目标不是常规文件: {manifest_path}")
+
+    root.mkdir(parents=True, exist_ok=True)
+    token = uuid4().hex
+    staged: list[tuple[Path, Path]] = []
+    backups: list[tuple[Path, Path | None]] = []
+    payload = json.dumps(project.to_manifest_dict(), ensure_ascii=False, indent=2)
+
+    try:
+        for scr, target in script_targets:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp_scr = target.with_name(f".{target.name}.{token}.tmp")
+            tmp_scr.write_text(scr.content, encoding="utf-8")
+            staged.append((tmp_scr, target))
+
+        tmp_manifest = root / f".project.json.{token}.tmp"
+        tmp_manifest.write_text(payload, encoding="utf-8")
+        staged.append((tmp_manifest, manifest_path))
+
+        for tmp_path, target in staged:
+            backup: Path | None = None
+            if target.exists():
+                backup = target.with_name(f".{target.name}.{token}.bak")
+                os.replace(target, backup)
+            try:
+                os.replace(tmp_path, target)
+            except Exception:
+                if backup is not None:
+                    os.replace(backup, target)
+                raise
+            backups.append((target, backup))
+    except Exception:
+        for target, backup in reversed(backups):
+            if backup is None:
+                target.unlink(missing_ok=True)
+            elif backup.exists():
+                os.replace(backup, target)
+        raise
+    finally:
+        for tmp_path, _target in staged:
+            tmp_path.unlink(missing_ok=True)
+        for _target, backup in backups:
+            if backup is not None:
+                backup.unlink(missing_ok=True)
+
+    return manifest_path
+
+
+def load_project(project_dir: Path | str) -> ProjectSpec:
+    """Load project.json and its relative scripts from project_dir."""
+    root = Path(project_dir).resolve()
+    manifest_path = root / "project.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"未找到工程清单: {manifest_path}")
+    data = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+    return ProjectSpec.from_dict(data, base_dir=root)

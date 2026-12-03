@@ -1,0 +1,276 @@
+"""Grouped, contract-driven QTreeWidget property editor with multi-select <混合> & safe mixed edits."""
+from __future__ import annotations
+
+from copy import deepcopy
+from typing import Any, Callable
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QColor, QUndoStack
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDoubleSpinBox,
+    QHeaderView,
+    QLineEdit,
+    QSpinBox,
+    QTreeWidget,
+    QTreeWidgetItem,
+    QWidget,
+)
+
+from ir_test_designer.core.modules import ModuleRegistry
+from ir_test_designer.core.project import ProjectSpec, WidgetSpec
+from ir_test_designer.core.widgets import WidgetPropDef, WidgetRegistry, create_default_widget_registry
+from ir_test_designer.gui.undo_commands import PropertyChangedCmd
+
+
+MIXED_TEXT = "<混合>"
+
+
+class PropertyTreeView(QTreeWidget):
+    """2-column grouped property tree (属性 | 值) supporting single & multi-widget editing."""
+
+    widget_changed = Signal(str)
+
+    def __init__(
+        self,
+        module_registry: ModuleRegistry,
+        widget_registry: WidgetRegistry | None = None,
+        undo_stack: QUndoStack | None = None,
+        parent: QWidget | None = None,
+        *,
+        apply_props_fn: Callable[[str, list[tuple[str, dict[str, Any]]]], None] | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._mod_reg = module_registry
+        self._w_reg = widget_registry or create_default_widget_registry()
+        self._undo = undo_stack or QUndoStack(self)
+        self._apply_props_fn = apply_props_fn or self._local_apply_props
+        self._project: ProjectSpec | None = None
+        self._page_id: str = ""
+        self._targets: list[WidgetSpec] = []
+        self._syncing = False
+        self._editors: dict[str, QWidget] = {}
+
+        self.setColumnCount(2)
+        self.setHeaderLabels(["属性", "值"])
+        self.header().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self.header().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.setAlternatingRowColors(True)
+
+    def set_project(self, project: ProjectSpec | None) -> None:
+        self._project = project
+
+    def inspect_widgets(self, specs: list[WidgetSpec], *, page_id: str = "") -> None:
+        if page_id:
+            self._page_id = page_id
+        self._targets = list(specs)
+        self._rebuild()
+
+    def inspect_widget(self, spec: WidgetSpec | None, *, page_id: str = "") -> None:
+        self.inspect_widgets([spec] if spec is not None else [], page_id=page_id)
+
+    def _get_prop_value(self, spec: WidgetSpec, key: str) -> Any:
+        if key in ("id", "kind", "title", "x", "y", "w", "h", "parent_id"):
+            return getattr(spec, key)
+        if key in ("flow_id", "command", "param_id", "source"):
+            return (spec.bind or {}).get(key, "")
+        return (spec.props or {}).get(key)
+
+    def _set_prop_snapshot(self, spec: WidgetSpec, key: str, val: Any) -> dict[str, Any]:
+        if key in ("title", "x", "y", "w", "h", "parent_id"):
+            return {key: val}
+        if key in ("flow_id", "command", "param_id", "source"):
+            nb = deepcopy(spec.bind or {})
+            if val:
+                nb[key] = val
+            else:
+                nb.pop(key, None)
+            return {"bind": nb}
+        np = deepcopy(spec.props or {})
+        np[key] = val
+        return {"props": np}
+
+    def _current_snapshot_for_key(self, spec: WidgetSpec, key: str) -> dict[str, Any]:
+        if key in ("title", "x", "y", "w", "h", "parent_id"):
+            return {key: getattr(spec, key)}
+        if key in ("flow_id", "command", "param_id", "source"):
+            return {"bind": deepcopy(spec.bind or {})}
+        return {"props": deepcopy(spec.props or {})}
+
+    def _common_prop_defs(self) -> list[WidgetPropDef]:
+        base = [
+            WidgetPropDef("id", "唯一标识", "基础属性", "readonly"),
+            WidgetPropDef("kind", "控件类型", "基础属性", "readonly"),
+            WidgetPropDef("parent_id", "所属容器", "基础属性", "readonly"),
+            WidgetPropDef("x", "X", "几何位置", "int", 0),
+            WidgetPropDef("y", "Y", "几何位置", "int", 0),
+            WidgetPropDef("w", "宽度", "几何位置", "int", 160),
+            WidgetPropDef("h", "高度", "几何位置", "int", 44),
+        ]
+        if not self._targets:
+            return []
+        sets: list[dict[str, WidgetPropDef]] = []
+        for t in self._targets:
+            if self._w_reg.has(t.kind):
+                sets.append({p.key: p for p in self._w_reg.get(t.kind).properties})
+            else:
+                sets.append({"title": WidgetPropDef("title", "显示文本", "基础属性", "str", "")})
+        common_keys = list(sets[0].keys())
+        for s in sets[1:]:
+            common_keys = [k for k in common_keys if k in s]
+        extra = [sets[0][k] for k in common_keys]
+        return base + extra
+
+    def _rebuild(self) -> None:
+        self._syncing = True
+        self.clear()
+        self._editors.clear()
+        if not self._targets:
+            self._syncing = False
+            return
+
+        groups: dict[str, QTreeWidgetItem] = {}
+        for pdef in self._common_prop_defs():
+            grp = groups.get(pdef.group)
+            if grp is None:
+                grp = QTreeWidgetItem([pdef.group, ""])
+                grp.setBackground(0, QColor("#e2e8f0"))
+                grp.setBackground(1, QColor("#e2e8f0"))
+                grp.setFlags(grp.flags() & ~Qt.ItemFlag.ItemIsSelectable)
+                self.addTopLevelItem(grp)
+                grp.setExpanded(True)
+                groups[pdef.group] = grp
+
+            vals = [self._get_prop_value(t, pdef.key) for t in self._targets]
+            is_mixed = len({repr(v) for v in vals}) > 1
+            val = None if is_mixed else vals[0]
+
+            row = QTreeWidgetItem([pdef.label, ""])
+            grp.addChild(row)
+            editor = self._make_editor(pdef, val, is_mixed)
+            self.setItemWidget(row, 1, editor)
+            self._editors[pdef.key] = editor
+
+        self._syncing = False
+
+    def _make_editor(self, pdef: WidgetPropDef, val: Any, is_mixed: bool) -> QWidget:
+        if pdef.type == "readonly":
+            le = QLineEdit(MIXED_TEXT if is_mixed else str(val or ""), self)
+            le.setReadOnly(True)
+            return le
+        if pdef.type == "int":
+            sp = QSpinBox(self)
+            lo = 40 if pdef.key == "w" else (24 if pdef.key == "h" else -1_000_000)
+            sentinel = lo - 1
+            sp.setRange(sentinel if is_mixed else lo, 1_000_000)
+            if is_mixed:
+                sp.setSpecialValueText(MIXED_TEXT)
+                sp.setValue(sentinel)
+            else:
+                sp.setValue(int(val if val is not None else (pdef.default or 0)))
+
+            def _on_spin(v: int, k: str = pdef.key, s: int = sentinel, mixed: bool = is_mixed) -> None:
+                if mixed and v == s:
+                    return
+                self._commit(k, v)
+
+            sp.valueChanged.connect(_on_spin)
+            return sp
+        if pdef.type == "float":
+            dsp = QDoubleSpinBox(self)
+            dsp.setRange(-1e9, 1e9)
+            dsp.setDecimals(4)
+            dsp.setValue(float(val if val is not None else (pdef.default or 0.0)))
+            dsp.valueChanged.connect(lambda v, k=pdef.key: self._commit(k, v))
+            return dsp
+        if pdef.type == "enum" and pdef.choices:
+            cb = QComboBox(self)
+            if is_mixed:
+                cb.addItem(MIXED_TEXT, "__MIXED__")
+            for ch in pdef.choices:
+                cb.addItem(str(ch), ch)
+            if not is_mixed:
+                cb.setCurrentIndex(max(0, cb.findData(val if val is not None else pdef.default)))
+
+            def _on_enum(_i: int, c: QComboBox = cb, k: str = pdef.key) -> None:
+                if c.currentData() != "__MIXED__":
+                    self._commit(k, c.currentData())
+
+            cb.currentIndexChanged.connect(_on_enum)
+            return cb
+        if pdef.type in ("flow_ref", "cmd_ref", "param_ref"):
+            cb = QComboBox(self)
+            cb.addItem(MIXED_TEXT if is_mixed else "(无)", "__MIXED__" if is_mixed else "")
+            if is_mixed:
+                cb.addItem("(无)", "")
+            if pdef.type == "flow_ref" and self._project is not None:
+                for f in self._project.flows:
+                    cb.addItem(f"{f.name} ({f.id})", f.id)
+            elif pdef.type == "cmd_ref":
+                for m in self._mod_reg.list_manual():
+                    cb.addItem(f"{m.name} ({m.module_id})", m.module_id)
+            elif pdef.type == "param_ref" and self._project is not None:
+                for p in self._project.parameters:
+                    cb.addItem(f"{p.name} ({p.id})", p.id)
+            if not is_mixed:
+                idx = cb.findData(val or "")
+                cb.setCurrentIndex(max(0, idx))
+
+            def _on_combo(_i: int, c: QComboBox = cb, k: str = pdef.key) -> None:
+                data = c.currentData()
+                if data == "__MIXED__":
+                    return
+                self._commit(k, data)
+
+            cb.currentIndexChanged.connect(_on_combo)
+            return cb
+        if pdef.type == "bool":
+            chk = QCheckBox(self)
+            if not is_mixed:
+                chk.setChecked(bool(val))
+            chk.toggled.connect(lambda v, k=pdef.key: self._commit(k, v))
+            return chk
+        le = QLineEdit("" if is_mixed else str(val or ""), self)
+        if is_mixed:
+            le.setPlaceholderText(MIXED_TEXT)
+
+        def _on_text(e: QLineEdit = le, k: str = pdef.key, mixed: bool = is_mixed) -> None:
+            if mixed and not e.isModified():
+                return
+            self._commit(k, e.text().strip())
+
+        le.editingFinished.connect(_on_text)
+        return le
+
+    def _local_apply_props(self, _page_id: str, updates: list[tuple[str, dict[str, Any]]]) -> None:
+        by_id = {t.id: t for t in self._targets}
+        for wid, snap in updates:
+            spec = by_id.get(wid)
+            if spec is not None:
+                for k, v in snap.items():
+                    setattr(spec, k, deepcopy(v))
+                self.widget_changed.emit(wid)
+        fw = QApplication.focusWidget()
+        if fw is not None and any(fw is ed or ed.isAncestorOf(fw) for ed in self._editors.values()):
+            return
+        self._rebuild()
+
+    def _commit(self, key: str, new_val: Any) -> None:
+        if self._syncing or not self._targets:
+            return
+        if key == "w":
+            new_val = max(40, int(new_val))
+        elif key == "h":
+            new_val = max(24, int(new_val))
+        changes: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+        for t in self._targets:
+            before = self._current_snapshot_for_key(t, key)
+            after = self._set_prop_snapshot(t, key, new_val)
+            if before != after:
+                changes.append((t.id, before, after))
+        if changes:
+            self._undo.push(
+                PropertyChangedCmd(self._page_id, changes, self._apply_props_fn, prop_key=key, text=f"修改属性 {key}")
+            )

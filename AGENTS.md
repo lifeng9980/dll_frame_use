@@ -1,0 +1,38 @@
+# AGENTS.md
+
+本分支（`feat/ir-test-platform`）从空分支起步构建 `ir_test_designer` 与 `ir_test_runner` 测试工程平台。开发与验证均在当前仓库根目录执行，使用 `<venv-python>` 解释器；本机路径或私有工具链覆盖应写入已被 `.gitignore` 忽略的 `AGENTS.local.md`，禁止将本机绝对路径、个人虚拟环境路径或串口号写入入库文件。
+
+当前阶段目标、已完成范围与明确限制见 [当前阶段说明](docs/current-phase.md)。
+
+## 目录职责
+
+| 路径 | 职责 |
+|---|---|
+| `src/ir_test_designer/core/` | 纯 Python 工程模型、模块目录、原子保存与静态校验 |
+| `src/ir_test_designer/gui/` | PySide6 Designer 界面（画布、流程编排、脚本/配置编辑、属性检查器） |
+| `src/ir_test_runner/` | 无 Qt 运行器（不可变快照、模拟串行状态机与 `--smoke` / `--headless` CLI） |
+| `tests/` | core、runner 单元测试与 offscreen GUI 回归测试 |
+| `docs/` | 当前阶段目标、契约与限制说明 |
+
+## 架构与阶段限制
+
+1. **Core 零界面依赖**：`src/ir_test_designer/core/` 与 `src/ir_test_runner/` 禁止导入 `PySide6`、`silx` 或 `ir_test_designer.gui`。
+2. **严格区分已实现与未实现能力**：
+   - 当前已完成 P0–P2 Designer 与 P3 无 Qt 模拟串行执行（`ir_test_runner --headless`）。
+   - 不得将模拟节点或预览模式表述为已具备脚本隔离进程、冻结 SDK 硬件控制、供电联锁或实机测量验收能力。
+3. **边界约束**：
+   - 不修改冻结 SDK C ABI；后续接入设备与采集时必须遵守同一设备 owner 与保电规程。
+   - 不建设通用协议编辑器、`.h` 结构体解析器或 MES 系统。
+4. **文档同步**：阶段推进或能力边界变更时，同步更新 `docs/current-phase.md` 与本文件。
+
+## 验证命令
+
+在当前仓库根目录执行：
+
+```powershell
+<venv-python> -m pytest -q
+<venv-python> -m ir_test_designer --smoke
+<venv-python> -m ir_test_runner --smoke
+```
+
+GUI 无头测试需设置 `QT_QPA_PLATFORM=offscreen`；仅在本地桌面可见窗口实测交互后，才可报告可见窗口验收结果。

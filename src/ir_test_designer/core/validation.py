@@ -1,0 +1,228 @@
+"""Static validation and reference analysis for WS-Designer projects (pure Python)."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import os
+from pathlib import Path
+
+from ir_test_designer.core.conditions import ConditionGroup, validate_condition_expr
+from ir_test_designer.core.modules import ModuleRegistry
+from ir_test_designer.core.project import FlowNodeSpec, FlowSpec, PageSpec, ProjectSpec, WidgetSpec
+
+
+@dataclass(frozen=True)
+class ValidationIssue:
+    severity: str  # error | warning
+    location_kind: str  # page | widget | flow | subflow | node | script | resource | parameter | project
+    location_id: str
+    message: str
+    parent_id: str = ""
+
+
+def _iter_nodes(nodes: list[FlowNodeSpec]):
+    for node in nodes:
+        yield node
+        yield from _iter_nodes(node.children)
+
+
+def validate_project(project: ProjectSpec, registry: ModuleRegistry) -> list[ValidationIssue]:
+    """Validate project structure, module references, and bindings."""
+    issues: list[ValidationIssue] = []
+
+    page_ids: set[str] = set()
+    widget_ids: set[str] = set()
+    flow_ids = {f.id for f in project.flows}
+    subflow_ids = {sf.id for sf in project.subflows}
+    script_ids = {s.id for s in project.scripts}
+    resource_ids = {r.id for r in project.resources}
+    resource_kinds = {r.kind for r in project.resources}
+    param_ids = {p.id for p in project.parameters}
+
+    # Check duplicate top-level IDs
+    for kind, items in (
+        ("flow", project.flows),
+        ("subflow", project.subflows),
+        ("script", project.scripts),
+        ("resource", project.resources),
+        ("parameter", project.parameters),
+    ):
+        seen: set[str] = set()
+        for item in items:
+            if item.id in seen:
+                issues.append(ValidationIssue("error", kind, item.id, f"存在重复的 {kind} ID: {item.id}"))
+            seen.add(item.id)
+
+    # Pages and widgets
+    for page in project.pages:
+        if page.id in page_ids:
+            issues.append(ValidationIssue("error", "page", page.id, f"存在重复的页面 ID: {page.id}"))
+        page_ids.add(page.id)
+        page_widgets = {w.id: w for w in page.widgets}
+        for w in page.widgets:
+            if w.id in widget_ids:
+                issues.append(ValidationIssue("error", "widget", w.id, f"存在重复的控件 ID: {w.id}", parent_id=page.id))
+            widget_ids.add(w.id)
+            if w.parent_id:
+                parent_w = page_widgets.get(w.parent_id)
+                if parent_w is None or parent_w.kind != "group_box" or w.parent_id == w.id:
+                    issues.append(
+                        ValidationIssue("error", "widget", w.id, f"控件引用了无效的父容器: {w.parent_id}", parent_id=page.id)
+                    )
+            bind = w.bind or {}
+            cmd = str(bind.get("command") or "").strip()
+            if cmd and not registry.has(cmd):
+                issues.append(ValidationIssue("error", "widget", w.id, f"控件绑定了未注册模块: {cmd}", parent_id=page.id))
+            fid = str(bind.get("flow_id") or "").strip()
+            if fid and fid not in flow_ids:
+                issues.append(ValidationIssue("error", "widget", w.id, f"控件绑定了不存在的流程: {fid}", parent_id=page.id))
+            pid = str(bind.get("param_id") or "").strip()
+            if pid and pid not in param_ids:
+                issues.append(ValidationIssue("error", "widget", w.id, f"控件绑定了不存在的工程参数: {pid}", parent_id=page.id))
+
+    # Scripts
+    script_paths: dict[str, str] = {}
+    for scr in project.scripts:
+        p = Path(scr.path)
+        if p.is_absolute() or ".." in p.parts:
+            issues.append(ValidationIssue("error", "script", scr.id, f"脚本路径必须为工程内相对路径: {scr.path}"))
+        normalized_path = os.path.normcase(os.path.normpath(str(p)))
+        previous_id = script_paths.get(normalized_path)
+        if previous_id is not None:
+            issues.append(
+                ValidationIssue(
+                    "error",
+                    "script",
+                    scr.id,
+                    f"存在重复的脚本路径: {scr.path}（已由 {previous_id} 使用）",
+                )
+            )
+        else:
+            script_paths[normalized_path] = scr.id
+        if "def " + scr.entry not in scr.content:
+            issues.append(ValidationIssue("warning", "script", scr.id, f"脚本中未找到入口函数 def {scr.entry}(...):"))
+
+    # Flows & Subflows
+    def _validate_flow(flow: FlowSpec, *, is_subflow: bool) -> None:
+        loc_flow_kind = "subflow" if is_subflow else "flow"
+        seen_nodes: set[str] = set()
+        for node in _iter_nodes(flow.nodes):
+            if node.id in seen_nodes:
+                issues.append(ValidationIssue("error", "node", node.id, f"流程内存在重复节点 ID: {node.id}", parent_id=flow.id))
+            seen_nodes.add(node.id)
+            if not registry.has(node.module_id):
+                issues.append(ValidationIssue("error", "node", node.id, f"节点引用了未注册模块: {node.module_id}", parent_id=flow.id))
+                continue
+            spec = registry.get(node.module_id)
+            if spec.required_resource_kind:
+                rid = str(node.params.get("resource_id") or "").strip()
+                if rid and rid not in resource_ids:
+                    issues.append(ValidationIssue("error", "node", node.id, f"节点引用了不存在的资源: {rid}", parent_id=flow.id))
+                elif not rid and spec.required_resource_kind not in resource_kinds:
+                    issues.append(
+                        ValidationIssue(
+                            "warning",
+                            "node",
+                            node.id,
+                            f"工程未配置类型为 {spec.required_resource_kind} 的资源",
+                            parent_id=flow.id,
+                        )
+                    )
+            if node.module_id == "flow.subflow":
+                sfid = str(node.params.get("subflow_id") or "").strip()
+                if not sfid:
+                    issues.append(ValidationIssue("error", "node", node.id, "子流程节点未指定 subflow_id", parent_id=flow.id))
+                elif sfid not in subflow_ids:
+                    issues.append(ValidationIssue("error", "node", node.id, f"引用的子流程不存在: {sfid}", parent_id=flow.id))
+                elif is_subflow and sfid == flow.id:
+                    issues.append(ValidationIssue("error", "node", node.id, f"禁止子流程递归调用自身: {sfid}", parent_id=flow.id))
+            if node.module_id == "script.python":
+                sid = str(node.params.get("script_id") or "").strip()
+                if not sid:
+                    issues.append(ValidationIssue("error", "node", node.id, "Python 脚本节点未指定 script_id", parent_id=flow.id))
+                elif sid not in script_ids:
+                    issues.append(ValidationIssue("error", "node", node.id, f"引用的脚本不存在: {sid}", parent_id=flow.id))
+            if node.module_id == "flow.loop" and not node.children:
+                issues.append(ValidationIssue("warning", "node", node.id, "循环容器当前没有子节点", parent_id=flow.id))
+            if node.module_id == "flow.branch":
+                raw_cond = node.params.get("condition")
+                if isinstance(raw_cond, dict):
+                    try:
+                        grp = ConditionGroup.from_dict(raw_cond)
+                        for item in grp.items:
+                            if item.op not in ("==", "!=", "<", "<=", ">", ">=", "in", "contains"):
+                                issues.append(ValidationIssue("error", "node", node.id, f"不支持的条件运算符: {item.op}", parent_id=flow.id))
+                    except Exception as exc:
+                        issues.append(ValidationIssue("error", "node", node.id, f"结构化条件无效: {exc}", parent_id=flow.id))
+                else:
+                    cond_err = validate_condition_expr(str(raw_cond or ""))
+                    if cond_err is not None:
+                        issues.append(ValidationIssue("error", "node", node.id, cond_err, parent_id=flow.id))
+                if not node.children:
+                    issues.append(ValidationIssue("warning", "node", node.id, "条件分支当前没有子节点", parent_id=flow.id))
+
+        if not flow.nodes:
+            issues.append(ValidationIssue("warning", loc_flow_kind, flow.id, f"流程 '{flow.name}' 为空"))
+
+    for f in project.flows:
+        _validate_flow(f, is_subflow=False)
+    for sf in project.subflows:
+        _validate_flow(sf, is_subflow=True)
+
+    return issues
+
+
+def find_references(project: ProjectSpec, target_kind: str, target_id: str) -> list[tuple[str, str, str]]:
+    """Find all references to a given target_kind ('flow'|'subflow'|'script'|'resource'|'parameter')."""
+    refs: list[tuple[str, str, str]] = []
+    for page in project.pages:
+        for w in page.widgets:
+            bind = w.bind or {}
+            if target_kind == "flow" and bind.get("flow_id") == target_id:
+                refs.append(("widget", w.id, f"页面 '{page.title}' 控件 '{w.title}'"))
+            elif target_kind == "parameter" and bind.get("param_id") == target_id:
+                refs.append(("widget", w.id, f"页面 '{page.title}' 控件 '{w.title}'"))
+
+    for flow in (*project.flows, *project.subflows):
+        for node in _iter_nodes(flow.nodes):
+            if target_kind == "subflow" and node.module_id == "flow.subflow" and node.params.get("subflow_id") == target_id:
+                refs.append(("node", node.id, f"流程 '{flow.name}' 节点 '{node.name}'"))
+            elif target_kind == "script" and node.module_id == "script.python" and node.params.get("script_id") == target_id:
+                refs.append(("node", node.id, f"流程 '{flow.name}' 节点 '{node.name}'"))
+            elif target_kind == "resource" and node.params.get("resource_id") == target_id:
+                refs.append(("node", node.id, f"流程 '{flow.name}' 节点 '{node.name}'"))
+    return refs
+
+
+def find_widget_bindings(widget: WidgetSpec) -> list[str]:
+    """Return human-readable descriptions of active bindings on a WidgetSpec."""
+    bind = widget.bind or {}
+    items: list[str] = []
+    for key, label in (("flow_id", "流程"), ("command", "模块"), ("param_id", "参数"), ("source", "数据源")):
+        val = str(bind.get(key) or "").strip()
+        if val:
+            items.append(f"{widget.title or widget.id} ({label}: {val})")
+    return items
+
+
+def find_page_bindings(page: PageSpec) -> list[str]:
+    """Return all active widget binding descriptions on a PageSpec."""
+    items: list[str] = []
+    for w in page.widgets:
+        items.extend(find_widget_bindings(w))
+    return items
+
+
+def is_id_unique(project: ProjectSpec, kind: str, candidate_id: str) -> bool:
+    """Check whether candidate_id is unused within its scope ('page'|'widget'|'flow'|'subflow'|'script'|'resource'|'parameter')."""
+    if kind == "page":
+        return all(p.id != candidate_id for p in project.pages)
+    if kind == "widget":
+        return all(w.id != candidate_id for p in project.pages for w in p.widgets)
+    collections = {
+        "flow": project.flows,
+        "subflow": project.subflows,
+        "script": project.scripts,
+        "resource": project.resources,
+        "parameter": project.parameters,
+    }
+    return all(obj.id != candidate_id for obj in collections.get(kind, ()))
