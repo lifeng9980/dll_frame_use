@@ -1,0 +1,909 @@
+"""Zero-Qt hardware drivers: power, detector serial init, FX3 live capture, VISA DMM.
+
+Public API (stable, self-contained, no designer/runner imports):
+
+    resolve_station_relative(station_dir, raw_path) -> Path
+    PowerDriver(sdk_dll_path, *, abi=None).read(device_cfg, channel=1)
+    PowerDriver.set_output(device_cfg, channel=1, *, enabled, voltage_v=None, current_limit_a=None)
+    DetectorDriver.init_detector(detector_cfg, station_dir, *, sdk_dll_path=None,
+                                 integration_us=None, frame_hz=None)
+    Fx3LiveCapture(capture_cfg, sdk_prefix, *, backend=None)
+    VisaDmmDriver(visa_resource="", *, timeout_ms=3000, resource_manager=None)
+
+Device config contract (mirrors the station profile, relative paths resolved with
+resolve_station_relative)::
+
+    power:   {"driver": "dp100" | "udp6730" | "it6332a", "connection": {...}}
+    detector:{"connection": {...}, "profile": "...jsonc", "features": "...jsonc",
+              "steps": [...6 steps...], "settings": {...}, "boot_wait_ms": 4000,
+              "serial_settle_ms": 1000,
+              "power": {"driver": "dp100", "channel": 1, "connection": {...}}}  # optional
+    capture: {"backend": "fx3", "name": "\\\\?\\usb#...", "valid_bits": 16}
+
+Safety rules kept from the hardware-verified adapter:
+
+* DP100 (`IR_EXTERNAL_POWER`) and UDP6730 are output-only bridges: this module never
+  writes a voltage/current setpoint to them, it only toggles the output switch and
+  reads back. Setpoint arguments passed for those kinds are ignored, not applied.
+* `IR_CloseDevice` is retried on `IR_BUSY` and always runs in a `finally`.
+* Detector ACKs are protocol acceptance only; they are not register readback and not
+  physical readiness. Detector power interlocks are re-read before every register write
+  when, and only when, `detector_cfg["power"]` is configured.
+"""
+from __future__ import annotations
+
+from concurrent.futures import Future, TimeoutError as FutureTimeout
+import ctypes
+from dataclasses import dataclass
+import json
+import math
+from pathlib import Path
+from queue import Empty, Queue
+import threading
+import time
+from typing import Any, Callable, Mapping
+
+import numpy as np
+
+_ERROR_BYTES = 2048
+_IR_OK = 0
+_IR_INVALID_HANDLE = 5
+_IR_IO_ERROR = 6
+_IR_BUSY = 9
+_CLOSE_BUSY_MAX_ATTEMPTS = 3
+_CLOSE_BUSY_RETRY_SECONDS = 0.01
+_DETECTOR_SERIAL_OPEN_TIMEOUT_SECONDS = 30.0
+_DETECTOR_SERIAL_RETRY_SECONDS = 2.0
+_DETECTOR_STEPS = ("voltage", "clock", "config", "timing", "sample", "phase")
+_DEFAULT_INTEGRATION_US = 5000
+_DEFAULT_FRAME_HZ = 50
+
+# Frozen IR_device.h device kinds for the power family only.
+_POWER_DEVICE_KINDS = {
+    "dp100": 10,
+    "external-power": 10,
+    "udp6730": 9,
+    "it6332a": 4,
+}
+# Only these kinds accept a voltage/current setpoint write; every other power bridge
+# is output-only, so a setpoint argument is ignored rather than sent to the device.
+_SETPOINT_POWER_KINDS = frozenset({"it6332a"})
+_POWER_CHANNELS = {"dp100": (1,), "external-power": (1,), "udp6730": (1,), "it6332a": (1, 2, 3)}
+_DP100_CONNECTION_KEYS = frozenset({"driver_path", "driver_id", "driver_config"})
+_DP100_DRIVER_CONFIG_KEYS = frozenset({"dll_path", "serial", "timeout_ms"})
+
+_DMM_COMMANDS = {
+    "any": "READ?",
+    "dcv": "MEAS:VOLT:DC?",
+    "dci": "MEAS:CURR:DC?",
+    "res": "MEAS:RES?",
+    "diode": "MEAS:DIOD?",
+}
+_DMM_UNITS = {"any": "?", "dcv": "V", "dci": "A", "res": "Ohm", "diode": "V"}
+
+_sleep = time.sleep
+
+
+class HardwareDriverError(RuntimeError):
+    """One non-zero SDK/VISA status with its diagnostic text."""
+
+    def __init__(self, operation: str, status: int, diagnostic: str = "") -> None:
+        self.operation = operation
+        self.status = int(status)
+        self.diagnostic = diagnostic
+        detail = diagnostic or "device returned no diagnostic text"
+        super().__init__(f"{operation} failed (status={self.status}): {detail}")
+
+
+class HardwareReadbackError(RuntimeError):
+    """A successful call produced invalid or non-finite readback data."""
+
+
+class _IRPowerReading(ctypes.Structure):
+    _fields_ = [
+        ("setpoint_v", ctypes.c_double),
+        ("current_limit_a", ctypes.c_double),
+        ("measured_v", ctypes.c_double),
+        ("measured_a", ctypes.c_double),
+        ("output_enabled", ctypes.c_int32),
+        ("reserved", ctypes.c_int32),
+    ]
+
+
+def _configure_power_abi(abi: Any) -> None:
+    """Pin the exact frozen C ABI signatures on the given binding object."""
+    char_buffer = ctypes.POINTER(ctypes.c_char)
+    handle_pointer = ctypes.POINTER(ctypes.c_uint64)
+    power_pointer = ctypes.POINTER(_IRPowerReading)
+    specifications = {
+        "IR_OpenDevice": [ctypes.c_int32, ctypes.c_char_p, handle_pointer, char_buffer, ctypes.c_int32],
+        "IR_CloseDevice": [ctypes.c_uint64, char_buffer, ctypes.c_int32],
+        "IR_SetPowerChannel": [
+            ctypes.c_uint64, ctypes.c_int32, ctypes.c_double, ctypes.c_double,
+            power_pointer, char_buffer, ctypes.c_int32,
+        ],
+        "IR_SetPowerOutput": [
+            ctypes.c_uint64, ctypes.c_int32, ctypes.c_int32,
+            power_pointer, char_buffer, ctypes.c_int32,
+        ],
+        "IR_ReadPower": [
+            ctypes.c_uint64, ctypes.c_int32, power_pointer, char_buffer, ctypes.c_int32,
+        ],
+    }
+    for name, argtypes in specifications.items():
+        function = getattr(abi, name)
+        function.argtypes = argtypes
+        function.restype = ctypes.c_int32
+
+
+def _diagnostic(buffer: Any) -> str:
+    return buffer.value.decode("utf-8", errors="replace")
+
+
+def _mapping(value: Any, label: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{label} must be a mapping")
+    return value
+
+
+def _finite_number(value: Any, label: str, *, minimum: float | None = None) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{label} must be a finite number")
+    number = float(value)
+    if not math.isfinite(number) or (minimum is not None and number < minimum):
+        raise ValueError(f"{label} must be a finite number" + (f" >= {minimum}" if minimum is not None else ""))
+    return number
+
+
+def _integer(value: Any, label: str, *, minimum: int = 0, maximum: int = 2**31 - 1) -> int:
+    if type(value) is not int or not minimum <= value <= maximum:
+        raise ValueError(f"{label} must be an integer in [{minimum}, {maximum}]")
+    return value
+
+
+def resolve_station_relative(station_dir: Path, raw_path: str) -> Path:
+    """Resolve a profile-relative path such as ``dist/stage5/...`` against the station."""
+    if not isinstance(raw_path, str) or not raw_path.strip() or "\x00" in raw_path:
+        raise ValueError("raw_path must be a non-empty string without NUL")
+    base = Path(station_dir).expanduser().resolve()
+    candidate = Path(raw_path).expanduser()
+    if candidate.is_absolute():
+        return candidate.resolve()
+    resolved = (base / candidate).resolve()
+    try:
+        resolved.relative_to(base)
+    except ValueError:
+        raise ValueError(f"relative path escapes the station directory: {raw_path}") from None
+    return resolved
+
+
+class PowerDriver:
+    """Output/read driver for the frozen power ABI (DP100, UDP6730, IT6332A).
+
+    Construction is inert: the DLL loads and signatures are pinned, no device opens.
+    DP100 and UDP6730 are output-only; setpoints for them are never written.
+    """
+
+    def __init__(self, sdk_dll_path: Path | str | None, *, abi: Any = None) -> None:
+        if abi is None:
+            if sdk_dll_path is None:
+                raise ValueError("either sdk_dll_path or an injected abi is required")
+            abi = ctypes.CDLL(str(sdk_dll_path))
+        self._abi = abi
+        self.sdk_dll_path = Path(sdk_dll_path).resolve() if sdk_dll_path is not None else None
+        _configure_power_abi(self._abi)
+
+    @staticmethod
+    def device_kind(device_cfg: Mapping[str, Any]) -> str:
+        config = _mapping(device_cfg, "device_cfg")
+        kind = None
+        for key in ("kind", "driver", "sdk_kind", "model"):
+            value = config.get(key)
+            if value is None:
+                continue
+            if not isinstance(value, str):
+                raise ValueError(f"device_cfg[{key!r}] must be a string")
+            kind = value.strip().casefold().replace("_", "-")
+            break
+        if kind not in _POWER_DEVICE_KINDS:
+            raise ValueError(f"unsupported power device kind: {kind!r}")
+        return kind
+
+    @staticmethod
+    def _connection(device_cfg: Mapping[str, Any], kind: str) -> dict[str, Any]:
+        config = _mapping(device_cfg, "device_cfg")
+        connection = _mapping(config.get("connection"), f"{kind}.connection")
+        if kind in ("dp100", "external-power"):
+            unknown = set(connection) - _DP100_CONNECTION_KEYS
+            missing = _DP100_CONNECTION_KEYS - set(connection)
+            if unknown or missing:
+                raise ValueError(
+                    "dp100 connection must be exactly "
+                    f"{sorted(_DP100_CONNECTION_KEYS)}; missing={sorted(missing)} unknown={sorted(unknown)}")
+            for key in ("driver_path", "driver_id"):
+                if not isinstance(connection[key], str) or not connection[key].strip():
+                    raise ValueError(f"dp100.{key} must be a non-empty string")
+            details = _mapping(connection["driver_config"], "dp100.driver_config")
+            unknown = set(details) - _DP100_DRIVER_CONFIG_KEYS
+            missing = _DP100_DRIVER_CONFIG_KEYS - set(details)
+            if unknown or missing:
+                raise ValueError(
+                    "dp100.driver_config must be exactly "
+                    f"{sorted(_DP100_DRIVER_CONFIG_KEYS)}; "
+                    f"missing={sorted(missing)} unknown={sorted(unknown)}")
+            if not isinstance(details["dll_path"], str) or not details["dll_path"].strip():
+                raise ValueError("dp100.driver_config.dll_path must be a non-empty string")
+            if not isinstance(details["serial"], str) or not details["serial"].strip():
+                raise ValueError("dp100.driver_config.serial must be a non-empty string")
+            if any(not 32 <= ord(character) <= 126 for character in details["serial"]):
+                raise ValueError("dp100.driver_config.serial must use printable ASCII")
+            _integer(details["timeout_ms"], "dp100.driver_config.timeout_ms", minimum=1)
+            return dict(connection)
+        return dict(connection)
+
+    @staticmethod
+    def _channel(kind: str, channel: Any) -> int:
+        allowed = _POWER_CHANNELS[kind]
+        if type(channel) is not int or channel not in allowed:
+            raise ValueError(f"{kind} channel must be one of {list(allowed)}")
+        return channel
+
+    def _open(self, device_cfg: Mapping[str, Any], kind: str) -> int:
+        connection = self._connection(device_cfg, kind)
+        payload = json.dumps(connection, ensure_ascii=False, allow_nan=False,
+                             separators=(",", ":")).encode("utf-8")
+        handle = ctypes.c_uint64()
+        err = ctypes.create_string_buffer(_ERROR_BYTES)
+        status = self._abi.IR_OpenDevice(
+            _POWER_DEVICE_KINDS[kind], payload, ctypes.byref(handle), err, len(err))
+        self._check("IR_OpenDevice", status, err)
+        if handle.value == 0:
+            raise HardwareReadbackError("IR_OpenDevice reported success with a null handle")
+        return handle.value
+
+    @staticmethod
+    def _check(operation: str, status: int, err: Any) -> None:
+        if status != _IR_OK:
+            raise HardwareDriverError(operation, status, _diagnostic(err))
+
+    def _close(self, handle: int) -> None:
+        """Close with IR_BUSY retry; statuses that already consumed the handle are final."""
+        busy_attempts = 0
+        while True:
+            err = ctypes.create_string_buffer(_ERROR_BYTES)
+            status = self._abi.IR_CloseDevice(handle, err, len(err))
+            if status == _IR_BUSY:
+                busy_attempts += 1
+                if busy_attempts >= _CLOSE_BUSY_MAX_ATTEMPTS:
+                    raise HardwareDriverError("IR_CloseDevice", status, _diagnostic(err))
+                _sleep(_CLOSE_BUSY_RETRY_SECONDS)
+                continue
+            if status in (_IR_OK, _IR_INVALID_HANDLE, _IR_IO_ERROR):
+                return
+            raise HardwareDriverError("IR_CloseDevice", status, _diagnostic(err))
+
+    def _run_opened(self, device_cfg: Mapping[str, Any], action: Callable[[int, str], dict[str, Any]]) -> dict[str, Any]:
+        kind = self.device_kind(device_cfg)
+        handle = self._open(device_cfg, kind)
+        primary_error: BaseException | None = None
+        try:
+            return action(handle, kind)
+        except BaseException as error:
+            primary_error = error
+            raise
+        finally:
+            try:
+                self._close(handle)
+            except BaseException as close_error:
+                if primary_error is None:
+                    raise
+                primary_error.add_note(f"IR_CloseDevice also failed: {close_error}")
+
+    @staticmethod
+    def _readback(reading: _IRPowerReading, operation: str) -> dict[str, Any]:
+        values = (reading.setpoint_v, reading.current_limit_a, reading.measured_v, reading.measured_a)
+        if any(not math.isfinite(float(value)) for value in values):
+            raise HardwareReadbackError(f"{operation} returned non-finite power readback")
+        if reading.output_enabled not in (0, 1):
+            raise HardwareReadbackError(
+                f"{operation} returned invalid output_enabled={reading.output_enabled}")
+        return {
+            "output_enabled": bool(reading.output_enabled),
+            "voltage_v": reading.measured_v,
+            "current_a": reading.measured_a,
+            "setpoint_v": reading.setpoint_v,
+            "current_limit_a": reading.current_limit_a,
+        }
+
+    def read(self, device_cfg: Mapping[str, Any], channel: int = 1) -> dict[str, Any]:
+        """Read one power channel; opens and closes a device session per call."""
+        kind = self.device_kind(device_cfg)
+        channel = self._channel(kind, channel)
+
+        def action(handle: int, _kind: str) -> dict[str, Any]:
+            reading = _IRPowerReading()
+            err = ctypes.create_string_buffer(_ERROR_BYTES)
+            status = self._abi.IR_ReadPower(
+                handle, channel, ctypes.byref(reading), err, len(err))
+            self._check("IR_ReadPower", status, err)
+            return self._readback(reading, "IR_ReadPower")
+
+        return self._run_opened(device_cfg, action)
+
+    def set_output(
+        self,
+        device_cfg: Mapping[str, Any],
+        channel: int = 1,
+        *,
+        enabled: bool,
+        voltage_v: float | None = None,
+        current_limit_a: float | None = None,
+    ) -> dict[str, Any]:
+        """Toggle one power channel and return the readback of the same call.
+
+        For DP100/UDP6730 the setpoint arguments are ignored and never written: those
+        bridges only expose the output switch and a readback.
+        For IT6332A both setpoints must be supplied together when enabling.
+        """
+        kind = self.device_kind(device_cfg)
+        if type(enabled) is not bool:
+            raise ValueError("enabled must be a boolean")
+        channel = self._channel(kind, channel)
+        has_voltage = voltage_v is not None
+        has_current_limit = current_limit_a is not None
+        if enabled and kind in _SETPOINT_POWER_KINDS and has_voltage != has_current_limit:
+            raise ValueError("it6332a requires voltage_v and current_limit_a together")
+        setpoint: tuple[float, float] | None = None
+        if enabled and kind in _SETPOINT_POWER_KINDS and has_voltage:
+            setpoint = (
+                _finite_number(voltage_v, "voltage_v", minimum=0.0),
+                _finite_number(current_limit_a, "current_limit_a", minimum=0.0),
+            )
+
+        def action(handle: int, _kind: str) -> dict[str, Any]:
+            if setpoint is not None:
+                configured = _IRPowerReading()
+                err = ctypes.create_string_buffer(_ERROR_BYTES)
+                status = self._abi.IR_SetPowerChannel(
+                    handle, channel, setpoint[0], setpoint[1],
+                    ctypes.byref(configured), err, len(err))
+                self._check("IR_SetPowerChannel", status, err)
+            reading = _IRPowerReading()
+            err = ctypes.create_string_buffer(_ERROR_BYTES)
+            status = self._abi.IR_SetPowerOutput(
+                handle, channel, int(enabled), ctypes.byref(reading), err, len(err))
+            self._check("IR_SetPowerOutput", status, err)
+            return self._readback(reading, "IR_SetPowerOutput")
+
+        return self._run_opened(device_cfg, action)
+
+
+def _load_installed_sdk(prefix: Path | str) -> Any:
+    """Seam: load the frozen installed SDK pair (lazy, no import at module import)."""
+    from irworkbench.sdk import load_installed_sdk
+
+    return load_installed_sdk(prefix)
+
+
+def _station_sdk(location: Path | str) -> Any:
+    path = Path(location).expanduser()
+    prefix = path.parent.parent if path.name.casefold() == "ir_station.dll" else path
+    return _load_installed_sdk(prefix)
+
+
+def _detector_profile(profile_path: Path, features_path: Path) -> Any:
+    """Seam: the production profile/feature encoder, no SDK and no IO."""
+    from irworkbench.detector import DetectorProfile
+
+    return DetectorProfile.from_files(profile_path, features_path)
+
+
+def _detector_session(sdk: Any, connection: Mapping[str, Any], profile: Any,
+                      power_ready: Callable[[], bool]) -> Any:
+    """Seam: one detector serial session owned by the calling thread."""
+    from irworkbench.detector import Detector
+
+    return Detector(sdk, dict(connection), profile, power_ready=power_ready)
+
+
+class DetectorDriver:
+    """Detector serial initialization from an explicit profile, without a flow power node.
+
+    The caller supplies the station directory and the detector block of the station
+    config; profile paths are resolved relative to it. No caller flow is inspected and
+    no node is injected. When ``detector_cfg["power"]`` names a power device the supply
+    output is re-read before every register write; otherwise only profile steps and
+    protocol ACKs are reported.
+    """
+
+    @staticmethod
+    def _cfg_path(config: Mapping[str, Any], station_dir: Path, label: str, *keys: str) -> Path:
+        for key in keys:
+            value = config.get(key)
+            if isinstance(value, str) and value.strip():
+                return resolve_station_relative(station_dir, value)
+            if value is not None:
+                raise ValueError(f"detector.{key} must be a non-empty string")
+        raise ValueError(f"detector_cfg is missing {label} ({' or '.join(keys)})")
+
+    @classmethod
+    def init_detector(
+        cls,
+        detector_cfg: Mapping[str, Any],
+        station_dir: Path | str,
+        *,
+        sdk_dll_path: Path | str | None = None,
+        integration_us: int | None = None,
+        frame_hz: int | None = None,
+    ) -> dict[str, Any]:
+        """Run the proven multi-step detector serial init and return ACK evidence."""
+        config = _mapping(detector_cfg, "detector_cfg")
+        station_dir = Path(station_dir)
+        connection = dict(_mapping(config.get("connection"), "detector.connection"))
+        profile_path = cls._cfg_path(config, station_dir, "profile", "profile", "profile_path")
+        features_path = cls._cfg_path(config, station_dir, "features", "features", "features_path")
+
+        steps = config.get("steps", _DETECTOR_STEPS)
+        if (not isinstance(steps, (list, tuple)) or not steps
+                or any(not isinstance(step, str) or not step for step in steps)
+                or len(set(steps)) != len(steps)):
+            raise ValueError("detector.steps must be a non-empty sequence of distinct step names")
+        steps = tuple(steps)
+
+        settings = dict(_mapping(config.get("settings", {}), "detector.settings"))
+        for name, value, default in (
+            ("integration_us", integration_us, _DEFAULT_INTEGRATION_US),
+            ("frame_hz", frame_hz, _DEFAULT_FRAME_HZ),
+        ):
+            settings[name] = _integer(value, name, minimum=1) if value is not None else _integer(
+                settings.get(name, default), f"detector.settings.{name}", minimum=1)
+
+        boot_wait_ms = _integer(config.get("boot_wait_ms", 0), "detector.boot_wait_ms", maximum=600000)
+        serial_settle_ms = _integer(
+            config.get("serial_settle_ms", 1000), "detector.serial_settle_ms", maximum=60000)
+
+        location = sdk_dll_path if sdk_dll_path is not None else config.get("sdk_prefix")
+        if location is None:
+            raise ValueError("real detector init requires sdk_dll_path or detector_cfg['sdk_prefix']")
+        if not isinstance(location, (str, Path)):
+            raise ValueError("sdk dll path/prefix must be a string or Path")
+        if sdk_dll_path is None:
+            location = resolve_station_relative(station_dir, str(location))
+        sdk = _station_sdk(location)
+
+        # Validate the complete write plan before opening any device or serial port.
+        profile = _detector_profile(profile_path, features_path)
+        try:
+            planned = tuple(frame for step in steps for frame in profile.commands(step, settings))
+        except KeyError as error:
+            raise ValueError(f"detector settings are missing {error} for the selected steps") from error
+        if not planned:
+            raise ValueError("detector init plan contains no register writes")
+
+        power_cfg = config.get("power")
+        if power_cfg is None:
+            def power_ready() -> bool:
+                # No supply binding: ACK evidence only, never a claim of physical readiness.
+                return True
+        else:
+            power_device = _mapping(power_cfg, "detector.power")
+            power_channel = power_device.get("channel", 1)
+            power_driver = PowerDriver(None, abi=sdk.libraries.station)
+
+            def power_ready() -> bool:
+                reading = power_driver.read(power_device, power_channel)
+                if not reading["output_enabled"]:
+                    raise HardwareReadbackError(
+                        "detector supply output is not enabled; refusing to initialize")
+                return True
+
+        session = _detector_session(sdk, connection, profile, power_ready)
+        if boot_wait_ms:
+            _sleep(boot_wait_ms / 1000.0)
+
+        deadline = time.monotonic() + _DETECTOR_SERIAL_OPEN_TIMEOUT_SECONDS
+        while True:
+            try:
+                session.open()
+                break
+            except Exception as error:
+                # Only a still-enumerating port is retried; every other status is final.
+                if getattr(error, "status", None) != _IR_IO_ERROR:
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise HardwareDriverError(
+                        "IR_OpenDevice", _IR_IO_ERROR,
+                        "detector control serial port did not open before the retry deadline",
+                    ) from error
+                _sleep(min(_DETECTOR_SERIAL_RETRY_SECONDS, remaining))
+
+        primary_error: BaseException | None = None
+        acks: tuple[Any, ...] = ()
+        try:
+            if serial_settle_ms:
+                _sleep(serial_settle_ms / 1000.0)
+            acks = session.initialize(steps, settings)
+        except BaseException as error:
+            primary_error = error
+            raise
+        finally:
+            try:
+                session.close()
+            except BaseException as close_error:
+                if primary_error is None:
+                    raise
+                primary_error.add_note(f"detector close also failed: {close_error}")
+
+        return {
+            "ack_ok": True,
+            "steps": list(steps),
+            "writes": len(acks),
+            "model": getattr(profile, "model", ""),
+            "boot_wait_ms": boot_wait_ms,
+            "serial_settle_ms": serial_settle_ms,
+        }
+
+
+@dataclass(frozen=True)
+class _CaptureCommand:
+    kind: str
+    future: Future
+    frames: int = 0
+    discard_frames: int = 0
+    timeout_ms: int = 0
+
+
+def _preview_frame(pixels: Any) -> np.ndarray:
+    array = np.asarray(pixels)
+    if array.dtype != np.dtype("uint16") or array.ndim != 3 or array.shape[0] != 1:
+        raise HardwareReadbackError("FX3 preview must be one (H, W) uint16 frame")
+    if array.shape[1] <= 0 or array.shape[2] <= 0:
+        raise HardwareReadbackError("FX3 preview frame has an empty shape")
+    return np.array(array[0], dtype=np.uint16, copy=True)
+
+
+def _batch_pixels(pixels: Any, frames: int) -> np.ndarray:
+    array = np.asarray(pixels)
+    if array.dtype != np.dtype("uint16") or array.ndim != 3 or array.shape[0] != frames:
+        raise HardwareReadbackError(f"FX3 batch must be ({frames}, H, W) uint16")
+    if array.shape[1] <= 0 or array.shape[2] <= 0:
+        raise HardwareReadbackError("FX3 batch frame has an empty shape")
+    return np.array(array, dtype=np.uint16, copy=True)
+
+
+class Fx3LiveCapture:
+    """One DirectShow/FX3 source owned by a background thread with a latest-only slot.
+
+    All SDK calls (open, start, preview, batch read, stop, close) run on the owner
+    thread. The only cross-thread native call is ``request_stop``. ``open()`` returns
+    once the source is started, never waiting for a frame; frames coalesce into a
+    single-slot buffer so a slow consumer cannot apply backpressure.
+    """
+
+    def __init__(self, capture_cfg: Mapping[str, Any], sdk_prefix: Path | str,
+                 *, backend: Any = None) -> None:
+        config = _mapping(capture_cfg, "capture_cfg")
+        backend_name = config.get("backend", "fx3")
+        if (not isinstance(backend_name, str)
+                or backend_name.strip().casefold() != "fx3"):
+            raise ValueError(
+                f"live capture supports the fx3 backend only, got {backend_name!r}")
+        name = config.get("name")
+        if not isinstance(name, str) or not name or "\x00" in name:
+            raise ValueError("capture_cfg.name must be a non-empty DirectShow device name")
+        valid_bits = config.get("valid_bits", 16)
+        if type(valid_bits) is not int or not 0 <= valid_bits <= 16:
+            raise ValueError("capture_cfg.valid_bits must be an integer in 0..16")
+        if not isinstance(sdk_prefix, (str, Path)) or not str(sdk_prefix):
+            raise ValueError("sdk_prefix must be the frozen SDK install prefix")
+        if isinstance(backend, str):
+            # The station's capture backend field may be passed through by name.
+            if backend.strip().casefold() != "fx3":
+                raise ValueError(f"live capture supports the fx3 backend only, got {backend!r}")
+            backend = None
+        self._name = name
+        self._valid_bits = valid_bits
+        self._sdk_prefix = sdk_prefix
+        self._backend = backend
+        self.preview_interval_s = 0.01
+        self.close_timeout_s = 15.0
+        self._latest: np.ndarray | None = None
+        self._latest_lock = threading.Lock()
+        self._published = 0
+        self._commands: Queue[_CaptureCommand] = Queue()
+        self._ready = threading.Event()
+        self._state_lock = threading.Lock()
+        self._batch_lock = threading.Lock()
+        self._pending: Future | None = None
+        self._thread: threading.Thread | None = None
+        self._session: Any = None
+        self._info: dict[str, Any] = {}
+        self._fatal: BaseException | None = None
+        self._released = False
+        self._stopped = False
+        self._stop_result: dict[str, Any] | None = None
+
+    def open(self) -> dict[str, Any]:
+        """Start the owner thread; return source facts once the source is running."""
+        with self._state_lock:
+            if self._stopped:
+                raise RuntimeError("FX3 live capture is stopped; create a new instance to reopen")
+            if self._thread is None:
+                self._thread = threading.Thread(
+                    target=self._run, name="ir-fx3-live-capture", daemon=True)
+                self._thread.start()
+        if not self._ready.wait(self.close_timeout_s):
+            raise TimeoutError("FX3 live capture startup timed out")
+        if self._fatal is not None:
+            raise RuntimeError(f"FX3 live capture startup failed: {self._fatal}") from self._fatal
+        return dict(self._info)
+
+    def pop_latest_frame(self) -> np.ndarray | None:
+        """Return the newest unpublished (H, W) uint16 frame, or None if none is pending."""
+        with self._latest_lock:
+            frame, self._latest = self._latest, None
+        return frame
+
+    def acquire_batch(self, frame_count: int = 10, discard_count: int = 12,
+                      timeout_ms: int = 5000) -> np.ndarray:
+        """Flush ``discard_count`` frames then return raw (frame_count, H, W) uint16."""
+        frames = _integer(frame_count, "frame_count", minimum=1)
+        discard = _integer(discard_count, "discard_count", minimum=0)
+        timeout = _integer(timeout_ms, "timeout_ms", minimum=1)
+        self._require_live()
+        with self._batch_lock:
+            if self._pending is not None and not self._pending.done():
+                raise RuntimeError("FX3 live capture already has a batch request in flight")
+            future: Future = Future()
+            self._pending = future
+            self._commands.put(
+                _CaptureCommand("batch", future, frames, discard, timeout))
+        try:
+            return future.result(timeout=timeout / 1000.0)
+        except FutureTimeout:
+            raise TimeoutError(
+                f"FX3 live capture did not return {frames} frames within {timeout} ms") from None
+
+    def stop(self) -> dict[str, Any]:
+        """Stop the owner thread and close the DirectShow source; idempotent."""
+        with self._state_lock:
+            if self._stop_result is not None:
+                return dict(self._stop_result)
+            self._stopped = True
+            thread = self._thread
+        if thread is None:
+            result: dict[str, Any] = {
+                "stopped": True, "closed": True, "frames": self._published, "error": None}
+            with self._state_lock:
+                self._stop_result = dict(result)
+            return dict(result)
+
+        session = self._session
+        if session is not None:
+            try:
+                session.request_stop()
+            except Exception:
+                pass  # best-effort interruption only; the owner thread still closes
+
+        release_error: BaseException | None = None
+        if thread.is_alive():
+            future: Future = Future()
+            self._commands.put(_CaptureCommand("close", future))
+            deadline = time.monotonic() + self.close_timeout_s
+            while not future.done() and thread.is_alive() and time.monotonic() < deadline:
+                _sleep(0.01)
+            if future.done():
+                try:
+                    release_error = future.result()
+                except BaseException as error:  # pragma: no cover - defensive
+                    release_error = error
+        thread.join(self.close_timeout_s)
+
+        errors = [str(error) for error in (self._fatal, release_error) if error is not None]
+        closed = not thread.is_alive()
+        if not closed:
+            errors.append("FX3 live capture thread did not exit after stop")
+        with self._latest_lock:
+            frames = self._published
+        result = {
+            "stopped": True,
+            "closed": closed,
+            "frames": frames,
+            "error": "; ".join(errors) or None,
+        }
+        with self._state_lock:
+            self._stop_result = dict(result)
+        return dict(result)
+
+    def _require_live(self) -> Any:
+        if self._stopped:
+            raise RuntimeError("FX3 live capture is stopped")
+        thread = self._thread
+        if thread is None:
+            raise RuntimeError("open() the FX3 live capture before use")
+        if not thread.is_alive():
+            raise RuntimeError(f"FX3 live capture thread is not running: {self._fatal}")
+        if self._fatal is not None:
+            raise RuntimeError(f"FX3 live capture failed: {self._fatal}") from self._fatal
+        return self._session
+
+    def _create_backend(self) -> Any:
+        from irworkbench.capture import CaptureSession, CaptureSource
+
+        sdk = _load_installed_sdk(self._sdk_prefix)
+        return CaptureSession(sdk, CaptureSource.fx3(self._name, self._valid_bits))
+
+    def _run(self) -> None:
+        session = None
+        try:
+            try:
+                session = self._backend if self._backend is not None else self._create_backend()
+                session.open()
+                self._session = session
+                session.start()
+                self._info = {
+                    "backend": "fx3", "name": self._name, "valid_bits": self._valid_bits}
+            except BaseException as error:
+                self._fatal = error
+                return
+            finally:
+                self._ready.set()
+
+            while True:
+                try:
+                    command = self._commands.get(timeout=self.preview_interval_s)
+                except Empty:
+                    if not self._preview():
+                        return
+                    continue
+                if command.kind == "close":
+                    command.future.set_result(self._release(session))
+                    return
+                self._run_batch(session, command)
+        finally:
+            self._release(session)
+            self._session = None
+            self._ready.set()
+
+    def _preview(self) -> bool:
+        session = self._session
+        if session is None:
+            return False
+        try:
+            batch = session.preview()
+            if batch is None:
+                return True
+            frame = _preview_frame(getattr(batch, "pixels", None))
+        except BaseException as error:
+            self._fatal = error
+            return False
+        with self._latest_lock:
+            self._latest = frame
+            self._published += 1
+        return True
+
+    def _run_batch(self, session: Any, command: _CaptureCommand) -> None:
+        try:
+            batch = session.read_batch(
+                frames=command.frames,
+                timeout_ms=command.timeout_ms,
+                discard_frames=command.discard_frames,
+            )
+            result = _batch_pixels(getattr(batch, "pixels", None), command.frames)
+        except BaseException as error:
+            command.future.set_exception(error)
+            return
+        command.future.set_result(result)
+
+    def _release(self, session: Any) -> BaseException | None:
+        if session is None or self._released:
+            return None
+        self._released = True
+        errors: list[BaseException] = []
+        for name in ("stop", "close"):
+            action = getattr(session, name, None)
+            if action is None:
+                continue
+            try:
+                action()
+            except BaseException as error:
+                errors.append(error)
+        return errors[0] if errors else None
+
+
+def _visa_io_error() -> tuple[type[BaseException], ...]:
+    try:
+        from pyvisa.errors import VisaIOError
+    except Exception:  # pragma: no cover - pyvisa is an optional dependency
+        return ()
+    return (VisaIOError,)
+
+
+class VisaDmmDriver:
+    """Persistent VISA DMM session with one reconnect on transient I/O errors.
+
+    An empty ``visa_resource`` auto-selects the first ``USB*::INSTR`` instrument; the
+    resolved address is reused for reconnects so a reconnect cannot silently switch
+    instruments. Readback values are whatever the instrument reports, unmodified.
+    """
+
+    def __init__(self, visa_resource: str = "", *, timeout_ms: int = 3000,
+                 resource_manager: Any = None) -> None:
+        if not isinstance(visa_resource, str) or "\x00" in visa_resource:
+            raise ValueError("visa_resource must be a string without NUL")
+        self.visa_resource = visa_resource.strip()
+        self.timeout_ms = _integer(timeout_ms, "timeout_ms", minimum=1)
+        self._resource_manager = resource_manager
+        self._resource: Any = None
+        self._address = ""
+        self._lock = threading.RLock()
+
+    @property
+    def address(self) -> str:
+        """The VISA address in use, empty until the first read or discovery."""
+        with self._lock:
+            return self._address
+
+    def _manager(self) -> Any:
+        if self._resource_manager is None:
+            import pyvisa
+
+            self._resource_manager = pyvisa.ResourceManager()
+        return self._resource_manager
+
+    def _discover(self) -> str:
+        resources = [str(name) for name in self._manager().list_resources()]
+        for name in resources:
+            folded = name.upper()
+            if folded.startswith("USB") and folded.endswith("::INSTR"):
+                return name
+        raise RuntimeError(f"no USB*::INSTR VISA resource found; available: {resources}")
+
+    def _session(self) -> Any:
+        if self._resource is not None:
+            return self._resource
+        address = self.visa_resource or self._address or self._discover()
+        resource = self._manager().open_resource(address)
+        resource.timeout = self.timeout_ms
+        self._resource, self._address = resource, address
+        return resource
+
+    def read(self, mode: str = "dcv") -> dict[str, Any]:
+        """Query one mode on the persistent session, reconnecting once if it drops."""
+        if mode not in _DMM_COMMANDS:
+            raise ValueError(f"unsupported DMM mode {mode!r}; expected one of {sorted(_DMM_COMMANDS)}")
+        with self._lock:
+            try:
+                return self._query(mode)
+            except _visa_io_error() as error:
+                self._drop()
+                try:
+                    return self._query(mode)
+                except _visa_io_error() as retry_error:
+                    retry_error.add_note(f"VISA reconnect after: {error}")
+                    raise
+
+    def _query(self, mode: str) -> dict[str, Any]:
+        resource = self._session()
+        resource.write(_DMM_COMMANDS[mode])
+        raw = resource.read()
+        try:
+            value = float(str(raw).strip())
+        except (TypeError, ValueError) as error:
+            raise HardwareReadbackError(f"DMM returned a non-numeric reading: {raw!r}") from error
+        return {"value": value, "unit": _DMM_UNITS[mode], "mode": mode, "valid": True}
+
+    def close(self) -> None:
+        """Close the persistent session; repeated calls are no-ops."""
+        with self._lock:
+            self._drop()
+
+    def _drop(self) -> None:
+        resource, self._resource = self._resource, None
+        if resource is None:
+            return
+        try:
+            resource.close()
+        except _visa_io_error() + (OSError,):
+            pass  # an already-dead instrument session is not actionable here
