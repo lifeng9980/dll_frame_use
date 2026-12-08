@@ -1,0 +1,107 @@
+{
+  "schema_version": 2,
+  "layout_id": "production-studio",
+  "pages": [
+    {
+      "id": "station",
+      "title": "采集与测量",
+      "widgets": [
+        {
+          "id": "op_connect",
+          "kind": "button",
+          "title": "连接工位",
+          "x": 12,
+          "y": 12,
+          "w": 112,
+          "h": 38,
+          "bind": {
+            "command": "station.connect_all",
+            "args": {}
+          }
+        },
+        {
+          "id": "op_det_on",
+          "kind": "button",
+          "title": "打开控制口",
+          "x": 132,
+          "y": 12,
+          "w": 112,
+          "h": 38,
+          "bind": {
+            "command": "detector.open",
+            "args": {}
+          }
+        },
+        {
+          "id": "op_det_init",
+          "kind": "button",
+          "title": "初始化",
+          "x": 252,
+          "y": 12,
+          "w": 112,
+          "h": 38,
+          "bind": {
+            "command": "detector.initialize",
+            "args": {}
+          }
+        },
+        {
+          "id": "op_prev",
+          "kind": "button",
+          "title": "开始采集",
+          "x": 372,
+          "y": 12,
+          "w": 112,
+          "h": 38,
+          "bind": {
+            "command": "capture.start_preview",
+            "args": {}
+          }
+        },
+        {
+          "id": "op_stop",
+          "kind": "button",
+          "title": "停止采集",
+          "x": 492,
+          "y": 12,
+          "w": 112,
+          "h": 38,
+          "bind": {
+            "command": "capture.stop_preview",
+            "args": {}
+          }
+        },
+        {
+          "id": "p2d",
+          "kind": "plot2d",
+          "title": "探测器图像 · DN",
+          "x": 12,
+          "y": 64,
+          "w": 545,
+          "h": 345,
+          "bind": {
+            "source": "capture.latest_raw"
+          }
+        },
+        {
+          "id": "p1d",
+          "kind": "plot1d",
+          "title": "帧均值趋势 · DN",
+          "x": 570,
+          "y": 64,
+          "w": 350,
+          "h": 345,
+          "bind": {
+            "x": "run.ordinal",
+            "series": [
+              {
+                "y": "analysis.mean_dn",
+                "label": "Mean DN"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}
