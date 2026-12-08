@@ -606,7 +606,7 @@ class Fx3LiveCapture:
         self._valid_bits = valid_bits
         self._sdk_prefix = sdk_prefix
         self._backend = backend
-        self.preview_interval_s = 0.01
+        self.preview_interval_s = 0.004
         self.close_timeout_s = 15.0
         self._latest: np.ndarray | None = None
         self._latest_lock = threading.Lock()
@@ -750,38 +750,44 @@ class Fx3LiveCapture:
             finally:
                 self._ready.set()
 
+            had_frame = False
             while True:
                 try:
-                    command = self._commands.get(timeout=self.preview_interval_s)
+                    if had_frame:
+                        command = self._commands.get_nowait()
+                    else:
+                        command = self._commands.get(timeout=self.preview_interval_s)
                 except Empty:
-                    if not self._preview():
+                    ok, had_frame = self._preview()
+                    if not ok:
                         return
                     continue
                 if command.kind == "close":
                     command.future.set_result(self._release(session))
                     return
                 self._run_batch(session, command)
+                had_frame = False
         finally:
             self._release(session)
             self._session = None
             self._ready.set()
 
-    def _preview(self) -> bool:
+    def _preview(self) -> tuple[bool, bool]:
         session = self._session
         if session is None:
-            return False
+            return False, False
         try:
             batch = session.preview()
             if batch is None:
-                return True
+                return True, False
             frame = _preview_frame(getattr(batch, "pixels", None))
         except BaseException as error:
             self._fatal = error
-            return False
+            return False, False
         with self._latest_lock:
             self._latest = frame
             self._published += 1
-        return True
+        return True, True
 
     def _run_batch(self, session: Any, command: _CaptureCommand) -> None:
         try:

@@ -659,13 +659,18 @@ def create_widget_instance(spec: WidgetSpec, parent: QWidget, *, design_mode: bo
             parent,
             show_bars=True,
         )
-    if kind in ("plot1d", "plot2d"):
+    if kind == "plot2d":
+        if not design_mode:
+            from ir_test_designer.gui.live_image_canvas import LiveImageCanvas
+
+            return LiveImageCanvas(parent, title=title)
+        return _ChartPreview("二维图像 Plot2D", title, str(bind.get("source") or "未绑定数据源"), parent)
+    if kind == "plot1d":
         if not design_mode:
             plot = _try_create_silx_plot(kind, parent)
             if plot is not None:
                 return plot
-        tag = "一维曲线 Plot1D" if kind == "plot1d" else "二维图像 Plot2D"
-        return _ChartPreview(tag, title, str(bind.get("source") or "未绑定数据源"), parent)
+        return _ChartPreview("一维曲线 Plot1D", title, str(bind.get("source") or "未绑定数据源"), parent)
     return QLabel(title, parent)
 
 

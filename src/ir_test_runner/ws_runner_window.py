@@ -61,6 +61,7 @@ TITLE_BAR_HEIGHT = 40
 TAB_MIN_WIDTH = 960
 TAB_MIN_HEIGHT = 600
 POLL_INTERVAL_MS = 40
+FRAME_POLL_INTERVAL_MS = 12
 PLOT_HISTORY_LIMIT = 1200
 
 RUNNER_FALLBACK_QSS = """
@@ -422,12 +423,17 @@ class WsRunnerWindow(QWidget):
         self._poll_timer.setInterval(POLL_INTERVAL_MS)
         self._poll_timer.timeout.connect(self._poll_live_values)
 
+        self._frame_timer = QTimer(self)
+        self._frame_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._frame_timer.setInterval(FRAME_POLL_INTERVAL_MS)
+        self._frame_timer.timeout.connect(self._poll_live_frame)
+
         self.setStyleSheet(load_runner_theme(dark=False))
         self._build_ui()
         self._apply_values(self._initial_values())
-        # The 40 ms timer stays alive so a live FX3 stream keeps painting after the
-        # "start live view" flow itself has completed (and any idle DMM var updates).
+        # Separate 12 ms PreciseTimer for live FX3 frames (50+ FPS) and 40 ms timer for scalar/DMM UI.
         self._poll_timer.start()
+        self._frame_timer.start()
 
     # -- construction ------------------------------------------------------
     def _build_ui(self) -> None:
@@ -846,7 +852,6 @@ class WsRunnerWindow(QWidget):
             array = np.asarray(frame)
             if array.ndim != 2 or array.size == 0:
                 return
-            image = display_frame(array)
         except Exception:
             return
 
@@ -858,14 +863,26 @@ class WsRunnerWindow(QWidget):
             span = self._frame_times[-1] - self._frame_times[0]
             if span > 1e-3:
                 fps = (len(self._frame_times) - 1) / span
-        height, width = int(image.shape[0]), int(image.shape[1])
+        height, width = int(array.shape[0]), int(array.shape[1])
         rendered = False
+        inverted_cache: Any = None
         for record in self.bound_widgets:
             if record.spec.kind != "plot2d":
                 continue
+            submit_raw = getattr(record.widget, "submit_raw_frame", None)
+            if callable(submit_raw):
+                submit_raw(array, invert_uint16=True, legend="live")
+                record.image_ready = True
+                rendered = True
+                continue
             if not callable(getattr(record.widget, "addImage", None)):
                 continue
-            self._add_live_image(record, image)
+            if inverted_cache is None:
+                try:
+                    inverted_cache = display_frame(array)
+                except Exception:
+                    continue
+            self._add_live_image(record, inverted_cache)
             rendered = True
         if rendered and now >= self._status_hold_until:
             prefix = (
@@ -1115,6 +1132,7 @@ class WsRunnerWindow(QWidget):
 
     # -- lifecycle ---------------------------------------------------------
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        self._frame_timer.stop()
         self._poll_timer.stop()
         self._queue.clear()
         if self._running or self._thread is not None:
