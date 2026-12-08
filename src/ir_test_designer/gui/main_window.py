@@ -1,85 +1,260 @@
-"""Main PySide6 window for ir_test_designer (WS-1000-style 3-pane + bottom dock)."""
+"""WS-1000 Creator 1:1 Designer shell: `UcsDesignerClass` replica on PySide6.
+
+Blueprint evidence (``tmp/ws1000-ui-blueprint.md`` §1、§2、§6.1、§6.2):
+
+* 根窗口 ``UcsDesigner : QMainWindow`` / objectName ``UcsDesignerClass`` / ``resize(1280, 720)``;
+* 中央 ``QWidget#centralWidget`` + ``QHBoxLayout#horizontalLayout``(spacing 0, margins 0)
+  -> 左 ``NaviBar``(36px) + ``QStackedWidget#pageStack``;
+* 5 个顶级菜单 ``解决方案 / 工具 / 设置 / 帮助 / 辅助工具``；
+* 工具栏仅图标 24px（本项目额外保留中文文本以便识别）；
+* ``designer.dll`` 页 = ``MiniSplitter``[控件箱(200) | 画布(``TabBarEx`` + 对齐工具条) | 属性编辑器(300)]。
+
+``NaviBar`` 两个模式：``配置``(``config.dll`` 页) 与 ``界面设计``(三栏画布工作区)。
+运行按钮直接打开 ``ir_test_runner.ws_runner_window.WsRunnerWindow``，不做任何发布/预检阻塞。
+"""
 from __future__ import annotations
 
 from copy import deepcopy
+import json
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QAction, QKeySequence, QUndoStack
+from PySide6.QtCore import QMimeData, QSize, Qt, Signal
+from PySide6.QtGui import QAction, QDrag, QKeySequence, QUndoStack
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
-    QDockWidget,
+    QComboBox,
     QFileDialog,
+    QFrame,
     QHBoxLayout,
-    QHeaderView,
     QInputDialog,
     QLabel,
-    QListWidget,
-    QListWidgetItem,
     QMainWindow,
     QMessageBox,
-    QPlainTextEdit,
     QPushButton,
     QScrollArea,
+    QSplitter,
+    QStackedWidget,
     QTabWidget,
-    QTableWidget,
-    QTableWidgetItem,
     QToolBar,
+    QToolButton,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
-from ir_test_designer.core.modules import ModuleRegistry, create_default_registry
-from ir_test_designer.core.widgets import WidgetRegistry, create_default_widget_registry
 from ir_test_designer.core.project import (
-    FlowSpec,
     PageSpec,
     ProjectSpec,
-    ScriptSpec,
-    WidgetSpec,
-    load_project,
     new_default_project,
     new_id,
+    load_project,
     save_project,
 )
-from ir_test_designer.core.validation import ValidationIssue, find_page_bindings, find_references, validate_project
-from ir_test_designer.gui.canvas import PageCanvas, WidgetPaletteTree
-from ir_test_designer.gui.config_editor import ConfigEditor
+from ir_test_designer.core.validation import ValidationIssue, find_page_bindings, validate_project
+from ir_test_designer.core.widgets import WidgetRegistry, create_default_widget_registry
+from ir_test_designer.gui.canvas import WIDGET_MIME, PageCanvas, WidgetPaletteTree
 from ir_test_designer.gui.flow_editor import FlowEditor
-from ir_test_designer.gui.icons import alignment_icon
 from ir_test_designer.gui.preview_dialog import PreviewDialog
 from ir_test_designer.gui.property_view import PropertyTreeView
-from ir_test_designer.gui.script_editor import ScriptEditor
 from ir_test_designer.gui.undo_commands import PageMutationCmd
+from ir_test_designer.gui.ws_config_page import WsConfigPage, create_ws_module_registry, discover_station_config
+from ir_test_designer.gui.ws_navi_bar import NaviBar, load_ws_icon
 
 
-LIGHT_STYLE = """
+#: Fallback sheet, used until/unless ``ws_theme.load_designer_qss()`` is available.
+#: NaviBar 片段与 WS-1000 ``UcsDesigner.qss`` 一致（§1.1）。
+FALLBACK_STYLE = """
 QMainWindow, QWidget { background: #f8fafc; color: #0f172a; font-size: 9pt; }
-QDockWidget::title { background: #e2e8f0; padding: 5px 8px; font-weight: 700; }
-QToolBar { background: #ffffff; border-bottom: 1px solid #cbd5e1; spacing: 6px; padding: 4px; }
-QTreeWidget, QListWidget, QTableWidget, QPlainTextEdit { background: #ffffff; border: 1px solid #cbd5e1; }
-QPushButton { background: #ffffff; border: 1px solid #cbd5e1; border-radius: 4px; padding: 4px 10px; }
+QSplitter::handle { background: #d7dde5; }
+QToolBar { background: #ffffff; border-bottom: 1px solid #cbd5e1; spacing: 4px; padding: 3px; }
+QToolBar QToolButton { padding: 2px 6px; border-radius: 3px; }
+QToolBar QToolButton:hover { background: #e8eef7; }
+QTreeWidget, QTableWidget, QPlainTextEdit, QLineEdit, QComboBox { background: #ffffff; border: 1px solid #cbd5e1; }
+QPushButton { background: #ffffff; border: 1px solid #cbd5e1; border-radius: 4px; padding: 3px 10px; }
 QPushButton:hover { background: #f1f5f9; }
-QTabWidget::pane { border: 1px solid #cbd5e1; background: #ffffff; }
+QGroupBox { border: 1px solid #d7dde5; margin-top: 2px; padding-top: 6px; font-weight: 600; }
+QStatusBar { background: #eef2f7; border-top: 1px solid #d7dde5; }
+QLabel#StyledBar { font-weight: 700; }
+NaviBar { background-color: #404142; }
+NaviBtn { border: none; background-color: transparent; }
+NaviBtn:hover { background-color: #ffffff; }
+NaviBtn:checked { background-color: #ffffff; }
 """
+
+#: 11 个对齐动作（§2.4 顺序）+ 对应画布模式。
+ALIGN_ACTIONS: tuple[tuple[str, str, str], ...] = (
+    ("left", "左对齐", "以主选控件左边缘对齐"),
+    ("center_v", "垂直居中", "以主选控件垂直中心对齐"),
+    ("right", "右对齐", "以主选控件右边缘对齐"),
+    ("top", "上对齐", "以主选控件顶边对齐"),
+    ("center_h", "水平居中", "以主选控件水平中心对齐"),
+    ("bottom", "下对齐", "以主选控件底边对齐"),
+    ("distribute_v", "纵向等间隔对齐", "选中 3 个及以上控件时纵向等间距分布"),
+    ("distribute_h", "横向等间隔对齐", "选中 3 个及以上控件时横向等间距分布"),
+    ("same_width", "相同宽度", "与主选控件等宽"),
+    ("same_height", "相同高度", "与主选控件等高"),
+    ("same_size", "相同大小", "与主选控件等宽高"),
+)
+
+
+class _StyledBar(QWidget):
+    """WS-1000 `StyledBar`: thin pane header (24px) with a bold title."""
+
+    def __init__(self, title: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("StyledBar")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setFixedHeight(24)
+        self._layout = QHBoxLayout(self)
+        self._layout.setContentsMargins(6, 0, 6, 0)
+        self._layout.setSpacing(4)
+        self._label = QLabel(title, self)
+        self._label.setObjectName("StyledBar")
+        font = self._label.font()
+        font.setBold(True)
+        self._label.setFont(font)
+        self._layout.addWidget(self._label)
+        self._layout.addStretch(1)
+
+    def add_widget(self, widget: QWidget) -> None:
+        self._layout.insertWidget(self._layout.count() - 1, widget)
+
+
+class QActionToolBar(QWidget):
+    """WS-1000 `QActionToolBar`: compact 24x24 icon-button strip (撤销/重做 + 11 对齐)."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("QActionToolBar")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setFixedHeight(26)
+        self._layout = QHBoxLayout(self)
+        self._layout.setContentsMargins(2, 1, 2, 1)
+        self._layout.setSpacing(1)
+        self._layout.addStretch(1)
+
+    def add_action(self, action: QAction) -> QToolButton:
+        button = QToolButton(self)
+        button.setDefaultAction(action)
+        button.setFixedSize(24, 24)
+        button.setIconSize(QSize(18, 18))
+        button.setAutoRaise(True)
+        button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._layout.insertWidget(self._layout.count() - 1, button)
+        return button
+
+    def add_separator(self) -> None:
+        line = QFrame(self)
+        line.setFrameShape(QFrame.Shape.VLine)
+        line.setFrameShadow(QFrame.Shadow.Plain)
+        line.setFixedWidth(1)
+        self._layout.insertWidget(self._layout.count() - 1, line)
+
+
+class TabBarEx(QTabWidget):
+    """WS-1000 `TabBarEx`: page tab strip above the canvas (closable + movable)."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("TabBarEx")
+        self.setTabsClosable(True)
+        self.setMovable(True)
+        self.setDocumentMode(True)
+
+    def add_page(self, widget: QWidget, title: str) -> int:
+        return self.addTab(widget, title)
+
+    def remove_page(self, index: int) -> QWidget | None:
+        widget = self.widget(index)
+        self.removeTab(index)
+        return widget
+
+    def set_tab_name(self, index: int, name: str) -> None:
+        self.setTabText(index, name)
+
+    def set_cur_tab(self, index: int) -> None:
+        self.setCurrentIndex(index)
+
+
+class WidgetBoxTree(QTreeWidget):
+    """WS-1000 `WidgetBoxTreeWidget`: flat host list, 24x24 icons, no header/indentation."""
+
+    widget_activated = Signal(str, str, int, int)
+
+    def __init__(self, registry: WidgetRegistry | None = None, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("WidgetBoxTreeWidget")
+        self._registry = registry or create_default_widget_registry()
+        self.setIndentation(0)
+        self.setRootIsDecorated(False)
+        self.setHeaderHidden(True)
+        self.setIconSize(QSize(24, 24))
+        self.setAlternatingRowColors(True)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setTextElideMode(Qt.TextElideMode.ElideMiddle)
+        self.setDragEnabled(True)
+        self.setDragDropMode(QAbstractItemView.DragDropMode.DragOnly)
+        self.itemDoubleClicked.connect(self._on_double_click)
+        self.rebuild()
+
+    def rebuild(self) -> None:
+        self.clear()
+        for spec in self._registry.list_all():
+            width, height = spec.default_size
+            item = QTreeWidgetItem([spec.display_name])
+            item.setData(0, Qt.ItemDataRole.UserRole, (spec.kind, spec.display_name, width, height))
+            item.setIcon(0, load_ws_icon(spec.kind, 24, chip=False))
+            self.addTopLevelItem(item)
+
+    def _on_double_click(self, item: QTreeWidgetItem, _column: int) -> None:
+        data = item.data(0, Qt.ItemDataRole.UserRole)
+        if data:
+            self.widget_activated.emit(*data)
+
+    def startDrag(self, _supported_actions) -> None:  # noqa: N802 - Qt override
+        current = self.currentItem()
+        if current is None:
+            return
+        data = current.data(0, Qt.ItemDataRole.UserRole)
+        if not data:
+            return
+        kind, title, width, height = data
+        mime = QMimeData()
+        mime.setData(WIDGET_MIME, json.dumps({"kind": kind, "title": title, "w": width, "h": height}).encode("utf-8"))
+        drag = QDrag(self)
+        drag.setMimeData(mime)
+        drag.exec(Qt.DropAction.CopyAction)
+
+
+def _load_designer_qss() -> str:
+    """Return the WS-1000 designer sheet, falling back to the local sheet."""
+    try:  # pragma: no cover - depends on the theme worker's module
+        from ir_test_designer.gui.ws_theme import load_designer_qss as _theme_qss
+    except Exception:
+        return FALLBACK_STYLE
+    try:
+        qss = _theme_qss()
+    except Exception:
+        return FALLBACK_STYLE
+    return qss if isinstance(qss, str) and qss.strip() else FALLBACK_STYLE
 
 
 class IrTestDesignerWindow(QMainWindow):
-    """WS-1000-style Test Engineering Designer main window."""
+    """WS-1000 `UcsDesignerClass` replica: NaviBar + 配置页 / 三栏画布页."""
 
     def __init__(
         self,
         *,
         project: ProjectSpec | None = None,
-        registry: ModuleRegistry | None = None,
+        registry: Any | None = None,
         widget_registry: WidgetRegistry | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self.registry = registry or create_default_registry()
+        self.registry = registry or create_ws_module_registry()
         self.widget_registry = widget_registry or create_default_widget_registry()
         self.project: ProjectSpec = project or new_default_project()
         self.project_dir: Path | None = None
@@ -88,277 +263,337 @@ class IrTestDesignerWindow(QMainWindow):
         self.undo_stack.cleanChanged.connect(self._on_undo_clean_changed)
         self._clipboard_widgets: list[dict] = []
         self._issues: list[ValidationIssue] = []
+        self._log_lines: list[str] = []
+        self._runner_window: Any = None
+        self._last_preview_dialog: PreviewDialog | None = None
 
-        self.setWindowTitle("IR Test Designer (WS-1000 Style)")
-        self.resize(1440, 900)
-        self.setStyleSheet(LIGHT_STYLE)
+        self.setObjectName("UcsDesignerClass")
+        self.resize(1280, 720)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
+        self.setWindowTitle(self.project.name)
+        self.setStyleSheet(_load_designer_qss())
 
-        self._build_actions_and_menus()
-        self._build_center_docs()
-        self._build_docks()
+        self._build_actions()
+        self._build_menus()
+        self._build_toolbars()
+        self._build_center()
+        self._build_statusbar()
         self._load_project_into_ui()
 
-    def _build_actions_and_menus(self) -> None:
-        mb = self.menuBar()
-        m_file = mb.addMenu("文件")
-        m_edit = mb.addMenu("编辑")
-        m_proj = mb.addMenu("工程")
-
-        self.act_new = QAction("新建工程", self)
-        self.act_open = QAction("打开工程...", self)
-        self.act_save = QAction("保存", self)
+    # ------------------------------------------------------------------ 动作
+    def _build_actions(self) -> None:
+        self.act_new = QAction(load_ws_icon("new", 18, chip=False), "新建", self)
+        self.act_open = QAction(load_ws_icon("open", 18, chip=False), "打开", self)
+        self.act_save = QAction(load_ws_icon("save", 18, chip=False), "保存", self)
         self.act_save.setShortcut(QKeySequence.StandardKey.Save)
-        self.act_save_as = QAction("另存为...", self)
-        self.act_exit = QAction("退出", self)
+        self.act_save_as = QAction("另存为", self)
+        self.act_close = QAction(load_ws_icon("close", 18, chip=False), "关闭", self)
 
         self.act_undo = self.undo_stack.createUndoAction(self, "撤销")
+        self.act_undo.setIcon(load_ws_icon("undo", 18, chip=False))
         self.act_undo.setShortcuts(QKeySequence.StandardKey.Undo)
         self.act_redo = self.undo_stack.createRedoAction(self, "重做")
+        self.act_redo.setIcon(load_ws_icon("redo", 18, chip=False))
         self.act_redo.setShortcuts(QKeySequence.StandardKey.Redo)
-        self.act_cut = QAction("剪切控件", self)
-        self.act_cut.setShortcut(QKeySequence.StandardKey.Cut)
-        self.act_copy = QAction("复制控件", self)
-        self.act_copy.setShortcut(QKeySequence.StandardKey.Copy)
-        self.act_paste = QAction("粘贴控件", self)
-        self.act_paste.setShortcut(QKeySequence.StandardKey.Paste)
-        self.act_select_all = QAction("全选控件", self)
-        self.act_select_all.setShortcut(QKeySequence.StandardKey.SelectAll)
-        self.act_delete = QAction("删除选中控件", self)
-        self.act_delete.setShortcuts([QKeySequence.StandardKey.Delete, QKeySequence("Backspace")])
 
-        self.act_validate = QAction("校验工程", self)
-        self.act_validate.setShortcut(QKeySequence("F5"))
-        self.act_preview = QAction("预览窗口", self)
+        self.act_run = QAction(load_ws_icon("run", 18, chip=False), "运行 (WsRunner)", self)
+        self.act_run.setToolTip("直接打开 Runner 窗口；不做发布/预检阻塞")
+        self.act_preview = QAction(load_ws_icon("preview", 18, chip=False), "预览窗口", self)
         self.act_preview.setShortcut(QKeySequence("Ctrl+R"))
-        self.act_preview_mode = QAction("画布内预览", self)
-        self.act_preview_mode.setCheckable(True)
-
-        m_file.addActions([self.act_new, self.act_open, self.act_save, self.act_save_as])
-        m_file.addSeparator()
-        m_file.addAction(self.act_exit)
-
-        m_edit.addActions([self.act_undo, self.act_redo])
-        m_edit.addSeparator()
-        m_edit.addActions([self.act_cut, self.act_copy, self.act_paste, self.act_select_all])
-        m_edit.addSeparator()
-        m_edit.addAction(self.act_delete)
-
-        m_proj.addAction(self.act_validate)
-        m_proj.addAction(self.act_preview)
-        m_proj.addAction(self.act_preview_mode)
-
-        tb = QToolBar("主工具栏", self)
-        tb.setMovable(False)
-        self.addToolBar(tb)
-        tb.addActions([self.act_new, self.act_open, self.act_save])
-        tb.addSeparator()
-        tb.addActions([self.act_undo, self.act_redo])
-        tb.addSeparator()
-        tb.addAction(self.act_validate)
-        tb.addAction(self.act_preview)
-        tb.addSeparator()
-        for label, mode, tip in (
-            ("左对齐", "left", "以主选控件左边缘对齐"),
-            ("水平居中", "center_h", "以主选控件水平中心对齐"),
-            ("右对齐", "right", "以主选控件右边缘对齐"),
-            ("顶对齐", "top", "以主选控件顶边对齐"),
-            ("垂直居中", "center_v", "以主选控件垂直中心对齐"),
-            ("底对齐", "bottom", "以主选控件底边对齐"),
-            ("等宽", "same_width", "与主选控件等宽"),
-            ("等高", "same_height", "与主选控件等高"),
-            ("同大小", "same_size", "与主选控件等宽高"),
-            ("水平等距", "distribute_h", "选中3个及以上控件时水平等间距分布"),
-            ("垂直等距", "distribute_v", "选中3个及以上控件时垂直等间距分布"),
-        ):
-            act = QAction(alignment_icon(mode), label, self)
-            act.setToolTip(tip)
-            act.triggered.connect(lambda _checked=False, m=mode: self.canvas.align_selected(m))
-            tb.addAction(act)
-        act_front = QAction(alignment_icon("front"), "置顶", self)
-        act_front.setToolTip("将选中控件置于最顶层")
-        act_front.triggered.connect(lambda: self.canvas.bring_to_front())
-        act_back = QAction(alignment_icon("back"), "置底", self)
-        act_back.setToolTip("将选中控件置于最底层")
-        act_back.triggered.connect(lambda: self.canvas.send_to_back())
-        tb.addActions([act_front, act_back])
+        self.act_quick_save = QAction("快捷保存", self)
+        self.act_about = QAction("关于", self)
+        self.act_version_log = QAction("版本更新日志", self)
+        self.act_user_manual = QAction("使用手册", self)
+        self.act_ini_dat = QAction("ini&dat转换工具", self)
+        self.act_img_gray = QAction("图片转灰度文件工具", self)
 
         self.act_new.triggered.connect(self.new_project)
         self.act_open.triggered.connect(self.open_project_dialog)
         self.act_save.triggered.connect(self.save_current_project)
         self.act_save_as.triggered.connect(self.save_project_as_dialog)
-        self.act_exit.triggered.connect(self.close)
-        self.act_cut.triggered.connect(self._cut_selected_widgets)
-        self.act_copy.triggered.connect(self._copy_selected_widgets)
-        self.act_paste.triggered.connect(self._paste_widgets)
-        self.act_select_all.triggered.connect(self._select_all_widgets)
-        self.act_delete.triggered.connect(self._delete_selected_widget)
-        self.act_validate.triggered.connect(self.run_validation)
+        self.act_close.triggered.connect(self.close)
+        self.act_run.triggered.connect(self.open_runner_window)
         self.act_preview.triggered.connect(self.open_preview_dialog)
-        self.act_preview_mode.toggled.connect(self._set_preview_mode)
+        self.act_quick_save.triggered.connect(self.quick_save)
+        self.act_about.triggered.connect(self._show_about)
+        self.act_version_log.triggered.connect(
+            lambda: QMessageBox.information(self, "版本更新日志", "WS-1000 Creator 1:1 界面复刻（clean_test_plt）。")
+        )
+        self.act_user_manual.triggered.connect(
+            lambda: QMessageBox.information(self, "使用手册", "参见 docs/ws1000-designer-spec.md 与 docs/ws1000-runner-spec.md。")
+        )
+        self.act_ini_dat.triggered.connect(
+            lambda: QMessageBox.information(self, "ini&dat转换工具", "当前阶段未实现该工具。")
+        )
+        self.act_img_gray.triggered.connect(
+            lambda: QMessageBox.information(self, "图片转灰度文件工具", "当前阶段未实现该工具。")
+        )
 
-    @property
-    def canvas(self) -> PageCanvas:
-        scroll = self.page_tabs.currentWidget()
-        if isinstance(scroll, QScrollArea) and isinstance(scroll.widget(), PageCanvas):
-            return scroll.widget()
-        return self._fallback_canvas
+        # 选中态驱动：切回画布页方可对齐/撤销
+        for act in (self.act_undo, self.act_redo):
+            act.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
 
-    def open_preview_dialog(self) -> PreviewDialog:
-        cur_w = self.page_tabs.currentWidget()
-        pid = cur_w.property("page_id") if cur_w is not None else None
-        dlg = PreviewDialog(self.project, self, initial_page_id=pid)
-        dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
-        dlg.show()
-        self._last_preview_dialog = dlg
-        return dlg
+    def _build_menus(self) -> None:
+        bar = self.menuBar()
+        bar.setObjectName("menuBar")
 
-    def _set_preview_mode(self, preview: bool) -> None:
-        for i in range(self.page_tabs.count()):
-            scroll = self.page_tabs.widget(i)
-            if isinstance(scroll, QScrollArea) and isinstance(scroll.widget(), PageCanvas):
-                scroll.widget().set_design_mode(not preview)
+        self.menu_solution = bar.addMenu("解决方案")
+        self.menu_solution.addActions([self.act_new, self.act_open])
+        self.menu_solution.addActions([self.act_save, self.act_save_as])
+        self.menu_solution.addAction(self.act_close)
 
-    def _build_center_docs(self) -> None:
-        self.center_tabs = QTabWidget(self)
-        self.setCentralWidget(self.center_tabs)
+        self.menu_tool = bar.addMenu("工具")
+        self.menu_tool.addActions([self.act_run, self.act_preview])
 
-        # Tab 0: UI Designer (Multi-Page Tabs)
-        ui_page = QWidget(self)
-        ui_lay = QHBoxLayout(ui_page)
-        ui_lay.setContentsMargins(4, 4, 4, 4)
+        self.menu_set = bar.addMenu("设置")
+        self.menu_set.addAction(self.act_quick_save)
 
-        self._fallback_canvas = PageCanvas(self.undo_stack, ui_page)
+        self.menu_help = bar.addMenu("帮助")
+        self.menu_help.addActions([self.act_about, self.act_version_log, self.act_user_manual])
+
+        self.menu_aux = bar.addMenu("辅助工具")
+        self.menu_aux.addActions([self.act_ini_dat, self.act_img_gray])
+
+    def _build_toolbars(self) -> None:
+        toolbar = QToolBar("ToolBar.Project", self)
+        toolbar.setObjectName("ToolBar.Project")
+        toolbar.setMovable(False)
+        toolbar.setIconSize(QSize(24, 24))
+        toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, toolbar)
+        toolbar.addActions([self.act_new, self.act_open, self.act_save])
+        toolbar.addSeparator()
+        toolbar.addActions([self.act_undo, self.act_redo])
+        toolbar.addSeparator()
+        toolbar.addAction(self.act_run)
+        self.toolbar = toolbar
+
+    # ------------------------------------------------------------------ 中央区
+    def _build_center(self) -> None:
+        central = QWidget(self)
+        central.setObjectName("centralWidget")
+        layout = QHBoxLayout(central)
+        layout.setObjectName("horizontalLayout")
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        self.navi_bar = NaviBar(central)
+        self.navi_bar.add_item("配置", load_ws_icon("config"))
+        self.navi_bar.add_item("界面设计", load_ws_icon("designer"))
+
+        self.page_stack = QStackedWidget(central)
+        self.page_stack.setObjectName("pageStack")
+        self.page_stack.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+        self.config_page = WsConfigPage(self.project, undo_stack=self.undo_stack, parent=self.page_stack)
+        self.page_stack.addWidget(self.config_page)  # index 0: 配置
+        self.center_tabs = self._build_designer_workspace(self.page_stack)
+        self.page_stack.addWidget(self.center_tabs)  # index 1: 界面设计
+
+        layout.addWidget(self.navi_bar, 0)
+        layout.addWidget(self.page_stack, 1)
+        self.setCentralWidget(central)
+
+        self.navi_bar.item_clicked.connect(self.set_mode_page)
+        self.config_page.modified.connect(self._on_config_modified)
+        self.config_page.save_requested.connect(self.save_current_project)
+        self.config_page.new_project_requested.connect(self.new_project)
+        self.config_page.import_project_requested.connect(self.open_project_dialog)
+        self.config_page.edit_flow_tree_requested.connect(self._open_flow_tree_editor)
+
+        self.set_mode_page(1)
+
+    def _build_designer_workspace(self, parent: QWidget) -> QStackedWidget:
+        stack = QStackedWidget(parent)
+        stack.setObjectName("centerTabs")
+
+        workspace = QWidget(stack)
+        workspace_lay = QHBoxLayout(workspace)
+        workspace_lay.setContentsMargins(0, 0, 0, 0)
+        workspace_lay.setSpacing(0)
+
+        self._fallback_canvas = PageCanvas(self.undo_stack, workspace)
         self._fallback_canvas.hide()
 
-        self.page_tabs = QTabWidget(ui_page)
-        self.page_tabs.setTabsClosable(True)
-        self.page_tabs.setMovable(True)
+        splitter = QSplitter(Qt.Orientation.Horizontal, workspace)
+        splitter.setObjectName("MiniSplitter")
+        splitter.setChildrenCollapsible(False)
+
+        # [0] 控件箱
+        toolbox = QWidget(splitter)
+        toolbox_lay = QVBoxLayout(toolbox)
+        toolbox_lay.setContentsMargins(0, 0, 0, 0)
+        toolbox_lay.setSpacing(0)
+        toolbox_lay.addWidget(_StyledBar("控件箱", toolbox))
+        self.widget_box = WidgetBoxTree(self.widget_registry, toolbox)
+        self.widget_box.setMinimumWidth(180)
+        self.widget_box.widget_activated.connect(self._on_palette_add)
+        toolbox_lay.addWidget(self.widget_box, 1)
+        # 分组式控件框（历史 API / 拖拽源），WS-1000 1:1 页只展示扁平列表
+        self.palette_tree = WidgetPaletteTree(self.widget_registry, toolbox)
+        self.palette_tree.widget_activated.connect(self._on_palette_add)
+        self.palette_tree.hide()
+        toolbox_lay.addWidget(self.palette_tree)
+        splitter.addWidget(toolbox)
+
+        # [1] 画布
+        canvas_pane = QWidget(splitter)
+        canvas_lay = QVBoxLayout(canvas_pane)
+        canvas_lay.setContentsMargins(0, 0, 0, 0)
+        canvas_lay.setSpacing(0)
+
+        canvas_bar = QWidget(canvas_pane)
+        canvas_bar.setFixedHeight(28)
+        bar_lay = QHBoxLayout(canvas_bar)
+        bar_lay.setContentsMargins(5, 1, 5, 1)
+        bar_lay.setSpacing(0)
+        self.project_combo = QComboBox(canvas_bar)
+        self.project_combo.setFixedWidth(150)
+        self.project_combo.currentIndexChanged.connect(self._on_project_combo_activated)
+        bar_lay.addWidget(self.project_combo)
+        self.action_toolbar = QActionToolBar(canvas_bar)
+        self.action_toolbar.add_action(self.act_undo)
+        self.action_toolbar.add_action(self.act_redo)
+        self.action_toolbar.add_separator()
+        self.align_actions: list[QAction] = []
+        for mode, label, tip in ALIGN_ACTIONS:
+            act = QAction(load_ws_icon(mode, 18, chip=False), label, self)
+            act.setToolTip(tip)
+            act.triggered.connect(lambda _checked=False, m=mode: self.canvas.align_selected(m))
+            self.align_actions.append(act)
+            self.action_toolbar.add_action(act)
+        bar_lay.addWidget(self.action_toolbar, 1)
+        canvas_lay.addWidget(canvas_bar)
+
+        self.page_tabs = TabBarEx(canvas_pane)
+        self.page_tabs.tabCloseRequested.connect(self._on_page_tab_close)
+        self.page_tabs.tabBarDoubleClicked.connect(self._on_page_tab_rename)
+        self.page_tabs.tabBar().tabMoved.connect(self._on_page_tab_moved)
+        self.page_tabs.currentChanged.connect(self._on_page_tab_changed)
         self.btn_tab_add_page = QPushButton("+", self.page_tabs)
         self.btn_tab_add_page.setFixedSize(24, 22)
         self.btn_tab_add_page.setToolTip("新建页面")
         self.btn_tab_add_page.clicked.connect(self.add_page)
         self.page_tabs.setCornerWidget(self.btn_tab_add_page, Qt.Corner.TopRightCorner)
-        self.page_tabs.tabCloseRequested.connect(self._on_page_tab_close)
-        self.page_tabs.tabBarDoubleClicked.connect(self._on_page_tab_rename)
-        self.page_tabs.tabBar().tabMoved.connect(self._on_page_tab_moved)
-        self.page_tabs.currentChanged.connect(self._on_page_tab_changed)
-        ui_lay.addWidget(self.page_tabs, 1)
-        self.center_tabs.addTab(ui_page, "界面设计")
+        canvas_lay.addWidget(self.page_tabs, 1)
+        splitter.addWidget(canvas_pane)
 
-        # Tab 1: Flow Editor
-        self.flow_editor = FlowEditor(self.registry, self.undo_stack, self)
-        self.center_tabs.addTab(self.flow_editor, "流程编排")
-
-        # Tab 2: Script Editor
-        self.script_editor = ScriptEditor(self)
-        self.center_tabs.addTab(self.script_editor, "Python 编辑")
-
-        # Tab 3: Config Editor
-        self.config_editor = ConfigEditor(self)
-        self.center_tabs.addTab(self.config_editor, "工程配置")
-
-    def _build_docks(self) -> None:
-        # Left Dock: Project Navigation + Widget Palette Tabs
-        dock_nav = QDockWidget("工程与控件", self)
-        self.left_tabs = QTabWidget(dock_nav)
-
-        nav_w = QWidget(self.left_tabs)
-        nav_lay = QVBoxLayout(nav_w)
-        nav_lay.setContentsMargins(4, 4, 4, 4)
-
-        btn_row = QHBoxLayout()
-        self.btn_add_page = QPushButton("+页", nav_w)
-        self.btn_add_flow = QPushButton("+流", nav_w)
-        self.btn_add_subflow = QPushButton("+子流", nav_w)
-        self.btn_add_script = QPushButton("+脚本", nav_w)
-        self.btn_del_nav = QPushButton("删", nav_w)
-        for b in (self.btn_add_page, self.btn_add_flow, self.btn_add_subflow, self.btn_add_script, self.btn_del_nav):
-            btn_row.addWidget(b)
-        nav_lay.addLayout(btn_row)
-
-        self.nav_tree = QTreeWidget(nav_w)
-        self.nav_tree.setHeaderHidden(True)
-        nav_lay.addWidget(self.nav_tree, 1)
-
-        pal_w = QWidget(self.left_tabs)
-        pal_lay = QVBoxLayout(pal_w)
-        pal_lay.setContentsMargins(4, 4, 4, 4)
-        pal_lay.addWidget(QLabel("拖拽到右侧画布或双击添加", pal_w))
-        self.palette_tree = WidgetPaletteTree(self.widget_registry, pal_w)
-        self.palette_tree.widget_activated.connect(self._on_palette_add)
-        pal_lay.addWidget(self.palette_tree, 1)
-
-        self.left_tabs.addTab(nav_w, "工程导航")
-        self.left_tabs.addTab(pal_w, "控件框")
-        dock_nav.setWidget(self.left_tabs)
-        self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, dock_nav)
-
-        # Right Dock: Contract-driven Grouped Property Tree
-        dock_insp = QDockWidget("属性检查器", self)
+        # [2] 属性编辑器
+        property_pane = QWidget(splitter)
+        property_lay = QVBoxLayout(property_pane)
+        property_lay.setContentsMargins(0, 0, 0, 0)
+        property_lay.setSpacing(0)
+        property_lay.addWidget(_StyledBar("属性编辑器", property_pane))
         self.inspector = PropertyTreeView(
             self.registry,
             self.widget_registry,
             self.undo_stack,
-            dock_insp,
+            property_pane,
             apply_props_fn=self._cmd_apply_props,
         )
-        dock_insp.setWidget(self.inspector)
-        dock_insp.setMinimumWidth(300)
-        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock_insp)
-
-        # Bottom Dock: Problems & Logs
-        dock_bot = QDockWidget("输出与问题", self)
-        self.bot_tabs = QTabWidget(dock_bot)
-        self.tbl_issues = QTableWidget(0, 4, self.bot_tabs)
-        self.tbl_issues.setHorizontalHeaderLabels(["级别", "位置类型", "对象 ID", "说明"])
-        self.tbl_issues.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-        self.tbl_issues.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.log_box = QPlainTextEdit(self.bot_tabs)
-        self.log_box.setReadOnly(True)
-        self.bot_tabs.addTab(self.tbl_issues, "问题 (0)")
-        self.bot_tabs.addTab(self.log_box, "日志")
-        dock_bot.setWidget(self.bot_tabs)
-        self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, dock_bot)
-
-        # Wiring
-        self.nav_tree.currentItemChanged.connect(self._on_nav_selected)
-        self.btn_add_page.clicked.connect(self.add_page)
-        self.btn_add_flow.clicked.connect(lambda: self.add_flow(is_subflow=False))
-        self.btn_add_subflow.clicked.connect(lambda: self.add_flow(is_subflow=True))
-        self.btn_add_script.clicked.connect(self.add_script)
-        self.btn_del_nav.clicked.connect(self.delete_nav_selected)
-
-        self.flow_editor.flow_modified.connect(self._mark_dirty)
-        self.script_editor.script_modified.connect(self._mark_dirty)
-        self.config_editor.config_modified.connect(self._mark_dirty)
-
         self.inspector.widget_changed.connect(lambda wid: self.canvas.refresh_widget(wid))
-        self.tbl_issues.cellDoubleClicked.connect(self._on_issue_double_clicked)
+        property_pane.setMinimumWidth(300)
+        property_lay.addWidget(self.inspector, 1)
+        splitter.addWidget(property_pane)
 
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 1)
+        splitter.setStretchFactor(2, 0)
+        splitter.setSizes([220, 760, 300])
+        workspace_lay.addWidget(splitter, 1)
+        stack.addWidget(workspace)  # index 0: designer.dll 三栏画布页
+
+        self.flow_editor = FlowEditor(self.registry, self.undo_stack, stack)
+        self.flow_editor.flow_modified.connect(self._mark_dirty)
+        stack.addWidget(self.flow_editor)  # index 1: 流程树编辑器（配置页可跳转）
+        return stack
+
+    def _build_statusbar(self) -> None:
+        bar = self.statusBar()
+        bar.setObjectName("statusBar")
+        self.status_label = QLabel("就绪", self)
+        bar.addWidget(self.status_label, 1)
+        self.issue_label = QLabel("问题 0", self)
+        bar.addPermanentWidget(self.issue_label)
+
+    # ------------------------------------------------------------------ 模式切换
+    def set_mode_page(self, index: int) -> None:
+        """`UcsDesigner::OnNaviItemClicked`: switch the stacked mode page."""
+        if not (0 <= index < self.page_stack.count()):
+            return
+        self.page_stack.setCurrentIndex(index)
+        self.navi_bar.set_current(index)
+        if index == 1:
+            self.center_tabs.setCurrentIndex(0)
+
+    def open_config_page(self, key: str) -> QWidget:
+        page = self.config_page.select_page(key)
+        self.set_mode_page(0)
+        return page
+
+    def _open_flow_tree_editor(self) -> None:
+        self.set_mode_page(1)
+        self.center_tabs.setCurrentIndex(1)
+        flows = self.project.flows
+        self.flow_editor.set_flow(flows[0] if flows else None)
+
+    def _on_config_modified(self) -> None:
+        self._refresh_project_combo()
+        self._mark_dirty()
+
+    def _on_project_combo_activated(self, _index: int) -> None:
+        """单工程解决方案：下拉仅作当前工程标识，切换时回写工程名。"""
+        return
+
+    def _refresh_project_combo(self) -> None:
+        self.project_combo.blockSignals(True)
+        self.project_combo.clear()
+        self.project_combo.addItem(self.project.name)
+        self.project_combo.blockSignals(False)
+
+    # ------------------------------------------------------------------ 画布访问
+    @property
+    def canvas(self) -> PageCanvas:
+        current = self.page_tabs.currentWidget()
+        if isinstance(current, QScrollArea) and isinstance(current.widget(), PageCanvas):
+            return current.widget()
+        return self._fallback_canvas
+
+    def open_preview_dialog(self) -> PreviewDialog:
+        current = self.page_tabs.currentWidget()
+        page_id = current.property("page_id") if current is not None else None
+        dialog = PreviewDialog(self.project, self, initial_page_id=page_id)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        dialog.show()
+        self._last_preview_dialog = dialog
+        return dialog
+
+    # ------------------------------------------------------------------ 页面页签
     def _rebuild_page_tabs(self, select_page_id: str | None = None) -> None:
         self.page_tabs.blockSignals(True)
         while self.page_tabs.count() > 0:
-            w = self.page_tabs.widget(0)
+            widget = self.page_tabs.widget(0)
             self.page_tabs.removeTab(0)
-            if w is not None:
-                w.deleteLater()
-        target_idx = 0
-        preview = self.act_preview_mode.isChecked()
+            if widget is not None:
+                widget.deleteLater()
+        target = 0
         for idx, page in enumerate(self.project.pages):
             canvas = PageCanvas(self.undo_stack, self.page_tabs, host=self)
-            canvas.set_design_mode(not preview)
             canvas.set_page(page)
-            canvas.selection_list_changed.connect(lambda sels, pid=page.id: self.inspector.inspect_widgets(sels, page_id=pid))
+            canvas.selection_list_changed.connect(
+                lambda sels, pid=page.id: self.inspector.inspect_widgets(sels, page_id=pid)
+            )
             canvas.page_modified.connect(self._mark_dirty)
             scroll = QScrollArea(self.page_tabs)
             scroll.setWidgetResizable(True)
             scroll.setWidget(canvas)
             scroll.setProperty("page_id", page.id)
-            self.page_tabs.addTab(scroll, page.title)
+            self.page_tabs.add_page(scroll, page.title)
             if select_page_id and page.id == select_page_id:
-                target_idx = idx
+                target = idx
         if self.page_tabs.count() > 0:
-            self.page_tabs.setCurrentIndex(target_idx)
+            self.page_tabs.set_cur_tab(target)
         self.page_tabs.blockSignals(False)
         self._on_page_tab_changed(self.page_tabs.currentIndex())
 
@@ -367,14 +602,14 @@ class IrTestDesignerWindow(QMainWindow):
 
     def _find_canvas(self, page_id: str) -> PageCanvas | None:
         for i in range(self.page_tabs.count()):
-            w = self.page_tabs.widget(i)
-            if w is not None and w.property("page_id") == page_id and isinstance(w, QScrollArea):
-                c = w.widget()
-                if isinstance(c, PageCanvas):
-                    return c
+            widget = self.page_tabs.widget(i)
+            if widget is not None and widget.property("page_id") == page_id and isinstance(widget, QScrollArea):
+                canvas = widget.widget()
+                if isinstance(canvas, PageCanvas):
+                    return canvas
         return None
 
-    def _cmd_insert_widget(self, page_id: str, spec: WidgetSpec, index: int | None) -> None:
+    def _cmd_insert_widget(self, page_id: str, spec: Any, index: int | None) -> None:
         page = self._find_page(page_id)
         if page is None:
             return
@@ -445,43 +680,49 @@ class IrTestDesignerWindow(QMainWindow):
         canvas = self._find_canvas(page_id)
         by_id = {w.id: w for w in page.widgets}
         updated_ids: set[str] = set()
-        for wid, snap in updates:
-            spec = by_id.get(wid)
+        for widget_id, snapshot in updates:
+            spec = by_id.get(widget_id)
             if spec is None:
                 continue
-            for k, v in snap.items():
-                setattr(spec, k, deepcopy(v))
-            updated_ids.add(wid)
+            for key, value in snapshot.items():
+                setattr(spec, key, deepcopy(value))
+            updated_ids.add(widget_id)
             if canvas is not None:
-                canvas.refresh_widget(wid)
+                canvas.refresh_widget(widget_id)
         self._mark_dirty()
-        if canvas is not None and self.inspector._page_id == page_id and updated_ids & set(t.id for t in self.inspector._targets):
-            fw = QApplication.focusWidget()
-            if fw is None or not any(fw is ed or ed.isAncestorOf(fw) for ed in self.inspector._editors.values()):
-                sels = [w for w in page.widgets if w.id in canvas.selected_ids]
-                self.inspector.inspect_widgets(sels, page_id=page_id)
+        if (
+            canvas is not None
+            and self.inspector._page_id == page_id
+            and updated_ids & set(t.id for t in self.inspector._targets)
+        ):
+            focused = QApplication.focusWidget()
+            if focused is None or not any(
+                focused is editor or editor.isAncestorOf(focused) for editor in self.inspector._editors.values()
+            ):
+                selections = [w for w in page.widgets if w.id in canvas.selected_ids]
+                self.inspector.inspect_widgets(selections, page_id=page_id)
 
     def _select_page_tab(self, page_id: str) -> None:
         for i in range(self.page_tabs.count()):
-            w = self.page_tabs.widget(i)
-            if w is not None and w.property("page_id") == page_id:
-                self.page_tabs.setCurrentIndex(i)
+            widget = self.page_tabs.widget(i)
+            if widget is not None and widget.property("page_id") == page_id:
+                self.page_tabs.set_cur_tab(i)
                 return
 
     def _on_page_tab_changed(self, _index: int) -> None:
         if self.page_tabs.count() == 0:
             self.inspector.inspect_widgets([], page_id="")
             return
-        c = self.canvas
-        sels = [w for w in (c._page.widgets if c._page else []) if w.id in c.selected_ids]
-        self.inspector.inspect_widgets(sels, page_id=c.page_id)
+        canvas = self.canvas
+        selections = [w for w in (canvas._page.widgets if canvas._page else []) if w.id in canvas.selected_ids]
+        self.inspector.inspect_widgets(selections, page_id=canvas.page_id)
 
     def _tab_page(self, index: int) -> PageSpec | None:
         if not (0 <= index < self.page_tabs.count()):
             return None
-        w = self.page_tabs.widget(index)
-        pid = w.property("page_id") if w is not None else None
-        return self._find_page(str(pid)) if pid else None
+        widget = self.page_tabs.widget(index)
+        page_id = widget.property("page_id") if widget is not None else None
+        return self._find_page(str(page_id)) if page_id else None
 
     def _on_page_tab_moved(self, _from_idx: int, _to_idx: int) -> None:
         before_pages = deepcopy(self.project.pages)
@@ -491,13 +732,12 @@ class IrTestDesignerWindow(QMainWindow):
             if self.page_tabs.widget(i) is not None and self.page_tabs.widget(i).property("page_id")
         ]
         by_id = {p.id: p for p in self.project.pages}
-        after_pages = [by_id[pid] for pid in ordered_ids if pid in by_id]
+        after_pages = [by_id[page_id] for page_id in ordered_ids if page_id in by_id]
         if [p.id for p in before_pages] == [p.id for p in after_pages]:
             return
 
         def _apply(pages: list[PageSpec]) -> None:
             self.project.pages = deepcopy(pages)
-            self._rebuild_nav_tree()
             self._rebuild_page_tabs()
             self._mark_dirty()
 
@@ -509,56 +749,55 @@ class IrTestDesignerWindow(QMainWindow):
             return
         old_title = page.title
         title, ok = QInputDialog.getText(self, "重命名页面", "页面名称:", text=old_title)
-        if ok and title.strip() and title.strip() != old_title:
-            new_title = title.strip()
-            pid = page.id
+        if not ok or not title.strip() or title.strip() == old_title:
+            return
+        new_title = title.strip()
+        page_id = page.id
 
-            def _set_title(t: str) -> None:
-                p = self._find_page(pid)
-                if p is not None:
-                    p.title = t
-                    for i in range(self.page_tabs.count()):
-                        w = self.page_tabs.widget(i)
-                        if w is not None and w.property("page_id") == pid:
-                            self.page_tabs.setTabText(i, t)
-                            break
-                    self._rebuild_nav_tree()
-                    self._mark_dirty()
+        def _set_title(text: str) -> None:
+            target = self._find_page(page_id)
+            if target is None:
+                return
+            target.title = text
+            for i in range(self.page_tabs.count()):
+                widget = self.page_tabs.widget(i)
+                if widget is not None and widget.property("page_id") == page_id:
+                    self.page_tabs.set_tab_name(i, text)
+                    break
+            self._mark_dirty()
 
-            self.undo_stack.push(PageMutationCmd(lambda: _set_title(new_title), lambda: _set_title(old_title), "重命名页面"))
+        self.undo_stack.push(PageMutationCmd(lambda: _set_title(new_title), lambda: _set_title(old_title), "重命名页面"))
 
     def _confirm_delete_page(self, page: PageSpec) -> bool:
         bindings = find_page_bindings(page)
         if not bindings:
             return True
-        ans = QMessageBox.question(
+        answer = QMessageBox.question(
             self,
             "确认删除",
             "页面已被绑定，确定删除吗？\n" + "\n".join(bindings),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
-        return ans == QMessageBox.StandardButton.Yes
+        return answer == QMessageBox.StandardButton.Yes
 
     def _delete_page_by_id(self, page_id: str) -> None:
         if len(self.project.pages) <= 1:
             QMessageBox.information(self, "提示", "至少存在一个页面。")
             return
-        idx = next((i for i, p in enumerate(self.project.pages) if p.id == page_id), -1)
-        if idx < 0 or not self._confirm_delete_page(self.project.pages[idx]):
+        index = next((i for i, p in enumerate(self.project.pages) if p.id == page_id), -1)
+        if index < 0 or not self._confirm_delete_page(self.project.pages[index]):
             return
-        removed = deepcopy(self.project.pages[idx])
+        removed = deepcopy(self.project.pages[index])
 
         def _redo() -> None:
             self.project.pages = [p for p in self.project.pages if p.id != page_id]
             self._rebuild_page_tabs()
-            self._rebuild_nav_tree()
             self._mark_dirty()
 
         def _undo() -> None:
-            self.project.pages.insert(min(idx, len(self.project.pages)), deepcopy(removed))
+            self.project.pages.insert(min(index, len(self.project.pages)), deepcopy(removed))
             self._rebuild_page_tabs(select_page_id=page_id)
-            self._rebuild_nav_tree()
             self._mark_dirty()
 
         self.undo_stack.push(PageMutationCmd(_redo, _undo, f"删除页面 {removed.title}"))
@@ -570,115 +809,6 @@ class IrTestDesignerWindow(QMainWindow):
         elif len(self.project.pages) <= 1:
             QMessageBox.information(self, "提示", "至少存在一个页面。")
 
-    def _load_project_into_ui(self) -> None:
-        self.undo_stack.clear()
-        self.inspector.set_project(self.project)
-        self.flow_editor.set_project(self.project)
-        self.config_editor.set_project(self.project)
-        self._rebuild_nav_tree()
-        self._rebuild_page_tabs()
-        self.flow_editor.set_flow(self.project.flows[0] if self.project.flows else None)
-        self.script_editor.set_script(self.project.scripts[0] if self.project.scripts else None)
-        self.undo_stack.setClean()
-        self.dirty = False
-        self._refresh_title()
-        self.run_validation()
-
-    def _rebuild_nav_tree(self) -> None:
-        self.nav_tree.blockSignals(True)
-        self.nav_tree.clear()
-
-        def _add_group(title: str, kind: str, items: list, label_fn) -> None:
-            root = QTreeWidgetItem([title])
-            root.setData(0, Qt.ItemDataRole.UserRole, ("group", kind))
-            for obj in items:
-                child = QTreeWidgetItem([label_fn(obj)])
-                child.setData(0, Qt.ItemDataRole.UserRole, (kind, obj.id))
-                root.addChild(child)
-            self.nav_tree.addTopLevelItem(root)
-            root.setExpanded(True)
-
-        _add_group("页面", "page", self.project.pages, lambda p: f"{p.title} ({p.id})")
-        _add_group("流程", "flow", self.project.flows, lambda f: f"{f.name} ({f.id})")
-        _add_group("子流程", "subflow", self.project.subflows, lambda sf: f"{sf.name} ({sf.id})")
-        _add_group("Python 模块", "script", self.project.scripts, lambda s: f"{s.name} ({s.id})")
-
-        cfg_root = QTreeWidgetItem(["工程配置"])
-        for label, tab_idx in (("工位资源", 0), ("工程参数", 1), ("DUT 配置", 2)):
-            it = QTreeWidgetItem([label])
-            it.setData(0, Qt.ItemDataRole.UserRole, ("config", str(tab_idx)))
-            cfg_root.addChild(it)
-        self.nav_tree.addTopLevelItem(cfg_root)
-        cfg_root.setExpanded(True)
-        self.nav_tree.blockSignals(False)
-
-    def _on_nav_selected(self, current: QTreeWidgetItem | None, _prev: QTreeWidgetItem | None) -> None:
-        if current is None:
-            return
-        data = current.data(0, Qt.ItemDataRole.UserRole)
-        if not data:
-            return
-        kind, ident = data
-        if kind == "page":
-            self._select_page_tab(ident)
-            self.center_tabs.setCurrentIndex(0)
-            return
-        elif kind == "flow":
-            for f in self.project.flows:
-                if f.id == ident:
-                    self.flow_editor.set_flow(f)
-                    self.center_tabs.setCurrentIndex(1)
-                    return
-        elif kind == "subflow":
-            for sf in self.project.subflows:
-                if sf.id == ident:
-                    self.flow_editor.set_flow(sf)
-                    self.center_tabs.setCurrentIndex(1)
-                    return
-        elif kind == "script":
-            for s in self.project.scripts:
-                if s.id == ident:
-                    self.script_editor.set_script(s)
-                    self.center_tabs.setCurrentIndex(2)
-                    return
-        elif kind == "config":
-            self.config_editor.select_tab(int(ident))
-            self.center_tabs.setCurrentIndex(3)
-
-    def _on_palette_add(self, kind: str, title: str, w: int, h: int) -> None:
-        self.canvas.add_widget(kind, title, w=w, h=h)
-
-    def _is_text_editing_focused(self) -> bool:
-        from PySide6.QtWidgets import QAbstractSpinBox, QComboBox, QLineEdit, QPlainTextEdit, QTextEdit
-
-        fw = QApplication.focusWidget()
-        return isinstance(fw, (QLineEdit, QPlainTextEdit, QTextEdit, QAbstractSpinBox, QComboBox))
-
-    def _copy_selected_widgets(self) -> None:
-        if self.center_tabs.currentIndex() == 0 and not self._is_text_editing_focused():
-            data = self.canvas.copy_selected()
-            if data:
-                self._clipboard_widgets = data
-
-    def _cut_selected_widgets(self) -> None:
-        if self.center_tabs.currentIndex() == 0 and not self._is_text_editing_focused():
-            data = self.canvas.copy_selected()
-            if data:
-                self._clipboard_widgets = data
-                self.canvas.delete_selected()
-
-    def _paste_widgets(self) -> None:
-        if self.center_tabs.currentIndex() == 0 and not self._is_text_editing_focused() and self._clipboard_widgets:
-            self.canvas.paste_widgets(self._clipboard_widgets)
-
-    def _select_all_widgets(self) -> None:
-        if self.center_tabs.currentIndex() == 0 and not self._is_text_editing_focused():
-            self.canvas.select_all()
-
-    def _delete_selected_widget(self) -> None:
-        if self.center_tabs.currentIndex() == 0 and not self._is_text_editing_focused():
-            self.canvas.delete_selected()
-
     def add_page(self) -> None:
         title, ok = QInputDialog.getText(self, "新建页面", "页面名称:", text=f"页面 {len(self.project.pages) + 1}")
         if not ok or not title.strip():
@@ -687,121 +817,116 @@ class IrTestDesignerWindow(QMainWindow):
 
         def _redo() -> None:
             self.project.pages.append(deepcopy(page))
-            self._rebuild_nav_tree()
             self._rebuild_page_tabs(select_page_id=page.id)
+            self.set_mode_page(1)
             self.center_tabs.setCurrentIndex(0)
             self._mark_dirty()
 
         def _undo() -> None:
             self.project.pages = [p for p in self.project.pages if p.id != page.id]
-            self._rebuild_nav_tree()
             self._rebuild_page_tabs()
             self._mark_dirty()
 
         self.undo_stack.push(PageMutationCmd(_redo, _undo, f"新建页面 {page.title}"))
 
-    def add_flow(self, *, is_subflow: bool) -> None:
-        label = "子流程" if is_subflow else "流程"
-        name, ok = QInputDialog.getText(self, f"新建{label}", f"{label}名称:")
-        if not ok or not name.strip():
-            return
-        flow = FlowSpec(id=new_id("sub" if is_subflow else "flow"), name=name.strip())
-        (self.project.subflows if is_subflow else self.project.flows).append(flow)
-        self._rebuild_nav_tree()
-        self.flow_editor.set_flow(flow)
-        self.center_tabs.setCurrentIndex(1)
-        self._mark_dirty()
+    # ------------------------------------------------------------------ 控件编辑
+    def _on_palette_add(self, kind: str, title: str, width: int, height: int) -> None:
+        self.canvas.add_widget(kind, title, w=width, h=height)
 
-    def add_script(self) -> None:
-        name, ok = QInputDialog.getText(self, "新建 Python 脚本", "脚本名称:", text="新脚本")
-        if not ok or not name.strip():
-            return
-        sid = new_id("scr")
-        scr = ScriptSpec(id=sid, name=name.strip(), path=f"scripts/{sid}.py")
-        self.project.scripts.append(scr)
-        self._rebuild_nav_tree()
-        self.script_editor.set_script(scr)
-        self.center_tabs.setCurrentIndex(2)
-        self._mark_dirty()
+    def _is_text_editing_focused(self) -> bool:
+        from PySide6.QtWidgets import QAbstractSpinBox, QComboBox, QLineEdit, QPlainTextEdit, QTextEdit
 
-    def delete_nav_selected(self) -> None:
-        cur = self.nav_tree.currentItem()
-        if cur is None:
-            return
-        data = cur.data(0, Qt.ItemDataRole.UserRole)
-        if not data or data[0] in ("group", "config"):
-            return
-        kind, ident = data
-        if kind == "page":
-            self._delete_page_by_id(ident)
-            return
-        elif kind in ("flow", "subflow", "script"):
-            refs = find_references(self.project, kind, ident)
-            if refs:
-                QMessageBox.warning(self, "无法删除", "该对象仍被以下位置引用:\n" + "\n".join(r[2] for r in refs))
-                return
-            if kind == "flow":
-                self.project.flows = [f for f in self.project.flows if f.id != ident]
-                self.flow_editor.set_flow(self.project.flows[0] if self.project.flows else None)
-            elif kind == "subflow":
-                self.project.subflows = [sf for sf in self.project.subflows if sf.id != ident]
-                self.flow_editor.set_flow(self.project.flows[0] if self.project.flows else None)
-            elif kind == "script":
-                self.project.scripts = [s for s in self.project.scripts if s.id != ident]
-                self.script_editor.set_script(self.project.scripts[0] if self.project.scripts else None)
-        self._rebuild_nav_tree()
-        self._mark_dirty()
+        focused = QApplication.focusWidget()
+        return isinstance(focused, (QLineEdit, QPlainTextEdit, QTextEdit, QAbstractSpinBox, QComboBox))
+
+    def _designer_active(self) -> bool:
+        return self.center_tabs.currentIndex() == 0
+
+    def _copy_selected_widgets(self) -> None:
+        if self._designer_active() and not self._is_text_editing_focused():
+            data = self.canvas.copy_selected()
+            if data:
+                self._clipboard_widgets = data
+
+    def _cut_selected_widgets(self) -> None:
+        if self._designer_active() and not self._is_text_editing_focused():
+            data = self.canvas.copy_selected()
+            if data:
+                self._clipboard_widgets = data
+                self.canvas.delete_selected()
+
+    def _paste_widgets(self) -> None:
+        if self._designer_active() and not self._is_text_editing_focused() and self._clipboard_widgets:
+            self.canvas.paste_widgets(self._clipboard_widgets)
+
+    def _select_all_widgets(self) -> None:
+        if self._designer_active() and not self._is_text_editing_focused():
+            self.canvas.select_all()
+
+    def _delete_selected_widget(self) -> None:
+        if self._designer_active() and not self._is_text_editing_focused():
+            self.canvas.delete_selected()
+
+    # ------------------------------------------------------------------ 工程生命周期
+    def _load_project_into_ui(self) -> None:
+        self.undo_stack.clear()
+        self.inspector.set_project(self.project)
+        self.config_page.set_project(self.project)
+        self.config_page.set_project_dir(self.project_dir)
+        self._refresh_project_combo()
+        self._rebuild_page_tabs()
+        self.flow_editor.set_project(self.project)
+        self.flow_editor.set_flow(self.project.flows[0] if self.project.flows else None)
+        self.undo_stack.setClean()
+        self.dirty = False
+        self._refresh_title()
+        self.run_validation()
 
     def run_validation(self) -> list[ValidationIssue]:
         self._issues = validate_project(self.project, self.registry)
-        self.tbl_issues.setRowCount(0)
-        for iss in self._issues:
-            row = self.tbl_issues.rowCount()
-            self.tbl_issues.insertRow(row)
-            self.tbl_issues.setItem(row, 0, QTableWidgetItem(iss.severity.upper()))
-            self.tbl_issues.setItem(row, 1, QTableWidgetItem(iss.location_kind))
-            self.tbl_issues.setItem(row, 2, QTableWidgetItem(iss.location_id))
-            self.tbl_issues.setItem(row, 3, QTableWidgetItem(iss.message))
-        self.bot_tabs.setTabText(0, f"问题 ({len(self._issues)})")
+        errors = sum(1 for issue in self._issues if issue.severity == "error")
+        self.issue_label.setText(f"问题 {len(self._issues)}")
+        self.status_label.setText(f"{self.project.name} · 错误 {errors} / 共 {len(self._issues)} 条静态检查结果")
         self.append_log(f"[VALIDATE] 发现 {len(self._issues)} 个问题")
         return self._issues
 
-    def _on_issue_double_clicked(self, row: int, _col: int) -> None:
+    def _on_issue_double_clicked(self, row: int, _column: int) -> None:
         if not (0 <= row < len(self._issues)):
             return
-        iss = self._issues[row]
-        if iss.location_kind == "widget":
-            self._select_page_tab(iss.parent_id)
-            self.canvas.select_widget(iss.location_id)
+        issue = self._issues[row]
+        if issue.location_kind == "widget":
+            self.set_mode_page(1)
             self.center_tabs.setCurrentIndex(0)
+            self._select_page_tab(issue.parent_id)
+            self.canvas.select_widget(issue.location_id)
             return
-        elif iss.location_kind == "node":
-            for f in (*self.project.flows, *self.project.subflows):
-                if f.id == iss.parent_id:
-                    self.flow_editor.set_flow(f)
-                    self.flow_editor.select_node(iss.location_id)
+        if issue.location_kind == "node":
+            for flow in (*self.project.flows, *self.project.subflows):
+                if flow.id == issue.parent_id:
+                    self.set_mode_page(1)
                     self.center_tabs.setCurrentIndex(1)
+                    self.flow_editor.set_flow(flow)
+                    self.flow_editor.select_node(issue.location_id)
                     return
-        elif iss.location_kind == "script":
-            for s in self.project.scripts:
-                if s.id == iss.location_id:
-                    self.script_editor.set_script(s)
-                    self.center_tabs.setCurrentIndex(2)
-                    return
+        if issue.location_kind == "script":
+            self.open_config_page("scripts")
+            script = next((s for s in self.project.scripts if s.id == issue.location_id), None)
+            if script is not None:
+                self.config_page.scripts_page.set_script(script)
 
     def _confirm_discard_dirty(self) -> bool:
         if not self.dirty:
             return True
-        ans = QMessageBox.question(
+        answer = QMessageBox.question(
             self,
             "未保存的更改",
             "当前工程有未保存的更改，是否先保存？",
             QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
             QMessageBox.StandardButton.Save,
         )
-        if ans == QMessageBox.StandardButton.Cancel:
+        if answer == QMessageBox.StandardButton.Cancel:
             return False
-        if ans == QMessageBox.StandardButton.Save:
+        if answer == QMessageBox.StandardButton.Save:
             self.save_current_project()
             return not self.dirty
         return True
@@ -823,13 +948,14 @@ class IrTestDesignerWindow(QMainWindow):
     def open_project_dialog(self) -> None:
         if not self._confirm_discard_dirty():
             return
-        d = QFileDialog.getExistingDirectory(self, "打开工程目录")
-        if d:
-            try:
-                self.open_project(Path(d))
-            except Exception as exc:
-                self.append_log(f"[ERROR] 打开工程失败: {exc}")
-                QMessageBox.warning(self, "打开工程失败", f"无法打开工程目录:\n{d}\n\n原因: {exc}")
+        folder = QFileDialog.getExistingDirectory(self, "打开工程目录")
+        if not folder:
+            return
+        try:
+            self.open_project(Path(folder))
+        except Exception as exc:
+            self.append_log(f"[ERROR] 打开工程失败: {exc}")
+            QMessageBox.warning(self, "打开工程失败", f"无法打开工程目录:\n{folder}\n\n原因: {exc}")
 
     def open_project(self, project_dir: Path | str) -> None:
         self.project = load_project(project_dir)
@@ -853,10 +979,14 @@ class IrTestDesignerWindow(QMainWindow):
         self.append_log(f"[PROJECT] 已保存: {self.project_dir}")
 
     def save_project_as_dialog(self) -> None:
-        d = QFileDialog.getExistingDirectory(self, "选择工程保存目录")
-        if not d:
+        folder = QFileDialog.getExistingDirectory(self, "选择工程保存目录")
+        if not folder:
             return
-        self.project_dir = Path(d).resolve()
+        self.project_dir = Path(folder).resolve()
+        self.config_page.set_project_dir(self.project_dir)
+        self.save_current_project()
+
+    def quick_save(self) -> None:
         self.save_current_project()
 
     def _on_undo_clean_changed(self, clean: bool) -> None:
@@ -869,8 +999,45 @@ class IrTestDesignerWindow(QMainWindow):
 
     def _refresh_title(self) -> None:
         star = "*" if self.dirty else ""
-        loc = str(self.project_dir) if self.project_dir else "未保存"
-        self.setWindowTitle(f"IR Test Designer - {self.project.name}{star} [{loc}]")
+        self.setWindowTitle(f"{self.project.name}{star}")
 
-    def append_log(self, msg: str) -> None:
-        self.log_box.appendPlainText(msg)
+    def append_log(self, message: str) -> None:
+        self._log_lines.append(message)
+        del self._log_lines[:-400]
+        bar = self.statusBar()
+        if bar is not None:
+            bar.showMessage(message, 5000)
+
+    # ------------------------------------------------------------------ 运行
+    def open_runner_window(self) -> Any:
+        """直接打开 Runner 窗口：零发布/预检阻塞。"""
+        try:
+            from ir_test_runner.ws_runner_window import WsRunnerWindow
+        except Exception as exc:
+            message = f"未找到 Runner 窗口模块 ir_test_runner.ws_runner_window：{exc}"
+            self.append_log(f"[RUN] {message}")
+            QMessageBox.warning(self, "运行器不可用", message)
+            return None
+
+        station_path = self.config_page.station_path
+        if station_path is None:
+            # 未打开过“通信配置”时也自动发现本机 station.local.json（无硬编码路径）。
+            station_path = discover_station_config(self.project_dir, Path.cwd())
+        try:
+            window = WsRunnerWindow(self.project, station_path=station_path, parent=None)
+        except TypeError:
+            window = WsRunnerWindow(self.project)
+        window.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        window.show()
+        self._runner_window = window
+        self.append_log(f"[RUN] 已打开 Runner 窗口（工位配置={station_path or '未提供'}）")
+        return window
+
+    def _show_about(self) -> None:
+        QMessageBox.information(
+            self,
+            "关于",
+            "IR Test Designer — WS-1000 Creator 1:1 界面复刻\n"
+            "solution/设计器壳层: NaviBar + 配置页 + 三栏画布页\n"
+            "运行器: ir_test_runner（无 Qt 引擎 + WsRunner 窗口）",
+        )
