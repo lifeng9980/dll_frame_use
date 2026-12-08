@@ -58,6 +58,8 @@ _DETECTOR_SERIAL_RETRY_SECONDS = 2.0
 _DETECTOR_STEPS = ("voltage", "clock", "config", "timing", "sample", "phase")
 _DEFAULT_INTEGRATION_US = 5000
 _DEFAULT_FRAME_HZ = 50
+# Display ping-pong pool: one pre-allocated slot per owner (producer / ready / consumer).
+_DISPLAY_BUFFER_COUNT = 3
 
 # Frozen IR_device.h device kinds for the power family only.
 _POWER_DEVICE_KINDS = {
@@ -578,8 +580,10 @@ class Fx3LiveCapture:
 
     All SDK calls (open, start, preview, batch read, stop, close) run on the owner
     thread. The only cross-thread native call is ``request_stop``. ``open()`` returns
-    once the source is started, never waiting for a frame; frames coalesce into a
-    single-slot buffer so a slow consumer cannot apply backpressure.
+    once the source is started, never waiting for a frame; raw frames coalesce into a
+    single-slot buffer so a slow consumer cannot apply backpressure, and the inverted
+    display frame is rendered in place into a pre-allocated triple buffer so the UI
+    thread neither allocates nor copies per frame.
     """
 
     def __init__(self, capture_cfg: Mapping[str, Any], sdk_prefix: Path | str,
@@ -612,6 +616,16 @@ class Fx3LiveCapture:
         self._latest: np.ndarray | None = None
         self._latest_lock = threading.Lock()
         self._frame_notified = False
+        # Triple-buffer display pool guarded by ``_latest_lock``. Slot ownership is
+        # exactly {producer, ready, consumer} plus ``_display_free``, so the producer
+        # can never write the buffer the consumer is currently uploading.
+        self._display_bufs: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+        self._display_shape: tuple[int, int] | None = None
+        self._display_free: list[int] = []
+        self._display_write_idx: int | None = None
+        self._display_ready_idx: int | None = None
+        self._display_read_idx: int | None = None
+        self._display_ready = False
         self._on_frame: Callable[[], None] | None = None
         self._published = 0
         self._commands: Queue[_CaptureCommand] = Queue()
@@ -654,6 +668,30 @@ class Fx3LiveCapture:
             frame, self._latest = self._latest, None
             self._frame_notified = False
         return frame
+
+    def pop_latest_display_frame(self) -> np.ndarray | None:
+        """Return the pre-allocated inverted display buffer, or None if no new frame.
+
+        Zero allocation and zero copy on the caller thread: the returned ``(H, W)
+        uint16`` array is one of the capture's three display slots and holds
+        ``65535 - raw`` for the newest previewed frame. It stays valid, and is never
+        written again, until the next call to this method, because a slot is only
+        recycled once the consumer has swapped past it.
+        """
+        with self._latest_lock:
+            ready = self._display_ready_idx
+            if not self._display_ready or ready is None or self._display_bufs is None:
+                self._display_ready = False
+                self._frame_notified = False
+                return None
+            if self._display_read_idx is not None:
+                # Hand the previously returned slot back to the producer only now.
+                self._display_free.append(self._display_read_idx)
+            self._display_read_idx = ready
+            self._display_ready_idx = None
+            self._display_ready = False
+            self._frame_notified = False
+            return self._display_bufs[self._display_read_idx]
 
     def acquire_batch(self, frame_count: int = 10, discard_count: int = 12,
                       timeout_ms: int = 5000) -> np.ndarray:
@@ -794,6 +832,41 @@ class Fx3LiveCapture:
                 except Exception:
                     pass
 
+    def _reserve_display_write(self, shape: tuple[int, int]) -> np.ndarray:
+        """Pin the producer write slot, allocating the pool lazily or on shape change."""
+        with self._latest_lock:
+            if self._display_bufs is None or self._display_shape != shape:
+                # A fresh pool drops the old indices only: a buffer already handed to
+                # the consumer keeps its own reference and is never written again.
+                self._display_bufs = tuple(
+                    np.empty(shape, dtype=np.uint16)
+                    for _ in range(_DISPLAY_BUFFER_COUNT))  # type: ignore[assignment]
+                self._display_shape = shape
+                self._display_free = list(range(_DISPLAY_BUFFER_COUNT))
+                self._display_write_idx = None
+                self._display_ready_idx = None
+                self._display_read_idx = None
+                self._display_ready = False
+            if self._display_write_idx is None:
+                # Three slots, and at most ``ready`` + ``read`` can be held here.
+                if not self._display_free:  # pragma: no cover - invariant above
+                    raise RuntimeError("FX3 display buffer pool is exhausted")
+                # FIFO so the three slots rotate round-robin instead of ping-ponging
+                # between two of them (the pool holds at most three entries).
+                self._display_write_idx = self._display_free.pop(0)
+            return self._display_bufs[self._display_write_idx]
+
+    def _publish_display_frame(self) -> None:
+        """Lock held: promote the written slot to ``ready``, recycling the stale one."""
+        write = self._display_write_idx
+        self._display_write_idx = None
+        if write is None:  # pragma: no cover - reserve always pins one slot
+            return
+        if self._display_ready_idx is not None:
+            self._display_free.append(self._display_ready_idx)
+        self._display_ready_idx = write
+        self._display_ready = True
+
     def _preview(self) -> tuple[bool, bool]:
         session = self._session
         if session is None:
@@ -806,9 +879,19 @@ class Fx3LiveCapture:
         except BaseException as error:
             self._fatal = error
             return False, False
+        # Invert in place outside the lock: the write slot belongs to this thread only
+        # until it is published below, so no consumer can observe a torn frame. A pool
+        # failure is reported as fatal instead of silently ending the owner thread.
+        try:
+            write = self._reserve_display_write(frame.shape)
+            np.subtract(np.uint16(65535), frame, out=write)
+        except BaseException as error:  # pragma: no cover - reserve allocates exactly this
+            self._fatal = error
+            return False, False
         callback: Callable[[], None] | None = None
         with self._latest_lock:
             self._latest = frame
+            self._publish_display_frame()
             self._published += 1
             if not self._frame_notified and self._on_frame is not None:
                 self._frame_notified = True

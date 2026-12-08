@@ -1589,6 +1589,28 @@ class DirectHardwareSession:
             return None
         return self._simulated_frame(section)
 
+    def pop_latest_display_frame(self) -> Any | None:
+        """Return the newest display-ready (pre-inverted uint16) frame from the FX3 triple buffer.
+
+        Zero-allocation on the UI thread when ``Fx3LiveCapture.pop_latest_display_frame`` is
+        available; falls back to inverting ``pop_latest_frame()`` for simulation or custom mocks.
+        """
+        with self._lock:
+            capture = self._fx3
+        pop_display = getattr(capture, "pop_latest_display_frame", None) if capture is not None else None
+        if callable(pop_display):
+            try:
+                return pop_display()
+            except Exception as exc:
+                raise RuntimeError(f"FX3 显示取帧失败: {exc}") from exc
+        raw = self.pop_latest_frame()
+        if raw is None or np is None:
+            return raw
+        arr = np.asarray(raw)
+        if arr.dtype == np.uint16:
+            return (np.uint16(65535) - arr).astype(np.uint16, copy=False)
+        return arr
+
     def _simulated_frame(self, section: dict[str, Any]) -> Any | None:
         """Deterministic synthetic raw frame for simulation-mode live plots."""
         if np is None:  # pragma: no cover - numpy is a declared dependency

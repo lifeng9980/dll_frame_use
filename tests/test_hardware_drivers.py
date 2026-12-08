@@ -637,19 +637,28 @@ class FakeFx3Backend:
     """CaptureSession double: scripted previews, deterministic batch pixels."""
 
     def __init__(self, *, preview_frames=None, batch_frame=None, batch_delay_s=0.0,
-                 open_error=None) -> None:
+                 open_error=None, preview_repeat=False,
+                 preview_shape=(4, 5)) -> None:
         self.opened = 0
         self.started = 0
         self.stop_requests = 0
         self.stopped = 0
         self.closed = 0
         self.batch_calls: list[tuple] = []
+        self.previewed = 0
         self._preview_frames = list(preview_frames) if preview_frames is not None else [
             np.full((1, 4, 5), 7, dtype=np.uint16)]
         self._batch_frame = batch_frame
         self._batch_delay_s = batch_delay_s
         self._open_error = open_error
+        self._preview_repeat = preview_repeat
+        self._preview_shape = preview_shape
         self._lock = threading.Lock()
+
+    def push_preview(self, pixels) -> None:
+        """Queue one extra ``(1, H, W)`` uint16 preview frame."""
+        with self._lock:
+            self._preview_frames.append(pixels)
 
     def open(self):
         self.opened += 1
@@ -662,6 +671,11 @@ class FakeFx3Backend:
 
     def preview(self):
         with self._lock:
+            self.previewed += 1
+            if self._preview_repeat:
+                # Varying content so an overwritten consumer buffer is detectable.
+                return _capture_batch(np.full(
+                    (1, *self._preview_shape), self.previewed % 60000, dtype=np.uint16))
             if not self._preview_frames:
                 return None
             pixels = self._preview_frames.pop(0)
@@ -872,6 +886,184 @@ def test_fx3_construction_validation() -> None:
         Fx3LiveCapture({"name": "fx3", "valid_bits": 17}, "sdk-prefix")
     with pytest.raises(ValueError, match="sdk_prefix"):
         Fx3LiveCapture({"name": "fx3"}, "")
+
+
+# --------------------------------------------------- fx3 display double buffer
+
+DISPLAY_SHAPE = (120, 160)  # (H, W) of the deterministic display-pool frames
+
+
+def _drive_previews(capture, backend, values) -> None:
+    """Run the owner-thread preview path in this thread, one frame per value.
+
+    The capture thread is never started: ``_session`` is injected because these
+    tests pin the buffer-swap protocol, not the threading (covered separately).
+    """
+    capture._session = backend
+    for value in values:
+        backend.push_preview(np.full((1, *DISPLAY_SHAPE), value, dtype=np.uint16))
+        assert capture._preview() == (True, True)
+
+
+def _inverted(value: int) -> int:
+    return 65535 - value
+
+
+def _wait_for_display_frame(capture, timeout_s: float = 3.0):
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        frame = capture.pop_latest_display_frame()
+        if frame is not None:
+            return frame
+        time.sleep(0.002)
+    raise AssertionError("FX3 live capture published no display frame")
+
+
+def test_fx3_display_pool_reuses_three_buffers_without_mutating_raw() -> None:
+    raw = np.full((1, *DISPLAY_SHAPE), 1000, dtype=np.uint16)
+    backend = FakeFx3Backend(preview_frames=[])
+    capture = Fx3LiveCapture(CAPTURE_CFG, "sdk-prefix", backend=backend)
+
+    # Nothing is allocated before the first frame arrives.
+    assert capture._display_bufs is None
+    assert capture.pop_latest_display_frame() is None
+
+    capture._session = backend
+    returned: list[int] = []
+    for _ in range(18):
+        backend.push_preview(raw)
+        assert capture._preview() == (True, True)
+        frame = capture.pop_latest_display_frame()
+        assert frame is not None
+        assert frame.dtype == np.dtype("uint16")
+        assert frame.shape == DISPLAY_SHAPE
+        assert frame.flags.c_contiguous
+        assert np.array_equal(frame, np.subtract(np.uint16(65535), raw[0]))
+        returned.append(frame.ctypes.data)
+
+    buffers = capture._display_bufs
+    assert buffers is not None and len(buffers) == 3
+    addresses = {buffer.ctypes.data for buffer in buffers}
+    assert len(addresses) == 3
+    # 18 frames later the pool is still the exact same three allocations.
+    assert {buffer.ctypes.data for buffer in buffers} == addresses
+    assert set(returned) == addresses  # the three slots rotate round-robin
+
+    # Inversion is a display copy only: the raw frames stay untouched and the
+    # backward-compatible raw slot still publishes them.
+    assert int(raw[0, 0, 0]) == 1000
+    raw_frame = capture.pop_latest_frame()
+    assert raw_frame is not None and raw_frame.shape == DISPLAY_SHAPE
+    assert int(raw_frame[0, 0]) == 1000
+    assert capture.pop_latest_display_frame() is None  # already popped per frame
+
+
+def test_fx3_display_pool_never_overwrites_the_consumer_buffer() -> None:
+    backend = FakeFx3Backend(preview_frames=[])
+    capture = Fx3LiveCapture(CAPTURE_CFG, "sdk-prefix", backend=backend)
+
+    _drive_previews(capture, backend, (10, 11))
+    held = capture.pop_latest_display_frame()
+    assert held is not None
+    assert int(held[0, 0]) == _inverted(11)
+    held_address = held.ctypes.data
+    snapshot = held.copy()
+
+    # The producer keeps publishing while the consumer still holds this buffer.
+    for value in (12, 13, 14, 15, 16):
+        _drive_previews(capture, backend, (value,))
+        assert held.ctypes.data == held_address
+        assert np.array_equal(held, snapshot)
+
+    newest = capture.pop_latest_display_frame()
+    assert newest is not None
+    assert int(newest[0, 0]) == _inverted(16)
+    assert newest.ctypes.data != held_address
+    # The slot the consumer had is handed back to the producer only by that pop.
+    buffers = capture._display_bufs
+    assert buffers is not None and len(buffers) == 3
+    free_addresses = {buffers[index].ctypes.data for index in capture._display_free}
+    assert held_address in free_addresses
+    assert capture.pop_latest_display_frame() is None
+
+
+def test_fx3_display_pool_survives_a_faster_producer() -> None:
+    backend = FakeFx3Backend(preview_frames=[], preview_repeat=True,
+                             preview_shape=DISPLAY_SHAPE)
+    capture = Fx3LiveCapture(CAPTURE_CFG, "sdk-prefix", backend=backend)
+    capture.preview_interval_s = 0.001
+    callbacks: list[int] = []
+    capture.set_frame_callback(lambda: callbacks.append(1))
+    capture.open()
+    try:
+        held = _wait_for_display_frame(capture)
+        held_address = held.ctypes.data
+        snapshot = held.copy()
+        seen = backend.previewed
+        assert seen >= 1
+
+        # Let the producer publish many frames while the consumer uploads ``held``.
+        deadline = time.monotonic() + 3.0
+        while backend.previewed < seen + 15 and time.monotonic() < deadline:
+            time.sleep(0.002)
+        assert backend.previewed >= seen + 15, "the producer published too few frames"
+        assert held.ctypes.data == held_address
+        assert np.array_equal(held, snapshot)
+
+        newest = _wait_for_display_frame(capture)
+        assert newest is not None and newest.ctypes.data != held_address
+        assert np.array_equal(held, snapshot)
+        assert callbacks, "the coalesced frame callback must still fire"
+        assert capture.preview_interval_s == 0.001
+    finally:
+        assert capture.stop()["closed"] is True
+
+
+def test_fx3_display_pool_reallocates_on_shape_change() -> None:
+    backend = FakeFx3Backend(preview_frames=[])
+    capture = Fx3LiveCapture(CAPTURE_CFG, "sdk-prefix", backend=backend)
+    capture._session = backend
+
+    backend.push_preview(np.full((1, 512, 640), 100, dtype=np.uint16))
+    assert capture._preview() == (True, True)
+    small = capture.pop_latest_display_frame()
+    assert small is not None and small.shape == (512, 640)
+    assert int(small[0, 0]) == _inverted(100)
+    small_addresses = {buffer.ctypes.data for buffer in capture._display_bufs}
+    small_snapshot = small.copy()
+
+    backend.push_preview(np.full((1, 1080, 1920), 200, dtype=np.uint16))
+    assert capture._preview() == (True, True)
+    large = capture.pop_latest_display_frame()
+    assert large is not None
+    assert large.shape == (1080, 1920)
+    assert large.dtype == np.dtype("uint16")
+    assert large.flags.c_contiguous
+    assert int(large[0, 0]) == _inverted(200) and int(large[-1, -1]) == _inverted(200)
+
+    buffers = capture._display_bufs
+    assert buffers is not None and len(buffers) == 3
+    assert {buffer.shape for buffer in buffers} == {(1080, 1920)}
+    assert not small_addresses & {buffer.ctypes.data for buffer in buffers}
+    # The stale consumer buffer is detached, never written again, still intact.
+    assert small.ctypes.data not in {buffer.ctypes.data for buffer in buffers}
+    assert np.array_equal(small, small_snapshot)
+
+
+def test_fx3_display_pool_is_none_until_a_new_frame_arrives() -> None:
+    backend = FakeFx3Backend(preview_frames=[])
+    capture = Fx3LiveCapture(CAPTURE_CFG, "sdk-prefix", backend=backend)
+    assert capture.pop_latest_display_frame() is None
+
+    _drive_previews(capture, backend, (7,))
+    frame = capture.pop_latest_display_frame()
+    assert frame is not None and int(frame[0, 0]) == _inverted(7)
+    assert capture.pop_latest_display_frame() is None
+    assert capture.pop_latest_display_frame() is None
+
+    # A preview pass with no pending frame publishes no display update.
+    assert capture._preview() == (True, False)
+    assert capture.pop_latest_display_frame() is None
 
 
 # --------------------------------------------------------------------------- visa

@@ -47,7 +47,9 @@ from ir_test_runner.direct_hardware import (
     node_output_to_vars,
 )
 from ir_test_runner.engine import RunReport, RunnerEngine, RunnerState
+from ir_test_runner.runner_presenter import ACTION_PREEMPT, ACTION_START, RunnerPresenter
 from ir_test_runner.snapshot import snapshot_from_project
+from ir_test_runner.telemetry_monitor import StationTelemetryMonitor
 
 try:  # ``np`` only formats live values; the window works without it.
     import numpy as np
@@ -407,7 +409,8 @@ class WsRunnerWindow(QWidget):
             for flow in (*project.flows, *project.subflows)
             for node in _iter_nodes(flow.nodes)
         }
-        self._queue: list[str] = []
+        self.presenter = RunnerPresenter()
+        self.telemetry: StationTelemetryMonitor | None = None
         self._running = False
         self._thread: QThread | None = None
         self._worker: FlowWorker | None = None
@@ -416,12 +419,6 @@ class WsRunnerWindow(QWidget):
         self.last_reports: list[RunReport] = []
         self._running_flow_name = ""
         self._live_frame_count = 0
-        self._frame_times: deque[float] = deque(maxlen=60)
-        self._last_frame_at = 0.0
-        self._last_fps_status_at = 0.0
-        self._stream_state = "stopped"
-        self._status_hold_until = 0.0
-        self._stream_trace_cursor = 0
 
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(POLL_INTERVAL_MS)
@@ -582,6 +579,7 @@ class WsRunnerWindow(QWidget):
         if self._running:
             self._set_status("正在执行，停止后再切换工位")
             return
+        self._stop_telemetry()
         self.session.close()
         self._clear_live_plots("FX3 实时图像（未取流）")
         self.session = DirectHardwareSession(station_path)
@@ -595,34 +593,48 @@ class WsRunnerWindow(QWidget):
         self._apply_values(self._initial_values())
         self._sync_initial_hardware_state()
 
+    def _stop_telemetry(self) -> None:
+        monitor = self.telemetry
+        self.telemetry = None
+        if monitor is not None:
+            try:
+                monitor.close()
+            except Exception:
+                pass
+
     def _sync_initial_hardware_state(self) -> None:
-        """Read actual detector power state in background so the LED matches hardware on launch."""
+        """Start background 1 Hz power telemetry so the LED tracks physical DP100 continuously."""
         import os
 
+        self._stop_telemetry()
         if self.session.mode != "hardware" or os.environ.get("QT_QPA_PLATFORM", "").strip().lower() == "offscreen":
             return
         det_res = next(
             (r for r in self.project.resources if r.role == "detector_power" or r.id == "res_detector_power"),
             None,
         )
+        dmm_res = next(
+            (r for r in self.project.resources if r.kind == "dmm" or r.id == "res_dmm"),
+            None,
+        )
         if det_res is None:
             return
         session = self.session
-        res_id = det_res.id
+        monitor = StationTelemetryMonitor(
+            session,
+            power_resource_id=det_res.id,
+            dmm_resource_id=dmm_res.id if dmm_res is not None else "res_dmm",
+            stale_ms=3000,
+        )
 
-        def _probe() -> None:
-            try:
-                reading = session.power_read(RunContext(), {"resource_id": res_id})
-                if isinstance(reading, dict) and "output_enabled" in reading:
-                    session.runtime_vars["detector_on"] = bool(reading["output_enabled"])
-                    if "voltage_v" in reading:
-                        session.runtime_vars["detector_voltage"] = reading["voltage_v"]
-            except Exception:
-                pass
+        def _on_power_update(snap: dict[str, Any]) -> None:
+            if snap.get("detector_on") is not None:
+                session.runtime_vars["detector_on"] = bool(snap["detector_on"])
+            if snap.get("detector_voltage") is not None:
+                session.runtime_vars["detector_voltage"] = snap["detector_voltage"]
 
-        import threading
-
-        threading.Thread(target=_probe, name="ir-init-power-probe", daemon=True).start()
+        monitor.start_power_poll(interval_s=1.0, on_update=_on_power_update)
+        self.telemetry = monitor
 
     # -- flow dispatch -----------------------------------------------------
     def _on_canvas_button(self, spec: WidgetSpec) -> None:
@@ -654,26 +666,20 @@ class WsRunnerWindow(QWidget):
     @staticmethod
     def _is_urgent_safety_flow(flow: Any) -> bool:
         """Power-off and capture-stop flows preempt long-running sampling loops immediately."""
-        for node in getattr(flow, "nodes", ()):
-            if node.module_id == "capture.stop":
-                return True
-            if node.module_id == "power.set_output" and node.params.get("enabled") is False:
-                return True
-        return False
+        return RunnerPresenter.is_urgent_safety_flow(flow)
 
     def _dispatch_flow(self, flow_id: str, title: str) -> None:
         flow = next((f for f in self.project.flows if f.id == flow_id), None)
         if flow is None:
             self._set_status(f"「{title}」绑定的流程不存在：{flow_id}", error=True)
             return
-        if self._running and self._is_urgent_safety_flow(flow):
-            self._queue = [flow_id]
+        action, _queued = self.presenter.enqueue_flow(flow, running=self._running)
+        if action == ACTION_PREEMPT:
             if self._ctx is not None:
                 self._ctx.request_cancel()
             self._set_status(f"正在中断当前流程并立即执行：{flow.name}…")
             return
-        self._queue.append(flow_id)
-        if not self._running:
+        if action == ACTION_START:
             self._start_next_run()
         else:
             self._set_status(f"排队中：{flow.name}…")
@@ -689,11 +695,11 @@ class WsRunnerWindow(QWidget):
     def _start_next_run(self) -> None:
         if self._running:
             return
-        if not self._queue:
+        flow_id = self.presenter.pop_next_flow()
+        if flow_id is None:
             self._set_status("就绪")
             self.stop_btn.setEnabled(False)
             return
-        flow_id = self._queue.pop(0)
         flow = next((f for f in self.project.flows if f.id == flow_id), None)
         if flow is None:
             self._set_status(f"未找到流程：{flow_id}", error=True)
@@ -701,7 +707,7 @@ class WsRunnerWindow(QWidget):
             return
 
         self._ctx = RunContext(initial_vars={param.name: param.default for param in self.project.parameters})
-        self._stream_trace_cursor = 0
+        self.presenter.reset_trace_cursor()
         engine = RunnerEngine(registry=self.registry, handlers=self.session.handlers())
         self._running = True
         self._running_flow_name = flow.name
@@ -738,9 +744,8 @@ class WsRunnerWindow(QWidget):
             if "capture.stop" in executed_modules:
                 self._clear_live_plots("FX3 实时图像（已停止）")
             elif "capture.open" in executed_modules:
-                self._stream_state = "waiting"
-                self._last_frame_at = 0.0
-                self._set_plot2d_titles("FX3 实时图像（已开启，等待出图…）")
+                state = self.presenter.on_stream_opened()
+                self._set_plot2d_titles(state.plot2d_title)
             elif "detector.init" in executed_modules or (
                 "power.set_output" in executed_modules
                 and any(
@@ -773,7 +778,7 @@ class WsRunnerWindow(QWidget):
             thread.quit()
             thread.wait(3000)
         self.flow_finished.emit(report)
-        if self._queue:
+        if self.presenter.queue_snapshot():
             self._start_next_run()
 
     def stop_run(self) -> None:
@@ -789,7 +794,7 @@ class WsRunnerWindow(QWidget):
         while time.monotonic() < deadline:
             if app is not None:
                 app.processEvents()
-            if not self._running and self._thread is None and not self._queue:
+            if not self._running and self._thread is None and not self.presenter.queue_snapshot():
                 if app is not None:
                     app.processEvents()
                 return True
@@ -848,11 +853,8 @@ class WsRunnerWindow(QWidget):
                     pass
 
     def _clear_live_plots(self, title: str = "FX3 实时图像（已停止）") -> None:
-        self._live_frame_count = 0
-        self._frame_times.clear()
-        self._last_frame_at = 0.0
-        self._last_fps_status_at = 0.0
-        self._stream_state = "stopped"
+        state = self.presenter.on_stream_stopped(title)
+        self._live_frame_count = state.frame_count
         for record in self.bound_widgets:
             if record.spec.kind != "plot2d":
                 continue
@@ -863,69 +865,49 @@ class WsRunnerWindow(QWidget):
                     clear_fn()
                 except Exception:
                     pass
-        self._set_plot2d_titles(title)
+        self._set_plot2d_titles(state.plot2d_title)
 
     def _check_live_stream_watchdog(self) -> None:
         """Surface clearly when FX3 is open but no frames arrive (e.g. detector off / uninitialized)."""
-        live_on = bool(self.session.runtime_vars.get("live_view_on"))
-        if not live_on:
+        state = self.presenter.check_watchdog(
+            live_view_on=bool(self.session.runtime_vars.get("live_view_on")),
+            detector_on=self.session.runtime_vars.get("detector_on"),
+        )
+        if state is None:
             return
-        now = time.monotonic()
-        if self._last_frame_at > 0.0 and (now - self._last_frame_at) <= 0.6:
-            return
-        if self._stream_state != "no_signal":
-            self._stream_state = "no_signal"
-            self._frame_times.clear()
-            for record in self.bound_widgets:
-                if record.spec.kind == "plot2d":
-                    record.image_ready = False
-            det_on = self.session.runtime_vars.get("detector_on")
-            reason = "探测器未上电" if det_on is False else "等待出图 / 无信号"
-            self._set_plot2d_titles(f"FX3 实时图像（{reason}）")
-            if now >= self._status_hold_until:
-                self._set_status(f"实时取流已开 · {reason}")
+        for record in self.bound_widgets:
+            if record.spec.kind == "plot2d":
+                record.image_ready = False
+        self._set_plot2d_titles(state.plot2d_title)
+        if state.status_text is not None:
+            self._set_status(state.status_text)
 
     def _consume_trace_scalars(self, trace: list[Any]) -> None:
         """Append one exact point per completed trace step into bound scalar ``plot1d`` widgets."""
-        if not trace or self._stream_trace_cursor >= len(trace):
+        bound_sources: dict[str, str] = {}
+        records_by_id: dict[str, BoundWidget] = {}
+        for record in self.bound_widgets:
+            if record.spec.kind != "plot1d":
+                continue
+            if not callable(getattr(record.widget, "addCurve", None)):
+                continue
+            bind = record.spec.bind or {}
+            source = str(bind.get("source") or "").strip()
+            if not source:
+                param_id = str(bind.get("param_id") or "").strip()
+                if param_id:
+                    source = self._param_names.get(param_id, param_id)
+            if source:
+                bound_sources[record.spec.id] = source
+                records_by_id[record.spec.id] = record
+        if not bound_sources:
             return
-        new_items = trace[self._stream_trace_cursor :]
-        self._stream_trace_cursor = len(trace)
-        dirty_records: list[BoundWidget] = []
-        for item in new_items:
-            node = self._nodes_by_id.get(getattr(item, "node_id", ""))
-            if node is None:
+        extracted = self.presenter.extract_new_scalars(trace, self._nodes_by_id, bound_sources)
+        for widget_id, samples in extracted.items():
+            record = records_by_id.get(widget_id)
+            if record is None or not samples:
                 continue
-            outputs = getattr(item, "outputs", None)
-            if not isinstance(outputs, dict) or not outputs:
-                continue
-            step_vars: dict[str, Any] = {}
-            for key, variable in node_output_to_vars(node).items():
-                if key in outputs:
-                    step_vars[variable] = outputs[key]
-            if not step_vars:
-                continue
-            for record in self.bound_widgets:
-                if record.spec.kind != "plot1d":
-                    continue
-                if not callable(getattr(record.widget, "addCurve", None)):
-                    continue
-                value = self._value_for(record.spec, step_vars)
-                if value is _MISSING or numeric_sequence(value) is not None:
-                    continue
-                scalar = scalar_value(value)
-                if scalar is _MISSING or isinstance(scalar, bool):
-                    continue
-                try:
-                    sample = float(scalar)
-                except (TypeError, ValueError):
-                    continue
-                if not math.isfinite(sample):
-                    continue
-                record.history.append(sample)
-                if record not in dirty_records:
-                    dirty_records.append(record)
-        for record in dirty_records:
+            record.history.extend(samples)
             self._render_plot(record, list(record.history), append_scalar=False)
 
     def _stream_live_scalars(self, values: dict[str, Any]) -> None:
@@ -958,16 +940,25 @@ class WsRunnerWindow(QWidget):
             self._render_plot(record, list(record.history), append_scalar=False)
 
     def _poll_live_frame(self) -> None:
-        """Drain the newest FX3 frame and paint it into every canvas ``plot2d``."""
+        """Drain the newest FX3 frame (preferring the zero-alloc triple buffer) into ``plot2d``."""
         if np is None or not any(r.spec.kind == "plot2d" for r in self.bound_widgets):
             return
-        pop_frame = getattr(self.session, "pop_latest_frame", None)
-        if not callable(pop_frame):
-            return
-        try:
-            frame = pop_frame()
-        except Exception:
-            return
+        pre_inverted = False
+        pop_display = getattr(self.session, "pop_latest_display_frame", None)
+        if callable(pop_display) and "pop_latest_frame" not in getattr(self.session, "__dict__", {}):
+            try:
+                frame = pop_display()
+                pre_inverted = True
+            except Exception:
+                return
+        else:
+            pop_frame = getattr(self.session, "pop_latest_frame", None)
+            if not callable(pop_frame):
+                return
+            try:
+                frame = pop_frame()
+            except Exception:
+                return
         if frame is None:
             return
         try:
@@ -977,56 +968,39 @@ class WsRunnerWindow(QWidget):
         except Exception:
             return
 
-        self._live_frame_count += 1
-        now = time.monotonic()
-        self._last_frame_at = now
-        self._frame_times.append(now)
-        fps = 0.0
-        if len(self._frame_times) >= 2:
-            span = self._frame_times[-1] - self._frame_times[0]
-            if span > 1e-3:
-                fps = (len(self._frame_times) - 1) / span
         height, width = int(array.shape[0]), int(array.shape[1])
         rendered = False
-        inverted_cache: Any = None
+        display_cache: Any = array if pre_inverted else None
         for record in self.bound_widgets:
             if record.spec.kind != "plot2d":
                 continue
             submit_raw = getattr(record.widget, "submit_raw_frame", None)
             if callable(submit_raw):
-                submit_raw(array, invert_uint16=True, legend="live")
+                submit_raw(array, invert_uint16=not pre_inverted, legend="live")
                 record.image_ready = True
                 rendered = True
                 continue
             if not callable(getattr(record.widget, "addImage", None)):
                 continue
-            if inverted_cache is None:
+            if display_cache is None:
                 try:
-                    inverted_cache = display_frame(array)
+                    display_cache = display_frame(array)
                 except Exception:
                     continue
-            self._add_live_image(record, inverted_cache)
+            self._add_live_image(record, display_cache)
             rendered = True
         if rendered:
-            state_changed = self._stream_state != "streaming"
-            self._stream_state = "streaming"
-            # Throttle text/title relayouts to 4 Hz (plus frame 1 & state transitions) so 50 FPS
-            # streaming never spends GUI time re-laying out QLabels 50 times/sec.
-            if state_changed or self._live_frame_count <= 2 or (now - self._last_fps_status_at) >= 0.25:
-                self._last_fps_status_at = now
-                fps_text = f"{fps:.1f} FPS" if fps > 0 else "-- FPS"
-                self._set_plot2d_titles(
-                    f"FX3 实时图像 · 出图中 {width}×{height} · {fps_text} · 第 {self._live_frame_count} 帧"
-                )
-                if now >= self._status_hold_until:
-                    prefix = (
-                        f"执行中：{self._running_flow_name}"
-                        if self._running and self._running_flow_name
-                        else "运行中"
-                    )
-                    self._set_status(
-                        f"{prefix} · 实时图像 {width}×{height} · {fps_text} · 第 {self._live_frame_count} 帧"
-                    )
+            state = self.presenter.on_frame_received(
+                width,
+                height,
+                running=self._running,
+                running_flow_name=self._running_flow_name,
+            )
+            self._live_frame_count = state.frame_count
+            if state.plot2d_title:
+                self._set_plot2d_titles(state.plot2d_title)
+            if state.status_text is not None:
+                self._set_status(state.status_text)
 
     def _add_live_image(self, record: BoundWidget, image: Any) -> None:
         """Update the live silx Plot2D image in-place (GPU OpenGL fast path when available).
@@ -1267,10 +1241,7 @@ class WsRunnerWindow(QWidget):
         label = getattr(self, "status_label", None)
         if label is None:
             return
-        if error:
-            self._status_hold_until = max(self._status_hold_until, time.monotonic() + max(hold_s, 6.0))
-        elif hold_s > 0.0:
-            self._status_hold_until = max(self._status_hold_until, time.monotonic() + hold_s)
+        self.presenter.record_status(text, error=error, hold_s=hold_s)
         label.setText(text)
         label.setToolTip(text)
         if error:
@@ -1285,12 +1256,13 @@ class WsRunnerWindow(QWidget):
             setter(self._live_frame_ready.emit)
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        self._stop_telemetry()
         setter = getattr(self.session, "set_frame_callback", None)
         if callable(setter):
             setter(None)
         self._frame_timer.stop()
         self._poll_timer.stop()
-        self._queue.clear()
+        self.presenter.clear_queue()
         if self._running or self._thread is not None:
             self.stop_run()
             self.wait_for_idle(5000)
