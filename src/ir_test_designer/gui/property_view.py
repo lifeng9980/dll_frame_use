@@ -30,6 +30,44 @@ FPA_METADATA_GROUP = "FPA 工程元数据"
 SOURCE_SUMMARY_GROUP = "数据源解析"
 SOURCE_SUMMARY_KEY = "source_summary"
 
+#: WS-1000 §2.6 ``QPropertyView`` metrics: pane minimum size and first column width.
+PROPERTY_VIEW_MIN_SIZE = (300, 200)
+PROPERTY_LABEL_COLUMN_WIDTH = 150
+
+#: Group titles shown by the inspector, in WS-1000 display order (§2.6).
+GROUP_BASIC = "基础属性"
+GROUP_GEOMETRY = "坐标大小"
+GROUP_APPEARANCE = "外观与行为"
+GROUP_BINDING = "数据绑定"
+
+#: Canonical top-level order; anything unexpected is appended in creation order.
+GROUP_ORDER: tuple[str, ...] = (
+    GROUP_BASIC,
+    GROUP_GEOMETRY,
+    GROUP_APPEARANCE,
+    GROUP_BINDING,
+    FPA_METADATA_GROUP,
+    SOURCE_SUMMARY_GROUP,
+)
+
+#: Widget-registry group name -> WS-1000 属性编辑器 group name.
+GROUP_ALIASES: dict[str, str] = {
+    "几何位置": GROUP_GEOMETRY,
+    "外观": GROUP_APPEARANCE,
+    "动作": GROUP_BINDING,
+    GROUP_BASIC: GROUP_BASIC,
+    GROUP_GEOMETRY: GROUP_GEOMETRY,
+    GROUP_APPEARANCE: GROUP_APPEARANCE,
+    GROUP_BINDING: GROUP_BINDING,
+    FPA_METADATA_GROUP: FPA_METADATA_GROUP,
+}
+
+
+def group_label(name: str) -> str:
+    """Map a property-definition group onto the WS-1000 属性编辑器 group title."""
+    return GROUP_ALIASES.get(name, name)
+
+
 #: DMM mode -> (resolved mode, unit). Mirrors ``ir_test_runner.project_tools.DMM_MODE_UNITS``
 #: so the inspector can label a bound source without importing the runner package into the
 #: Designer GUI; agreement between the two tables is guarded by a test.
@@ -88,10 +126,15 @@ class PropertyTreeView(QTreeWidget):
         self._editors: dict[str, QWidget] = {}
 
         self.setColumnCount(2)
+        # WS-1000 §2.6 ``QPropertyListView``: 表头 ``属性 | 值``，首列固定 150px。
         self.setHeaderLabels(["属性", "值"])
-        self.header().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        self.header().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        header = self.header()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        header.setStretchLastSection(True)
+        self.setColumnWidth(0, PROPERTY_LABEL_COLUMN_WIDTH)
         self.setAlternatingRowColors(True)
+        self.setMinimumSize(*PROPERTY_VIEW_MIN_SIZE)
 
     def set_project(self, project: ProjectSpec | None) -> None:
         self._project = project
@@ -141,10 +184,10 @@ class PropertyTreeView(QTreeWidget):
             WidgetPropDef("id", "唯一标识", "基础属性", "readonly"),
             WidgetPropDef("kind", "控件类型", "基础属性", "readonly"),
             WidgetPropDef("parent_id", "所属容器", "基础属性", "readonly"),
-            WidgetPropDef("x", "X", "几何位置", "int", 0),
-            WidgetPropDef("y", "Y", "几何位置", "int", 0),
-            WidgetPropDef("w", "宽度", "几何位置", "int", 160),
-            WidgetPropDef("h", "高度", "几何位置", "int", 44),
+            WidgetPropDef("x", "X", GROUP_GEOMETRY, "int", 0),
+            WidgetPropDef("y", "Y", GROUP_GEOMETRY, "int", 0),
+            WidgetPropDef("w", "宽度", GROUP_GEOMETRY, "int", 160),
+            WidgetPropDef("h", "高度", GROUP_GEOMETRY, "int", 44),
         ]
         if not self._targets:
             return []
@@ -162,6 +205,31 @@ class PropertyTreeView(QTreeWidget):
         extra.extend(pdef for pdef, owners in _FPA_METADATA_DEFS if kinds <= owners)
         return base + extra
 
+    def _make_group(self, name: str) -> QTreeWidgetItem:
+        """Create a WS-1000 group header row (灰色标题、不可选中、默认展开)."""
+        item = QTreeWidgetItem([name, ""])
+        item.setBackground(0, QColor("#e2e8f0"))
+        item.setBackground(1, QColor("#e2e8f0"))
+        item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsSelectable)
+        font = item.font(0)
+        font.setBold(True)
+        item.setFont(0, font)
+        self.addTopLevelItem(item)
+        item.setExpanded(True)
+        return item
+
+    @staticmethod
+    def _group_rank(name: str) -> tuple[int, str]:
+        """Sort key placing the WS-1000 groups first, in blueprint order."""
+        try:
+            return (GROUP_ORDER.index(name), "")
+        except ValueError:
+            return (len(GROUP_ORDER), name)
+
+    def group_titles(self) -> list[str]:
+        """Return the visible group titles in display order (top-level rows)."""
+        return [self.topLevelItem(i).text(0) for i in range(self.topLevelItemCount())]
+
     def _rebuild(self) -> None:
         self._syncing = True
         self.clear()
@@ -170,43 +238,38 @@ class PropertyTreeView(QTreeWidget):
             self._syncing = False
             return
 
-        groups: dict[str, QTreeWidgetItem] = {}
-
-        def _group(name: str) -> QTreeWidgetItem:
-            item = groups.get(name)
-            if item is None:
-                item = QTreeWidgetItem([name, ""])
-                item.setBackground(0, QColor("#e2e8f0"))
-                item.setBackground(1, QColor("#e2e8f0"))
-                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsSelectable)
-                self.addTopLevelItem(item)
-                item.setExpanded(True)
-                groups[name] = item
-            return item
-
+        # 1) 属性定义 -> WS-1000 分组（基础属性 / 坐标大小 / 外观与行为 / 数据绑定 / …）
+        grouped: dict[str, list[WidgetPropDef]] = {}
         for pdef in self._common_prop_defs():
-            grp = _group(pdef.group)
-
-            vals = [self._get_prop_value(t, pdef.key) for t in self._targets]
-            is_mixed = len({repr(v) for v in vals}) > 1
-            val = None if is_mixed else vals[0]
-
-            row = QTreeWidgetItem([pdef.label, ""])
-            grp.addChild(row)
-            editor = self._make_editor(pdef, val, is_mixed)
-            self.setItemWidget(row, 1, editor)
-            self._editors[pdef.key] = editor
+            grouped.setdefault(group_label(pdef.group), []).append(pdef)
 
         summary = self._source_summary()
         if summary:
-            row = QTreeWidgetItem(["解析结果", ""])
-            _group(SOURCE_SUMMARY_GROUP).addChild(row)
-            label = QLineEdit(summary, self)
-            label.setReadOnly(True)
-            label.setObjectName("fpaSourceSummary")
-            label.setToolTip(summary)
-            self.setItemWidget(row, 1, label)
-            self._editors[SOURCE_SUMMARY_KEY] = label
+            grouped.setdefault(SOURCE_SUMMARY_GROUP, [])
+
+        # 2) 按 WS-1000 顺序建组与行（编辑器只创建一次，避免重建抖动）
+        for name in sorted(grouped, key=self._group_rank):
+            grp = self._make_group(name)
+            for pdef in grouped[name]:
+                vals = [self._get_prop_value(t, pdef.key) for t in self._targets]
+                is_mixed = len({repr(v) for v in vals}) > 1
+                val = None if is_mixed else vals[0]
+
+                row = QTreeWidgetItem([pdef.label, ""])
+                grp.addChild(row)
+                editor = self._make_editor(pdef, val, is_mixed)
+                self.setItemWidget(row, 1, editor)
+                self._editors[pdef.key] = editor
+
+            if name == SOURCE_SUMMARY_GROUP and summary:
+                row = QTreeWidgetItem(["解析结果", ""])
+                grp.addChild(row)
+                label = QLineEdit(summary, self)
+                label.setReadOnly(True)
+                label.setObjectName("fpaSourceSummary")
+                label.setToolTip(summary)
+                self.setItemWidget(row, 1, label)
+                self._editors[SOURCE_SUMMARY_KEY] = label
 
         self._syncing = False
 

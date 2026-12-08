@@ -426,16 +426,293 @@ QToolTip {
 
 
 # --------------------------------------------------------------------------- #
+# designer.dll chrome polish (§2.2–§2.6)
+# --------------------------------------------------------------------------- #
+#: Applied *after* the original ``UcsDesigner.qss`` so the pane chrome built by the
+#: PySide6 rewrite (``StyledBar`` / ``QActionToolBar`` / 控件箱 / 属性编辑器) renders
+#: exactly like the designer.dll panes.  No ``url(:/...)`` here on purpose: every
+#: rule below is a pure colour/metric rule, so applying it can never log a
+#: missing-resource warning.
+_DESIGNER_CHROME_QSS = """
+/* WS-1000 StyledBar: 24px pane header (控件箱 / 属性编辑器 / 对齐工具条) */
+#StyledBar {
+    background-color: #ffffff;
+    border: none;
+    border-bottom: 1px solid #d6d6d6;
+}
+
+QLabel#StyledBar {
+    background: transparent;
+    border: none;
+    color: #1f1f1f;
+    font-weight: 700;
+    padding: 0px;
+}
+
+/* WS-1000 QActionToolBar: flat 24x24 icon strip (撤销/重做 + 11 对齐) */
+#QActionToolBar {
+    background: transparent;
+    border: none;
+}
+
+#QActionToolBar QToolButton {
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 2px;
+    padding: 1px;
+}
+
+#QActionToolBar QToolButton:hover {
+    background-color: #ffffff;
+    border: 1px solid #c8c8c8;
+}
+
+#QActionToolBar QToolButton:pressed, #QActionToolBar QToolButton:checked {
+    background-color: #e2e2e2;
+    border: 1px solid #b4b4b4;
+}
+
+#QActionToolBar QToolButton:disabled {
+    background: transparent;
+    border: 1px solid transparent;
+}
+
+/* 控件箱 WidgetBoxTreeWidget: 扁平 24x24 条目 + 交替行底色（§2.2） */
+#WidgetBoxTreeWidget {
+    background-color: #ffffff;
+    border: none;
+    alternate-background-color: #f7f7f7;
+    selection-background-color: #dbe6f6;
+    selection-color: #1f1f1f;
+}
+
+#WidgetBoxTreeWidget::item {
+    min-height: 22px;
+    padding: 1px 2px;
+}
+
+#WidgetBoxTreeWidget::item:hover {
+    background-color: #f0f4fb;
+}
+
+/* 属性编辑器 QPropertyView（§2.6） */
+#QPropertyView {
+    background-color: #f0f0f0;
+    border: none;
+}
+
+#QPropertyView QTreeWidget {
+    background-color: #ffffff;
+    alternate-background-color: #f7f7f7;
+}
+
+/* 画布页签 TabBarEx（§2.3） */
+#TabBarEx::pane {
+    border: 1px solid #c8c8c8;
+    background-color: #ffffff;
+    top: -1px;
+}
+
+#TabBarEx QTabBar::tab {
+    background-color: #ececec;
+    border: 1px solid #c8c8c8;
+    border-bottom: none;
+    padding: 5px 12px;
+    margin-right: 1px;
+}
+
+#TabBarEx QTabBar::tab:selected {
+    background-color: #ffffff;
+    color: #1f1f1f;
+}
+
+/* MiniSplitter / 分割条（§2.1） */
+QSplitter::handle {
+    background-color: #dcdcdc;
+}
+
+QSplitter::handle:hover {
+    background-color: #b4b4b4;
+}
+
+QSplitter::handle:horizontal {
+    width: 3px;
+}
+
+QSplitter::handle:vertical {
+    height: 3px;
+}
+
+#MiniSplitter::handle {
+    background-color: #dcdcdc;
+}
+
+/* NaviBar（§1.5）: 36px 深灰导航栏，片段与 UcsDesigner.qss 一致 */
+NaviBar {
+    background-color: #404142;
+}
+"""
+
+
+# --------------------------------------------------------------------------- #
+# Runner shell polish (light & dark)
+# --------------------------------------------------------------------------- #
+#: Crisp ``#titleBar`` / ``#tabBar`` / ``#contentFrame`` rules appended after the
+#: extracted runner sheets so the shell renders deterministically (Qt's own
+#: defaults leak through otherwise).  Again no ``url(:/...)`` references.
+_RUNNER_SHELL_LIGHT_QSS = """
+/* WS-1000 Runner shell (light request): dark chrome + white content frame */
+#UcsRunnerClass, #centralWidget, #contentWidget {
+    background-color: #252630;
+}
+
+#titleBar {
+    background-color: #1B1C22;
+    border: none;
+    border-bottom: 1px solid #15161C;
+}
+
+#titleBar QLabel {
+    color: #D0D0D1;
+}
+
+#titleLabel {
+    font-weight: 600;
+}
+
+#statusLabel, #stationLabel {
+    color: #ABACAE;
+}
+
+#icoLabel {
+    color: #6877D4;
+    font-weight: 700;
+}
+
+#tabWidget, #tabBar {
+    background-color: #252630;
+    border: none;
+}
+
+#tabBar > QPushButton {
+    color: #ABACAE;
+    border: none;
+    border-radius: 0px;
+    background: transparent;
+    padding: 6px 18px;
+    border-bottom: 2px solid transparent;
+}
+
+#tabBar > QPushButton:hover {
+    color: #D0D0D1;
+    background-color: qlineargradient(x1:0, y1:1, x2:0, y2:0, stop:0 rgba(104, 119, 212, 0.1), stop:1 rgba(104, 119, 212, 0));
+    border-bottom: 2px solid #6877D4;
+}
+
+#tabBar > QPushButton:checked {
+    color: #D0D0D1;
+    background-color: #3F404B;
+    border-bottom: 2px solid #6877D4;
+}
+
+#tabBar > QPushButton:unchecked {
+    border-bottom: 1px solid #15161C;
+}
+
+#contentFrame {
+    background-color: #FFFFFF;
+    border: 1px solid #15161C;
+}
+
+#pageScroll {
+    background-color: #252630;
+    border: none;
+}
+"""
+
+_RUNNER_SHELL_DARK_QSS = """
+/* WS-1000 Runner shell (dark request): fully dark chrome + content frame */
+#UcsRunnerClass, #centralWidget, #contentWidget {
+    background-color: #1E1F25;
+}
+
+#titleBar {
+    background-color: #15161C;
+    border: none;
+    border-bottom: 1px solid #101116;
+}
+
+#titleBar QLabel {
+    color: #D0D0D1;
+}
+
+#titleLabel {
+    font-weight: 600;
+}
+
+#statusLabel, #stationLabel {
+    color: #ABACAE;
+}
+
+#icoLabel {
+    color: #6877D4;
+    font-weight: 700;
+}
+
+#tabWidget, #tabBar {
+    background-color: #1E1F25;
+    border: none;
+}
+
+#tabBar > QPushButton {
+    color: #ABACAE;
+    border: none;
+    border-radius: 0px;
+    background: transparent;
+    padding: 6px 18px;
+    border-bottom: 2px solid transparent;
+}
+
+#tabBar > QPushButton:hover {
+    color: #FFFFFF;
+    background-color: qlineargradient(x1:0, y1:1, x2:0, y2:0, stop:0 rgba(104, 119, 212, 0.2), stop:1 rgba(104, 119, 212, 0));
+    border-bottom: 2px solid #6877D4;
+}
+
+#tabBar > QPushButton:checked {
+    color: #FFFFFF;
+    background-color: #2D3046;
+    border-bottom: 2px solid #6877D4;
+}
+
+#tabBar > QPushButton:unchecked {
+    border-bottom: 1px solid #101116;
+}
+
+#contentFrame {
+    background-color: #212228;
+    border: 1px solid #15161C;
+}
+
+#pageScroll {
+    background-color: #1E1F25;
+    border: none;
+}
+"""
+
+
+# --------------------------------------------------------------------------- #
 # Public loaders
 # --------------------------------------------------------------------------- #
 def load_designer_qss() -> str:
-    """Return the WS-1000 Designer stylesheet (light base + original QSS)."""
+    """Return the WS-1000 Designer stylesheet (light base + original QSS + chrome)."""
     return "\n".join(
         part
         for part in (
             _DESIGNER_BASE_QSS,
             _read_qss("UcsDesigner.qss"),
             _read_qss("OpenSolutionDlg.qss"),
+            _DESIGNER_CHROME_QSS,
         )
         if part.strip()
     )
@@ -446,7 +723,8 @@ def load_runner_qss(dark: bool = False) -> str:
     names = ("Common.qss", "UcsRunner.qss")
     if dark:
         names = names + ("UcsRunnerDark.qss",)
-    return _read_qss(*names)
+    shell = _RUNNER_SHELL_DARK_QSS if dark else _RUNNER_SHELL_LIGHT_QSS
+    return "\n".join(part for part in (_read_qss(*names), shell) if part.strip())
 
 
 def ws_icon(name: str) -> QIcon:

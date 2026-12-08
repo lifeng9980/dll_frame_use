@@ -45,7 +45,9 @@ from ir_test_runner.ws_runner_dialogs import (
 from ir_test_runner.ws_runner_window import (
     MORE_MENU_ABOUT,
     MORE_MENU_DEBUG,
+    MORE_MENU_SELECT_PROJ,
     MORE_MENU_THEME,
+    MORE_MENU_VERSION,
     WsRunnerWindow,
     load_runner_theme,
 )
@@ -380,8 +382,10 @@ def test_more_button_menu_opens_debug_dialog_about_and_toggles_theme(tmp_path) -
 
         menu = window._build_more_menu()
         assert [action.text() for action in menu.actions()] == [
+            MORE_MENU_SELECT_PROJ,
             MORE_MENU_DEBUG,
             MORE_MENU_THEME,
+            MORE_MENU_VERSION,
             MORE_MENU_ABOUT,
         ]
 
@@ -462,8 +466,10 @@ def test_more_button_click_pops_menu_without_running_a_flow() -> None:
         menu = window.more_menu
         assert menu.objectName() == "moreMenu"
         assert [action.text() for action in menu.actions()] == [
+            MORE_MENU_SELECT_PROJ,
             MORE_MENU_DEBUG,
             MORE_MENU_THEME,
+            MORE_MENU_VERSION,
             MORE_MENU_ABOUT,
         ]
         menu.close()

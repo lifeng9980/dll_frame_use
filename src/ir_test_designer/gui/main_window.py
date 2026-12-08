@@ -7,7 +7,8 @@ Blueprint evidence (``tmp/ws1000-ui-blueprint.md`` §1、§2、§6.1、§6.2):
   -> 左 ``NaviBar``(36px) + ``QStackedWidget#pageStack``;
 * 5 个顶级菜单 ``解决方案 / 工具 / 设置 / 帮助 / 辅助工具``；
 * 工具栏仅图标 24px（本项目额外保留中文文本以便识别）；
-* ``designer.dll`` 页 = ``MiniSplitter``[控件箱(200) | 画布(``TabBarEx`` + 对齐工具条) | 属性编辑器(300)]。
+* ``designer.dll`` 页 = ``MiniSplitter``[控件箱(200×200) | 画布(``TabBarEx`` + ``QActionToolBar``) | 属性编辑器(300×200)]，
+  两个侧边栏分别由 ``QWidgetBoxView``（§2.2）与 ``QPropertyView``（§2.6）承载。
 
 ``NaviBar`` 两个模式：``配置``(``config.dll`` 页) 与 ``界面设计``(三栏画布工作区)。
 运行按钮直接打开 ``ir_test_runner.ws_runner_window.WsRunnerWindow``，不做任何发布/预检阻塞。
@@ -104,6 +105,121 @@ ALIGN_ACTIONS: tuple[tuple[str, str, str], ...] = (
     ("same_size", "相同大小", "与主选控件等宽高"),
 )
 
+#: ``QActionToolBar`` 图标：画布模式 -> WS-1000 shared.dll 原版素材名（§2.4）。
+WS_TOOLBAR_ICONS: dict[str, str] = {
+    "undo": "undo.png",
+    "redo": "redo.png",
+    "left": "left.png",
+    "center_v": "v-center.png",
+    "right": "right.png",
+    "top": "top.png",
+    "center_h": "h-center.png",
+    "bottom": "bottom.png",
+    "distribute_v": "v-same-spaced.png",
+    "distribute_h": "h-same-spaced.png",
+    "same_width": "same-width.png",
+    "same_height": "same-height.png",
+    "same_size": "same-rect.png",
+}
+
+#: 控件箱面板度量（§2.2 ``QWidgetBoxView::minimumSize(200, 200)``）。
+WIDGET_BOX_MIN_SIZE = (200, 200)
+
+#: 属性编辑器面板度量（§2.6 ``QPropertyView::minimumSize(300, 200)``）。
+PROPERTY_VIEW_MIN_SIZE = (300, 200)
+
+
+def _ws_theme_icon(name: str, *, fallback: str = "", size: int = 24) -> QIcon:
+    """Resolve a WS-1000 icon via ``ws_theme.ws_icon`` with a crisp fallback.
+
+    ``name`` is the original ``:/images/<name>`` filename. When the extracted
+    bundle does not carry it (or ``ws_theme`` is not importable yet) the vector
+    fallback of :func:`ws_navi_bar.load_ws_icon` keeps the button readable, so a
+    missing asset never renders an empty 24x24 hole.
+    """
+    try:  # 主题/素材模块可能尚未就绪，保持惰性导入
+        from ir_test_designer.gui.ws_theme import ws_icon as _theme_icon
+    except Exception:  # pragma: no cover - only when ws_theme is missing
+        _theme_icon = None
+    if _theme_icon is not None:
+        try:
+            icon = _theme_icon(name)
+        except Exception:  # pragma: no cover - defensive
+            icon = None
+        if isinstance(icon, QIcon) and not icon.isNull():
+            return icon
+    return load_ws_icon(fallback or Path(name).stem, size, chip=False)
+
+
+#: 对齐工具条图标尺寸：原版素材为 16x16，按 1:1 像素渲染（按钮仍为 24x24）。
+TOOLBAR_ICON_SIZE = 16
+
+
+def ws_toolbar_icon(key: str, size: int = TOOLBAR_ICON_SIZE) -> QIcon:
+    """Return the exact WS-1000 §2.4 toolbar icon for ``key`` (``undo``/``left``/…)."""
+    return _ws_theme_icon(WS_TOOLBAR_ICONS.get(key, f"{key}.png"), fallback=key, size=size)
+
+
+class QWidgetBoxView(QWidget):
+    """WS-1000 `QWidgetBoxView` (控件箱, §2.2).
+
+    ``minimumSize(200, 200)`` pane holding the 24px ``_StyledBar("控件箱")`` header
+    above the flat ``WidgetBoxTreeWidget`` (24x24 icons, alternating rows, no frame,
+    per-pixel scrolling).
+    """
+
+    def __init__(self, registry: WidgetRegistry | None = None, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("QWidgetBoxView")
+        self.setMinimumSize(*WIDGET_BOX_MIN_SIZE)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        self.styled_bar = _StyledBar("控件箱", self)
+        layout.addWidget(self.styled_bar, 0)
+        self.tree = WidgetBoxTree(registry, self)
+        self.tree.setMinimumWidth(180)
+        layout.addWidget(self.tree, 1)
+
+    def add_compat_palette(self, palette: QWidget) -> None:
+        """Attach the legacy grouped palette (kept hidden for older call sites)."""
+        palette.setParent(self)
+        palette.hide()
+        self.layout().addWidget(palette)
+
+    def title(self) -> str:
+        return self.styled_bar.title()
+
+
+class QPropertyView(QWidget):
+    """WS-1000 `QPropertyView` (属性编辑器, §2.6).
+
+    ``minimumSize(300, 200)`` pane: ``_StyledBar("属性编辑器")`` + the two-column
+    property tree (``属性 | 值``, first column 150px).
+    """
+
+    def __init__(self, content: QWidget | None = None, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("QPropertyView")
+        self.setMinimumSize(*PROPERTY_VIEW_MIN_SIZE)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        self.styled_bar = _StyledBar("属性编辑器", self)
+        layout.addWidget(self.styled_bar, 0)
+        self.content: QWidget | None = None
+        if content is not None:
+            self.set_content(content)
+
+    def set_content(self, content: QWidget) -> None:
+        """Install the property tree below the pane header."""
+        self.content = content
+        content.setParent(self)
+        self.layout().addWidget(content, 1)
+
+    def title(self) -> str:
+        return self.styled_bar.title()
+
 
 class _StyledBar(QWidget):
     """WS-1000 `StyledBar`: thin pane header (24px) with a bold title."""
@@ -123,6 +239,9 @@ class _StyledBar(QWidget):
         self._label.setFont(font)
         self._layout.addWidget(self._label)
         self._layout.addStretch(1)
+
+    def title(self) -> str:
+        return self._label.text()
 
     def add_widget(self, widget: QWidget) -> None:
         self._layout.insertWidget(self._layout.count() - 1, widget)
@@ -145,7 +264,7 @@ class QActionToolBar(QWidget):
         button = QToolButton(self)
         button.setDefaultAction(action)
         button.setFixedSize(24, 24)
-        button.setIconSize(QSize(18, 18))
+        button.setIconSize(QSize(TOOLBAR_ICON_SIZE, TOOLBAR_ICON_SIZE))
         button.setAutoRaise(True)
         button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._layout.insertWidget(self._layout.count() - 1, button)
@@ -249,6 +368,8 @@ class WidgetBoxTree(QTreeWidget):
         self.setAlternatingRowColors(True)
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setTextElideMode(Qt.TextElideMode.ElideMiddle)
+        self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.setUniformRowHeights(True)
         self.setDragEnabled(True)
         self.setDragDropMode(QAbstractItemView.DragDropMode.DragOnly)
         self.itemDoubleClicked.connect(self._on_double_click)
@@ -431,10 +552,10 @@ class IrTestDesignerWindow(QMainWindow):
 
         # 撤销/重做：Ctrl+Z / Ctrl+Y（§2.4 ``FormManager.Undo`` / ``FormManager.Redo``）
         self.act_undo = self.undo_stack.createUndoAction(self, "撤销")
-        self.act_undo.setIcon(load_ws_icon("undo", 18, chip=False))
+        self.act_undo.setIcon(ws_toolbar_icon("undo"))
         self.act_undo.setShortcuts([QKeySequence(QKeySequence.StandardKey.Undo), QKeySequence("Ctrl+Z")])
         self.act_redo = self.undo_stack.createRedoAction(self, "重做")
-        self.act_redo.setIcon(load_ws_icon("redo", 18, chip=False))
+        self.act_redo.setIcon(ws_toolbar_icon("redo"))
         self.act_redo.setShortcuts([QKeySequence(QKeySequence.StandardKey.Redo), QKeySequence("Ctrl+Y")])
 
         self.act_run = QAction(load_ws_icon("run", 18, chip=False), "运行 (WsRunner)", self)
@@ -568,22 +689,16 @@ class IrTestDesignerWindow(QMainWindow):
         splitter.setObjectName("MiniSplitter")
         splitter.setChildrenCollapsible(False)
 
-        # [0] 控件箱
-        toolbox = QWidget(splitter)
-        toolbox_lay = QVBoxLayout(toolbox)
-        toolbox_lay.setContentsMargins(0, 0, 0, 0)
-        toolbox_lay.setSpacing(0)
-        toolbox_lay.addWidget(_StyledBar("控件箱", toolbox))
-        self.widget_box = WidgetBoxTree(self.widget_registry, toolbox)
-        self.widget_box.setMinimumWidth(180)
+        # [0] 控件箱（designer.dll ``QWidgetBoxView``，§2.2）
+        widget_box_view = QWidgetBoxView(self.widget_registry, splitter)
+        self.widget_box_view = widget_box_view
+        self.widget_box = widget_box_view.tree
         self.widget_box.widget_activated.connect(self._on_palette_add)
-        toolbox_lay.addWidget(self.widget_box, 1)
         # 分组式控件框（历史 API / 拖拽源），WS-1000 1:1 页只展示扁平列表
-        self.palette_tree = WidgetPaletteTree(self.widget_registry, toolbox)
+        self.palette_tree = WidgetPaletteTree(self.widget_registry, widget_box_view)
         self.palette_tree.widget_activated.connect(self._on_palette_add)
-        self.palette_tree.hide()
-        toolbox_lay.addWidget(self.palette_tree)
-        splitter.addWidget(toolbox)
+        widget_box_view.add_compat_palette(self.palette_tree)
+        splitter.addWidget(widget_box_view)
 
         # [1] 画布
         canvas_pane = QWidget(splitter)
@@ -606,7 +721,7 @@ class IrTestDesignerWindow(QMainWindow):
         self.action_toolbar.add_separator()
         self.align_actions: list[QAction] = []
         for mode, label, tip in ALIGN_ACTIONS:
-            act = QAction(load_ws_icon(mode, 18, chip=False), label, self)
+            act = QAction(ws_toolbar_icon(mode), label, self)
             act.setToolTip(tip)
             act.triggered.connect(lambda _checked=False, m=mode: self.canvas.align_selected(m))
             self.align_actions.append(act)
@@ -627,23 +742,18 @@ class IrTestDesignerWindow(QMainWindow):
         canvas_lay.addWidget(self.page_tabs, 1)
         splitter.addWidget(canvas_pane)
 
-        # [2] 属性编辑器
-        property_pane = QWidget(splitter)
-        property_lay = QVBoxLayout(property_pane)
-        property_lay.setContentsMargins(0, 0, 0, 0)
-        property_lay.setSpacing(0)
-        property_lay.addWidget(_StyledBar("属性编辑器", property_pane))
+        # [2] 属性编辑器（designer.dll ``QPropertyView``，§2.6）
         self.inspector = PropertyTreeView(
             self.registry,
             self.widget_registry,
             self.undo_stack,
-            property_pane,
+            splitter,
             apply_props_fn=self._cmd_apply_props,
         )
         self.inspector.widget_changed.connect(lambda wid: self.canvas.refresh_widget(wid))
-        property_pane.setMinimumWidth(300)
-        property_lay.addWidget(self.inspector, 1)
-        splitter.addWidget(property_pane)
+        property_view = QPropertyView(self.inspector, splitter)
+        self.property_view = property_view
+        splitter.addWidget(property_view)
 
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)

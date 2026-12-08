@@ -21,8 +21,8 @@ try:
 except Exception:
     pass
 
-from PySide6.QtCore import QObject, QPoint, QSize, QThread, QTimer, Qt, Signal
-from PySide6.QtGui import QIcon
+from PySide6.QtCore import QEvent, QObject, QPoint, QSize, QThread, QTimer, Qt, Signal
+from PySide6.QtGui import QFontMetrics, QIcon
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -55,7 +55,7 @@ from ir_test_runner.engine import RunReport, RunnerEngine, RunnerState
 from ir_test_runner.runner_presenter import ACTION_PREEMPT, ACTION_START, RunnerPresenter
 from ir_test_runner.snapshot import snapshot_from_project
 from ir_test_runner.telemetry_monitor import StationTelemetryMonitor
-from ir_test_runner.ws_runner_dialogs import AboutDlg, CmdDebugDlg
+from ir_test_runner.ws_runner_dialogs import AboutDlg, CmdDebugDlg, LoginDlg, SelectProjDlg
 
 try:  # ``np`` only formats live values; the window works without it.
     import numpy as np
@@ -85,22 +85,42 @@ INPUT_KINDS: tuple[str, ...] = (
 )
 
 #: Title-bar ``moreBtn`` menu texts, in WS-1000 order (§5.4).
+MORE_MENU_SELECT_PROJ = "工程选择…"
 MORE_MENU_DEBUG = "调试指令…"
 MORE_MENU_THEME = "切换深色/浅色主题"
+MORE_MENU_VERSION = "版本信息"
 MORE_MENU_ABOUT = "关于…"
 
-RUNNER_FALLBACK_QSS = """
-#UcsRunnerClass, #centralWidget, #contentWidget { background-color: #252630; }
-#titleBar { background-color: #1B1C22; border-bottom: 1px solid #15161C; }
-#titleBar QLabel { color: #D0D0D1; font-family: "Microsoft YaHei"; }
+#: WS-1000 §5.1 title-bar metrics.
+TITLE_BUTTON_SIZE = 30
+TITLE_BUTTON_ICON_SIZE = 16
+
+#: ``#statusLabel`` elision budget: never wider than ``STATUS_MAX_WIDTH`` so the
+#: 30×30 title-bar buttons can never be pushed off-screen by a long VISA/hardware text.
+STATUS_MIN_WIDTH = 140
+STATUS_MAX_WIDTH = 420
+STATUS_RESERVED_WIDTH = 560
+
+#: WS-1000 §5.2 title-bar button icons (def / hover) with a text fallback when the
+#: extracted ``ws_assets`` icon is unavailable.
+TITLE_BUTTON_ICONS: dict[str, tuple[str, str, str]] = {
+    "moreBtn": ("runner/topmenu_icon_more_def.png", "runner/topmenu_icon_more_sel.png", "⋯"),
+    "minBtn": ("runner/topmenu_icon_zoom-out_def.png", "runner/topmenu_icon_zoom-out_sel.png", "—"),
+    "maxBtn": ("runner/topmenu_icon_zoom-in_def.png", "runner/topmenu_icon_zoom-in_sel.png", "□"),
+    "closeBtn": ("runner/topmenu_icon_close_def.png", "runner/topmenu_icon_close_sel.png", "✕"),
+}
+
+#: Icon shown by ``maxBtn`` while the window is maximized (§5.2 windowed icon).
+MAX_RESTORE_ICONS: tuple[str, str] = (
+    "runner/topmenu_icon_windowed_def.png",
+    "runner/topmenu_icon_windowed_sel.png",
+)
+
+#: Theme-independent shell rules shared by the light and the dark palette.
+RUNNER_SHELL_QSS = """
+#titleBar QLabel { font-family: "Microsoft YaHei"; }
 #titleLabel { font-weight: 600; font-size: 11pt; }
-#statusLabel { color: #ABACAE; }
-#stationLabel { color: #ABACAE; }
-#icoLabel { color: #6877D4; font-weight: 700; }
-#tabWidget { background-color: #252630; }
-#tabBar { background-color: #252630; }
 #tabBar > QPushButton {
-    color: #ABACAE;
     border: none;
     border-radius: 0;
     background: transparent;
@@ -108,19 +128,48 @@ RUNNER_FALLBACK_QSS = """
     border-bottom: 2px solid transparent;
 }
 #tabBar > QPushButton:hover {
-    color: #D0D0D1;
     background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
         stop:0 rgba(104, 119, 212, 0.1), stop:1 rgba(104, 119, 212, 0));
     border-bottom: 2px solid #6877D4;
 }
+#tabBar > QPushButton:unchecked { border-bottom: 1px solid black; }
+/* The extracted WS-1000 QSS paints the title-bar buttons with ``background: url(...)``;
+   the icons are applied through ``ws_icon`` instead, so the image layer is dropped. */
+#minBtn, #maxBtn, #closeBtn, #moreBtn {
+    background: transparent;
+    border: none;
+    font-size: 10pt;
+}
+#minBtn:hover, #maxBtn:hover, #closeBtn:hover, #moreBtn:hover {
+    background: transparent;
+    border: none;
+}
+/* A button carrying a real WS-1000 icon shows the ``*_sel`` image on hover instead
+   of a painted background; text-fallback buttons keep the tinted hover of the palette. */
+#minBtn[wsIcon="true"]:hover, #maxBtn[wsIcon="true"]:hover,
+#closeBtn[wsIcon="true"]:hover, #moreBtn[wsIcon="true"]:hover {
+    background: transparent;
+}
+"""
+
+#: WS-1000 §5.2–§5.3 dark palette (``UcsRunner.qss`` + ``UcsRunnerDark.qss``).
+RUNNER_DARK_QSS = """
+#UcsRunnerClass, #centralWidget, #contentWidget, #tabWidget, #tabBar, #pageScroll {
+    background-color: #252630;
+}
+#titleBar { background-color: #1B1C22; border-bottom: 1px solid #15161C; }
+#titleBar QLabel { color: #D0D0D1; }
+#statusLabel, #stationLabel { color: #ABACAE; }
+#icoLabel { color: #6877D4; font-weight: 700; }
+#tabBar > QPushButton { color: #ABACAE; }
+#tabBar > QPushButton:hover { color: #D0D0D1; border-bottom: 2px solid #6877D4; }
 #tabBar > QPushButton:checked {
     color: #D0D0D1;
     background: #3F404B;
     border-bottom: 2px solid #6877D4;
 }
-#tabBar > QPushButton:unchecked { border-bottom: 1px solid black; }
 #contentFrame { background-color: #FFFFFF; border: 1px solid #15161C; }
-#pageScroll { border: none; background-color: #252630; }
+#pageScroll { border: none; }
 #stopBtn {
     color: #D0D0D1;
     background: #3F404B;
@@ -138,30 +187,78 @@ RUNNER_FALLBACK_QSS = """
     padding: 4px 10px;
 }
 #switchStationBtn:hover { border-color: #6877D4; color: #FFFFFF; }
-#minBtn, #maxBtn, #closeBtn, #moreBtn {
-    color: #ABACAE;
-    background: transparent;
-    border: none;
-    font-size: 10pt;
-}
+#minBtn, #maxBtn, #closeBtn, #moreBtn { color: #ABACAE; }
 #minBtn:hover, #maxBtn:hover, #moreBtn:hover { color: #D0D0D1; background: #3F404B; }
 #closeBtn:hover { color: #FFFFFF; background: #C4123B; }
 """
+
+#: WS-1000 §5.3 light palette: crisp ``#F3F4F6`` tab bar, ``#FFFFFF`` checked tab
+#: and the same ``#6877D4`` 2 px bottom bar as the dark theme.
+RUNNER_LIGHT_QSS = """
+#UcsRunnerClass, #centralWidget, #contentWidget { background-color: #F3F4F6; }
+#titleBar { background-color: #FFFFFF; border-bottom: 1px solid #E1E2E8; }
+#titleBar QLabel { color: #333333; }
+#statusLabel, #stationLabel { color: #6B6C74; }
+#icoLabel { color: #6877D4; font-weight: 700; }
+#tabWidget, #tabBar, #pageScroll { background-color: #F3F4F6; }
+#tabBar > QPushButton { color: #6B6C74; }
+#tabBar > QPushButton:hover { color: #3F404B; border-bottom: 2px solid #6877D4; }
+#tabBar > QPushButton:checked {
+    color: #3F404B;
+    background: #FFFFFF;
+    border-bottom: 2px solid #6877D4;
+}
+#tabBar > QPushButton:unchecked { border-bottom: 1px solid #D9DAE1; }
+#contentFrame { background-color: #FFFFFF; border: 1px solid #D9DAE1; }
+#pageScroll { border: none; }
+#stopBtn {
+    color: #3F404B;
+    background: #FFFFFF;
+    border: 1px solid #6877D4;
+    border-radius: 3px;
+    padding: 4px 16px;
+}
+#stopBtn:hover { background: #EDEEF6; }
+#stopBtn:disabled { color: #B4B5BD; border-color: #D9DAE1; background: #F7F7F9; }
+#switchStationBtn {
+    color: #3F404B;
+    background: transparent;
+    border: 1px solid #C7C8D0;
+    border-radius: 3px;
+    padding: 4px 10px;
+}
+#switchStationBtn:hover { border-color: #6877D4; color: #6877D4; }
+#minBtn, #maxBtn, #closeBtn, #moreBtn { color: #6B6C74; }
+#minBtn:hover, #maxBtn:hover, #moreBtn:hover { color: #3F404B; background: #EDEEF6; }
+#closeBtn:hover { color: #FFFFFF; background: #E81123; }
+"""
+
+#: Backwards-compatible alias: the dark overlay used as the self-contained fallback.
+RUNNER_FALLBACK_QSS = RUNNER_SHELL_QSS + RUNNER_DARK_QSS
 
 _MISSING = object()
 
 
 def load_runner_theme(dark: bool = False) -> str:
-    """Load the shared WS-1000 runner QSS, keeping a self-contained fallback."""
+    """Return the WS-1000 runner stylesheet for ``dark`` or light parity.
+
+    The original extracted ``UcsRunner.qss`` / ``UcsRunnerDark.qss`` come first (so the
+    real WS-1000 rules and hover icons still apply), then the theme overlay layers the
+    exact palette of §5.2–§5.3 on top: ``#3F404B`` dark / ``#F3F4F6`` + ``#FFFFFF`` light
+    checked tabs and the ``#6877D4`` 2 px bottom bar in both themes.
+    """
+    parts: list[str] = []
     try:
         from ir_test_designer.gui.ws_theme import load_runner_qss
 
         qss = load_runner_qss(dark)
         if isinstance(qss, str) and qss.strip():
-            return RUNNER_FALLBACK_QSS + "\n" + qss
+            parts.append(qss)
     except Exception:
         pass
-    return RUNNER_FALLBACK_QSS
+    parts.append(RUNNER_SHELL_QSS)
+    parts.append(RUNNER_DARK_QSS if dark else RUNNER_LIGHT_QSS)
+    return "\n".join(part for part in parts if part.strip())
 
 
 def load_runner_icon(name: str) -> QIcon | None:
@@ -352,6 +449,61 @@ class CustomTabWidget(QWidget):
         return [button.text() for button in ordered]
 
 
+class TitleBarButton(QPushButton):
+    """WS-1000 §5.2 title-bar window button: fixed 30×30, real icon or text fallback.
+
+    The WS-1000 originals are icon-only (``topmenu_icon_*_def.png`` with a ``*_sel.png``
+    hover image); when the extracted asset is missing the button falls back to a clean
+    text glyph so the title bar never shows an empty 30×30 hole.
+    """
+
+    def __init__(
+        self,
+        object_name: str,
+        fallback_text: str,
+        parent: QWidget | None = None,
+        *,
+        icon_names: tuple[str, str] | None = None,
+    ) -> None:
+        super().__init__(fallback_text, parent)
+        self.setObjectName(object_name)
+        self.setFixedSize(TITLE_BUTTON_SIZE, TITLE_BUTTON_SIZE)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.def_icon: QIcon | None = None
+        self.sel_icon: QIcon | None = None
+        if icon_names is not None:
+            self.set_icons(*icon_names)
+
+    def set_icons(self, def_name: str, sel_name: str | None = None) -> bool:
+        """Load ``def_name`` (+ optional hover ``sel_name``); fall back to the text glyph."""
+        icon = load_runner_icon(def_name)
+        if icon is None:
+            self.setProperty("wsIcon", False)
+            return False
+        self.def_icon = icon
+        self.sel_icon = load_runner_icon(sel_name) if sel_name else None
+        self.setIcon(icon)
+        self.setIconSize(QSize(TITLE_BUTTON_ICON_SIZE, TITLE_BUTTON_ICON_SIZE))
+        self.setText("")
+        self.setProperty("wsIcon", True)
+        style = self.style()
+        if style is not None:  # re-evaluate the ``[wsIcon="true"]`` property selector
+            style.unpolish(self)
+            style.polish(self)
+        return True
+
+    def enterEvent(self, event) -> None:  # noqa: N802 - Qt API
+        if self.sel_icon is not None:
+            self.setIcon(self.sel_icon)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802 - Qt API
+        if self.def_icon is not None:
+            self.setIcon(self.def_icon)
+        super().leaveEvent(event)
+
+
 @dataclass
 class BoundWidget:
     """One rendered canvas widget plus its live-update bookkeeping."""
@@ -444,6 +596,11 @@ class WsRunnerWindow(QWidget):
         self._running_flow_name = ""
         self._live_frame_count = 0
         self._dark_theme = False
+        #: WS-1000 title-bar drag bookkeeping (press/move/release + double-click maximize).
+        self._drag_offset: QPoint | None = None
+        self._status_text = "就绪"
+        #: Directory the current project was loaded from (``None`` for in-memory projects).
+        self.project_dir: Path | None = None
 
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(POLL_INTERVAL_MS)
@@ -458,6 +615,9 @@ class WsRunnerWindow(QWidget):
 
         self.setStyleSheet(load_runner_theme(dark=False))
         self._build_ui()
+        # Eagerly materialise the ``moreBtn`` actions so ``debug_action`` / ``theme_action`` /
+        # ``about_action`` exist from construction (public API kept stable).
+        self.more_menu = self._build_more_menu()
         self._apply_values(self._initial_values())
         # Separate 12 ms PreciseTimer for live FX3 frames (50+ FPS) and 40 ms timer for scalar/DMM UI.
         self._poll_timer.start()
@@ -466,12 +626,26 @@ class WsRunnerWindow(QWidget):
 
     # -- construction ------------------------------------------------------
     def _build_ui(self) -> None:
+        """Build ``#centralWidget`` (2,2,2,2 / spacing 0) + title bar + content widget."""
         root = QVBoxLayout(self)
-        root.setContentsMargins(2, 2, 2, 2)
+        root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
-        root.addWidget(self._build_title_bar())
 
-        content = QWidget(self)
+        central = QWidget(self)
+        central.setObjectName("centralWidget")
+        self.central_widget = central
+        central_layout = QVBoxLayout(central)
+        central_layout.setContentsMargins(2, 2, 2, 2)
+        central_layout.setSpacing(0)
+        central_layout.addWidget(self._build_title_bar())
+
+        self._content = self._build_content()
+        central_layout.addWidget(self._content, 1)
+        root.addWidget(central)
+
+    def _build_content(self) -> QWidget:
+        """Build the ``#contentWidget`` holding ``#tabBar`` pages for ``self.project``."""
+        content = QWidget(self.central_widget)
         content.setObjectName("contentWidget")
         content_layout = QVBoxLayout(content)
         content_layout.setContentsMargins(12, 9, 12, 9)
@@ -479,20 +653,22 @@ class WsRunnerWindow(QWidget):
 
         self.tab_widget = CustomTabWidget(content)
         content_layout.addWidget(self.tab_widget, 1)
-        root.addWidget(content, 1)
 
         for index, page in enumerate(self.project.pages):
             surface = self._build_page_surface(page, index)
             self.tab_widget.add_page(page.title, surface)
         if self.tab_widget.pages.count() == 0:
-            hint = QLabel("工程没有页面，请在 Designer 中组态页面后重新发布。", self)
+            hint = QLabel("工程没有页面，请在 Designer 中组态页面后重新发布。", content)
             hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
             self.tab_widget.add_page("工程页面", hint)
+        return content
 
     def _build_title_bar(self) -> QWidget:
         bar = QWidget(self)
         bar.setObjectName("titleBar")
         bar.setFixedHeight(TITLE_BAR_HEIGHT)
+        bar.installEventFilter(self)
+        self.title_bar = bar
         layout = QHBoxLayout(bar)
         layout.setContentsMargins(9, 0, 5, 0)
         layout.setSpacing(6)
@@ -523,48 +699,58 @@ class WsRunnerWindow(QWidget):
         self.stop_btn.clicked.connect(self.stop_run)
         self.status_label = QLabel("就绪", bar)
         self.status_label.setObjectName("statusLabel")
-        self.status_label.setMinimumWidth(140)
+        self.status_label.setMinimumWidth(STATUS_MIN_WIDTH)
+        self.status_label.setMaximumWidth(STATUS_MAX_WIDTH)
+        self.status_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        self.status_label.setToolTip("就绪")
 
         layout.addWidget(self.station_label)
         layout.addWidget(self.switch_station_btn)
         layout.addWidget(self.stop_btn)
         layout.addWidget(self.status_label)
 
-        # WS-1000 §5.1: moreBtn sits immediately left of minBtn (all 30×30).
-        self.more_btn = QPushButton("⋯", bar)
-        self.more_btn.setObjectName("moreBtn")
-        self.more_btn.setFixedSize(30, 30)
+        # WS-1000 §5.1: moreBtn sits immediately left of minBtn (all 30×30, icon only).
+        self.more_btn = self._build_title_button("moreBtn", bar)
         self.more_btn.setToolTip("更多")
-        more_icon = load_runner_icon("runner/topmenu_icon_more_def.png")
-        if more_icon is not None and not more_icon.isNull():
-            self.more_btn.setIcon(more_icon)
-            self.more_btn.setIconSize(QSize(16, 16))
-            self.more_btn.setText("")
         self.more_btn.clicked.connect(self._show_more_menu)
         layout.addWidget(self.more_btn)
 
-        for object_name, text, slot in (
-            ("minBtn", "—", self.showMinimized),
-            ("maxBtn", "□", self._toggle_maximized),
-            ("closeBtn", "✕", self.close),
-        ):
-            button = QPushButton(text, bar)
-            button.setObjectName(object_name)
-            button.setFixedSize(30, 30)
-            button.clicked.connect(slot)
+        self.min_btn = self._build_title_button("minBtn", bar)
+        self.min_btn.setToolTip("最小化")
+        self.min_btn.clicked.connect(self.showMinimized)
+        self.max_btn = self._build_title_button("maxBtn", bar)
+        self.max_btn.setToolTip("最大化")
+        self.max_btn.clicked.connect(self._toggle_maximized)
+        self.close_btn = self._build_title_button("closeBtn", bar)
+        self.close_btn.setToolTip("关闭")
+        self.close_btn.clicked.connect(self.close)
+        for button in (self.min_btn, self.max_btn, self.close_btn):
             layout.addWidget(button)
         return bar
 
+    @staticmethod
+    def _build_title_button(object_name: str, parent: QWidget) -> TitleBarButton:
+        """Create one 30×30 title-bar button with the real WS-1000 icon (§5.2)."""
+        def_name, sel_name, fallback = TITLE_BUTTON_ICONS[object_name]
+        return TitleBarButton(
+            object_name, fallback, parent, icon_names=(def_name, sel_name)
+        )
+
     # -- moreBtn menu (WS-1000 §5.4) --------------------------------------
     def _build_more_menu(self) -> QMenu:
-        """Build the ``moreBtn`` menu: 调试指令… / 切换深色/浅色主题 / 关于…."""
+        """Build the ``moreBtn`` menu in WS-1000 order (§5.4)."""
         menu = QMenu(self)
         menu.setObjectName("moreMenu")
+        self.select_proj_action = menu.addAction(MORE_MENU_SELECT_PROJ)
+        self.select_proj_action.setToolTip("选择另一个 project.json 工程目录或示例工程并重新载入")
+        self.select_proj_action.triggered.connect(self.open_select_project_dialog)
         self.debug_action = menu.addAction(MORE_MENU_DEBUG)
         self.debug_action.triggered.connect(self.open_debug_dialog)
         self.theme_action = menu.addAction(MORE_MENU_THEME)
         self.theme_action.setToolTip("当前：深色主题" if self._dark_theme else "当前：浅色主题")
         self.theme_action.triggered.connect(self.toggle_theme)
+        self.version_action = menu.addAction(MORE_MENU_VERSION)
+        self.version_action.triggered.connect(self.open_about_dialog)
         self.about_action = menu.addAction(MORE_MENU_ABOUT)
         self.about_action.triggered.connect(self.open_about_dialog)
         return menu
@@ -579,6 +765,10 @@ class WsRunnerWindow(QWidget):
         """Flip between the WS-1000 light and dark runner stylesheets; return dark state."""
         self._dark_theme = not self._dark_theme
         self.setStyleSheet(load_runner_theme(dark=self._dark_theme))
+        theme_action = getattr(self, "theme_action", None)
+        if theme_action is not None:
+            theme_action.setToolTip("当前：深色主题" if self._dark_theme else "当前：浅色主题")
+        self._refresh_status_label()
         return self._dark_theme
 
     def open_debug_dialog(self) -> CmdDebugDlg:
@@ -590,15 +780,132 @@ class WsRunnerWindow(QWidget):
         return dialog
 
     def open_about_dialog(self) -> AboutDlg:
-        """Open the WS-1000 关于 dialog (non-modal)."""
+        """Open the WS-1000 关于 / 版本信息 dialog (non-modal)."""
         dialog = AboutDlg(self.project.name, self)
         self.about_dialog = dialog
         dialog.show()
         dialog.raise_()
         return dialog
 
+    def open_select_project_dialog(self) -> SelectProjDlg:
+        """Open the WS-1000 工程选择 dialog (non-modal); 确定 reloads the chosen project."""
+        recent = [self.project_dir] if self.project_dir is not None else []
+        dialog = SelectProjDlg(current_dir=self.project_dir, recent=recent, parent=self)
+        dialog.accepted.connect(lambda d=dialog: self._on_project_selected(d))
+        self.select_proj_dialog = dialog
+        dialog.show()
+        dialog.raise_()
+        return dialog
+
+    def open_login_dialog(self, expected_password: str | None = None) -> LoginDlg:
+        """Open the WS-1000 登录 dialog as a clean modal dialog."""
+        dialog = LoginDlg(expected_password, self)
+        self.login_dialog = dialog
+        dialog.exec()
+        return dialog
+
+    def _on_project_selected(self, dialog: SelectProjDlg) -> None:
+        """Load the project picked in :class:`SelectProjDlg` into this runner window."""
+        selected = dialog.selected_project()
+        if selected is None:
+            self._set_status("工程不存在。", error=True)
+            return
+        self.load_project_dir(selected)
+
+    # -- project reload ----------------------------------------------------
+    def load_project_dir(self, project_dir: Path | str) -> bool:
+        """Load ``project.json`` from ``project_dir`` and rebuild this window (never crashes)."""
+        self._set_status("正在加载工程，请稍后")
+        try:
+            from ir_test_designer.core.project import load_project
+
+            project = load_project(project_dir)
+        except Exception as exc:
+            self._set_status(f"工程不存在。{exc}", error=True)
+            return False
+        return self.set_project(project, project_dir=Path(project_dir))
+
+    def set_project(self, project: ProjectSpec, *, project_dir: Path | None = None) -> bool:
+        """Swap the loaded project and rebuild the tab pages, keeping the live session."""
+        if self._running:
+            self._set_status("正在执行，停止后再切换工程", error=True)
+            return False
+        self._stop_telemetry()
+        self.project = project
+        self.project_dir = project_dir
+        self._param_names = {param.id: param.name for param in project.parameters}
+        self._nodes_by_id = {
+            node.id: node
+            for flow in (*project.flows, *project.subflows)
+            for node in _iter_nodes(flow.nodes)
+        }
+        self.presenter.clear_queue()
+        self.session.map_project_resources(project)
+        self.title_label.setText(project.name)
+        self.setWindowTitle(f"{project.name} - IR 测试运行器")
+        self._rebuild_content()
+        self._apply_values(self._initial_values())
+        self._sync_initial_hardware_state()
+        self._set_status(f"工程已加载，正在初始化数据（{project.name}）", hold_s=2.5)
+        return True
+
+    def _rebuild_content(self) -> None:
+        """Replace ``#contentWidget`` with a fresh one built from ``self.project``."""
+        self.bound_widgets.clear()
+        old = self._content
+        new = self._build_content()
+        layout = self.central_widget.layout()
+        if layout is not None:
+            layout.replaceWidget(old, new)
+        new.setParent(self.central_widget)
+        old.setParent(None)
+        old.deleteLater()
+        self._content = new
+        new.show()
+
+    # -- title-bar drag / double-click (WS-1000 FramelessMainWnd behaviour) --
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802 - Qt API
+        """Move the window when ``#titleBar`` is dragged; double-click toggles maximize."""
+        if watched is getattr(self, "title_bar", None):
+            event_type = event.type()
+            if (
+                event_type == QEvent.Type.MouseButtonPress
+                and event.button() == Qt.MouseButton.LeftButton
+            ):
+                self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+                return False
+            if event_type == QEvent.Type.MouseMove and self._drag_offset is not None:
+                if event.buttons() & Qt.MouseButton.LeftButton and not self.isMaximized():
+                    self.move(event.globalPosition().toPoint() - self._drag_offset)
+                return False
+            if event_type == QEvent.Type.MouseButtonRelease:
+                self._drag_offset = None
+                return False
+            if (
+                event_type == QEvent.Type.MouseButtonDblClick
+                and event.button() == Qt.MouseButton.LeftButton
+            ):
+                self._toggle_maximized()
+                return True
+        return super().eventFilter(watched, event)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        super().resizeEvent(event)
+        self._refresh_status_label()
+
     def _toggle_maximized(self) -> None:
         self.showNormal() if self.isMaximized() else self.showMaximized()
+        self._sync_max_button_icon()
+
+    def _sync_max_button_icon(self) -> None:
+        """Swap ``maxBtn`` between the maximize and the windowed (restore) icons."""
+        button = getattr(self, "max_btn", None)
+        if button is None:
+            return
+        restore = self.isMaximized() or self.isFullScreen()
+        def_name, sel_name = MAX_RESTORE_ICONS if restore else TITLE_BUTTON_ICONS["maxBtn"][:2]
+        button.set_icons(def_name, sel_name)
+        button.setToolTip("还原" if restore else "最大化")
 
     def _build_page_surface(self, page, page_index: int) -> QWidget:
         surface = QWidget()
@@ -1722,14 +2029,31 @@ class WsRunnerWindow(QWidget):
         if isinstance(widget, QLabel):
             source = str((record.spec.bind or {}).get("source") or "")
             widget.setText(f"[{record.spec.kind}] {title}\n数据源: {source}\n当前: {format_value(value)}")
+
     # -- status ------------------------------------------------------------
+    def _status_elide_width(self) -> int:
+        """Width budget for ``#statusLabel``: never enough to push the 30×30 buttons away."""
+        available = self.width() - STATUS_RESERVED_WIDTH
+        return max(STATUS_MIN_WIDTH, min(STATUS_MAX_WIDTH, available))
+
+    def _refresh_status_label(self) -> None:
+        """Re-elide the status text (long VISA/hardware strings never clip awkwardly)."""
+        label = getattr(self, "status_label", None)
+        if label is None:
+            return
+        text = self._status_text
+        metrics = QFontMetrics(label.font())
+        elided = metrics.elidedText(text, Qt.TextElideMode.ElideRight, self._status_elide_width())
+        label.setText(elided)
+        label.setToolTip(text)
+
     def _set_status(self, text: str, *, error: bool = False, hold_s: float = 0.0) -> None:
         label = getattr(self, "status_label", None)
         if label is None:
             return
         self.presenter.record_status(text, error=error, hold_s=hold_s)
-        label.setText(text)
-        label.setToolTip(text)
+        self._status_text = text
+        self._refresh_status_label()
         if error:
             label.setStyleSheet("color:#F87171;")
         else:

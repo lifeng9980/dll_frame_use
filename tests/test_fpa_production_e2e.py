@@ -1,10 +1,11 @@
-"""FPA改 production-test workspace end-to-end: 3 tabs, manual-gate retry→pass, previews.
+"""FPA改 production-test workspace end-to-end: 3 tabs, pixel grid, manual gate, previews.
 
-The workspace mirrors ``production_test.ui``:
+The workspace mirrors ``production_test.ui`` on one 1040×690 canvas grid (content area
+``x=16..1024``, 12 px gutters):
 
-* ``FPA 产测主界面``   — 室温/关断闭环（人工判定门控）
-* ``扫描曲线与 KB 校正`` — KB 两点校正（NUC 图 / 指标 / 建议帧频）
-* ``测试结果汇总``     — 产测指标汇总表与均值图直方图
+* ``FPA 产测主界面``       — 室温/关断闭环（人工判定门控）
+* ``积分时间 / 半阱查找``   — KB 两点校正（NUC 图 / 校正均值 / 标准差 / 半阱 / 建议帧频）
+* ``KB 校正 / 报表汇总``   — 产测指标汇总表与均值图直方图
 """
 from __future__ import annotations
 
@@ -37,7 +38,7 @@ FPA_EXAMPLE = ROOT / "examples" / "ws1000-fpa-production"
 #: real contract lands the bridge registers nothing and the strict assertions apply.
 PENDING_MODULES = ("analysis.kb_nuc",)
 
-TAB_TITLES = ("FPA 产测主界面", "扫描曲线与 KB 校正", "测试结果汇总")
+TAB_TITLES = ("FPA 产测主界面", "积分时间 / 半阱查找", "KB 校正 / 报表汇总")
 GATE_BUTTONS = {
     "w_gate_pass": "pass",
     "w_gate_retry": "retry",
@@ -45,6 +46,37 @@ GATE_BUTTONS = {
     "w_gate_fail": "fail",
     "w_gate_pause": "toggle_pause",
     "w_btn_stop": "cancel",
+}
+
+#: Pixel grid shared by all three tabs (WS-1000 production_test.ui canvas).
+GRID_LEFT = 16
+GRID_RIGHT = 1024
+GRID_GUTTER = 12
+GRID_ROW_GAP = 8
+GRID_BOTTOM = 680  # last content row bottom inside the 690 px canvas
+CANVAS_WIDTH = 1040
+CANVAS_HEIGHT = 690
+
+#: Golden row bands per page: ``(y, h, column widths)``; columns always start at
+#: ``GRID_LEFT`` and advance by ``width + GRID_GUTTER``.
+EXPECTED_ROWS: dict[str, tuple[tuple[int, int, tuple[int, ...]], ...]] = {
+    "page_fpa_production": (
+        (12, 40, (243, 243, 243, 243)),
+        (60, 36, (192, 192, 192, 192, 192)),
+        (104, 36, (243, 243, 243, 243)),
+        (148, 72, (192, 192, 192, 192, 192)),
+        (228, 248, (498, 498)),
+        (484, 196, (498, 498)),
+    ),
+    "page_fpa_scan_nuc": (
+        (12, 40, (498, 498)),
+        (60, 72, (243, 243, 243, 243)),
+        (140, 540, (498, 498)),
+    ),
+    "page_fpa_summary": (
+        (12, 40, (498,)),
+        (60, 620, (498, 498)),
+    ),
 }
 
 
@@ -102,6 +134,104 @@ def _widgets_by_id(page: dict) -> dict[str, dict]:
 
 
 # --------------------------------------------------------------------------- layout
+def _rects(page: dict) -> list[tuple[str, int, int, int, int]]:
+    return [(w["id"], w["x"], w["y"], w["w"], w["h"]) for w in page["widgets"]]
+
+
+def _overlaps(a: tuple[str, int, int, int, int], b: tuple[str, int, int, int, int]) -> bool:
+    _, ax, ay, aw, ah = a
+    _, bx, by, bw, bh = b
+    return min(ax + aw, bx + bw) > max(ax, bx) and min(ay + ah, by + bh) > max(ay, by)
+
+
+def test_pixel_grid_alignment_matches_production_layout() -> None:
+    """Every tab tiles the exact 1040×690 grid: 16..1024 content, 12 px gutters, 8 px rows."""
+    report = inspect_ws_project(FPA_EXAMPLE)
+    assert {page["id"] for page in report["pages"]} == set(EXPECTED_ROWS)
+
+    for page in report["pages"]:
+        expected = EXPECTED_ROWS[page["id"]]
+        bands: dict[tuple[int, int], list[dict]] = {}
+        for widget in page["widgets"]:
+            bands.setdefault((widget["y"], widget["h"]), []).append(widget)
+
+        assert tuple(sorted(bands)) == tuple((y, h) for y, h, _ in expected), page["id"]
+
+        for y, height, widths in expected:
+            row = sorted(bands[(y, height)], key=lambda widget: widget["x"])
+            assert tuple(widget["w"] for widget in row) == widths, (page["id"], y)
+            cursor = GRID_LEFT
+            for widget, width in zip(row, widths):
+                assert widget["x"] == cursor, (page["id"], widget["id"], "列起点未对齐栅格")
+                cursor += width + GRID_GUTTER
+            if len(widths) > 1:
+                # full-width rows must land exactly on the content right edge
+                assert cursor - GRID_GUTTER == GRID_RIGHT, (page["id"], y)
+
+        # uniform vertical rhythm: 8 px between consecutive row bands
+        ordered = sorted(bands)
+        for (y, height), (next_y, _next_h) in zip(ordered, ordered[1:]):
+            assert next_y - (y + height) == GRID_ROW_GAP, (page["id"], y, next_y)
+
+
+def test_widgets_stay_inside_the_canvas_without_overlap() -> None:
+    """Zero non-container overlap and no widget outside the 1040×690 canvas."""
+    report = inspect_ws_project(FPA_EXAMPLE)
+
+    for page in report["pages"]:
+        rects = _rects(page)
+        assert min(rect[1] for rect in rects) == GRID_LEFT, page["id"]
+        assert max(rect[1] + rect[3] for rect in rects) == GRID_RIGHT, page["id"]
+        assert max(rect[2] + rect[4] for rect in rects) == GRID_BOTTOM, page["id"]
+
+        for widget_id, x, y, width, height in rects:
+            assert width > 0 and height > 0, (widget_id, "尺寸必须为正数")
+            assert x >= 0 and y >= 0, (widget_id, "坐标不得为负")
+            assert x + width <= CANVAS_WIDTH, (widget_id, "超出画布宽度")
+            assert y + height <= CANVAS_HEIGHT, (widget_id, "超出画布高度")
+
+        for index, first in enumerate(rects):
+            for second in rects[index + 1 :]:
+                assert not _overlaps(first, second), (page["id"], first[0], second[0], "控件重叠")
+
+
+def test_runner_window_shows_every_tab_without_scrolling() -> None:
+    """Fit the 1008 px content grid: the page is never wider than the window, and once the
+    window is grown to content + chrome every tab shows without scrollbars (no clipping)."""
+    app = _app()
+    window = WsRunnerWindow(load_project(FPA_EXAMPLE), simulation=True)
+    _bridge_pending_modules(window)
+    try:
+        window.resize(1073, 796)
+        window.show()
+        app.processEvents()
+
+        for index in range(len(TAB_TITLES)):
+            window.tab_widget.set_current_index(index)
+            app.processEvents()
+            scroll = window.tab_widget.pages.currentWidget()
+            surface = scroll.widget()
+
+            # the production canvas (1040×690) always fits inside the default window
+            assert surface.minimumWidth() <= CANVAS_WIDTH + 24, (index, "页面内容超出 1040 画布")
+            assert surface.minimumHeight() <= CANVAS_HEIGHT + 24, (index, "页面内容超出 690 画布")
+            assert surface.minimumWidth() <= window.width(), (index, "内容宽于默认窗口")
+            assert surface.minimumHeight() <= window.height(), (index, "内容高于默认窗口")
+
+            # grow only by the window chrome: the grid itself must then need zero scrolling
+            chrome_width = window.width() - scroll.viewport().width()
+            chrome_height = window.height() - scroll.viewport().height()
+            window.resize(surface.minimumWidth() + chrome_width, surface.minimumHeight() + chrome_height)
+            app.processEvents()
+            assert not scroll.horizontalScrollBar().isVisible(), (index, "出现水平滚动条")
+            assert not scroll.verticalScrollBar().isVisible(), (index, "出现垂直滚动条")
+            assert scroll.viewport().width() >= surface.minimumWidth()
+            assert scroll.viewport().height() >= surface.minimumHeight()
+    finally:
+        window.close()
+        app.processEvents()
+
+
 def test_three_tab_workspace_is_structurally_clean() -> None:
     """All 3 tabs present, no overlapping widgets, no broken references."""
     report = inspect_ws_project(FPA_EXAMPLE)
@@ -406,6 +536,20 @@ PREVIEW_CASES = {
 }
 
 
+def _png_gray_stats(path: Path) -> tuple[int, float]:
+    """Return ``(distinct byte values, luminance stddev)`` of a downscaled PNG snapshot."""
+    from PySide6.QtGui import QImage
+
+    image = QImage(str(path))
+    assert not image.isNull(), f"无法读取预览 PNG: {path}"
+    small = image.scaled(96, 72).convertToFormat(QImage.Format.Format_RGB32)
+    buffer = small.constBits()
+    raw = np.frombuffer(buffer, dtype=np.uint8, count=small.bytesPerLine() * small.height())
+    rows = raw.reshape(small.height(), small.bytesPerLine())[:, : small.width() * 4]
+    luminance = rows[:, 0::4].astype(np.float32)
+    return int(np.unique(raw).size), float(luminance.std())
+
+
 @pytest.mark.parametrize("page_index", sorted(PREVIEW_CASES))
 def test_render_each_tab_to_a_real_png(tmp_path: Path, page_index: int) -> None:
     case = PREVIEW_CASES[page_index]
@@ -427,3 +571,8 @@ def test_render_each_tab_to_a_real_png(tmp_path: Path, page_index: int) -> None:
     assert result["width"] > 400 and result["height"] > 300
     assert result["rendered_plot2d"] == case["plot2d"]
     assert result["rendered_plot1d"] == case["plot1d"]
+
+    # non-blank: a blank/white canvas would collapse the byte diversity and luminance spread
+    distinct, luminance_std = _png_gray_stats(output)
+    assert distinct > 32, f"tab {page_index} 预览疑似空白（仅 {distinct} 种取值）"
+    assert luminance_std > 8.0, f"tab {page_index} 预览对比度过低（std {luminance_std:.2f}）"
