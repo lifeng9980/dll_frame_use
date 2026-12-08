@@ -1162,21 +1162,39 @@ class DirectHardwareSession:
         section = self._section("capture")
         config = _resolved_section(section, self._station_dir(), _CAPTURE_PATH_KEYS)
         backend = self._capture_backend(params)
-        try:
+        def _open_capture(cfg: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
             if backend:
-                capture = factory(config, self._sdk_prefix(), backend=backend)
+                cap = factory(cfg, self._sdk_prefix(), backend=backend)
             else:
-                capture = factory(config, self._sdk_prefix())
+                cap = factory(cfg, self._sdk_prefix())
             with self._lock:
                 callback = self._frame_callback
-            setter = getattr(capture, "set_frame_callback", None)
+            setter = getattr(cap, "set_frame_callback", None)
             if callable(setter) and callback is not None:
                 setter(callback)
-            opener = getattr(capture, "open", None)
-            info = _reading_dict(opener()) if callable(opener) else {}
+            opener = getattr(cap, "open", None)
+            return cap, (_reading_dict(opener()) if callable(opener) else {})
+
+        try:
+            capture, info = _open_capture(config)
         except Exception as exc:
-            self._fx3 = None
-            raise RuntimeError(f"打开采集设备失败: {exc}") from exc
+            # If the station's pinned USB device path changed (e.g. different USB port or
+            # PID_00F9 <-> PID_00F8 after FX3 firmware re-flash), retry once with the friendly name.
+            pinned = str(config.get("name") or "")
+            fallback_name = str(params.get("name") or "FX3").strip() or "FX3"
+            if (
+                "DirectShow camera not found" in str(exc)
+                and pinned.startswith("\\\\?\\")
+                and fallback_name != pinned
+            ):
+                try:
+                    capture, info = _open_capture({**config, "name": fallback_name})
+                except Exception as retry_exc:
+                    self._fx3 = None
+                    raise RuntimeError(f"打开采集设备失败: {retry_exc}") from retry_exc
+            else:
+                self._fx3 = None
+                raise RuntimeError(f"打开采集设备失败: {exc}") from exc
         with self._lock:
             self._fx3 = capture
             self._capture_info = info
