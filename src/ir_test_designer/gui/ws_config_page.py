@@ -12,15 +12,17 @@ Blueprint evidence (``tmp/ws1000-ui-blueprint.md`` §3、§4):
 """
 from __future__ import annotations
 
+from collections.abc import Iterator, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import re
 from typing import Any, Callable
 
-from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QFont, QUndoCommand, QUndoStack
+from PySide6.QtCore import QSettings, QSize, Qt, Signal
+from PySide6.QtGui import QBrush, QColor, QFont, QUndoCommand, QUndoStack
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
@@ -42,6 +44,7 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QSplitter,
     QStackedWidget,
+    QTabWidget,
     QTableWidget,
     QTableWidgetItem,
     QTreeWidget,
@@ -405,12 +408,64 @@ def params_summary(node: FlowNodeSpec) -> str:
 
 STATION_CONFIG_NAMES: tuple[str, ...] = ("station.local.json", "station.json")
 
+#: 与 `ir_test_runner.direct_hardware.discover_local_station` 一致的向上查找层数。
+MAX_STATION_SEARCH_PARENTS = 3
 
-def discover_station_config(*search_dirs: Path | str | None) -> Path | None:
+#: 本机连接保存在 `QSettings("IR Test Platform", "local")`，绝不写入工程文件。
+SETTINGS_ORG = "IR Test Platform"
+SETTINGS_APPLICATION = "local"
+PINNED_CONNECTION_KEYS: dict[str, str] = {
+    "serial": "connections/serial",
+    "visa": "connections/visa",
+}
+
+#: “绑定连接”下拉中工位（Workbench）设备的写法：`工位:<设备或角色名>`。
+WORKBENCH_CONNECTION_PREFIX = "工位:"
+
+CONNECTION_UNBOUND = "unbound"
+CONNECTION_UNCHECKED = "unchecked"
+CONNECTION_ONLINE = "connected"
+CONNECTION_MISSING = "missing"
+
+#: 资源「连接状态」列的中文文案（缺失/未上电只提示，绝不阻断编辑或运行）。
+CONNECTION_STATE_LABELS: dict[str, str] = {
+    CONNECTION_UNBOUND: "未绑定（可选）",
+    CONNECTION_UNCHECKED: "未检查（点击「检查连接」）",
+    CONNECTION_ONLINE: "已连接",
+    CONNECTION_MISSING: "未检测到，请检查控制线或先上电",
+}
+CONNECTION_STATE_COLORS: dict[str, str] = {
+    CONNECTION_UNBOUND: "#5b6470",
+    CONNECTION_UNCHECKED: "#5b6470",
+    CONNECTION_ONLINE: "#1a7f37",
+    CONNECTION_MISSING: "#b26a00",
+}
+
+
+def _station_candidates(folder: Path, max_parents: int) -> Iterator[Path]:
+    """Yield ``station*.json`` candidates in ``folder`` and up to ``max_parents`` parents."""
+    current = folder
+    for _ in range(max_parents + 1):
+        for name in STATION_CONFIG_NAMES:
+            yield current / name
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+
+
+def discover_station_config(
+    *search_dirs: Path | str | None,
+    max_parents: int = MAX_STATION_SEARCH_PARENTS,
+) -> Path | None:
     """Locate a Workbench ``station.local.json`` without hardcoding any machine path.
 
     Search order: ``IR_STATION_CONFIG`` env var -> explicit dirs -> cwd ->
     ``Path.home()`` and its ``.ir_workbench`` / ``.ir_station`` sub dirs.
+    Explicit dirs and the cwd are searched together with up to ``max_parents``
+    parents (the same 3-level walk as
+    ``ir_test_runner.direct_hardware.discover_local_station``), so a project nested
+    below a solution root still finds the solution's ``station.local.json``.
     """
     env = os.environ.get("IR_STATION_CONFIG", "").strip()
     if env:
@@ -418,18 +473,18 @@ def discover_station_config(*search_dirs: Path | str | None) -> Path | None:
         if candidate.is_file():
             return candidate.resolve()
 
-    dirs: list[Path] = []
+    walked: list[Path] = []
     for item in search_dirs:
         if item:
-            dirs.append(Path(item))
-    dirs.append(Path.cwd())
+            walked.append(Path(item))
+    walked.append(Path.cwd())
     home = Path.home()
-    dirs.extend([home / ".ir_workbench", home / ".ir_station", home])
+    flat: list[Path] = [home / ".ir_workbench", home / ".ir_station", home]
 
     seen: set[str] = set()
-    for folder in dirs:
-        for name in STATION_CONFIG_NAMES:
-            candidate = folder / name
+    plan = [(folder, max_parents) for folder in walked] + [(folder, 0) for folder in flat]
+    for folder, parents in plan:
+        for candidate in _station_candidates(folder, parents):
             key = os.path.normcase(str(candidate))
             if key in seen:
                 continue
@@ -523,6 +578,167 @@ def enumerate_visa_resources() -> list[str]:
                 pass
     except Exception:
         return []
+
+
+# --------------------------------------------------------------------------- 本机连接池（解决方案级）
+
+def _qsettings() -> QSettings | None:
+    """Return the machine-local settings store, or ``None`` when it is unavailable."""
+    try:
+        return QSettings(SETTINGS_ORG, SETTINGS_APPLICATION)
+    except Exception:  # pragma: no cover - defensive
+        return None
+
+
+def load_pinned_connections(kind: str) -> list[str]:
+    """Read manually pinned local connection strings for ``serial`` / ``visa``."""
+    key = PINNED_CONNECTION_KEYS.get(kind)
+    settings = _qsettings() if key else None
+    if settings is None or key is None:
+        return []
+    try:
+        raw = settings.value(key, [])
+    except Exception:  # pragma: no cover - defensive
+        return []
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        values: list[Any] = [raw]
+    elif isinstance(raw, (list, tuple)):
+        values = list(raw)
+    else:
+        values = [raw]
+    return [str(item).strip() for item in values if str(item).strip()]
+
+
+def save_pinned_connections(kind: str, values: Sequence[str]) -> bool:
+    """Persist pinned local connections into ``QSettings("IR Test Platform", "local")``."""
+    key = PINNED_CONNECTION_KEYS.get(kind)
+    settings = _qsettings() if key else None
+    if settings is None or key is None:
+        return False
+    try:
+        settings.setValue(key, [str(item).strip() for item in values if str(item).strip()])
+        settings.sync()
+    except Exception:  # pragma: no cover - defensive
+        return False
+    return True
+
+
+@dataclass(frozen=True)
+class LocalConnections:
+    """Snapshot of the machine-local connection pool (solution-level hardware pool)."""
+
+    serial_ports: tuple[tuple[str, str], ...] = ()
+    visa_resources: tuple[str, ...] = ()
+    station_devices: tuple[tuple[str, str], ...] = ()  # (device_id, kind)
+    station_roles: tuple[str, ...] = ()
+    station_path: Path | None = None
+
+    @property
+    def station_names(self) -> set[str]:
+        """Workbench device ids and role names that can be bound as ``工位:<name>``."""
+        return {name for name, _kind in self.station_devices} | set(self.station_roles)
+
+
+def collect_local_connections(
+    *,
+    station_path: Path | str | None = None,
+    project_dir: Path | str | None = None,
+) -> LocalConnections:
+    """Enumerate COM ports / VISA resources / Workbench devices for local binding."""
+    ports = tuple(enumerate_serial_ports())
+    visa = tuple(enumerate_visa_resources())
+    target: Path | None
+    if station_path is not None:
+        target = Path(station_path)
+    else:
+        target = discover_station_config(project_dir)
+    devices: list[tuple[str, str]] = []
+    roles: list[str] = []
+    data: dict[str, Any] = {}
+    if target is not None:
+        try:
+            data = load_station_config(target)
+        except Exception:
+            data = {}
+    raw_devices = data.get("devices") if isinstance(data, dict) else None
+    if isinstance(raw_devices, dict):
+        for device_id, info in raw_devices.items():
+            kind = str(info.get("kind") or "") if isinstance(info, dict) else ""
+            devices.append((str(device_id), kind))
+    raw_roles = data.get("roles") if isinstance(data, dict) else None
+    if isinstance(raw_roles, dict):
+        roles = [str(name) for name in raw_roles]
+    return LocalConnections(
+        serial_ports=ports,
+        visa_resources=visa,
+        station_devices=tuple(devices),
+        station_roles=tuple(roles),
+        station_path=target,
+    )
+
+
+def normalize_serial_address(value: str) -> str:
+    """Map ``COM3`` / ``ASRL3::INSTR`` onto ``COM3`` (empty when not a serial address)."""
+    text = (value or "").strip().upper()
+    match = re.fullmatch(r"COM(\d+)", text) or re.fullmatch(r"ASRL(\d+)::INSTR", text)
+    return f"COM{match.group(1)}" if match else ""
+
+
+def connection_state(address: str, connections: LocalConnections) -> tuple[str, str]:
+    """Classify one bound address as 已连接 / 未检测到 / 未绑定 (never raises).
+
+    Only decorates the status column: a missing device never blocks editing,
+    saving or running.
+    """
+    text = (address or "").strip()
+    if not text:
+        return CONNECTION_UNBOUND, CONNECTION_STATE_LABELS[CONNECTION_UNBOUND]
+
+    if text.startswith(WORKBENCH_CONNECTION_PREFIX):
+        name = text[len(WORKBENCH_CONNECTION_PREFIX):].strip()
+        if name and name in connections.station_names:
+            return CONNECTION_ONLINE, CONNECTION_STATE_LABELS[CONNECTION_ONLINE]
+        return CONNECTION_MISSING, CONNECTION_STATE_LABELS[CONNECTION_MISSING]
+
+    serial = normalize_serial_address(text)
+    if serial:
+        live = {normalize_serial_address(device) for device, _desc in connections.serial_ports}
+        if serial in live:
+            return CONNECTION_ONLINE, CONNECTION_STATE_LABELS[CONNECTION_ONLINE]
+        return CONNECTION_MISSING, CONNECTION_STATE_LABELS[CONNECTION_MISSING]
+
+    upper = text.upper()
+    visa = {item.strip().upper() for item in connections.visa_resources if item.strip()}
+    if upper in visa:
+        return CONNECTION_ONLINE, CONNECTION_STATE_LABELS[CONNECTION_ONLINE]
+    if "::" in upper:
+        return CONNECTION_MISSING, CONNECTION_STATE_LABELS[CONNECTION_MISSING]
+
+    lowered = text.lower()
+    for device_id, kind in connections.station_devices:
+        if lowered == device_id.lower() or (kind and lowered == kind.lower()):
+            return CONNECTION_ONLINE, CONNECTION_STATE_LABELS[CONNECTION_ONLINE]
+    return CONNECTION_MISSING, CONNECTION_STATE_LABELS[CONNECTION_MISSING]
+
+
+def local_connection_options(connections: LocalConnections, *extra: str) -> list[str]:
+    """Bindable connection strings: live COM ports, VISA resources, 工位 devices, pinned extras."""
+    options: list[str] = [device for device, _desc in connections.serial_ports]
+    options.extend(connections.visa_resources)
+    for device_id, _kind in connections.station_devices:
+        options.append(f"{WORKBENCH_CONNECTION_PREFIX}{device_id}")
+    options.extend(str(item) for item in extra if str(item))
+    unique: list[str] = []
+    seen: set[str] = set()
+    for option in options:
+        key = option.strip()
+        if not key or key.lower() in seen:
+            continue
+        seen.add(key.lower())
+        unique.append(key)
+    return unique
 
 
 # --------------------------------------------------------------------------- 小部件
@@ -880,16 +1096,25 @@ class BasicCfgPage(QWidget):
 # --------------------------------------------------------------------------- 子页：通信配置
 
 class CommCfgPage(QWidget):
-    """`CommCfgWidget`: 本机工位配置（一键导入 station.local.json + 实时枚举串口/VISA）。"""
+    """`CommCfgWidget`: 解决方案级本机硬件池（串口 / VISA / 本机工位三类分页）。
+
+    本机连接只保存在 ``QSettings("IR Test Platform", "local")``，不写入工程文件；
+    工程侧“资源管理”仅引用这里的连接串。
+    """
 
     modified = Signal()
     station_config_changed = Signal(object)  # Path | None
+
+    SERIAL_TAB = "serial"
+    VISA_TAB = "visa"
 
     def __init__(self, project: ProjectSpec | None = None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._project = project
         self._project_dir: Path | None = None
         self._station_path: Path | None = None
+        self._pinned: dict[str, list[str]] = {self.SERIAL_TAB: [], self.VISA_TAB: []}
+        self._syncing = False
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(12, 12, 12, 12)
@@ -902,40 +1127,129 @@ class CommCfgPage(QWidget):
         lay.addWidget(title)
         lay.addWidget(
             _hint(
-                "本机工位配置只保存本机串口与 VISA 地址：自动发现并一键导入 Workbench 的 "
-                "station.local.json，本机值不写入工程文件。",
+                "通信配置是解决方案级的本机硬件池：串口与 VISA 地址只保存在本机 "
+                "QSettings(\"IR Test Platform\", \"local\")，不写入工程文件；"
+                "工程“资源管理”只引用这里的连接串。",
                 self,
             )
         )
 
-        btn_row = QHBoxLayout()
-        btn_row.setSpacing(6)
+        top = QHBoxLayout()
+        top.setSpacing(6)
         self.btn_refresh = QPushButton("刷新本机枚举", self)
-        self.btn_refresh.setToolTip("重新枚举本机 COM 口与 VISA 地址")
-        self.btn_import = QPushButton("一键导入 station.local.json", self)
+        self.btn_refresh.setToolTip("重新枚举本机 COM 口、VISA 地址与本机工位")
+        top.addWidget(self.btn_refresh)
+        top.addStretch(1)
+        lay.addLayout(top)
+
+        self.tabs = QTabWidget(self)
+        self.tabs.setObjectName("CommCfgTabs")
+        self.connection_tables: dict[str, QTableWidget] = {}
+        self.connection_combos: dict[str, QComboBox] = {}
+
+        self.tabs.addTab(
+            self._build_connection_tab(
+                self.SERIAL_TAB,
+                "COM 口：可从本机枚举中选择，也可直接输入自定义连接串（如 COM9）。",
+            ),
+            "串口设备（COM）",
+        )
+        self.tabs.addTab(
+            self._build_connection_tab(
+                self.VISA_TAB,
+                "VISA 资源：未安装 pyvisa 时仅显示已固定的自定义连接串。",
+            ),
+            "VISA 仪器",
+        )
+        self.tabs.addTab(self._build_workbench_tab(), "本机工位（Workbench）")
+        lay.addWidget(self.tabs, 1)
+
+        lay.addWidget(
+            _hint("固定连接写入本机 QSettings；换机或未插入设备时只影响本机可用性，不阻断工程编辑与运行。", self)
+        )
+
+        self.btn_refresh.clicked.connect(self.refresh)
+        self.reload_pinned()
+        self.refresh()
+
+    # ------------------------------------------------------------------ 构建
+    def _build_connection_tab(self, kind: str, hint: str) -> QWidget:
+        host = QWidget(self)
+        vl = QVBoxLayout(host)
+        vl.setContentsMargins(8, 8, 8, 8)
+        vl.setSpacing(6)
+        vl.addWidget(_hint(hint, host))
+
+        table = QTableWidget(0, 3, host)
+        table.setObjectName("CommConnectionTable")
+        table.setHorizontalHeaderLabels(["连接", "说明", "来源"])
+        table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.verticalHeader().setVisible(False)
+        vl.addWidget(table, 1)
+        self.connection_tables[kind] = table
+
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        row.addWidget(QLabel("连接串", host))
+        combo = QComboBox(host)
+        combo.setObjectName("CommConnectionCombo")
+        combo.setEditable(True)
+        combo.setMinimumWidth(240)
+        combo.setToolTip("可从本机枚举中选择，也可直接输入自定义连接串")
+        row.addWidget(combo, 1)
+        btn_pin = QPushButton("固定连接", host)
+        btn_pin.setToolTip("把当前连接串固定到本机 QSettings，下次启动仍可用")
+        btn_unpin = QPushButton("取消固定", host)
+        btn_unpin.setToolTip("从本机 QSettings 移除当前连接串")
+        row.addWidget(btn_pin)
+        row.addWidget(btn_unpin)
+        vl.addLayout(row)
+        self.connection_combos[kind] = combo
+        btn_pin.clicked.connect(lambda _checked=False, k=kind: self.pin_connection(k))
+        btn_unpin.clicked.connect(lambda _checked=False, k=kind: self.unpin_connection(k))
+        return host
+
+    def _build_workbench_tab(self) -> QWidget:
+        host = QWidget(self)
+        vl = QVBoxLayout(host)
+        vl.setContentsMargins(8, 8, 8, 8)
+        vl.setSpacing(6)
+        vl.addWidget(
+            _hint(
+                "本机工位配置（station.local.json）从工程目录向上 3 级自动发现，"
+                "与 ir_test_runner 的本机工位发现规则一致。",
+                host,
+            )
+        )
+
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        self.btn_import = QPushButton("一键导入 station.local.json", host)
         self.btn_import.setToolTip("导入自动发现（或手动选择）的本机工位配置文件")
-        self.btn_pick = QPushButton("选择文件…", self)
-        btn_row.addWidget(self.btn_refresh)
-        btn_row.addWidget(self.btn_import)
-        btn_row.addWidget(self.btn_pick)
-        btn_row.addStretch(1)
-        lay.addLayout(btn_row)
+        self.btn_pick = QPushButton("选择文件…", host)
+        row.addWidget(self.btn_import)
+        row.addWidget(self.btn_pick)
+        row.addStretch(1)
+        vl.addLayout(row)
 
-        self.path_label = QLabel("station.local.json：未找到", self)
-        lay.addWidget(self.path_label)
+        self.path_label = QLabel("station.local.json：未找到", host)
+        self.path_label.setWordWrap(True)
+        vl.addWidget(self.path_label)
 
-        self.report_box = QPlainTextEdit(self)
+        self.report_box = QPlainTextEdit(host)
         self.report_box.setReadOnly(True)
         mono = QFont("Consolas")
         mono.setStyleHint(QFont.StyleHint.Monospace)
         self.report_box.setFont(mono)
-        lay.addWidget(self.report_box, 1)
+        vl.addWidget(self.report_box, 1)
 
-        self.btn_refresh.clicked.connect(self.refresh)
         self.btn_import.clicked.connect(lambda: self.import_station_config())
         self.btn_pick.clicked.connect(self._pick_station_config)
-
-        self.refresh()
+        return host
 
     # ------------------------------------------------------------------ API
     @property
@@ -948,9 +1262,22 @@ class CommCfgPage(QWidget):
     def set_project_dir(self, project_dir: Path | str | None) -> None:
         self._project_dir = Path(project_dir) if project_dir else None
         self._resolve_station_path()
+        self._refresh_workbench()
+
+    def reload_pinned(self) -> list[str]:
+        """Reload pinned connection strings from ``QSettings``."""
+        self._pinned[self.SERIAL_TAB] = load_pinned_connections(self.SERIAL_TAB)
+        self._pinned[self.VISA_TAB] = load_pinned_connections(self.VISA_TAB)
+        return self._pinned[self.SERIAL_TAB] + self._pinned[self.VISA_TAB]
+
+    def connection_options(self) -> list[str]:
+        """All bindable connection strings for the project resource bindings."""
+        connections = collect_local_connections(station_path=self._station_path, project_dir=self._project_dir)
+        extra = self._pinned[self.SERIAL_TAB] + self._pinned[self.VISA_TAB]
+        return local_connection_options(connections, *extra)
 
     def _resolve_station_path(self) -> Path | None:
-        found = discover_station_config(self._project_dir, Path.cwd())
+        found = discover_station_config(self._project_dir)
         self._station_path = found
         self.path_label.setText(
             f"station.local.json：{found}" if found else "station.local.json：未找到（可手动选择文件）"
@@ -959,27 +1286,120 @@ class CommCfgPage(QWidget):
         return found
 
     def refresh(self) -> None:
-        lines: list[str] = []
-        lines.append("本机串口（COM）：")
+        """Re-enumerate COM / VISA and re-read the discoverable station profile."""
         ports = enumerate_serial_ports()
-        if ports:
-            for device, desc in ports:
-                lines.append(f"  {device}  {desc or '（无描述）'}")
-        else:
-            lines.append("  （未枚举到串口）")
+        visa = enumerate_visa_resources()
+        self._fill_connection_table(
+            self.SERIAL_TAB,
+            [(device, desc or "（无描述）", "本机枚举") for device, desc in ports],
+            self._pinned[self.SERIAL_TAB],
+        )
+        self._fill_connection_table(
+            self.VISA_TAB,
+            [(resource, "VISA 资源", "本机枚举") for resource in visa],
+            self._pinned[self.VISA_TAB],
+        )
+        self._fill_connection_combo(
+            self.SERIAL_TAB,
+            [device for device, _desc in ports] + self._pinned[self.SERIAL_TAB],
+        )
+        self._fill_connection_combo(
+            self.VISA_TAB,
+            list(visa) + self._pinned[self.VISA_TAB],
+        )
+        self._resolve_station_path()
+        self._refresh_workbench()
 
-        lines.append("")
-        lines.append("VISA 地址：")
-        visares = enumerate_visa_resources()
-        if visares:
-            for res in visares:
-                lines.append(f"  {res}")
-        else:
-            lines.append("  （未枚举到 VISA 地址；未安装 pyvisa 时仅显示本机串口）")
+    def _fill_connection_table(
+        self,
+        kind: str,
+        rows: Sequence[tuple[str, str, str]],
+        pinned: Sequence[str],
+    ) -> None:
+        table = self.connection_tables.get(kind)
+        if table is None:
+            return
+        seen: set[str] = set()
+        table.setRowCount(0)
 
-        lines.append("")
-        found = self._resolve_station_path()
-        if found is not None:
+        def add(value: str, description: str, source: str) -> None:
+            key = value.strip().lower()
+            if not key or key in seen:
+                return
+            seen.add(key)
+            row = table.rowCount()
+            table.insertRow(row)
+            table.setItem(row, 0, QTableWidgetItem(value))
+            table.setItem(row, 1, QTableWidgetItem(description))
+            table.setItem(row, 2, QTableWidgetItem(source))
+
+        for value, description, source in rows:
+            add(value, description, source)
+        for value in pinned:
+            add(str(value).strip(), "手工固定（本机 QSettings）", "已固定")
+
+    def _fill_connection_combo(self, kind: str, values: Sequence[str]) -> None:
+        combo = self.connection_combos.get(kind)
+        if combo is None:
+            return
+        current = combo.currentText().strip()
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem("")
+        seen: set[str] = set()
+        for value in values:
+            text = str(value).strip()
+            if not text or text.lower() in seen:
+                continue
+            seen.add(text.lower())
+            combo.addItem(text)
+        if current and combo.findText(current) < 0:
+            combo.addItem(current)
+        combo.setCurrentText(current)
+        combo.blockSignals(False)
+
+    def pin_connection(self, kind: str = SERIAL_TAB) -> bool:
+        """Pin the current connection string into ``QSettings``."""
+        combo = self.connection_combos.get(kind)
+        if combo is None:
+            return False
+        value = combo.currentText().strip()
+        if not value:
+            return False
+        values = list(self._pinned.get(kind, []))
+        if value not in values:
+            values.append(value)
+        self._pinned[kind] = values
+        save_pinned_connections(kind, values)
+        self.refresh()
+        self.modified.emit()
+        return True
+
+    def unpin_connection(self, kind: str = SERIAL_TAB) -> bool:
+        """Remove the current connection string from ``QSettings``."""
+        combo = self.connection_combos.get(kind)
+        if combo is None:
+            return False
+        value = combo.currentText().strip()
+        current_values = list(self._pinned.get(kind, []))
+        values = [item for item in current_values if item != value]
+        removed = len(values) != len(current_values)
+        self._pinned[kind] = values
+        if removed:
+            save_pinned_connections(kind, values)
+            self.refresh()
+            self.modified.emit()
+        return removed
+
+    def _refresh_workbench(self) -> None:
+        box = getattr(self, "report_box", None)
+        if box is None:
+            return
+        lines: list[str] = []
+        found = self._station_path
+        if found is None:
+            lines.append("station.local.json：未自动发现（已在工程目录向上 3 级查找，可手动选择文件）")
+        else:
             try:
                 data = load_station_config(found)
             except Exception as exc:
@@ -987,10 +1407,9 @@ class CommCfgPage(QWidget):
             else:
                 lines.append(f"station.local.json：{found}")
                 lines.extend(describe_station_config(data))
-        else:
-            lines.append("station.local.json：未自动发现")
-
-        self.report_box.setPlainText("\n".join(lines))
+                lines.append("")
+                lines.append(f"“绑定连接”的工位项写作：{WORKBENCH_CONNECTION_PREFIX}<设备或角色名>")
+        box.setPlainText("\n".join(lines))
 
     def _pick_station_config(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -1003,7 +1422,7 @@ class CommCfgPage(QWidget):
             self.import_station_config(Path(path))
 
     def import_station_config(self, path: Path | str | None = None) -> bool:
-        target = Path(path) if path else (self._station_path or discover_station_config(self._project_dir, Path.cwd()))
+        target = Path(path) if path else (self._station_path or discover_station_config(self._project_dir))
         if target is None:
             QMessageBox.information(
                 self,
@@ -1288,15 +1707,34 @@ class VariablePage(QWidget):
 # --------------------------------------------------------------------------- 子页：资源管理
 
 class ResourcePage(QWidget):
-    """`ProcessResCfgWidget`: 2 列（仪器名称 / 类别），默认 6 项中文逻辑仪器。"""
+    """`ProcessResCfgWidget`: 仪器名称 / 类别 / 绑定连接 / 连接状态 四列表。
+
+    ``绑定连接`` 从本机硬件池（COM / VISA / 工位）取值，写入
+    ``ResourceSpec.params["address"]``（不改 ``core/project.py``）；
+    「检查连接」只做本机校验提示，绝不阻断编辑、保存或运行。
+    """
 
     modified = Signal()
     save_requested = Signal()
+
+    TABLE_HEADERS: tuple[str, ...] = (
+        "仪器名称",
+        "类别",
+        "绑定连接（串口/VISA/采集卡）",
+        "连接状态",
+    )
 
     def __init__(self, project: ProjectSpec | None = None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._project = project
         self._syncing = False
+        self._project_dir: Path | None = None
+        self._station_path: Path | None = None
+        self._connections = LocalConnections()
+        self._address_options: list[str] = []
+        self._options_loaded = False
+        self._status_by_resource: dict[str, str] = {}
+        self.last_check_results: list[tuple[str, str]] = []
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(12, 12, 12, 12)
@@ -1307,12 +1745,23 @@ class ResourcePage(QWidget):
         f.setBold(True)
         title.setFont(f)
         lay.addWidget(title)
-        lay.addWidget(_hint("逻辑仪器只声明角色与类别；具体串口/VISA 地址在“通信配置”按本机导入。", self))
+        lay.addWidget(
+            _hint(
+                "逻辑仪器只声明角色与类别；「绑定连接」从通信配置的本机硬件池"
+                "（串口 / VISA / 工位采集卡）中选择。本机没有对应设备时只在状态列提示，"
+                "不影响编辑与运行。",
+                self,
+            )
+        )
 
-        self.table = QTableWidget(0, 2, self)
-        self.table.setHorizontalHeaderLabels(["仪器名称", "类别"])
-        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self.table = QTableWidget(0, 4, self)
+        self.table.setObjectName("ResourceTable")
+        self.table.setHorizontalHeaderLabels(list(self.TABLE_HEADERS))
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.verticalHeader().setVisible(False)
         lay.addWidget(self.table, 1)
@@ -1321,15 +1770,21 @@ class ResourcePage(QWidget):
         btn_row.setSpacing(6)
         self.btn_add = QPushButton("添加仪器", self)
         self.btn_delete = QPushButton("删除仪器", self)
+        self.btn_check = QPushButton("检查连接", self)
+        self.btn_check.setToolTip(
+            "对照本机 COM / VISA / 工位枚举标记连接状态（只提示，不阻断编辑或运行）"
+        )
         self.btn_save = QPushButton("保存", self)
         btn_row.addWidget(self.btn_add)
         btn_row.addWidget(self.btn_delete)
+        btn_row.addWidget(self.btn_check)
         btn_row.addStretch(1)
         btn_row.addWidget(self.btn_save)
         lay.addLayout(btn_row)
 
         self.btn_add.clicked.connect(self.add_resource)
         self.btn_delete.clicked.connect(self.delete_resource)
+        self.btn_check.clicked.connect(self.check_connections)
         self.btn_save.clicked.connect(self.save_requested.emit)
         self.table.itemChanged.connect(self._on_item_changed)
 
@@ -1345,7 +1800,30 @@ class ResourcePage(QWidget):
                     present.add(kind)
         self.rebuild()
 
+    def set_project_dir(self, project_dir: Path | str | None) -> None:
+        self._project_dir = Path(project_dir) if project_dir else None
+        self._station_path = None
+
+    def set_station_path(self, station_path: Path | str | None) -> None:
+        self._station_path = Path(station_path) if station_path else None
+
+    def showEvent(self, event: Any) -> None:  # noqa: D102 - Qt override
+        super().showEvent(event)
+        if not self._options_loaded:
+            self.refresh_address_options()
+
+    @staticmethod
+    def resource_address(resource: ResourceSpec | None) -> str:
+        """Read the bound connection string from ``ResourceSpec.params["address"]``."""
+        if resource is None:
+            return ""
+        params = resource.params if isinstance(resource.params, dict) else {}
+        return str(params.get("address") or "").strip()
+
     def rebuild(self) -> None:
+        if not self._options_loaded:
+            # 首次建表时采集一次本机硬件池（COM / VISA / 工位）作为绑定连接候选项。
+            self.refresh_address_options()
         self._syncing = True
         self.table.setRowCount(0)
         project = self._project
@@ -1353,14 +1831,27 @@ class ResourcePage(QWidget):
             for res in project.resources:
                 row = self.table.rowCount()
                 self.table.insertRow(row)
+
                 name_item = QTableWidgetItem(res.name)
                 name_item.setData(Qt.ItemDataRole.UserRole, res.id)
                 self.table.setItem(row, 0, name_item)
+
+                kind_combo = QComboBox(self.table)
+                kind_combo.addItems([cn for _kind, cn in RESOURCE_KIND_LABELS])
+                kind_combo.setCurrentText(RESOURCE_KIND_TO_CN.get(res.kind, "串口设备"))
+                kind_combo.currentTextChanged.connect(lambda text, r=row: self._on_kind_changed(r, text))
+                self.table.setCellWidget(row, 1, kind_combo)
+
+                address = self.resource_address(res)
                 combo = QComboBox(self.table)
-                combo.addItems([cn for _kind, cn in RESOURCE_KIND_LABELS])
-                combo.setCurrentText(RESOURCE_KIND_TO_CN.get(res.kind, "串口设备"))
-                combo.currentTextChanged.connect(lambda text, r=row: self._on_kind_changed(r, text))
-                self.table.setCellWidget(row, 1, combo)
+                combo.setObjectName("resourceAddressCombo")
+                combo.setEditable(True)
+                combo.setToolTip("从本机 COM / VISA / 工位连接中选择，或直接输入自定义连接串")
+                self._fill_address_combo(combo, address)
+                combo.currentTextChanged.connect(lambda text, r=row: self._on_address_changed(r, text))
+                self.table.setCellWidget(row, 2, combo)
+
+                self.table.setItem(row, 3, self._status_item(res.id, address))
         self._syncing = False
 
     def _spec_at(self, row: int) -> ResourceSpec | None:
@@ -1370,6 +1861,107 @@ class ResourcePage(QWidget):
         ident = item.data(Qt.ItemDataRole.UserRole)
         return next((r for r in self._project.resources if r.id == ident), None)
 
+    # ------------------------------------------------------------------ 绑定连接
+    def _fill_address_combo(self, combo: QComboBox, current: str) -> None:
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem("")
+        for option in self._address_options:
+            combo.addItem(option)
+        text = (current or "").strip()
+        if text and combo.findText(text) < 0:
+            combo.addItem(text)
+        combo.setCurrentText(text)
+        combo.blockSignals(False)
+
+    def refresh_address_options(self) -> list[str]:
+        """Re-enumerate the local hardware pool and refresh every 绑定连接 combo."""
+        try:
+            connections = collect_local_connections(
+                station_path=self._station_path, project_dir=self._project_dir
+            )
+        except Exception:  # pragma: no cover - defensive
+            connections = LocalConnections()
+        self._connections = connections
+        if self._station_path is None:
+            self._station_path = connections.station_path
+        pinned = load_pinned_connections("serial") + load_pinned_connections("visa")
+        self._address_options = local_connection_options(connections, *pinned)
+        self._options_loaded = True
+        for row in range(self.table.rowCount()):
+            combo = self.table.cellWidget(row, 2)
+            if isinstance(combo, QComboBox):
+                self._fill_address_combo(combo, combo.currentText())
+        return self._address_options
+
+    def _on_address_changed(self, row: int, text: str) -> None:
+        if self._syncing:
+            return
+        spec = self._spec_at(row)
+        if spec is None:
+            return
+        value = (text or "").strip()
+        params = spec.params if isinstance(spec.params, dict) else {}
+        if value:
+            params["address"] = value
+        else:
+            params.pop("address", None)
+        spec.params = params
+        self._status_by_resource.pop(spec.id, None)
+        self._set_status_cell(
+            row,
+            CONNECTION_UNCHECKED if value else CONNECTION_UNBOUND,
+        )
+        self.modified.emit()
+
+    # ------------------------------------------------------------------ 连接状态
+    def _status_item(self, resource_id: str, address: str) -> QTableWidgetItem:
+        state = self._status_by_resource.get(resource_id)
+        if state not in CONNECTION_STATE_LABELS:
+            state = CONNECTION_UNCHECKED if address else CONNECTION_UNBOUND
+        item = QTableWidgetItem(CONNECTION_STATE_LABELS[state])
+        item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+        item.setForeground(QBrush(QColor(CONNECTION_STATE_COLORS[state])))
+        item.setToolTip("点击「检查连接」对照本机枚举；状态只作提示，不阻断编辑与运行。")
+        return item
+
+    def _set_status_cell(self, row: int, state: str) -> None:
+        item = self.table.item(row, 3)
+        if item is None:
+            item = QTableWidgetItem()
+            item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            self.table.setItem(row, 3, item)
+        previous = self._syncing
+        self._syncing = True
+        item.setText(CONNECTION_STATE_LABELS.get(state, ""))
+        item.setForeground(QBrush(QColor(CONNECTION_STATE_COLORS.get(state, "#5b6470"))))
+        item.setToolTip("点击「检查连接」对照本机枚举；状态只作提示，不阻断编辑与运行。")
+        self._syncing = previous
+
+    def check_connections(self) -> list[tuple[str, str]]:
+        """Mark each bound address as 已连接 / 未检测到；returns ``[(address, state), ...]``.
+
+        Purely advisory: no dialog, no modal block, no disabling of editing or running.
+        """
+        self.refresh_address_options()
+        results: list[tuple[str, str]] = []
+        previous = self._syncing
+        self._syncing = True
+        try:
+            for row in range(self.table.rowCount()):
+                spec = self._spec_at(row)
+                address = self.resource_address(spec)
+                state, _label = connection_state(address, self._connections)
+                if spec is not None:
+                    self._status_by_resource[spec.id] = state
+                self._set_status_cell(row, state)
+                results.append((address, state))
+        finally:
+            self._syncing = previous
+        self.last_check_results = results
+        return results
+
+    # ------------------------------------------------------------------ 增删改
     def add_resource(self) -> None:
         if self._project is None:
             return
@@ -1383,6 +1975,7 @@ class ResourcePage(QWidget):
         if spec is None or self._project is None:
             return
         self._project.resources = [r for r in self._project.resources if r.id != spec.id]
+        self._status_by_resource.pop(spec.id, None)
         self.rebuild()
         self.modified.emit()
 
@@ -2026,12 +2619,18 @@ class ProcessOrchPage(QWidget):
 
 # --------------------------------------------------------------------------- 配置页容器
 
+#: 左树 item 数据角色：子页 key（``basic``/``comm``/…）与所属工程 ID。
+TREE_KEY_ROLE = Qt.ItemDataRole.UserRole
+TREE_PROJECT_ROLE = int(Qt.ItemDataRole.UserRole) + 1
+
+
 class WsConfigPage(QWidget):
     """`ConfigWidget`: 顶部 24px 标题条 + 左 `ConfigTree` + 右缓存子页栈。"""
 
     modified = Signal()
     save_requested = Signal()
     new_project_requested = Signal()
+    project_selected = Signal(str)  # project_id
     import_project_requested = Signal()
     edit_flow_tree_requested = Signal()
     station_config_changed = Signal(object)
@@ -2061,6 +2660,8 @@ class WsConfigPage(QWidget):
         self._project_dir: Path | None = None
         self._pages: dict[str, QWidget] = {}
         self._current_key = "basic"
+        self._solution: Any | None = None
+        self._active_project_id = str(getattr(project, "project_id", "") or "")
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -2119,21 +2720,51 @@ class WsConfigPage(QWidget):
             self.tree.setCurrentItem(first)
 
     # ------------------------------------------------------------------ 左树
+    @staticmethod
+    def _projects_of(solution: Any) -> list[ProjectSpec]:
+        """Duck-typed ``solution.projects`` reader (list / tuple / dict / None)."""
+        raw = getattr(solution, "projects", None)
+        if isinstance(raw, dict):
+            candidates = list(raw.values())
+        elif isinstance(raw, (list, tuple)):
+            candidates = list(raw)
+        else:
+            return []
+        return [item for item in candidates if hasattr(item, "project_id")]
+
+    def _tree_projects(self) -> list[ProjectSpec]:
+        if self._solution is not None:
+            projects = self._projects_of(self._solution)
+            if projects:
+                return projects
+        return [self._project] if self._project is not None else []
+
     def _build_tree(self) -> None:
+        """Rebuild ``ConfigTree``: 解决方案(基础配置/通信配置) + one subtree per project."""
         self.tree.clear()
 
-        def group(parent: QTreeWidgetItem | None, title: str) -> QTreeWidgetItem:
+        def group(parent: QTreeWidgetItem | None, title: str, project_id: str = "") -> QTreeWidgetItem:
             item = QTreeWidgetItem([title])
             if parent is None:
                 self.tree.addTopLevelItem(item)
             else:
                 parent.addChild(item)
+            if project_id:
+                item.setData(0, TREE_PROJECT_ROLE, project_id)
             item.setExpanded(True)
             return item
 
-        def leaf(parent: QTreeWidgetItem, title: str, key: str, icon: str) -> QTreeWidgetItem:
+        def leaf(
+            parent: QTreeWidgetItem,
+            title: str,
+            key: str,
+            icon: str,
+            project_id: str = "",
+        ) -> QTreeWidgetItem:
             item = QTreeWidgetItem([title])
-            item.setData(0, Qt.ItemDataRole.UserRole, key)
+            item.setData(0, TREE_KEY_ROLE, key)
+            if project_id:
+                item.setData(0, TREE_PROJECT_ROLE, project_id)
             item.setIcon(0, load_ws_icon(icon, 16, chip=False))
             parent.addChild(item)
             return item
@@ -2142,26 +2773,50 @@ class WsConfigPage(QWidget):
         leaf(solution, "基础配置", "basic", "config")
         leaf(solution, "通信配置", "comm", "comm")
 
-        project_group = group(None, "工程")
-        process = group(project_group, "流程")
-        leaf(process, "流程管理", "proc_manage", "flow")
-        leaf(process, "流程编排", "proc_orch", "loop")
-        leaf(project_group, "变量管理", "variables", "variable")
-        leaf(project_group, "资源管理", "resources", "resource")
-        leaf(project_group, "Python 脚本", "scripts", "script")
+        for project in self._tree_projects():
+            project_id = str(getattr(project, "project_id", "") or "")
+            node = group(None, str(getattr(project, "name", "") or "未命名工程"), project_id)
+            node.setToolTip(0, f"工程 {project_id}" if project_id else "工程")
+            process = group(node, "流程", project_id)
+            leaf(process, "流程管理", "proc_manage", "flow", project_id)
+            leaf(process, "流程编排", "proc_orch", "loop", project_id)
+            leaf(node, "变量管理", "variables", "variable", project_id)
+            leaf(node, "资源管理", "resources", "resource", project_id)
+            leaf(node, "Python 脚本", "scripts", "script", project_id)
+        self._refresh_tree_active()
 
-    def _item_for_key(self, key: str) -> QTreeWidgetItem | None:
-        found: list[QTreeWidgetItem] = []
+    def _refresh_tree_active(self) -> None:
+        """Bold the active project node and expand it (others collapse when multi-project)."""
+        multi = len(self._tree_projects()) > 1
+        for index in range(self.tree.topLevelItemCount()):
+            item = self.tree.topLevelItem(index)
+            project_id = str(item.data(0, TREE_PROJECT_ROLE) or "")
+            if not project_id:
+                continue
+            is_active = bool(self._active_project_id) and project_id == self._active_project_id
+            font = item.font(0)
+            font.setBold(is_active)
+            item.setFont(0, font)
+            item.setExpanded(is_active or not multi)
+
+    def _item_for_key(self, key: str, project_id: str | None = None) -> QTreeWidgetItem | None:
+        exact: QTreeWidgetItem | None = None
+        fallback: QTreeWidgetItem | None = None
 
         def walk(item: QTreeWidgetItem) -> None:
-            if item.data(0, Qt.ItemDataRole.UserRole) == key:
-                found.append(item)
-            for i in range(item.childCount()):
-                walk(item.child(i))
+            nonlocal exact, fallback
+            if item.data(0, TREE_KEY_ROLE) == key:
+                pid = str(item.data(0, TREE_PROJECT_ROLE) or "")
+                if pid and pid == project_id:
+                    exact = exact or item
+                else:
+                    fallback = fallback or item
+            for index in range(item.childCount()):
+                walk(item.child(index))
 
-        for i in range(self.tree.topLevelItemCount()):
-            walk(self.tree.topLevelItem(i))
-        return found[0] if found else None
+        for index in range(self.tree.topLevelItemCount()):
+            walk(self.tree.topLevelItem(index))
+        return exact or fallback
 
     # ------------------------------------------------------------------ 子页
     def _page(self, key: str) -> QWidget:
@@ -2199,6 +2854,7 @@ class WsConfigPage(QWidget):
             resources = ResourcePage(self._project, self.stack)
             resources.modified.connect(self.modified.emit)
             resources.save_requested.connect(self.save_requested.emit)
+            resources.set_project_dir(self._project_dir)
             page = resources
         elif key == "scripts":
             scripts = ScriptsPage(self._project, self.stack)
@@ -2215,9 +2871,13 @@ class WsConfigPage(QWidget):
     def _on_current_changed(self, current: QTreeWidgetItem | None, _prev: QTreeWidgetItem | None) -> None:
         if current is None:
             return
-        key = current.data(0, Qt.ItemDataRole.UserRole)
+        key = current.data(0, TREE_KEY_ROLE)
         if not key:
             return
+        project_id = str(current.data(0, TREE_PROJECT_ROLE) or "")
+        if project_id and project_id != self._active_project_id:
+            # 只发信号，由主窗口切换工程后再刷新子页：避免编辑落到未激活的工程。
+            self.project_selected.emit(project_id)
         self.select_page(str(key))
 
     def _open_selected_flow_in_orch(self) -> None:
@@ -2240,26 +2900,74 @@ class WsConfigPage(QWidget):
             setter(self._project)
         self._current_key = key
         self.stack.setCurrentWidget(page)
-        item = self._item_for_key(key)
-        if item is not None and self.tree.currentItem() is not item:
+        item = self._item_for_key(key, self._active_project_id)
+        current = self.tree.currentItem()
+        current_key = str(current.data(0, TREE_KEY_ROLE) or "") if current is not None else ""
+        if item is not None and (current is None or current_key != key):
+            # 仅当左树当前项与目标页不一致时同步选中，避免多工程下把选中跳回别的工程。
             self.tree.blockSignals(True)
             self.tree.setCurrentItem(item)
             self.tree.blockSignals(False)
         return page
 
     # ------------------------------------------------------------------ 工程同步
+    def set_solution(self, solution: Any) -> None:
+        """Rebuild the left tree from a duck-typed solution.
+
+        Reads ``solution.projects`` and ``solution.active_project_id``; one
+        expandable subtree is rendered per project. ``set_project(project)`` keeps
+        working for single-project callers.
+        """
+        projects = self._projects_of(solution) if solution is not None else []
+        self._solution = solution if projects else None
+        active_id = str(getattr(solution, "active_project_id", "") or "") if solution is not None else ""
+        active = next((item for item in projects if str(item.project_id) == active_id), None)
+        if active is None and projects:
+            active = projects[0]
+            active_id = str(active.project_id)
+        if active is not None:
+            self._project = active
+            self._active_project_id = active_id
+        elif self._project is not None:
+            self._active_project_id = str(getattr(self._project, "project_id", "") or "")
+        self._build_tree()
+        for page in self._pages.values():
+            setter: Callable[[ProjectSpec | None], None] | None = getattr(page, "set_project", None)
+            if setter is not None:
+                setter(self._project)
+        self.select_page(self._current_key)
+
     def set_project(self, project: ProjectSpec | None) -> None:
         self._project = project
+        project_id = str(getattr(project, "project_id", "") or "") if project is not None else ""
+        if self._solution is not None:
+            projects = self._projects_of(self._solution)
+            known = any(item is project or str(item.project_id) == project_id for item in projects)
+            if known and projects:
+                # 解决方案内切换：保留多工程树，只移动激活标记。
+                self._active_project_id = project_id or str(projects[0].project_id)
+                self._refresh_tree_active()
+            else:
+                self._solution = None
+                self._active_project_id = project_id
+                self._build_tree()
+        else:
+            self._active_project_id = project_id
+            self._build_tree()
         for page in self._pages.values():
             setter: Callable[[ProjectSpec | None], None] | None = getattr(page, "set_project", None)
             if setter is not None:
                 setter(project)
+        self.select_page(self._current_key)
 
     def set_project_dir(self, project_dir: Path | str | None) -> None:
         self._project_dir = Path(project_dir) if project_dir else None
         comm = self._pages.get("comm")
         if isinstance(comm, CommCfgPage):
             comm.set_project_dir(self._project_dir)
+        resources = self._pages.get("resources")
+        if isinstance(resources, ResourcePage):
+            resources.set_project_dir(self._project_dir)
 
     # ------------------------------------------------------------------ 便捷访问
     @property
