@@ -16,7 +16,7 @@ from typing import Any
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QImage, QLinearGradient, QPainter, QPen
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QDialog, QPushButton, QVBoxLayout, QWidget
 
 
 class _ImageHandle:
@@ -37,8 +37,9 @@ class _ImageHandle:
 
 
 class LiveImageCanvas(QWidget):
-    """Bounded-latency live 2D grayscale viewer for 50+ FPS infrared frame streams."""
+    """Bounded-latency live 2D grayscale viewer for 50–200+ FPS infrared frame streams."""
 
+    _HEADER_HEIGHT = 26
     _BAR_HEIGHT = 22
     _COLORBAR_WIDTH = 48
     _AUTO_LEVEL_STRIDE = 15
@@ -47,7 +48,7 @@ class LiveImageCanvas(QWidget):
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
         self.setMouseTracking(True)
-        self._title = title
+        self._title = title or "FX3 实时图像"
         self._legend = "live"
         self._pending: np.ndarray | None = None
         self._pending_invert = False
@@ -62,6 +63,82 @@ class LiveImageCanvas(QWidget):
         self._lut: np.ndarray | None = None
         self._hover_pos: QPointF | None = None
         self._hover_text = ""
+        self._analysis_dialogs: list[QDialog] = []
+
+        self._autoscale_btn = QPushButton("自动色阶", self)
+        self._autoscale_btn.setToolTip("按当前帧 2%–98% 重新拉伸灰度")
+        self._autoscale_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._autoscale_btn.setStyleSheet(
+            "QPushButton { background:#272a33; color:#e2e8f0; border:1px solid #475569;"
+            " border-radius:3px; padding:1px 6px; font-size:11px; }"
+            "QPushButton:hover { background:#334155; border-color:#6877D4; }"
+        )
+        self._autoscale_btn.clicked.connect(self._reset_auto_levels)
+
+        self._silx_btn = QPushButton("silx 分析", self)
+        self._silx_btn.setToolTip("定格当前帧并在完整 silx Plot2D 窗口中做剖面/ROI/伪彩/导出")
+        self._silx_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._silx_btn.setStyleSheet(
+            "QPushButton { background:#2b3248; color:#e2e8f0; border:1px solid #6877D4;"
+            " border-radius:3px; padding:1px 6px; font-size:11px; }"
+            "QPushButton:hover { background:#3b4668; }"
+        )
+        self._silx_btn.clicked.connect(self.open_silx_analysis)
+        self._position_header_buttons()
+
+    def _position_header_buttons(self) -> None:
+        w = max(self.width(), 200)
+        self._silx_btn.setGeometry(w - 72, 3, 66, 20)
+        self._autoscale_btn.setGeometry(w - 142, 3, 66, 20)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        self._position_header_buttons()
+        super().resizeEvent(event)
+
+    def setGraphTitle(self, title: str) -> None:  # noqa: N802 - silx API
+        if title != self._title:
+            self._title = title
+            self.update()
+
+    def _reset_auto_levels(self) -> None:
+        self._auto_levels = True
+        self._frame_counter = 0
+        if self._current is not None:
+            self._update_auto_levels(self._current, self._current_invert)
+            self._convert(self._current, self._current_invert)
+            self.update()
+
+    def open_silx_analysis(self) -> None:
+        """Freeze the current frame into a full-featured ``silx.gui.plot.Plot2D`` window."""
+        handle = self.getImage()
+        if handle is None:
+            return
+        data = np.array(handle.getData(), copy=True)
+        try:
+            from silx.gui.colors import Colormap
+            from silx.gui.plot import Plot2D
+        except Exception:
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"silx 离线帧分析 - {data.shape[1]}×{data.shape[0]}")
+        dlg.resize(780, 620)
+        layout = QVBoxLayout(dlg)
+        layout.setContentsMargins(4, 4, 4, 4)
+        plot = Plot2D(dlg, backend="matplotlib")
+        lo, hi = self._levels
+        cm = Colormap(name="gray", vmin=float(lo), vmax=float(hi)) if hi > lo else None
+        if cm is not None:
+            plot.addImage(data, legend="snapshot", colormap=cm, replace=True, resetzoom=True)
+        else:
+            plot.addImage(data, legend="snapshot", replace=True, resetzoom=True)
+        y_axis = plot.getYAxis()
+        if hasattr(y_axis, "setInverted"):
+            y_axis.setInverted(True)
+        plot.resetZoom()
+        layout.addWidget(plot)
+        self._analysis_dialogs.append(dlg)
+        dlg.finished.connect(lambda _code, d=dlg: self._analysis_dialogs.remove(d) if d in self._analysis_dialogs else None)
+        dlg.show()
 
     # -- fast live API -----------------------------------------------------
     def submit_raw_frame(self, frame: np.ndarray, *, invert_uint16: bool = True, legend: str = "live") -> None:
@@ -169,11 +246,12 @@ class LiveImageCanvas(QWidget):
 
     # -- geometry & hover --------------------------------------------------
     def _image_rect(self) -> QRectF:
+        top = float(self._HEADER_HEIGHT + 4)
         area = QRectF(
             6.0,
-            6.0,
+            top,
             max(1.0, self.width() - self._COLORBAR_WIDTH - 14.0),
-            max(1.0, self.height() - self._BAR_HEIGHT - 10.0),
+            max(1.0, self.height() - top - self._BAR_HEIGHT - 6.0),
         )
         if self._image.isNull():
             return area
@@ -221,6 +299,24 @@ class LiveImageCanvas(QWidget):
         painter = QPainter(self)
         painter.fillRect(self.rect(), QColor("#181b20"))
 
+        # Top header bar showing live stream state / FPS clearly.
+        hdr_rect = QRectF(0, 0, self.width(), self._HEADER_HEIGHT)
+        painter.fillRect(hdr_rect, QColor("#111317"))
+        hdr_font = QFont(self.font())
+        hdr_font.setPointSize(9)
+        painter.setFont(hdr_font)
+        if "出图中" in self._title:
+            painter.setPen(QColor("#34d399"))
+        elif "未上电" in self._title or "无信号" in self._title or "等待" in self._title:
+            painter.setPen(QColor("#fbbf24"))
+        else:
+            painter.setPen(QColor("#cbd5e1"))
+        painter.drawText(
+            hdr_rect.adjusted(8, 0, -150, 0),
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+            self._title,
+        )
+
         img_rect = self._image_rect()
         if not self._image.isNull():
             painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
@@ -231,8 +327,8 @@ class LiveImageCanvas(QWidget):
 
         # Thin grayscale colorbar on the right.
         cb_x = self.width() - self._COLORBAR_WIDTH + 6
-        cb_top = 18
-        cb_h = max(24, self.height() - self._BAR_HEIGHT - 34)
+        cb_top = self._HEADER_HEIGHT + 18
+        cb_h = max(24, self.height() - self._HEADER_HEIGHT - self._BAR_HEIGHT - 36)
         cb_rect = QRectF(cb_x, cb_top, 12, cb_h)
         grad = QLinearGradient(cb_rect.topLeft(), cb_rect.bottomLeft())
         grad.setColorAt(0.0, QColor("#ffffff"))
@@ -246,7 +342,7 @@ class LiveImageCanvas(QWidget):
         painter.setFont(font)
         painter.setPen(QColor("#cbd5e1"))
         lo, hi = self._levels
-        painter.drawText(QRectF(cb_x - 4, 2, self._COLORBAR_WIDTH, 14), Qt.AlignmentFlag.AlignLeft, f"{hi:.0f}")
+        painter.drawText(QRectF(cb_x - 4, self._HEADER_HEIGHT + 2, self._COLORBAR_WIDTH, 14), Qt.AlignmentFlag.AlignLeft, f"{hi:.0f}")
         painter.drawText(
             QRectF(cb_x - 4, cb_top + cb_h + 2, self._COLORBAR_WIDTH, 14),
             Qt.AlignmentFlag.AlignLeft,

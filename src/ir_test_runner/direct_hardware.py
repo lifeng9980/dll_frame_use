@@ -1139,9 +1139,23 @@ class DirectHardwareSession:
 
     def _ensure_fx3(self, params: dict[str, Any]) -> Any | None:
         """Open (once) and return the live FX3 capture; ``None`` when the session simulates."""
+        stale_fx3 = None
         with self._lock:
-            if self._fx3 is not None:
-                return self._fx3
+            existing = self._fx3
+            if existing is not None:
+                thread = getattr(existing, "_thread", None)
+                dead = (
+                    bool(getattr(existing, "_stopped", False))
+                    or getattr(existing, "_fatal", None) is not None
+                    or (thread is not None and not thread.is_alive())
+                )
+                if not dead:
+                    return existing
+                stale_fx3 = existing
+                self._fx3 = None
+                self._capture_info = {}
+        if stale_fx3 is not None:
+            _release_driver(stale_fx3)
         factory = _driver_class(self._drivers(), "Fx3LiveCapture")
         if factory is None:
             return None
@@ -1315,7 +1329,17 @@ class DirectHardwareSession:
                     "current_a": outputs["current_a"],
                 }
             )
-        self._power[channel] = state
+            self._power[channel] = state
+            stale_fx3 = None
+            if not enabled and self._power_role(params) == "detector" and self._fx3 is not None:
+                # Detector power was cut: release the FX3 DirectShow handle so it cannot stay
+                # wedged on a dead USB/video stream when the detector powers back on.
+                stale_fx3 = self._fx3
+                self._fx3 = None
+                self._capture_info = {}
+                self._capture.update({"opened": False})
+        if stale_fx3 is not None:
+            _release_driver(stale_fx3)
         return outputs
 
     def power_read(self, ctx: RunContext, params: dict[str, Any]) -> dict[str, Any]:

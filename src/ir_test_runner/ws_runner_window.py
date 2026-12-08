@@ -757,6 +757,22 @@ class WsRunnerWindow(QWidget):
                 for record in self.bound_widgets:
                     if record.spec.kind == "plot2d":
                         record.image_ready = False
+                        reset_levels = getattr(record.widget, "_reset_auto_levels", None)
+                        if callable(reset_levels):
+                            reset_levels()
+                # If live view was active before a power-cycle, automatically reopen FX3 fresh
+                # after detector.init completes so frames immediately resume without manual toggle.
+                if "detector.init" in executed_modules and self.session.runtime_vars.get("live_view_on"):
+                    open_flow = next(
+                        (
+                            f
+                            for f in self.project.flows
+                            if any(n.module_id == "capture.open" for n in _iter_nodes(f.nodes))
+                        ),
+                        None,
+                    )
+                    if open_flow is not None and not self.presenter.queue_snapshot():
+                        self.presenter.enqueue_flow(open_flow, running=True)
             elif "power.set_output" in executed_modules and any(
                 item.module_id == "power.set_output" and item.outputs.get("output_enabled") is False
                 for item in report.trace

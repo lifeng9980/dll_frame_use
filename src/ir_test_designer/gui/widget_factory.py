@@ -661,9 +661,6 @@ def create_widget_instance(spec: WidgetSpec, parent: QWidget, *, design_mode: bo
         )
     if kind == "plot2d":
         if not design_mode:
-            plot = _try_create_silx_plot(kind, parent)
-            if plot is not None:
-                return plot
             from ir_test_designer.gui.live_image_canvas import LiveImageCanvas
 
             return LiveImageCanvas(parent, title=title)
