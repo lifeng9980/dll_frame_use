@@ -400,6 +400,11 @@ class WsRunnerWindow(QWidget):
 
         self.bound_widgets: list[BoundWidget] = []
         self._param_names = {param.id: param.name for param in project.parameters}
+        self._nodes_by_id = {
+            node.id: node
+            for flow in (*project.flows, *project.subflows)
+            for node in _iter_nodes(flow.nodes)
+        }
         self._queue: list[str] = []
         self._running = False
         self._thread: QThread | None = None
@@ -409,6 +414,9 @@ class WsRunnerWindow(QWidget):
         self.last_reports: list[RunReport] = []
         self._running_flow_name = ""
         self._live_frame_count = 0
+        self._frame_times: deque[float] = deque(maxlen=60)
+        self._status_hold_until = 0.0
+        self._stream_trace_cursor = 0
 
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(POLL_INTERVAL_MS)
@@ -595,10 +603,26 @@ class WsRunnerWindow(QWidget):
                 return  # a pure UI toggle needs no flow
         self._dispatch_flow(flow_id, title)
 
+    @staticmethod
+    def _is_urgent_safety_flow(flow: Any) -> bool:
+        """Power-off and capture-stop flows preempt long-running sampling loops immediately."""
+        for node in getattr(flow, "nodes", ()):
+            if node.module_id == "capture.stop":
+                return True
+            if node.module_id == "power.set_output" and node.params.get("enabled") is False:
+                return True
+        return False
+
     def _dispatch_flow(self, flow_id: str, title: str) -> None:
         flow = next((f for f in self.project.flows if f.id == flow_id), None)
         if flow is None:
             self._set_status(f"「{title}」绑定的流程不存在：{flow_id}", error=True)
+            return
+        if self._running and self._is_urgent_safety_flow(flow):
+            self._queue = [flow_id]
+            if self._ctx is not None:
+                self._ctx.request_cancel()
+            self._set_status(f"正在中断当前流程并立即执行：{flow.name}…")
             return
         self._queue.append(flow_id)
         if not self._running:
@@ -629,6 +653,7 @@ class WsRunnerWindow(QWidget):
             return
 
         self._ctx = RunContext(initial_vars={param.name: param.default for param in self.project.parameters})
+        self._stream_trace_cursor = 0
         engine = RunnerEngine(registry=self.registry, handlers=self.session.handlers())
         self._running = True
         self._running_flow_name = flow.name
@@ -650,13 +675,14 @@ class WsRunnerWindow(QWidget):
         flow = next((f for f in self.project.flows if f.id == report.flow_id), None)
         flow_name = flow.name if flow is not None else report.flow_id
         if report.state == RunnerState.COMPLETED:
-            self._set_status(f"完成：{flow_name}（{len(report.trace)} 步）")
+            self._set_status(f"完成：{flow_name}（{len(report.trace)} 步）", hold_s=2.5)
         elif report.state == RunnerState.CANCELLED:
-            self._set_status(f"已停止：{flow_name}")
+            self._set_status(f"已停止：{flow_name}", hold_s=2.5)
         else:
-            self._set_status(f"失败：{report.error or report.state.value}", error=True)
+            self._set_status(f"失败：{report.error or report.state.value}", error=True, hold_s=6.0)
 
-        self._apply_values(self._values_from_report(report))
+        self._consume_trace_scalars(report.trace)
+        self._apply_values(self._values_from_report(report), skip_live_plot1d=True)
 
         thread = self._thread
         self._thread = None
@@ -727,19 +753,62 @@ class WsRunnerWindow(QWidget):
         values.update(self.session.runtime_vars)
         if self._ctx is not None:
             values.update(self._ctx.vars)
-        self._apply_values(values)
+        self._apply_values(values, skip_live_plot1d=self._running)
         self._stream_live_scalars(values)
         self._poll_live_frame()
 
-    def _stream_live_scalars(self, values: dict[str, Any]) -> None:
-        """Append one smooth point per tick for scalar ``plot1d`` trends while running.
+    def _consume_trace_scalars(self, trace: list[Any]) -> None:
+        """Append one exact point per completed trace step into bound scalar ``plot1d`` widgets."""
+        if not trace or self._stream_trace_cursor >= len(trace):
+            return
+        new_items = trace[self._stream_trace_cursor :]
+        self._stream_trace_cursor = len(trace)
+        dirty_records: list[BoundWidget] = []
+        for item in new_items:
+            node = self._nodes_by_id.get(getattr(item, "node_id", ""))
+            if node is None:
+                continue
+            outputs = getattr(item, "outputs", None)
+            if not isinstance(outputs, dict) or not outputs:
+                continue
+            step_vars: dict[str, Any] = {}
+            for key, variable in node_output_to_vars(node).items():
+                if key in outputs:
+                    step_vars[variable] = outputs[key]
+            if not step_vars:
+                continue
+            for record in self.bound_widgets:
+                if record.spec.kind != "plot1d":
+                    continue
+                if not callable(getattr(record.widget, "addCurve", None)):
+                    continue
+                value = self._value_for(record.spec, step_vars)
+                if value is _MISSING or numeric_sequence(value) is not None:
+                    continue
+                scalar = scalar_value(value)
+                if scalar is _MISSING or isinstance(scalar, bool):
+                    continue
+                try:
+                    sample = float(scalar)
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(sample):
+                    continue
+                record.history.append(sample)
+                if record not in dirty_records:
+                    dirty_records.append(record)
+        for record in dirty_records:
+            self._render_plot(record, list(record.history), append_scalar=False)
 
-        ``dmm.read`` inside a ``flow.loop`` keeps publishing the same variable; polling
-        the scalar every 40 ms turns those repeats into a live, smoothly growing curve
-        bounded by ``PLOT_HISTORY_LIMIT`` (``None``/NaN samples are ignored).
-        """
+    def _stream_live_scalars(self, values: dict[str, Any]) -> None:
+        """Stream new scalar readings from ``ctx.trace`` into bound ``plot1d`` curves."""
         if not self._running or self._ctx is None:
             return
+        trace = getattr(self._ctx, "trace", None)
+        if isinstance(trace, list):
+            self._consume_trace_scalars(trace)
+            return
+        # Fallback for custom/mock contexts without a trace list.
         for record in self.bound_widgets:
             if record.spec.kind != "plot1d":
                 continue
@@ -758,7 +827,7 @@ class WsRunnerWindow(QWidget):
             if not math.isfinite(sample):
                 continue
             record.history.append(sample)
-            self._render_plot(record, value)
+            self._render_plot(record, list(record.history), append_scalar=False)
 
     def _poll_live_frame(self) -> None:
         """Drain the newest FX3 frame and paint it into every canvas ``plot2d``."""
@@ -782,6 +851,13 @@ class WsRunnerWindow(QWidget):
             return
 
         self._live_frame_count += 1
+        now = time.monotonic()
+        self._frame_times.append(now)
+        fps = 0.0
+        if len(self._frame_times) >= 2:
+            span = self._frame_times[-1] - self._frame_times[0]
+            if span > 1e-3:
+                fps = (len(self._frame_times) - 1) / span
         height, width = int(image.shape[0]), int(image.shape[1])
         rendered = False
         for record in self.bound_widgets:
@@ -791,14 +867,15 @@ class WsRunnerWindow(QWidget):
                 continue
             self._add_live_image(record, image)
             rendered = True
-        if rendered:
+        if rendered and now >= self._status_hold_until:
             prefix = (
                 f"执行中：{self._running_flow_name}"
                 if self._running and self._running_flow_name
                 else "运行中"
             )
+            fps_text = f"{fps:.1f} FPS" if fps > 0 else "-- FPS"
             self._set_status(
-                f"{prefix} · 实时图像 {width}×{height} · 第 {self._live_frame_count} 帧"
+                f"{prefix} · 实时图像 {width}×{height} · {fps_text} · 第 {self._live_frame_count} 帧"
             )
 
     def _add_live_image(self, record: BoundWidget, image: Any) -> None:
@@ -838,10 +915,12 @@ class WsRunnerWindow(QWidget):
             return
         record.image_ready = True
 
-    def _apply_values(self, values: dict[str, Any]) -> None:
+    def _apply_values(self, values: dict[str, Any], *, skip_live_plot1d: bool = False) -> None:
         for record in self.bound_widgets:
             value = self._value_for(record.spec, values)
             if value is _MISSING:
+                continue
+            if skip_live_plot1d and record.spec.kind == "plot1d" and numeric_sequence(value) is None:
                 continue
             rendered = repr(value)
             if rendered == record.last_render:
@@ -954,23 +1033,24 @@ class WsRunnerWindow(QWidget):
         if kind in ("plot1d", "plot2d"):
             self._render_plot(record, value)
 
-    def _render_plot(self, record: BoundWidget, value: Any) -> None:
+    def _render_plot(self, record: BoundWidget, value: Any, *, append_scalar: bool = True) -> None:
         widget = record.widget
         title = record.spec.title or "数值"
         if hasattr(widget, "addCurve"):
             y = numeric_sequence(value)
             if y is None:
-                scalar = scalar_value(value)
-                if scalar is _MISSING or isinstance(scalar, bool):
-                    return
-                try:
-                    sample = float(scalar)
-                except (TypeError, ValueError):
-                    return
-                if not math.isfinite(sample):
-                    return
-                if not record.history or record.history[-1] != sample:
-                    record.history.append(sample)
+                if append_scalar:
+                    scalar = scalar_value(value)
+                    if scalar is _MISSING or isinstance(scalar, bool):
+                        return
+                    try:
+                        sample = float(scalar)
+                    except (TypeError, ValueError):
+                        return
+                    if not math.isfinite(sample):
+                        return
+                    if not record.history or record.history[-1] != sample:
+                        record.history.append(sample)
                 if not record.history:
                     return
                 y = list(record.history)
@@ -979,11 +1059,28 @@ class WsRunnerWindow(QWidget):
             x = list(range(len(y)))
             try:
                 # Same legend + replace keeps one smoothly updated curve (no flicker).
-                widget.addCurve(x, y, legend=title, color="#6877D4", replace=True)
+                widget.addCurve(
+                    x,
+                    y,
+                    legend=title,
+                    color="#6877D4",
+                    symbol=".",
+                    replace=True,
+                    resetzoom=True,
+                )
             except TypeError:  # pragma: no cover - older silx
                 widget.clear()
                 widget.addCurve(x, y, legend=title, color="#6877D4")
             try:
+                y_min, y_max = min(y), max(y)
+                span = y_max - y_min
+                pad = max(span * 0.15, 0.01)
+                get_y_axis = getattr(widget, "getYAxis", None)
+                if callable(get_y_axis):
+                    get_y_axis().setLimits(y_min - pad, y_max + pad)
+                get_x_axis = getattr(widget, "getXAxis", None)
+                if callable(get_x_axis):
+                    get_x_axis().setLimits(0, max(len(y), 10))
                 widget.setGraphXLabel("采样点")
                 widget.setGraphYLabel(title)
             except Exception:
@@ -1001,10 +1098,14 @@ class WsRunnerWindow(QWidget):
             source = str((record.spec.bind or {}).get("source") or "")
             widget.setText(f"[{record.spec.kind}] {title}\n数据源: {source}\n当前: {format_value(value)}")
     # -- status ------------------------------------------------------------
-    def _set_status(self, text: str, *, error: bool = False) -> None:
+    def _set_status(self, text: str, *, error: bool = False, hold_s: float = 0.0) -> None:
         label = getattr(self, "status_label", None)
         if label is None:
             return
+        if error:
+            self._status_hold_until = max(self._status_hold_until, time.monotonic() + max(hold_s, 6.0))
+        elif hold_s > 0.0:
+            self._status_hold_until = max(self._status_hold_until, time.monotonic() + hold_s)
         label.setText(text)
         label.setToolTip(text)
         if error:

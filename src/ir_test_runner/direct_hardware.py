@@ -440,6 +440,8 @@ def resolve_sdk_dll(station: dict[str, Any], station_path: Path | None = None) -
         paths.append(raw)
         if raw.suffix.lower() != ".dll":
             paths.append(raw / SDK_DLL_NAME)
+            paths.append(raw / "bin" / SDK_DLL_NAME)
+            paths.append(raw / "lib" / SDK_DLL_NAME)
             paths.append(raw.with_name(SDK_DLL_NAME))
     if base is not None:
         for folder in (base, base / "bin", base / "sdk", base / "drivers", base / "lib"):

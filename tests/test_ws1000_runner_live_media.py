@@ -209,3 +209,86 @@ def test_close_event_stops_timer_and_closes_session() -> None:
     window.close()
     assert closed == [True]
     assert window._poll_timer.isActive() is False
+
+
+def test_urgent_power_off_preempts_long_dmm_loop() -> None:
+    _app()
+    window = _example_window()
+    try:
+        # Turn detector power on first.
+        _buttons(window)["探测器上电"].click()
+        assert window.wait_for_idle(10000) is True
+        assert window.session.runtime_vars["detector_on"] is True
+
+        # Start the 600-point DMM loop, then immediately click 探测器断电.
+        _buttons(window)["采集 FPA 二极管电压曲线"].click()
+        app = _app()
+        for _ in range(15):
+            app.processEvents()
+            if window.is_running:
+                break
+        assert window.is_running is True
+
+        _buttons(window)["探测器断电"].click()
+        assert window.wait_for_idle(10000) is True
+        assert window.last_report is not None
+        assert window.last_report.flow_id == "flow_detector_power_off"
+        assert window.last_report.state == RunnerState.COMPLETED
+        assert window.session.runtime_vars["detector_on"] is False
+    finally:
+        window.close()
+
+
+def test_live_frame_shows_fps_and_preserves_error_banner() -> None:
+    _app()
+    window = _example_window()
+    try:
+        frame = np.full((512, 640), 1200, dtype=np.uint16)
+        window.session.pop_latest_frame = lambda: frame  # type: ignore[attr-defined]
+
+        window._poll_timer.timeout.emit()
+        window._poll_timer.timeout.emit()
+        assert "FPS" in window.status_label.text()
+        assert "实时图像 640×512" in window.status_label.text()
+
+        # Error banner must stay visible instead of being overwritten on the next 40 ms frame tick.
+        window._set_status("失败：模拟电源错误", error=True)
+        window._poll_timer.timeout.emit()
+        assert "失败：模拟电源错误" in window.status_label.text()
+    finally:
+        window.close()
+
+
+def test_plot1d_diode_curve_records_exact_points_and_centers_y_axis() -> None:
+    _app()
+    window = _example_window()
+    try:
+        samples = [0.9621 + 0.0001 * i for i in range(10)]
+        cursor = {"i": 0}
+
+        def fake_diode(ctx, params):  # noqa: ANN001
+            idx = min(cursor["i"], len(samples) - 1)
+            cursor["i"] += 1
+            val = samples[idx]
+            return {"value": val, "voltage_v": val, "mode": "diode", "unit": "V", "valid": True}
+
+        for flow in window.project.flows:
+            if flow.id == "flow_dmm_voltage_curve":
+                flow.nodes[0].params["count"] = 10
+                flow.nodes[0].children[1].params["duration_ms"] = 20
+
+        window.session.dmm_read = fake_diode  # type: ignore[method-assign]
+        plot1d = _record(window, "plot1d")
+
+        window.run_flow("flow_dmm_voltage_curve")
+        assert window.wait_for_idle(15000) is True
+        assert window.last_report is not None
+        assert window.last_report.state == RunnerState.COMPLETED
+        assert len(plot1d.history) == 10
+
+        y_min, y_max = plot1d.widget.getYAxis().getLimits()
+        assert y_min < 0.9621
+        assert y_max > 0.9630
+        assert (y_max - y_min) < 0.05
+    finally:
+        window.close()

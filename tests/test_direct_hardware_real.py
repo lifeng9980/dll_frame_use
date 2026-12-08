@@ -494,3 +494,15 @@ def test_pop_latest_frame_simulates_only_when_capture_is_open() -> None:
     handlers["capture.stop"](ctx, {})
     assert session.pop_latest_frame() is None
     session.close()
+
+
+def test_resolve_sdk_dll_finds_bin_subdir_under_sdk_prefix(tmp_path: Path) -> None:
+    sdk_bin = tmp_path / "dist" / "sdk" / "bin"
+    sdk_bin.mkdir(parents=True)
+    dll = sdk_bin / "IR_station.dll"
+    dll.write_bytes(b"MZ")
+    station_file = tmp_path / "station.local.json"
+    station_file.write_text('{"sdk_prefix": "dist/sdk"}', encoding="utf-8")
+
+    found = direct_hardware.resolve_sdk_dll({"sdk_prefix": "dist/sdk"}, station_file)
+    assert found == dll.resolve()
