@@ -48,11 +48,11 @@ from PySide6.QtWidgets import (
 from ir_test_designer.core.project import (
     PageSpec,
     ProjectSpec,
-    new_default_project,
     new_id,
     load_project,
     save_project,
 )
+from ir_test_designer.core.solution import SolutionSpec
 from ir_test_designer.core.validation import ValidationIssue, find_page_bindings, validate_project
 from ir_test_designer.core.widgets import WidgetRegistry, create_default_widget_registry
 from ir_test_designer.gui.canvas import WIDGET_MIME, PageCanvas, WidgetPaletteTree
@@ -256,9 +256,11 @@ class IrTestDesignerWindow(QMainWindow):
         super().__init__(parent)
         self.registry = registry or create_ws_module_registry()
         self.widget_registry = widget_registry or create_default_widget_registry()
-        self.project: ProjectSpec = project or new_default_project()
-        self.project_dir: Path | None = None
-        self.dirty = False
+        # WS-1000 多工程解决方案：启动时只有一个工程（即当前工程）。
+        self.solution: SolutionSpec = SolutionSpec.with_project(project)
+        self._dirty_projects: set[str] = set()
+        self._syncing_solution = False
+        self._loading_project = False
         self.undo_stack = QUndoStack(self)
         self.undo_stack.cleanChanged.connect(self._on_undo_clean_changed)
         self._clipboard_widgets: list[dict] = []
@@ -280,6 +282,33 @@ class IrTestDesignerWindow(QMainWindow):
         self._build_center()
         self._build_statusbar()
         self._load_project_into_ui()
+
+    # ------------------------------------------------------------------ 解决方案视图
+    @property
+    def project(self) -> ProjectSpec:
+        """当前激活工程（解决方案中被选中的那个）。"""
+        return self.solution.active_project()
+
+    @property
+    def project_dir(self) -> Path | None:
+        """当前激活工程的磁盘目录（未保存过则为 ``None``）。"""
+        return self.solution.project_dir(self.solution.active_project_id)
+
+    @project_dir.setter
+    def project_dir(self, project_dir: Path | str | None) -> None:
+        self.solution.set_project_dir(self.solution.active_project_id, project_dir)
+
+    @property
+    def dirty(self) -> bool:
+        """当前激活工程是否存在未保存更改（按工程独立记账）。"""
+        return self.solution.active_project_id in self._dirty_projects
+
+    @dirty.setter
+    def dirty(self, value: bool) -> None:
+        if value:
+            self._dirty_projects.add(self.solution.active_project_id)
+        else:
+            self._dirty_projects.discard(self.solution.active_project_id)
 
     # ------------------------------------------------------------------ 动作
     def _build_actions(self) -> None:
@@ -396,11 +425,19 @@ class IrTestDesignerWindow(QMainWindow):
         self.setCentralWidget(central)
 
         self.navi_bar.item_clicked.connect(self.set_mode_page)
-        self.config_page.modified.connect(self._on_config_modified)
-        self.config_page.save_requested.connect(self.save_current_project)
-        self.config_page.new_project_requested.connect(self.new_project)
-        self.config_page.import_project_requested.connect(self.open_project_dialog)
-        self.config_page.edit_flow_tree_requested.connect(self._open_flow_tree_editor)
+        # 配置页信号按需连接：``project_selected`` / ``set_solution`` 由并行改动的
+        # ``ws_config_page`` 提供，缺失时保持单工程行为而不报错。
+        for signal_name, slot in (
+            ("modified", self._on_config_modified),
+            ("save_requested", self.save_current_project),
+            ("new_project_requested", self._on_config_new_project),
+            ("import_project_requested", self.open_project_dialog),
+            ("edit_flow_tree_requested", self._open_flow_tree_editor),
+            ("project_selected", self._on_config_project_selected),
+        ):
+            signal = getattr(self.config_page, signal_name, None)
+            if signal is not None and hasattr(signal, "connect"):
+                signal.connect(slot)
 
         self.set_mode_page(1)
 
@@ -546,15 +583,69 @@ class IrTestDesignerWindow(QMainWindow):
         self._refresh_project_combo()
         self._mark_dirty()
 
-    def _on_project_combo_activated(self, _index: int) -> None:
-        """单工程解决方案：下拉仅作当前工程标识，切换时回写工程名。"""
-        return
+    def _on_config_new_project(self) -> None:
+        if self._syncing_solution:
+            return
+        self.new_project()
+
+    def _on_config_project_selected(self, project_id: str) -> None:
+        """配置页下发工程选择（``project_selected(str)``）。"""
+        if self._syncing_solution or not project_id:
+            return
+        if str(project_id) == self.solution.active_project_id:
+            return
+        self.switch_active_project(str(project_id))
+
+    def _on_project_combo_activated(self, index: int) -> None:
+        """画布顶部工程下拉：在解决方案内的多个工程间切换。"""
+        project_id = self.project_combo.itemData(index)
+        if not project_id or str(project_id) == self.solution.active_project_id:
+            return
+        self.switch_active_project(str(project_id))
+
+    def switch_active_project(self, project_id: str) -> bool:
+        """切激活工程并重建画布/属性检查器/配置页（各工程内存编辑均保留）。"""
+        try:
+            project = self.solution.set_active(project_id)
+        except KeyError:
+            self.append_log(f"[SOLUTION] 未知工程: {project_id}")
+            return False
+        if self._syncing_solution:
+            return True
+        self._load_project_into_ui()
+        self.append_log(f"[SOLUTION] 已切换到工程: {project.name}")
+        return True
 
     def _refresh_project_combo(self) -> None:
+        """下拉里展示解决方案内**全部**工程，选中当前激活工程。"""
+        active_id = self.solution.active_project_id
         self.project_combo.blockSignals(True)
         self.project_combo.clear()
-        self.project_combo.addItem(self.project.name)
+        active_index = 0
+        for index, project in enumerate(self.solution.projects):
+            self.project_combo.addItem(project.name, project.project_id)
+            if project.project_id == active_id:
+                active_index = index
+        if self.project_combo.count() > 0:
+            self.project_combo.setCurrentIndex(active_index)
         self.project_combo.blockSignals(False)
+
+    def _sync_config_page(self) -> None:
+        """把解决方案推给配置页：优先 ``set_solution``，否则回退单工程 ``set_project``。"""
+        if self._syncing_solution:
+            return
+        self._syncing_solution = True
+        try:
+            setter = getattr(self.config_page, "set_solution", None)
+            if callable(setter):
+                try:
+                    setter(self.solution)
+                    return
+                except TypeError:  # 并行改动尚未落地：旧签名回退
+                    pass
+            self.config_page.set_project(self.project)
+        finally:
+            self._syncing_solution = False
 
     # ------------------------------------------------------------------ 画布访问
     @property
@@ -872,17 +963,21 @@ class IrTestDesignerWindow(QMainWindow):
             self.canvas.delete_selected()
 
     # ------------------------------------------------------------------ 工程生命周期
-    def _load_project_into_ui(self) -> None:
-        self.undo_stack.clear()
-        self.inspector.set_project(self.project)
-        self.config_page.set_project(self.project)
-        self.config_page.set_project_dir(self.project_dir)
-        self._refresh_project_combo()
-        self._rebuild_page_tabs()
-        self.flow_editor.set_project(self.project)
-        self.flow_editor.set_flow(self.project.flows[0] if self.project.flows else None)
-        self.undo_stack.setClean()
-        self.dirty = False
+    def _load_project_into_ui(self, *, select_page_id: str | None = None) -> None:
+        # 加载期间屏蔽 undo 栈的 clean 信号，否则会误清刚切回的工程未保存标记。
+        self._loading_project = True
+        try:
+            self.undo_stack.clear()
+            self.inspector.set_project(self.project)
+            self._sync_config_page()
+            self.config_page.set_project_dir(self.project_dir)
+            self._refresh_project_combo()
+            self._rebuild_page_tabs(select_page_id)
+            self.flow_editor.set_project(self.project)
+            self.flow_editor.set_flow(self.project.flows[0] if self.project.flows else None)
+            self.undo_stack.setClean()
+        finally:
+            self._loading_project = False
         self._refresh_title()
         self.run_validation()
 
@@ -941,13 +1036,24 @@ class IrTestDesignerWindow(QMainWindow):
             return
         super().closeEvent(event)
 
-    def new_project(self) -> None:
+    def new_project(self) -> ProjectSpec:
+        """新建空白工程并加入当前解决方案（不丢弃已打开的其余工程）。"""
         if not self._confirm_discard_dirty():
-            return
-        self.project = new_default_project()
-        self.project_dir = None
+            return self.project
+        project = self.solution.create_blank_project(self._next_project_name())
+        self.solution.set_project_dir(project.project_id, None)
         self._load_project_into_ui()
-        self.append_log("[PROJECT] 已新建默认工程")
+        self.set_mode_page(1)
+        self.center_tabs.setCurrentIndex(0)
+        self.append_log(f"[SOLUTION] 已新建工程: {project.name}")
+        return project
+
+    def _next_project_name(self) -> str:
+        existing = {p.name for p in self.solution.projects}
+        index = len(self.solution.projects) + 1
+        while f"工程{index}" in existing:
+            index += 1
+        return f"工程{index}"
 
     def open_project_dialog(self) -> None:
         if not self._confirm_discard_dirty():
@@ -961,11 +1067,21 @@ class IrTestDesignerWindow(QMainWindow):
             self.append_log(f"[ERROR] 打开工程失败: {exc}")
             QMessageBox.warning(self, "打开工程失败", f"无法打开工程目录:\n{folder}\n\n原因: {exc}")
 
-    def open_project(self, project_dir: Path | str) -> None:
-        self.project = load_project(project_dir)
-        self.project_dir = Path(project_dir).resolve()
+    def open_project(self, project_dir: Path | str) -> ProjectSpec:
+        """打开工程目录：已打开则切到它，否则加载并加入解决方案。"""
+        root = Path(project_dir).resolve()
+        already = self.solution.project_by_dir(root)
+        if already is not None:
+            self.solution.set_active(already.project_id)
+            if not self._syncing_solution:
+                self._load_project_into_ui()
+            self.append_log(f"[PROJECT] 已切换到已打开工程: {root}")
+            return already
+        project = load_project(root)
+        self.solution.add_project(project, root)
         self._load_project_into_ui()
-        self.append_log(f"[PROJECT] 已打开工程: {self.project_dir}")
+        self.append_log(f"[PROJECT] 已打开工程: {root}")
+        return project
 
     def save_current_project(self) -> None:
         if self.project_dir is None:
@@ -994,6 +1110,8 @@ class IrTestDesignerWindow(QMainWindow):
         self.save_current_project()
 
     def _on_undo_clean_changed(self, clean: bool) -> None:
+        if self._loading_project:
+            return
         self.dirty = not clean
         self._refresh_title()
 
