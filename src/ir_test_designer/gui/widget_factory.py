@@ -592,6 +592,13 @@ def create_widget_instance(spec: WidgetSpec, parent: QWidget, *, design_mode: bo
         w.setRange(int(props.get("min_val", -1_000_000)), int(props.get("max_val", 1_000_000)))
         w.setSingleStep(max(1, int(props.get("step", 1))))
         w.setValue(int(props.get("value", 0)))
+        if title:
+            w.setPrefix(f"{title}: ")
+            w.setToolTip(title)
+        w.setStyleSheet(
+            "QSpinBox { background: #ffffff; color: #0f172a; border: 1px solid #cbd5e1;"
+            " border-radius: 4px; padding: 2px 6px; font-weight: 600; }"
+        )
         return w
     if kind == "slider":
         return ValueSlider(

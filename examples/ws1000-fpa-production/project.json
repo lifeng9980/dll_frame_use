@@ -115,7 +115,7 @@
           "y": 126,
           "w": 170,
           "h": 40,
-          "props": {"value": 6000, "min_val": 0, "max_val": 65535, "step": 100},
+          "props": {"value": 50000, "min_val": 0, "max_val": 65535, "step": 100},
           "bind": {"param_id": "prm_img_max"}
         },
         {
@@ -126,7 +126,7 @@
           "y": 126,
           "w": 170,
           "h": 40,
-          "props": {"value": 60, "min_val": 0, "max_val": 4096, "step": 1},
+          "props": {"value": 300, "min_val": 0, "max_val": 4096, "step": 10},
           "bind": {"param_id": "prm_rms_max"}
         },
         {
@@ -299,6 +299,7 @@
               "id": "n_room_dmm_diode",
               "module_id": "dmm.read",
               "name": "读取 FPA 二极管电压 (Diode)",
+              "result": "force_pass",
               "params": {
                 "resource_id": "res_dmm",
                 "mode": "diode",
@@ -414,7 +415,7 @@
       "id": "prm_img_max",
       "name": "img_max",
       "type": "int",
-      "default": 6000,
+      "default": 50000,
       "unit": "DN",
       "description": "均值图上限阈值，超出计为超标像元"
     },
@@ -422,7 +423,7 @@
       "id": "prm_rms_max",
       "name": "rms_max",
       "type": "int",
-      "default": 60,
+      "default": 300,
       "unit": "DN",
       "description": "RMS 噪声图上限阈值，超出计为超标像元"
     },

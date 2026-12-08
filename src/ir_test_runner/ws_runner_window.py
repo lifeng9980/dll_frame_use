@@ -1039,9 +1039,21 @@ class WsRunnerWindow(QWidget):
                 f"人工判定（第 {gate.attempt} 次 · {gate.remaining_s:.1f}s）：{gate.prompt}"
             )
 
+    @staticmethod
+    def _is_live_plot2d(record: BoundWidget) -> bool:
+        """True only for unbound or explicitly ``live``-bound ``plot2d`` widgets.
+
+        Derived 2D analysis plots (e.g. ``mean_image`` / ``rms_image``) must never be
+        overwritten by the background FX3 live stream.
+        """
+        if record.spec.kind != "plot2d":
+            return False
+        source = str((record.spec.bind or {}).get("source") or "").strip().lower()
+        return source in ("", "live", "live_frame")
+
     def _set_plot2d_titles(self, title: str) -> None:
         for record in self.bound_widgets:
-            if record.spec.kind != "plot2d":
+            if not self._is_live_plot2d(record):
                 continue
             setter = getattr(record.widget, "setGraphTitle", None)
             if callable(setter):
@@ -1054,7 +1066,7 @@ class WsRunnerWindow(QWidget):
         state = self.presenter.on_stream_stopped(title)
         self._live_frame_count = state.frame_count
         for record in self.bound_widgets:
-            if record.spec.kind != "plot2d":
+            if not self._is_live_plot2d(record):
                 continue
             record.image_ready = False
             clear_fn = getattr(record.widget, "clear", None)
@@ -1074,7 +1086,7 @@ class WsRunnerWindow(QWidget):
         if state is None:
             return
         for record in self.bound_widgets:
-            if record.spec.kind == "plot2d":
+            if self._is_live_plot2d(record):
                 record.image_ready = False
         self._set_plot2d_titles(state.plot2d_title)
         if state.status_text is not None:
@@ -1138,8 +1150,8 @@ class WsRunnerWindow(QWidget):
             self._render_plot(record, list(record.history), append_scalar=False)
 
     def _poll_live_frame(self) -> None:
-        """Drain the newest FX3 frame (preferring the zero-alloc triple buffer) into ``plot2d``."""
-        if np is None or not any(r.spec.kind == "plot2d" for r in self.bound_widgets):
+        """Drain the newest FX3 frame (preferring the zero-alloc triple buffer) into live ``plot2d``s."""
+        if np is None or not any(self._is_live_plot2d(r) for r in self.bound_widgets):
             return
         pre_inverted = False
         pop_display = getattr(self.session, "pop_latest_display_frame", None)
@@ -1170,7 +1182,7 @@ class WsRunnerWindow(QWidget):
         rendered = False
         display_cache: Any = array if pre_inverted else None
         for record in self.bound_widgets:
-            if record.spec.kind != "plot2d":
+            if not self._is_live_plot2d(record):
                 continue
             submit_raw = getattr(record.widget, "submit_raw_frame", None)
             if callable(submit_raw):
