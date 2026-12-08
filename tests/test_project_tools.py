@@ -225,7 +225,8 @@ def test_validate_flags_layout_and_reference_problems(tmp_path: Path) -> None:
     errors = result["errors"]
 
     assert result["ok"] is False
-    assert any("区域重叠" in message and "w_a" in message and "w_b" in message for message in errors)
+    # ordinary widget overlaps are layout warnings so they don't block unrelated edits
+    assert any("区域重叠" in message and "w_a" in message and "w_b" in message for message in result["warnings"])
     assert any("w_c" in message and "不存在的流程" in message for message in errors)
     assert any("props.on_flow_id" in message and "flow_missing_on" in message for message in errors)
     assert any("props.off_flow_id" in message and "flow_missing_off" in message for message in errors)

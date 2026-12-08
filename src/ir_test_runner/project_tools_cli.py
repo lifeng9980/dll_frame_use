@@ -56,7 +56,31 @@ def build_parser() -> argparse.ArgumentParser:
     preview_cmd.add_argument("--out", type=Path, required=True, help="PNG output path")
     preview_cmd.add_argument("--page", type=int, default=0, help="page index (default 0)")
     preview_cmd.add_argument("--dark", action="store_true", help="render with the dark runner theme")
+    preview_cmd.add_argument("--sample-vars-json", type=str, default="", help="JSON object of sample vars")
+    preview_cmd.add_argument(
+        "--synthetic-frames",
+        action="store_true",
+        help="populate every plot2d on the page with synthetic uint16 frames",
+    )
     return parser
+
+
+def _build_synthetic_frames(project_dir: Path, page_index: int) -> dict[str, Any] | None:
+    import numpy as np
+
+    report = inspect_ws_project(project_dir)
+    pages = report.get("pages") or []
+    if not (0 <= page_index < len(pages)):
+        return None
+    frames: dict[str, Any] = {}
+    yy, xx = np.mgrid[0:64, 0:80]
+    base = (12000 + yy * 25 + xx * 15).astype(np.uint16)
+    for idx, widget in enumerate(pages[page_index].get("widgets") or []):
+        if widget.get("kind") == "plot2d":
+            source = str((widget.get("bind") or {}).get("source") or "").strip()
+            key = source or str(widget.get("id"))
+            frames[key] = (base + idx * 1500).astype(np.uint16)
+    return frames or None
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -68,8 +92,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         report = validate_ws_project(args.project_dir)
         _emit(report)
         return 0 if report.get("ok") else 1
-    _emit(render_project_preview(
-        args.project_dir, args.out, page_index=args.page, dark=bool(args.dark)))
+    sample_vars: dict[str, Any] | None = None
+    if getattr(args, "sample_vars_json", "").strip():
+        parsed = json.loads(args.sample_vars_json)
+        if not isinstance(parsed, dict):
+            raise ValueError("--sample-vars-json 必须是 JSON 对象")
+        sample_vars = parsed
+    sample_frames = _build_synthetic_frames(args.project_dir, args.page) if args.synthetic_frames else None
+    _emit(
+        render_project_preview(
+            args.project_dir,
+            args.out,
+            sample_vars=sample_vars,
+            sample_frames=sample_frames,
+            page_index=args.page,
+            dark=bool(args.dark),
+        )
+    )
     return 0
 
 

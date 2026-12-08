@@ -28,8 +28,13 @@ Design rules
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+from copy import deepcopy
+import hashlib
 import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
+import time
 import uuid
 from typing import Any, Iterable, Iterator
 
@@ -39,6 +44,7 @@ from ir_test_designer.core.project import (
     ProjectSpec,
     WidgetSpec,
     load_project,
+    save_project,
 )
 from ir_test_designer.core.validation import ValidationIssue, validate_project
 from ir_test_runner.direct_hardware import create_runner_registry
@@ -47,8 +53,10 @@ __all__ = [
     "DMM_MODE_UNITS",
     "GATE_ACTIONS",
     "CONTAINER_KINDS",
+    "project_revision",
     "inspect_ws_project",
     "validate_ws_project",
+    "edit_ws_project",
     "render_project_preview",
 ]
 
@@ -278,6 +286,7 @@ def inspect_ws_project(project_dir: Path | str) -> dict[str, Any]:
 
     return {
         "project_dir": str(root),
+        "revision": project_revision(root),
         "project_id": project.project_id,
         "name": project.name,
         "schema_version": project.schema_version,
@@ -342,6 +351,7 @@ def validate_ws_project(project_dir: Path | str) -> dict[str, Any]:
     warnings = [_format_issue(issue) for issue in issues if issue.severity == "warning"]
 
     flow_ids = {flow.id for flow in project.flows}
+    declared_vars = _declared_variables(project)
 
     for page in project.pages:
         siblings: dict[str, list[WidgetSpec]] = {}
@@ -367,6 +377,13 @@ def validate_ws_project(project_dir: Path | str) -> dict[str, Any]:
                     f"[layout] {widget.id}: 未知的人工门控动作 props.gate_action="
                     f"{gate_action}（支持 {'/'.join(GATE_ACTIONS)}）"
                 )
+            raw_source = _text((widget.bind or {}).get("source"))
+            if raw_source:
+                norm = _strip_source_prefix(raw_source)
+                if norm and norm not in declared_vars:
+                    warnings.append(
+                        f"[binding] {widget.id}: 数据源 '{raw_source}' 未在工程流程输出或参数中声明（若为动态脚本来源可忽略）"
+                    )
             siblings.setdefault(widget.parent_id, []).append(widget)
 
         for group in siblings.values():
@@ -375,7 +392,7 @@ def validate_ws_project(project_dir: Path | str) -> dict[str, Any]:
                 for right_index in range(left_index + 1, len(drawable)):
                     first, second = drawable[left_index], drawable[right_index]
                     if _rect_overlaps(first, second):
-                        errors.append(
+                        warnings.append(
                             f"[layout] {page.id}: 控件 {first.id} 与 {second.id} 区域重叠"
                         )
 
@@ -420,14 +437,10 @@ def validate_ws_project(project_dir: Path | str) -> dict[str, Any]:
 def _prepare_offscreen_env() -> None:
     """Force the offscreen QPA platform and give Qt a usable font folder.
 
-    The Windows ``offscreen`` platform loads fonts from ``QT_QPA_FONTDIR`` only, so a
-    snapshot taken without it silently drops every CJK glyph.  The folder comes from
-    ``%WINDIR%`` (never a hardcoded machine path) and is only set when it exists.
+    Always force ``QT_QPA_PLATFORM=offscreen`` so inheriting ``windows`` from a parent
+    desktop shell can never pop a visible window during background preview rendering.
     """
-    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-    platform = os.environ.get("QT_QPA_PLATFORM", "").strip().lower()
-    if platform not in ("", "offscreen", "minimal"):
-        return
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
     if os.environ.get("QT_QPA_FONTDIR"):
         return
     fonts_root = os.environ.get("WINDIR") or os.environ.get("SystemRoot")
@@ -589,8 +602,25 @@ def _fit_window_to_page(window: Any, app: Any) -> None:
         app.processEvents()
 
 
-def _atomic_save_png(pixmap: Any, output_png: Path) -> None:
+def _validate_preview_output_path(output_png: Path, project_root: Path) -> Path:
+    """Guard preview writes against clobbering project files or non-PNG targets."""
+    if not output_png.name:
+        raise ValueError("output_png 必须包含文件名")
+    if output_png.suffix.lower() != ".png":
+        raise ValueError(f"预览输出必须是 .png 文件，拒绝写入: {output_png.name}")
+    resolved_target = output_png.resolve()
+    resolved_root = project_root.resolve()
+    try:
+        resolved_target.relative_to(resolved_root)
+    except ValueError:
+        return resolved_target
+    raise ValueError(f"禁止将预览图写入工程目录内部（防止覆盖工程文件）: {output_png}")
+
+
+def _atomic_save_png(pixmap: Any, output_png: Path, *, project_root: Path | None = None) -> None:
     """Save ``pixmap`` as PNG via a temp file in the target folder, then ``os.replace``."""
+    if project_root is not None:
+        output_png = _validate_preview_output_path(output_png, project_root)
     output_png.parent.mkdir(parents=True, exist_ok=True)
     token = uuid.uuid4().hex
     temp_path = output_png.parent / f".{output_png.name}.{token}.tmp"
@@ -621,9 +651,7 @@ def render_project_preview(
     _prepare_offscreen_env()
     root = Path(project_dir).resolve()
     project = load_project(root)
-    target = Path(output_png).expanduser()
-    if not target.name:
-        raise ValueError("output_png 必须包含文件名")
+    target = _validate_preview_output_path(Path(output_png).expanduser(), root)
 
     app = _ensure_qapp()
     _align_qtawesome_binding()
@@ -675,3 +703,247 @@ def render_project_preview(
         "rendered_plot2d": rendered_plot2d,
         "rendered_plot1d": rendered_plot1d,
     }
+
+
+# --------------------------------------------------------------------------- revision & shared edit
+_ALLOWED_WIDGET_PATCH_KEYS: frozenset[str] = frozenset(
+    {"title", "x", "y", "w", "h", "parent_id", "props", "bind"}
+)
+_ALLOWED_WIDGET_CREATE_KEYS: frozenset[str] = frozenset(
+    {"id", "kind", "title", "x", "y", "w", "h", "parent_id", "props", "bind"}
+)
+_BUILTIN_RUNTIME_VARS: frozenset[str] = frozenset(
+    {
+        "live",
+        "live_frame",
+        "live_view_on",
+        "detector_on",
+        "cooler_on",
+        "detector_voltage",
+        "cooler_voltage",
+        "last_module",
+    }
+)
+
+
+def project_revision(project_dir: Path | str) -> str:
+    """Return a deterministic SHA-256 revision string for ``project.json``."""
+    manifest = Path(project_dir).resolve() / "project.json"
+    if not manifest.is_file():
+        return ""
+    return hashlib.sha256(manifest.read_bytes()).hexdigest()
+
+
+def _strip_source_prefix(source: str) -> str:
+    value = str(source or "").strip()
+    for prefix in ("vars.", "var.", "ctx.", "$"):
+        if value.startswith(prefix):
+            value = value[len(prefix) :].strip()
+    return value
+
+
+def _declared_variables(project: ProjectSpec) -> set[str]:
+    """Collect every variable name declared by parameters or flow node output mappings."""
+    declared: set[str] = set(_BUILTIN_RUNTIME_VARS)
+    for param in project.parameters:
+        if param.name:
+            declared.add(param.name)
+    for flow in (*project.flows, *project.subflows):
+        for node in _iter_nodes(flow.nodes):
+            params = node.params or {}
+            mapping = params.get("_output_to_vars")
+            if isinstance(mapping, dict):
+                for target in mapping.values():
+                    name = _text(target)
+                    if name:
+                        declared.add(name)
+            into_var = _text(params.get("into_var"))
+            if into_var:
+                declared.add(into_var)
+            var_name = _text(params.get("var_name"))
+            if var_name:
+                declared.add(var_name)
+    return declared
+
+
+@contextmanager
+def _project_write_lock(project_root: Path, timeout_s: float = 5.0) -> Iterator[None]:
+    """Cross-process exclusive lock guarding project read-modify-write."""
+    lock_path = project_root / ".project.lock"
+    project_root.mkdir(parents=True, exist_ok=True)
+    handle = open(lock_path, "a+b")
+    locked = False
+    deadline = time.monotonic() + max(0.2, float(timeout_s))
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            while True:
+                try:
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"等待工程写入锁超时: {lock_path}")
+                    time.sleep(0.02)
+        else:
+            import fcntl
+
+            while True:
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"等待工程写入锁超时: {lock_path}")
+                    time.sleep(0.02)
+        yield
+    finally:
+        if locked:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        handle.close()
+
+
+def edit_ws_project(
+    project_dir: Path | str,
+    operations: list[dict[str, Any]],
+    *,
+    expected_revision: str | None = None,
+) -> dict[str, Any]:
+    """Atomically apply structured edits to ``project.json`` with optimistic-lock revision guard.
+
+    Shared by MCP, CLI, and external tools so concurrent editors (e.g. Codex + Pi) never
+    silently overwrite each other or rewrite untouched ``scripts/*.py`` files.
+    """
+    if not isinstance(operations, list) or not operations:
+        raise ValueError("operations 必须是非空列表")
+
+    root = Path(project_dir).resolve()
+    with _project_write_lock(root):
+        current_rev = project_revision(root)
+        if expected_revision is not None and str(expected_revision).strip():
+            expected = str(expected_revision).strip()
+            if current_rev != expected:
+                return {
+                    "saved": False,
+                    "conflict": True,
+                    "expected_revision": expected,
+                    "current_revision": current_rev,
+                    "applied": [],
+                    "reason": "工程在读取后已被其他写入方修改，请重新 inspect 后基于最新修订号重试",
+                }
+
+        project = load_project(root)
+        candidate = deepcopy(project)
+        applied: list[str] = []
+
+        for raw_op in operations:
+            if not isinstance(raw_op, dict) or "op" not in raw_op:
+                raise ValueError(f"无效操作项: {raw_op!r}")
+            kind = str(raw_op["op"]).strip()
+            if kind == "add_widget":
+                page_id = str(raw_op.get("page_id") or (candidate.pages[0].id if candidate.pages else "")).strip()
+                page = next((p for p in candidate.pages if p.id == page_id), None)
+                if page is None:
+                    raise ValueError(f"未找到页面: {page_id}")
+                w_data = raw_op.get("widget")
+                if not isinstance(w_data, dict):
+                    raise ValueError("add_widget 缺少 widget 对象")
+                unknown = sorted(set(w_data) - _ALLOWED_WIDGET_CREATE_KEYS)
+                if unknown:
+                    raise ValueError(
+                        f"add_widget 包含未知字段 {unknown}（允许: {sorted(_ALLOWED_WIDGET_CREATE_KEYS)}）"
+                    )
+                spec = WidgetSpec(**w_data)
+                if any(w.id == spec.id for p in candidate.pages for w in p.widgets):
+                    raise ValueError(f"控件 ID 已存在: {spec.id}")
+                page.widgets.append(spec)
+                applied.append(f"add_widget:{spec.id}")
+            elif kind == "update_widget":
+                wid = str(raw_op.get("widget_id") or "").strip()
+                patch = raw_op.get("patch")
+                if not wid or not isinstance(patch, dict):
+                    raise ValueError("update_widget 需要 widget_id 和 patch 对象")
+                unknown = sorted(set(patch) - _ALLOWED_WIDGET_PATCH_KEYS)
+                if unknown:
+                    raise ValueError(
+                        f"update_widget 包含未知字段 {unknown}（允许: {sorted(_ALLOWED_WIDGET_PATCH_KEYS)}）"
+                    )
+                target = next((w for p in candidate.pages for w in p.widgets if w.id == wid), None)
+                if target is None:
+                    raise ValueError(f"未找到控件: {wid}")
+                for field in ("title", "x", "y", "w", "h", "parent_id"):
+                    if field in patch:
+                        setattr(target, field, patch[field])
+                if "props" in patch:
+                    if not isinstance(patch["props"], dict):
+                        raise ValueError("update_widget.patch.props 必须是对象")
+                    target.props = {**(target.props or {}), **patch["props"]}
+                if "bind" in patch:
+                    if not isinstance(patch["bind"], dict):
+                        raise ValueError("update_widget.patch.bind 必须是对象")
+                    target.bind = {**(target.bind or {}), **patch["bind"]}
+                applied.append(f"update_widget:{wid}")
+            elif kind == "remove_widget":
+                wid = str(raw_op.get("widget_id") or "").strip()
+                removed = False
+                for page in candidate.pages:
+                    before = len(page.widgets)
+                    page.widgets = [w for w in page.widgets if w.id != wid]
+                    if len(page.widgets) < before:
+                        removed = True
+                        break
+                if not removed:
+                    raise ValueError(f"未找到待删除控件: {wid}")
+                applied.append(f"remove_widget:{wid}")
+            elif kind == "update_parameter":
+                pname = str(raw_op.get("name") or "").strip()
+                param = next((p for p in candidate.parameters if p.name == pname), None)
+                if param is None:
+                    raise ValueError(f"未找到工程参数: {pname}")
+                if "default" not in raw_op:
+                    raise ValueError("update_parameter 缺少 default 字段")
+                param.default = raw_op["default"]
+                applied.append(f"update_parameter:{pname}")
+            else:
+                raise ValueError(f"不支持的操作类型: {kind}")
+
+        with TemporaryDirectory(prefix="ws_edit_val_") as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            save_project(candidate, tmp_path, write_scripts=False)
+            validation = validate_ws_project(tmp_path)
+
+        if not validation["ok"]:
+            return {
+                "saved": False,
+                "conflict": False,
+                "revision": current_rev,
+                "applied": applied,
+                "validation": validation,
+                "reason": "校验未通过，未写入磁盘",
+            }
+
+        save_project(candidate, root, write_scripts=False)
+        new_rev = project_revision(root)
+        return {
+            "saved": True,
+            "conflict": False,
+            "previous_revision": current_rev,
+            "revision": new_rev,
+            "applied": applied,
+            "validation": validation,
+        }

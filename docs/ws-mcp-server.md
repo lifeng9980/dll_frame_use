@@ -29,10 +29,10 @@ ir_test_runner.ws_mcp_server   ← 薄路由层（顶层零 Qt）
 | 工具名 | 作用 | 主要参数 |
 |---|---|---|
 | `list_ws_modules` | 查询全部已注册仪器/分析/控制流模块及其参数、输出端口定义 | 无 |
-| `inspect_ws_project` | 查询工程的页面、控件、流程、参数与资源，并自动反查 DMM 绑定变量的真实测量档位（如 `diode`）与单位（如 `V`） | `project_dir` |
-| `validate_ws_project` | 执行核心静态校验、悬空 `flow_id` / `on_flow_id` 检查、控件越界与同级重叠检查 | `project_dir` |
-| `render_ws_preview` | 后台离屏渲染指定页签为 PNG（不弹窗、不抢焦点），支持传入样本变量 JSON 与合成 2D 帧核对绘图区 | `project_dir`, `output_png`, `page_index=0`, `dark=False`, `sample_vars_json=""`, `include_synthetic_frames=False` |
-| `apply_ws_project_edits` | 对 `project.json` 执行结构化修改（`add_widget` / `update_widget` / `remove_widget` / `update_parameter`），在临时快照上先跑 `validate_ws_project`，**校验不通过绝不落盘** | `project_dir`, `operations_json` |
+| `inspect_ws_project` | 查询工程的页面、控件、流程、参数、当前 `revision`（SHA-256），并自动反查 DMM 绑定变量的真实测量档位（如 `diode`）与单位（如 `V`） | `project_dir` |
+| `validate_ws_project` | 执行核心静态校验、悬空 `flow_id` 检查、未声明数据源告警与控件重叠布局提示 | `project_dir` |
+| `render_ws_preview` | 在**独立离屏子进程**（强制 `QT_QPA_PLATFORM=offscreen`）渲染指定页签至专用临时预览目录并返回 `png_path`，并发安全且绝不覆盖工程文件或弹窗 | `project_dir`, `page_index=0`, `dark=False`, `sample_vars_json=""`, `include_synthetic_frames=False` |
+| `apply_ws_project_edits` | 委托共享 `project_tools.edit_ws_project`：跨进程锁内校验 `expected_revision`（冲突返回 `conflict=True` 不丢改）、拒绝未知字段、校验通过后仅原子写 `project.json`（不重写未改脚本） | `project_dir`, `operations_json`, `expected_revision=""` |
 
 ### `apply_ws_project_edits` 操作格式示例
 ```json

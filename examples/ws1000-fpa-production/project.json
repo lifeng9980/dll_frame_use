@@ -771,6 +771,22 @@
       "default": 5000,
       "unit": "us",
       "description": "探测器积分时间"
+    },
+    {
+      "id": "prm_half_well_dn",
+      "name": "half_well_dn",
+      "type": "float",
+      "default": 0.0,
+      "unit": "DN",
+      "description": "半阱目标值（由半阱查找流程更新）"
+    },
+    {
+      "id": "prm_recommended_hz",
+      "name": "recommended_hz",
+      "type": "int",
+      "default": 50,
+      "unit": "Hz",
+      "description": "半阱查找建议帧频（50/20 Hz）"
     }
   ],
   "dut_profile": {

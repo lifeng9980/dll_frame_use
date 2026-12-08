@@ -354,20 +354,26 @@ def new_default_project(name: str = "红外测试工程") -> ProjectSpec:
     )
 
 
-def save_project(project: ProjectSpec, project_dir: Path | str) -> Path:
-    """Atomically save project.json and relative script files under project_dir."""
+def save_project(
+    project: ProjectSpec,
+    project_dir: Path | str,
+    *,
+    write_scripts: bool = True,
+) -> Path:
+    """Atomically save project.json (and optionally relative script files) under project_dir."""
     root = Path(project_dir).resolve()
     script_targets: list[tuple[ScriptSpec, Path]] = []
-    seen_targets: set[str] = set()
-    for scr in project.scripts:
-        target = _resolve_script_path(root, scr.path)
-        target_key = os.path.normcase(str(target))
-        if target_key in seen_targets:
-            raise ValueError(f"重复的脚本路径: {scr.path}")
-        seen_targets.add(target_key)
-        if target.exists() and not target.is_file():
-            raise ValueError(f"脚本目标不是常规文件: {scr.path}")
-        script_targets.append((scr, target))
+    if write_scripts:
+        seen_targets: set[str] = set()
+        for scr in project.scripts:
+            target = _resolve_script_path(root, scr.path)
+            target_key = os.path.normcase(str(target))
+            if target_key in seen_targets:
+                raise ValueError(f"重复的脚本路径: {scr.path}")
+            seen_targets.add(target_key)
+            if target.exists() and not target.is_file():
+                raise ValueError(f"脚本目标不是常规文件: {scr.path}")
+            script_targets.append((scr, target))
 
     manifest_path = root / "project.json"
     if manifest_path.exists() and not manifest_path.is_file():
