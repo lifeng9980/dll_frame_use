@@ -26,6 +26,40 @@ from ir_test_designer.gui.undo_commands import PropertyChangedCmd
 
 
 MIXED_TEXT = "<混合>"
+FPA_METADATA_GROUP = "FPA 工程元数据"
+SOURCE_SUMMARY_GROUP = "数据源解析"
+SOURCE_SUMMARY_KEY = "source_summary"
+
+#: DMM mode -> (resolved mode, unit). Mirrors ``ir_test_runner.project_tools.DMM_MODE_UNITS``
+#: so the inspector can label a bound source without importing the runner package into the
+#: Designer GUI; agreement between the two tables is guarded by a test.
+_DMM_MODE_UNITS: dict[str, tuple[str, str]] = {
+    "any": ("dcv", "V"),
+    "dcv": ("dcv", "V"),
+    "dci": ("dci", "A"),
+    "res": ("res", "ohm"),
+    "diode": ("diode", "V"),
+}
+
+#: FPA/DMM engineering metadata edited here even though the base widget contract does not
+#: declare it: (property definition, widget kinds allowed to own it).
+_FPA_METADATA_DEFS: tuple[tuple[WidgetPropDef, frozenset[str]], ...] = (
+    (
+        WidgetPropDef("unit", "单位", FPA_METADATA_GROUP, "str", ""),
+        frozenset({"kpi", "plot1d", "number_input"}),
+    ),
+    (
+        WidgetPropDef(
+            "gate_action",
+            "人工判定动作",
+            FPA_METADATA_GROUP,
+            "enum",
+            "",
+            ("", "pass", "retry", "skip", "fail", "toggle_pause", "cancel"),
+        ),
+        frozenset({"button"}),
+    ),
+)
 
 
 class PropertyTreeView(QTreeWidget):
@@ -61,6 +95,9 @@ class PropertyTreeView(QTreeWidget):
 
     def set_project(self, project: ProjectSpec | None) -> None:
         self._project = project
+        if self._targets:
+            # The resolved data-source summary depends on the project's flows.
+            self._rebuild()
 
     def inspect_widgets(self, specs: list[WidgetSpec], *, page_id: str = "") -> None:
         if page_id:
@@ -121,6 +158,8 @@ class PropertyTreeView(QTreeWidget):
         for s in sets[1:]:
             common_keys = [k for k in common_keys if k in s]
         extra = [sets[0][k] for k in common_keys]
+        kinds = {t.kind for t in self._targets}
+        extra.extend(pdef for pdef, owners in _FPA_METADATA_DEFS if kinds <= owners)
         return base + extra
 
     def _rebuild(self) -> None:
@@ -132,16 +171,21 @@ class PropertyTreeView(QTreeWidget):
             return
 
         groups: dict[str, QTreeWidgetItem] = {}
+
+        def _group(name: str) -> QTreeWidgetItem:
+            item = groups.get(name)
+            if item is None:
+                item = QTreeWidgetItem([name, ""])
+                item.setBackground(0, QColor("#e2e8f0"))
+                item.setBackground(1, QColor("#e2e8f0"))
+                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsSelectable)
+                self.addTopLevelItem(item)
+                item.setExpanded(True)
+                groups[name] = item
+            return item
+
         for pdef in self._common_prop_defs():
-            grp = groups.get(pdef.group)
-            if grp is None:
-                grp = QTreeWidgetItem([pdef.group, ""])
-                grp.setBackground(0, QColor("#e2e8f0"))
-                grp.setBackground(1, QColor("#e2e8f0"))
-                grp.setFlags(grp.flags() & ~Qt.ItemFlag.ItemIsSelectable)
-                self.addTopLevelItem(grp)
-                grp.setExpanded(True)
-                groups[pdef.group] = grp
+            grp = _group(pdef.group)
 
             vals = [self._get_prop_value(t, pdef.key) for t in self._targets]
             is_mixed = len({repr(v) for v in vals}) > 1
@@ -152,6 +196,17 @@ class PropertyTreeView(QTreeWidget):
             editor = self._make_editor(pdef, val, is_mixed)
             self.setItemWidget(row, 1, editor)
             self._editors[pdef.key] = editor
+
+        summary = self._source_summary()
+        if summary:
+            row = QTreeWidgetItem(["解析结果", ""])
+            _group(SOURCE_SUMMARY_GROUP).addChild(row)
+            label = QLineEdit(summary, self)
+            label.setReadOnly(True)
+            label.setObjectName("fpaSourceSummary")
+            label.setToolTip(summary)
+            self.setItemWidget(row, 1, label)
+            self._editors[SOURCE_SUMMARY_KEY] = label
 
         self._syncing = False
 
@@ -191,6 +246,9 @@ class PropertyTreeView(QTreeWidget):
                 cb.addItem(MIXED_TEXT, "__MIXED__")
             for ch in pdef.choices:
                 cb.addItem(str(ch), ch)
+            empty_index = cb.findData("")
+            if empty_index >= 0:
+                cb.setItemText(empty_index, "无")
             if not is_mixed:
                 cb.setCurrentIndex(max(0, cb.findData(val if val is not None else pdef.default)))
 
@@ -243,6 +301,83 @@ class PropertyTreeView(QTreeWidget):
 
         le.editingFinished.connect(_on_text)
         return le
+
+    # ---------------------------------------------------- FPA/DMM metadata resolution
+
+    @staticmethod
+    def _source_candidates(widget: WidgetSpec) -> list[str]:
+        """Runtime variable names a widget may resolve to (``bind.source`` first)."""
+        raw = (widget.bind or {}).get("source") or (widget.props or {}).get("source")
+        text = str(raw or "").strip()
+        if not text:
+            return []
+        names = [text]
+        for prefix in ("vars.", "var.", "ctx.", "$"):
+            if text.startswith(prefix):
+                stripped = text[len(prefix):].strip()
+                if stripped and stripped not in names:
+                    names.append(stripped)
+        if "." in text:
+            for part in (text.split(".", 1)[1], text.rsplit(".", 1)[1]):
+                part = part.strip()
+                if part and part not in names:
+                    names.append(part)
+        return names
+
+    def _dmm_variables(self) -> dict[str, dict[str, str]]:
+        """Map runtime variable -> DMM mode/unit discovered from the project's flows."""
+        project = self._project
+        if project is None:
+            return {}
+
+        def walk(nodes):
+            for node in nodes:
+                yield node
+                yield from walk(node.children or [])
+
+        found: dict[str, dict[str, str]] = {}
+        for flow in (*project.flows, *project.subflows):
+            for node in walk(flow.nodes):
+                if node.module_id != "dmm.read":
+                    continue
+                params = node.params or {}
+                mode = str(params.get("mode") or "dcv").strip().lower() or "dcv"
+                normalized, unit = _DMM_MODE_UNITS.get(mode, _DMM_MODE_UNITS["dcv"])
+                names: list[str] = []
+                mapping = params.get("_output_to_vars")
+                if isinstance(mapping, dict):
+                    for key in ("value", "voltage_v", "current_a"):
+                        name = str(mapping.get(key) or "").strip()
+                        if name and name not in names:
+                            names.append(name)
+                into_var = str(params.get("into_var") or "").strip()
+                if into_var and into_var not in names:
+                    names.append(into_var)
+                for name in names:
+                    found.setdefault(name, {"mode": normalized, "unit": unit})
+        return found
+
+    def _source_summary(self) -> str:
+        """Read-only summary of the bound data source and its resolved DMM mode."""
+        summaries: list[str] = []
+        dmm: dict[str, dict[str, str]] | None = None
+        for target in self._targets:
+            candidates = self._source_candidates(target)
+            if not candidates:
+                continue
+            if dmm is None:
+                dmm = self._dmm_variables()
+            source = candidates[0]
+            contract = next((dmm[name] for name in candidates if name in dmm), None)
+            if contract is not None:
+                text = f"数据源: {source} · DMM 档位: {contract['mode']} ({contract['unit']})"
+            elif self._project is None:
+                text = f"数据源: {source} · DMM 档位: 无法解析（属性检查器未绑定工程）"
+            else:
+                text = f"数据源: {source} · DMM 档位: 未解析（流程中没有写入该变量的 dmm.read 节点）"
+            if text not in summaries:
+                summaries.append(text)
+        return " / ".join(summaries)
 
     def _local_apply_props(self, _page_id: str, updates: list[tuple[str, dict[str, Any]]]) -> None:
         by_id = {t.id: t for t in self._targets}

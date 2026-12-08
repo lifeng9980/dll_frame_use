@@ -2,7 +2,7 @@
   "project_id": "proj_ws1000_fpa_production",
   "name": "WS-1000 FPA 产测（室温/关断闭环）",
   "schema_version": 1,
-  "description": "便携式 FPA 改产测示例：镜像 production_test.ui 的室温/关断闭环（flow.manual_gate 人工判定门控 → 采集一批 RAW → 同批帧均值/RMS 双图与越限统计 → 二极管电压 → 保存 RAW/CSV）。工程内不含任何本机路径、串口号或仪器地址；工位连接请在运行器的「切换工位」中加载本机 station.local.json。门控按钮通过 props.gate_action 声明动作（pass/retry/skip/fail/toggle_pause/cancel），等待时长由工程参数 manual_wait_s 控制。",
+  "description": "便携式 FPA 改产测示例（3 个页面对应 production_test.ui）：① FPA 产测主界面——flow.manual_gate 人工判定门控 → 采集一批 RAW → 同批帧均值/RMS 双图与越限统计 → 二极管电压 → 保存 RAW；② 扫描曲线与 KB 校正——采集 → 同批帧均值/RMS → analysis.kb_nuc 两点校正（NUC 图 / 均值 / 标准差 / 半阱目标 / 建议帧频）；③ 测试结果汇总——产测指标汇总表与均值图灰度直方图。工程内不含任何本机路径、串口号或仪器地址；工位连接请在运行器的「切换工位」中加载本机 station.local.json。门控按钮通过 props.gate_action 声明动作（pass/retry/skip/fail/toggle_pause/cancel），等待时长由工程参数 manual_wait_s 控制。",
   "pages": [
     {
       "id": "page_fpa_production",
@@ -251,6 +251,139 @@
           "bind": {}
         }
       ]
+    },
+    {
+      "id": "page_fpa_scan_nuc",
+      "title": "扫描曲线与 KB 校正",
+      "widgets": [
+        {
+          "id": "w_btn_kb_nuc",
+          "kind": "button",
+          "title": "执行 KB 两点校正",
+          "x": 24,
+          "y": 20,
+          "w": 200,
+          "h": 42,
+          "props": {"variant": "primary"},
+          "bind": {"flow_id": "flow_kb_nuc"}
+        },
+        {
+          "id": "w_btn_scan_export",
+          "kind": "button",
+          "title": "导出产测汇总",
+          "x": 236,
+          "y": 20,
+          "w": 180,
+          "h": 42,
+          "props": {"variant": "success"},
+          "bind": {"flow_id": "flow_save_result"}
+        },
+        {
+          "id": "w_kpi_nuc_mean",
+          "kind": "kpi",
+          "title": "校正均值 DN",
+          "x": 24,
+          "y": 76,
+          "w": 190,
+          "h": 76,
+          "props": {"unit": "DN"},
+          "bind": {"source": "nuc_mean_dn"}
+        },
+        {
+          "id": "w_kpi_nuc_std",
+          "kind": "kpi",
+          "title": "校正标准差",
+          "x": 228,
+          "y": 76,
+          "w": 190,
+          "h": 76,
+          "props": {"unit": "DN"},
+          "bind": {"source": "nuc_std_dn"}
+        },
+        {
+          "id": "w_kpi_half_well",
+          "kind": "kpi",
+          "title": "半阱目标 DN",
+          "x": 432,
+          "y": 76,
+          "w": 190,
+          "h": 76,
+          "props": {"unit": "DN"},
+          "bind": {"source": "half_well_dn"}
+        },
+        {
+          "id": "w_kpi_recommended_hz",
+          "kind": "kpi",
+          "title": "建议帧频",
+          "x": 636,
+          "y": 76,
+          "w": 190,
+          "h": 76,
+          "props": {"unit": "Hz"},
+          "bind": {"source": "recommended_hz"}
+        },
+        {
+          "id": "w_plot_nuc_image",
+          "kind": "plot2d",
+          "title": "KB 两点校正图 NUC",
+          "x": 24,
+          "y": 166,
+          "w": 460,
+          "h": 300,
+          "props": {},
+          "bind": {"source": "nuc_image"}
+        },
+        {
+          "id": "w_plot_scan_curve",
+          "kind": "plot1d",
+          "title": "积分时间/Gpol 扫描曲线",
+          "x": 496,
+          "y": 166,
+          "w": 460,
+          "h": 300,
+          "props": {},
+          "bind": {"source": "fpa_preview_curve"}
+        }
+      ]
+    },
+    {
+      "id": "page_fpa_summary",
+      "title": "测试结果汇总",
+      "widgets": [
+        {
+          "id": "w_btn_summary_export",
+          "kind": "button",
+          "title": "导出产测汇总",
+          "x": 24,
+          "y": 20,
+          "w": 180,
+          "h": 42,
+          "props": {"variant": "success"},
+          "bind": {"flow_id": "flow_save_result"}
+        },
+        {
+          "id": "w_table_summary",
+          "kind": "table",
+          "title": "产测指标汇总表",
+          "x": 24,
+          "y": 76,
+          "w": 460,
+          "h": 320,
+          "props": {},
+          "bind": {"source": "fpa_summary_table"}
+        },
+        {
+          "id": "w_hist_mean",
+          "kind": "histogram",
+          "title": "均值图灰度直方图",
+          "x": 496,
+          "y": 76,
+          "w": 460,
+          "h": 320,
+          "props": {},
+          "bind": {"source": "mean_image"}
+        }
+      ]
     }
   ],
   "flows": [
@@ -339,31 +472,185 @@
       ]
     },
     {
+      "id": "flow_kb_nuc",
+      "name": "KB 两点校正（NUC）",
+      "group": "FPA 产测",
+      "nodes": [
+        {
+          "id": "n_kb_capture_low",
+          "module_id": "capture.acquire_batch",
+          "name": "采集低温基准 RAW",
+          "params": {
+            "resource_id": "res_fx3",
+            "frames": 50,
+            "discard": 8,
+            "_output_to_vars": {
+              "batch_ref": "kb_batch_low",
+              "mean_dn": "kb_low_live_dn",
+              "preview_curve": "fpa_preview_curve"
+            },
+            "mean_dn": 3000,
+            "noise_sigma_dn": 10,
+            "seed": 101
+          }
+        },
+        {
+          "id": "n_kb_stats_low",
+          "module_id": "analysis.frame_stats",
+          "name": "低温基准均值帧（mean_low）",
+          "params": {
+            "batch_ref": "${kb_batch_low}",
+            "img_max": "${img_max}",
+            "rms_max": "${rms_max}",
+            "_output_to_vars": {
+              "mean_image": "mean_low",
+              "mean_dn": "kb_low_mean_dn",
+              "rms_mean_dn": "kb_low_std_dn"
+            }
+          }
+        },
+        {
+          "id": "n_kb_capture_high",
+          "module_id": "capture.acquire_batch",
+          "name": "采集高温基准 RAW",
+          "params": {
+            "resource_id": "res_fx3",
+            "frames": 50,
+            "discard": 8,
+            "_output_to_vars": {
+              "batch_ref": "kb_batch_high",
+              "mean_dn": "kb_high_live_dn",
+              "preview_curve": "fpa_preview_curve"
+            },
+            "mean_dn": 6000,
+            "noise_sigma_dn": 10,
+            "seed": 202
+          }
+        },
+        {
+          "id": "n_kb_stats_high",
+          "module_id": "analysis.frame_stats",
+          "name": "高温基准均值帧（mean_high）",
+          "params": {
+            "batch_ref": "${kb_batch_high}",
+            "img_max": "${img_max}",
+            "rms_max": "${rms_max}",
+            "_output_to_vars": {
+              "mean_image": "mean_high",
+              "mean_dn": "kb_high_mean_dn",
+              "rms_mean_dn": "kb_high_std_dn"
+            }
+          }
+        },
+        {
+          "id": "n_kb_capture_scene",
+          "module_id": "capture.acquire_batch",
+          "name": "采集待校正场景 RAW",
+          "params": {
+            "resource_id": "res_fx3",
+            "frames": 50,
+            "discard": 8,
+            "_output_to_vars": {
+              "batch_ref": "kb_batch_scene",
+              "mean_dn": "kb_scene_live_dn",
+              "preview_curve": "fpa_preview_curve"
+            }
+          }
+        },
+        {
+          "id": "n_kb_stats_scene",
+          "module_id": "analysis.frame_stats",
+          "name": "场景均值帧（待校正图像）",
+          "params": {
+            "batch_ref": "${kb_batch_scene}",
+            "img_max": "${img_max}",
+            "rms_max": "${rms_max}",
+            "_output_to_vars": {
+              "mean_image": "mean_image",
+              "mean_dn": "mean_dn",
+              "rms_mean_dn": "rms_mean_dn",
+              "img_over_count": "img_over_count",
+              "rms_over_count": "rms_over_count",
+              "pass_check": "fpa_pass"
+            }
+          }
+        },
+        {
+          "id": "n_kb_nuc",
+          "module_id": "analysis.kb_nuc",
+          "name": "KB 两点校正与 NUC 图像",
+          "params": {
+            "frame_var": "mean_image",
+            "mean_low_var": "mean_low",
+            "mean_high_var": "mean_high",
+            "_output_to_vars": {
+              "nuc_image": "nuc_image",
+              "k_mean": "kb_k_mean",
+              "b_mean": "kb_b_mean",
+              "nuc_mean_dn": "nuc_mean_dn",
+              "nuc_std_dn": "nuc_std_dn"
+            }
+          }
+        },
+        {
+          "id": "n_kb_save_raw",
+          "module_id": "file.save_raw",
+          "name": "保存 KB 校正基准 RAW 与元数据",
+          "params": {
+            "output_path": "output/fpa_kb_nuc.raw",
+            "batch_ref": "${kb_batch_scene}",
+            "_output_to_vars": {
+              "raw_path": "kb_raw_path",
+              "meta_path": "kb_meta_path",
+              "mean_dn": "kb_saved_mean_dn"
+            }
+          }
+        }
+      ]
+    },
+    {
       "id": "flow_save_result",
       "name": "保存本次结果",
       "group": "FPA 产测",
       "nodes": [
         {
-          "id": "n_result_save_raw",
-          "module_id": "file.save_raw",
-          "name": "另存本次 RAW 与元数据",
+          "id": "n_result_report",
+          "module_id": "file.export_fpa_report",
+          "name": "导出产测汇总报表（CSV + JSON + 表格行集）",
           "params": {
-            "output_path": "output/fpa_result.raw",
-            "batch_ref": "${fpa_batch}",
+            "output_dir": "output",
+            "prefix": "fpa_production",
+            "fields": [
+              "mean_dn",
+              "rms_mean_dn",
+              "img_over_count",
+              "rms_over_count",
+              "dmm_voltage",
+              "fpa_pass",
+              "nuc_mean_dn",
+              "nuc_std_dn",
+              "half_well_dn",
+              "recommended_hz"
+            ],
             "_output_to_vars": {
-              "raw_path": "fpa_result_raw",
-              "meta_path": "fpa_result_meta"
+              "csv_path": "fpa_report_csv",
+              "json_path": "fpa_report_json",
+              "summary_table": "fpa_summary_table",
+              "row_count": "fpa_report_rows"
             }
           }
         },
         {
           "id": "n_result_export_csv",
           "module_id": "file.export_csv",
-          "name": "导出本次判定结论 CSV",
+          "name": "另存产测汇总 CSV（与汇总表同源）",
           "params": {
             "output_path": "output/fpa_result.csv",
-            "rows": "${fpa_pass}",
-            "columns": ["pass_check"],
+            "rows": "${fpa_summary_table}",
+            "columns": [
+              "指标",
+              "数值"
+            ],
             "append": false,
             "_output_to_vars": {
               "path": "fpa_result_csv",
@@ -382,7 +669,10 @@
           "id": "n_dmm_loop",
           "module_id": "flow.loop",
           "name": "连续采集 600 点（可随时停止）",
-          "params": {"count": 600, "var_name": "i"},
+          "params": {
+            "count": 600,
+            "var_name": "i"
+          },
           "children": [
             {
               "id": "n_dmm_read",
@@ -401,7 +691,9 @@
               "id": "n_dmm_interval",
               "module_id": "flow.countdown",
               "name": "采样间隔 200 ms",
-              "params": {"duration_ms": 200}
+              "params": {
+                "duration_ms": 200
+              }
             }
           ]
         }
