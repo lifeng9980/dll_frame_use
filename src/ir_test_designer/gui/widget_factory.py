@@ -661,6 +661,9 @@ def create_widget_instance(spec: WidgetSpec, parent: QWidget, *, design_mode: bo
         )
     if kind == "plot2d":
         if not design_mode:
+            plot = _try_create_silx_plot(kind, parent)
+            if plot is not None:
+                return plot
             from ir_test_designer.gui.live_image_canvas import LiveImageCanvas
 
             return LiveImageCanvas(parent, title=title)
@@ -675,15 +678,27 @@ def create_widget_instance(spec: WidgetSpec, parent: QWidget, *, design_mode: bo
 
 
 def _try_create_silx_plot(kind: str, parent: QWidget) -> QWidget | None:
-    """Create the real silx plot for run mode; ``None`` when silx is unavailable."""
+    """Create the real silx plot for run mode; ``None`` when silx is unavailable.
+
+    For ``plot2d``, prefer the GPU-accelerated OpenGL backend (``backend="gl"``) on real
+    desktop sessions so live 50+ FPS infrared frames keep the full silx toolbar (zoom,
+    colormap, profile, mask, save); fall back to matplotlib only when OpenGL is unavailable.
+    """
     try:
         if kind == "plot1d":
             from silx.gui.plot import Plot1D
 
             return Plot1D(parent, backend="matplotlib")
         if kind == "plot2d":
+            import os
+
             from silx.gui.plot import Plot2D
 
+            if os.environ.get("QT_QPA_PLATFORM", "").strip().lower() != "offscreen":
+                try:
+                    return Plot2D(parent, backend="gl")
+                except Exception:
+                    pass
             return Plot2D(parent, backend="matplotlib")
         if kind == "histogram":
             # silx ships no Histogram widget class: a Plot1D is the histogram host

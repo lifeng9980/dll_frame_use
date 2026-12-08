@@ -896,28 +896,43 @@ class WsRunnerWindow(QWidget):
             )
 
     def _add_live_image(self, record: BoundWidget, image: Any) -> None:
-        """Replace the live image; user zoom is only reset for the very first frame."""
+        """Update the live silx Plot2D image in-place (GPU OpenGL fast path when available).
+
+        First frame seeds a 2%–98% strided percentile colormap and inverted Y axis;
+        subsequent frames call ``item.setData(image, copy=False)`` so the silx toolbar
+        (zoom, pan, colormap dialog, profile, mask, save) stays intact at 50+ FPS.
+        """
         widget = record.widget
-        add_image = getattr(widget, "addImage", None)
-        if not callable(add_image):
-            return
         first = not record.image_ready
         try:
+            if not first:
+                get_image = getattr(widget, "getImage", None)
+                item = get_image("live") if callable(get_image) else None
+                set_data = getattr(item, "setData", None) if item is not None else None
+                if callable(set_data):
+                    set_data(image, copy=False)
+                    return
+
+            add_image = getattr(widget, "addImage", None)
+            if not callable(add_image):
+                return
             colormap = None
             if np is not None and image.size > 0:
                 try:
-                    p2, p98 = np.percentile(image, (2.0, 98.0))
+                    sub = image[::4, ::4] if image.shape[0] >= 16 and image.shape[1] >= 16 else image
+                    p2, p98 = np.percentile(sub, (2.0, 98.0))
                     if math.isfinite(float(p2)) and math.isfinite(float(p98)) and p98 > p2:
                         from silx.gui.colors import Colormap
+
                         colormap = Colormap(name="gray", vmin=float(p2), vmax=float(p98))
                 except Exception:
                     colormap = None
             try:
                 if colormap is not None:
-                    add_image(image, legend="live", colormap=colormap, replace=True, resetzoom=first)
+                    add_image(image, legend="live", colormap=colormap, replace=True, resetzoom=first, copy=False)
                 else:
-                    add_image(image, legend="live", replace=True, resetzoom=first)
-            except TypeError:  # pragma: no cover - older silx without ``resetzoom``
+                    add_image(image, legend="live", replace=True, resetzoom=first, copy=False)
+            except TypeError:  # pragma: no cover - older silx without ``resetzoom``/``copy``
                 add_image(image, legend="live", replace=True)
             if first:
                 get_y_axis = getattr(widget, "getYAxis", None)
