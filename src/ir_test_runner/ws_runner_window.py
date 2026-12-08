@@ -7,7 +7,9 @@ the flow bound to any clicked canvas button immediately in a background thread t
 """
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
+import math
 from pathlib import Path
 import time
 from typing import Any
@@ -59,7 +61,7 @@ TITLE_BAR_HEIGHT = 40
 TAB_MIN_WIDTH = 960
 TAB_MIN_HEIGHT = 600
 POLL_INTERVAL_MS = 40
-PLOT_HISTORY_LIMIT = 600
+PLOT_HISTORY_LIMIT = 1200
 
 RUNNER_FALLBACK_QSS = """
 #UcsRunnerClass, #centralWidget, #contentWidget { background-color: #252630; }
@@ -184,6 +186,87 @@ def scalar_value(value: Any) -> Any:
     return _MISSING
 
 
+def bool_value(value: Any) -> Any:
+    """Reduce a runtime value to ``True``/``False`` (``_MISSING`` when unknown)."""
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return _MISSING
+    if isinstance(value, (int, float)):
+        if isinstance(value, float) and math.isnan(value):
+            return _MISSING
+        return bool(value)
+    if hasattr(value, "tolist") and not isinstance(value, (str, bytes)):
+        return bool_value(value.tolist())
+    if isinstance(value, (list, tuple)):
+        return bool_value(value[0]) if value else _MISSING
+    token = str(value).strip().lower()
+    if token in ("true", "yes", "on", "ok", "是", "正常", "开", "1", "1.0", "run", "running"):
+        return True
+    if token in ("false", "no", "off", "否", "关", "0", "0.0", "idle", "stop", "stopped", "none", "null"):
+        return False
+    if token in ("error", "fault", "fail", "failed", "异常", "故障"):
+        return True
+    return bool(token)
+
+
+def led_preset(value: Any) -> str:
+    """Map a bound value onto a ``ModernStatusLed`` preset name."""
+    if isinstance(value, str):
+        token = value.strip().lower()
+        if token in ("error", "fault", "fail", "failed", "异常", "故障"):
+            return "error"
+        if token in ("warn", "warning", "alarm", "警告"):
+            return "warn"
+    on = bool_value(value)
+    if on is _MISSING:
+        return "idle"
+    return "ok" if on else "off"
+
+
+def numeric_sequence(value: Any) -> list[float] | None:
+    """Return a flat list of finite floats for a 1-D sequence, else ``None``."""
+    if value is None or isinstance(value, (str, bytes)):
+        return None
+    if np is not None and isinstance(value, np.ndarray):
+        if value.ndim != 1:
+            return None
+        items: list[Any] = value.tolist()
+    elif isinstance(value, (list, tuple)):
+        items = list(value)
+    else:
+        return None
+    if not items:
+        return None
+    first = items[0]
+    if isinstance(first, (list, tuple)):
+        return None
+    if np is not None and isinstance(first, np.ndarray) and first.ndim > 0:
+        return None
+    numbers: list[float] = []
+    for item in items:
+        if item is None or isinstance(item, bool):
+            continue
+        try:
+            number = float(item)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(number):
+            numbers.append(number)
+    return numbers
+
+
+def display_frame(frame: Any) -> Any:
+    """Apply the display-only ``65535 - x`` inversion for ``uint16`` frames."""
+    if np is None:
+        return frame
+    array = np.asarray(frame)
+    if array.dtype == np.uint16:
+        # A new array: the raw frame handed over by the session is never mutated.
+        return np.subtract(np.uint16(65535), array, dtype=np.uint16)
+    return array
+
+
 class CustomTabWidget(QWidget):
     """``UcsRunner`` page tabs: a ``#tabBar`` of mutually exclusive ``QPushButton`` tabs."""
 
@@ -251,8 +334,9 @@ class BoundWidget:
     spec: WidgetSpec
     widget: QWidget
     value_label: QLabel | None = None
-    history: list[float] = field(default_factory=list)
+    history: deque[float] = field(default_factory=lambda: deque(maxlen=PLOT_HISTORY_LIMIT))
     last_render: str = ""
+    image_ready: bool = False
 
 
 class FlowWorker(QObject):
@@ -321,6 +405,8 @@ class WsRunnerWindow(QWidget):
         self._ctx: RunContext | None = None
         self.last_report: RunReport | None = None
         self.last_reports: list[RunReport] = []
+        self._running_flow_name = ""
+        self._live_frame_count = 0
 
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(POLL_INTERVAL_MS)
@@ -329,6 +415,9 @@ class WsRunnerWindow(QWidget):
         self.setStyleSheet(load_runner_theme(dark=False))
         self._build_ui()
         self._apply_values(self._initial_values())
+        # The 40 ms timer stays alive so a live FX3 stream keeps painting after the
+        # "start live view" flow itself has completed (and any idle DMM var updates).
+        self._poll_timer.start()
 
     # -- construction ------------------------------------------------------
     def _build_ui(self) -> None:
@@ -432,7 +521,9 @@ class WsRunnerWindow(QWidget):
             if spec.kind == "kpi":
                 labels = widget.findChildren(QLabel)
                 record.value_label = labels[-1] if labels else None
-            if isinstance(widget, QPushButton):
+            if spec.kind == "switch":
+                widget.clicked.connect(lambda checked=False, s=spec: self._on_canvas_switch(s, checked))
+            elif isinstance(widget, QPushButton):
                 widget.clicked.connect(lambda _checked=False, s=spec: self._on_canvas_button(s))
             self.bound_widgets.append(record)
 
@@ -482,9 +573,30 @@ class WsRunnerWindow(QWidget):
         if not flow_id:
             self._set_status(f"按钮「{title}」未绑定流程", error=True)
             return
+        self._dispatch_flow(flow_id, title)
+
+    def _on_canvas_switch(self, spec: WidgetSpec, checked: bool) -> None:
+        """Run the ON/OFF flow bound to a canvas ``ModernToggleSwitch`` click."""
+        props = spec.props or {}
+        on_flow_id = str(props.get("on_flow_id") or "").strip()
+        off_flow_id = str(props.get("off_flow_id") or "").strip()
+        default_flow_id = str((spec.bind or {}).get("flow_id") or "").strip()
+        title = spec.title or spec.id
+        if on_flow_id or off_flow_id:
+            flow_id = on_flow_id if checked else off_flow_id
+            if not flow_id:
+                self._set_status(f"开关「{title}」未绑定{'打开' if checked else '关闭'}流程", error=True)
+                return
+        else:
+            flow_id = default_flow_id
+            if not flow_id:
+                return  # a pure UI toggle needs no flow
+        self._dispatch_flow(flow_id, title)
+
+    def _dispatch_flow(self, flow_id: str, title: str) -> None:
         flow = next((f for f in self.project.flows if f.id == flow_id), None)
         if flow is None:
-            self._set_status(f"按钮「{title}」绑定的流程不存在：{flow_id}", error=True)
+            self._set_status(f"「{title}」绑定的流程不存在：{flow_id}", error=True)
             return
         self._queue.append(flow_id)
         if not self._running:
@@ -517,6 +629,7 @@ class WsRunnerWindow(QWidget):
         self._ctx = RunContext(initial_vars={param.name: param.default for param in self.project.parameters})
         engine = RunnerEngine(registry=self.registry, handlers=self.session.handlers())
         self._running = True
+        self._running_flow_name = flow.name
         self.stop_btn.setEnabled(True)
         self._set_status(f"执行中：{flow.name}…")
         self._poll_timer.start()
@@ -530,7 +643,6 @@ class WsRunnerWindow(QWidget):
         self._thread.start()
 
     def _on_run_finished(self, report: RunReport) -> None:
-        self._poll_timer.stop()
         self.last_report = report
         self.last_reports.append(report)
         flow = next((f for f in self.project.flows if f.id == report.flow_id), None)
@@ -549,6 +661,7 @@ class WsRunnerWindow(QWidget):
         self._worker = None
         self._ctx = None
         self._running = False
+        self._running_flow_name = ""
         self.stop_btn.setEnabled(False)
         if thread is not None:
             thread.quit()
@@ -613,6 +726,98 @@ class WsRunnerWindow(QWidget):
         if self._ctx is not None:
             values.update(self._ctx.vars)
         self._apply_values(values)
+        self._stream_live_scalars(values)
+        self._poll_live_frame()
+
+    def _stream_live_scalars(self, values: dict[str, Any]) -> None:
+        """Append one smooth point per tick for scalar ``plot1d`` trends while running.
+
+        ``dmm.read`` inside a ``flow.loop`` keeps publishing the same variable; polling
+        the scalar every 40 ms turns those repeats into a live, smoothly growing curve
+        bounded by ``PLOT_HISTORY_LIMIT`` (``None``/NaN samples are ignored).
+        """
+        if not self._running or self._ctx is None:
+            return
+        for record in self.bound_widgets:
+            if record.spec.kind != "plot1d":
+                continue
+            if not callable(getattr(record.widget, "addCurve", None)):
+                continue
+            value = self._value_for(record.spec, values)
+            if value is _MISSING or numeric_sequence(value) is not None:
+                continue
+            scalar = scalar_value(value)
+            if scalar is _MISSING or isinstance(scalar, bool):
+                continue
+            try:
+                sample = float(scalar)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(sample):
+                continue
+            record.history.append(sample)
+            self._render_plot(record, value)
+
+    def _poll_live_frame(self) -> None:
+        """Drain the newest FX3 frame and paint it into every canvas ``plot2d``."""
+        if np is None or not any(r.spec.kind == "plot2d" for r in self.bound_widgets):
+            return
+        pop_frame = getattr(self.session, "pop_latest_frame", None)
+        if not callable(pop_frame):
+            return
+        try:
+            frame = pop_frame()
+        except Exception:
+            return
+        if frame is None:
+            return
+        try:
+            array = np.asarray(frame)
+            if array.ndim != 2 or array.size == 0:
+                return
+            image = display_frame(array)
+        except Exception:
+            return
+
+        self._live_frame_count += 1
+        height, width = int(image.shape[0]), int(image.shape[1])
+        rendered = False
+        for record in self.bound_widgets:
+            if record.spec.kind != "plot2d":
+                continue
+            if not callable(getattr(record.widget, "addImage", None)):
+                continue
+            self._add_live_image(record, image)
+            rendered = True
+        if rendered:
+            prefix = (
+                f"执行中：{self._running_flow_name}"
+                if self._running and self._running_flow_name
+                else "运行中"
+            )
+            self._set_status(
+                f"{prefix} · 实时图像 {width}×{height} · 第 {self._live_frame_count} 帧"
+            )
+
+    def _add_live_image(self, record: BoundWidget, image: Any) -> None:
+        """Replace the live image; user zoom is only reset for the very first frame."""
+        widget = record.widget
+        add_image = getattr(widget, "addImage", None)
+        if not callable(add_image):
+            return
+        first = not record.image_ready
+        try:
+            try:
+                add_image(image, legend="live", replace=True, resetzoom=first)
+            except TypeError:  # pragma: no cover - older silx without ``resetzoom``
+                add_image(image, legend="live", replace=True)
+            if first:
+                reset_zoom = getattr(widget, "resetZoom", None)
+                if callable(reset_zoom):
+                    reset_zoom()
+        except Exception:
+            return
+        record.image_ready = True
 
     def _apply_values(self, values: dict[str, Any]) -> None:
         for record in self.bound_widgets:
@@ -672,22 +877,53 @@ class WsRunnerWindow(QWidget):
         widget = record.widget
         if kind == "kpi":
             if record.value_label is not None:
-                record.value_label.setText(format_value(value))
+                text = format_value(value)
+                unit = str((record.spec.props or {}).get("unit") or "").strip()
+                if unit and text not in ("", "--"):
+                    text = f"{text} {unit}"
+                record.value_label.setText(text)
             return
         if kind == "label":
             if isinstance(widget, QLabel):
                 text = format_value(value)
                 widget.setText(f"{title}：{text}" if title else text)
             return
+        if kind == "switch":
+            on = bool_value(value)
+            if on is not _MISSING:
+                previous = widget.blockSignals(True)
+                try:
+                    widget.setChecked(bool(on))
+                finally:
+                    widget.blockSignals(previous)
+            return
         if kind == "status_led":
             if isinstance(widget, QLabel):
                 text = format_value(value)
                 widget.setText(f"● {title} {text}".strip())
-                ok = scalar_value(value)
-                good = bool(ok) if ok is not _MISSING else False
-                if good:
+                preset = led_preset(value)
+                set_state = getattr(widget, "set_state", None)
+                if callable(set_state):
+                    try:
+                        set_state(preset)
+                        if preset == "error":
+                            state = getattr(widget, "state", None)
+                            color = state() if callable(state) else None
+                            if getattr(color, "name", lambda: "")() == "#94a3b8":
+                                # ``error`` is not in the LED palette yet: keep it visibly red.
+                                set_state("red")
+                        widget.setStyleSheet("background: transparent; border: none;")
+                    except Exception:
+                        pass
+                    return
+                if preset == "ok":
                     widget.setStyleSheet(
                         "background:#ecfdf5; color:#047857; border:1px solid #6ee7b7;"
+                        " border-radius:4px; font-weight:600;"
+                    )
+                elif preset == "warn":
+                    widget.setStyleSheet(
+                        "background:#fffbeb; color:#b45309; border:1px solid #fcd34d;"
                         " border-radius:4px; font-weight:600;"
                     )
                 else:
@@ -703,40 +939,48 @@ class WsRunnerWindow(QWidget):
         widget = record.widget
         title = record.spec.title or "数值"
         if hasattr(widget, "addCurve"):
+            y = numeric_sequence(value)
+            if y is None:
+                scalar = scalar_value(value)
+                if scalar is _MISSING or isinstance(scalar, bool):
+                    return
+                try:
+                    sample = float(scalar)
+                except (TypeError, ValueError):
+                    return
+                if not math.isfinite(sample):
+                    return
+                if not record.history or record.history[-1] != sample:
+                    record.history.append(sample)
+                if not record.history:
+                    return
+                y = list(record.history)
+            if not y:
+                return
+            x = list(range(len(y)))
             try:
-                y: list[float]
-                if isinstance(value, (list, tuple)) and value and not isinstance(value[0], (list, tuple)):
-                    y = [float(item) for item in value]
-                    x = list(range(len(y)))
-                else:
-                    scalar = scalar_value(value)
-                    if scalar is _MISSING:
-                        return
-                    if not record.history or record.history[-1] != float(scalar):
-                        record.history.append(float(scalar))
-                    if len(record.history) > PLOT_HISTORY_LIMIT:
-                        record.history = record.history[-PLOT_HISTORY_LIMIT:]
-                    y = list(record.history)
-                    x = list(range(len(y)))
+                # Same legend + replace keeps one smoothly updated curve (no flicker).
+                widget.addCurve(x, y, legend=title, color="#6877D4", replace=True)
+            except TypeError:  # pragma: no cover - older silx
                 widget.clear()
                 widget.addCurve(x, y, legend=title, color="#6877D4")
+            try:
                 widget.setGraphXLabel("采样点")
                 widget.setGraphYLabel(title)
-                return
             except Exception:
-                return
+                pass
+            return
         if hasattr(widget, "addImage") and np is not None:
             try:
-                array = np.asarray(value, dtype="float32")
-                if array.ndim == 2:
-                    widget.addImage(array)
-                    return
+                array = display_frame(value)
             except Exception:
                 return
+            if getattr(array, "ndim", 0) == 2:
+                self._add_live_image(record, array)
+            return
         if isinstance(widget, QLabel):
             source = str((record.spec.bind or {}).get("source") or "")
             widget.setText(f"[{record.spec.kind}] {title}\n数据源: {source}\n当前: {format_value(value)}")
-
     # -- status ------------------------------------------------------------
     def _set_status(self, text: str, *, error: bool = False) -> None:
         label = getattr(self, "status_label", None)
@@ -751,10 +995,17 @@ class WsRunnerWindow(QWidget):
 
     # -- lifecycle ---------------------------------------------------------
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        self._poll_timer.stop()
+        self._queue.clear()
         if self._running or self._thread is not None:
             self.stop_run()
-            self.wait_for_idle(3000)
-        self.session.close()
+            self.wait_for_idle(5000)
+        close_session = getattr(self.session, "close", None)
+        if callable(close_session):
+            try:
+                close_session()
+            except Exception:
+                pass
         super().closeEvent(event)
 
 
