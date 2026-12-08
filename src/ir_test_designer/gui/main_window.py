@@ -526,6 +526,10 @@ class IrTestDesignerWindow(QMainWindow):
         self.navi_bar.set_current(index)
         if index == 1:
             self.center_tabs.setCurrentIndex(0)
+            self.inspector.set_project(self.project)
+            self.inspector._rebuild()
+        elif index == 0:
+            self.config_page.select_page(self.config_page.current_key)
 
     def open_config_page(self, key: str) -> QWidget:
         page = self.config_page.select_page(key)

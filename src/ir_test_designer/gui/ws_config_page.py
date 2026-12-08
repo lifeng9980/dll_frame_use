@@ -1065,7 +1065,7 @@ class ProcessCfgPage(QWidget):
         self.btn_add = QPushButton("添加", self)
         self.btn_delete = QPushButton("删除", self)
         self.btn_rename = QPushButton("重命名", self)
-        self.btn_tree = QPushButton("编辑流程树", self)
+        self.btn_tree = QPushButton("编排步骤", self)
         self.btn_save = QPushButton("保存", self)
         for btn in (self.btn_add, self.btn_delete, self.btn_rename, self.btn_tree):
             btn_row.addWidget(btn)
@@ -1597,18 +1597,23 @@ class ProcessOrchPage(QWidget):
         self.flow_combo.setMaximumWidth(280)
         top.addWidget(self.flow_combo)
 
-        self.btn_add_step = QPushButton("+", self)
-        self.btn_add_step.setFixedSize(24, 24)
-        self.btn_add_step.setToolTip("添加步骤")
-        self.btn_del_step = QPushButton("-", self)
-        self.btn_del_step.setFixedSize(24, 24)
-        self.btn_del_step.setToolTip("删除步骤")
-        self.btn_up = QPushButton("↑", self)
-        self.btn_up.setFixedSize(24, 24)
-        self.btn_up.setToolTip("上移")
-        self.btn_down = QPushButton("↓", self)
-        self.btn_down.setFixedSize(24, 24)
-        self.btn_down.setToolTip("下移")
+        def _icon_btn(icon_name: str, fallback_text: str, tip: str) -> QPushButton:
+            btn = QPushButton(self)
+            btn.setFixedSize(26, 26)
+            btn.setToolTip(tip)
+            btn.setStyleSheet("QPushButton { padding: 0px; }")
+            ic = load_ws_icon(icon_name)
+            if not ic.isNull():
+                btn.setIcon(ic)
+                btn.setIconSize(QSize(16, 16))
+            else:
+                btn.setText(fallback_text)
+            return btn
+
+        self.btn_add_step = _icon_btn("config/add", "+", "添加步骤")
+        self.btn_del_step = _icon_btn("config/delete1", "-", "删除步骤")
+        self.btn_up = _icon_btn("config/move-up", "↑", "上移")
+        self.btn_down = _icon_btn("config/move-down", "↓", "下移")
         for btn in (self.btn_add_step, self.btn_del_step, self.btn_up, self.btn_down):
             top.addWidget(btn)
         top.addStretch(1)
@@ -2178,7 +2183,7 @@ class WsConfigPage(QWidget):
             manage = ProcessCfgPage(self._project, self.stack)
             manage.modified.connect(self.modified.emit)
             manage.save_requested.connect(self.save_requested.emit)
-            manage.edit_flow_tree_requested.connect(self.edit_flow_tree_requested.emit)
+            manage.edit_flow_tree_requested.connect(self._open_selected_flow_in_orch)
             page = manage
         elif key == "proc_orch":
             orch = ProcessOrchPage(self._project, undo_stack=self._undo, parent=self.stack)
@@ -2215,8 +2220,24 @@ class WsConfigPage(QWidget):
             return
         self.select_page(str(key))
 
+    def _open_selected_flow_in_orch(self) -> None:
+        selected_flow_id = ""
+        manage = self._pages.get("proc_manage")
+        if isinstance(manage, ProcessCfgPage):
+            row = manage.table.currentRow()
+            if self._project is not None and 0 <= row < len(self._project.flows):
+                selected_flow_id = self._project.flows[row].id
+        orch = self.select_page("proc_orch")
+        if isinstance(orch, ProcessOrchPage) and selected_flow_id:
+            idx = orch.flow_combo.findData(selected_flow_id)
+            if idx >= 0:
+                orch.flow_combo.setCurrentIndex(idx)
+
     def select_page(self, key: str) -> QWidget:
         page = self._page(key)
+        setter: Callable[[ProjectSpec | None], None] | None = getattr(page, "set_project", None)
+        if setter is not None and self._project is not None:
+            setter(self._project)
         self._current_key = key
         self.stack.setCurrentWidget(page)
         item = self._item_for_key(key)
