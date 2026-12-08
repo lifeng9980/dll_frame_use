@@ -392,6 +392,8 @@ class WsRunnerWindow(QWidget):
         self.resize(WINDOW_WIDTH, WINDOW_HEIGHT)
         self.setWindowTitle(f"{project.name} - IR 测试运行器")
         self.project = project
+        if station_path is None and simulation is not True:
+            station_path = discover_local_station()
         self.session = DirectHardwareSession(station_path, simulation=simulation)
         self.session.map_project_resources(project)
         self.registry = create_runner_registry()
@@ -807,11 +809,28 @@ class WsRunnerWindow(QWidget):
             return
         first = not record.image_ready
         try:
+            colormap = None
+            if np is not None and image.size > 0:
+                try:
+                    p2, p98 = np.percentile(image, (2.0, 98.0))
+                    if math.isfinite(float(p2)) and math.isfinite(float(p98)) and p98 > p2:
+                        from silx.gui.colors import Colormap
+                        colormap = Colormap(name="gray", vmin=float(p2), vmax=float(p98))
+                except Exception:
+                    colormap = None
             try:
-                add_image(image, legend="live", replace=True, resetzoom=first)
+                if colormap is not None:
+                    add_image(image, legend="live", colormap=colormap, replace=True, resetzoom=first)
+                else:
+                    add_image(image, legend="live", replace=True, resetzoom=first)
             except TypeError:  # pragma: no cover - older silx without ``resetzoom``
                 add_image(image, legend="live", replace=True)
             if first:
+                get_y_axis = getattr(widget, "getYAxis", None)
+                if callable(get_y_axis):
+                    y_axis = get_y_axis()
+                    if hasattr(y_axis, "setInverted"):
+                        y_axis.setInverted(True)
                 reset_zoom = getattr(widget, "resetZoom", None)
                 if callable(reset_zoom):
                     reset_zoom()

@@ -88,7 +88,7 @@
         {
           "id": "w_btn_dmm_curve",
           "kind": "button",
-          "title": "采集 DMM 电压曲线 (20点)",
+          "title": "采集 FPA 二极管电压曲线",
           "x": 368,
           "y": 72,
           "w": 260,
@@ -126,10 +126,10 @@
         {
           "id": "w_kpi_dmm_voltage",
           "kind": "kpi",
-          "title": "DMM 直流电压",
+          "title": "FPA 二极管电压 (Diode)",
           "x": 240,
           "y": 122,
-          "w": 200,
+          "w": 220,
           "h": 64,
           "props": {"unit": "V"},
           "bind": {"source": "dmm_voltage"}
@@ -148,7 +148,7 @@
         {
           "id": "w_plot1d_dmm",
           "kind": "plot1d",
-          "title": "DMM 直流电压实时曲线",
+          "title": "FPA 二极管电压实时曲线 (Diode)",
           "x": 600,
           "y": 200,
           "w": 440,
@@ -168,12 +168,10 @@
         {
           "id": "n_detector_power_on",
           "module_id": "power.set_output",
-          "name": "探测器上电 5.0V / 0.5A",
+          "name": "探测器上电（保留当前设定）",
           "params": {
             "resource_id": "res_detector_power",
             "enabled": true,
-            "voltage_v": 5.0,
-            "current_limit_a": 0.5,
             "_output_to_vars": {
               "output_enabled": "detector_on",
               "voltage_v": "detector_voltage"
@@ -210,12 +208,10 @@
         {
           "id": "n_cooler_power_on",
           "module_id": "power.set_output",
-          "name": "制冷机上电 3.3V / 0.8A",
+          "name": "制冷机上电（保留当前设定）",
           "params": {
             "resource_id": "res_cooler_power",
             "enabled": true,
-            "voltage_v": 3.3,
-            "current_limit_a": 0.8,
             "_output_to_vars": {
               "output_enabled": "cooler_on",
               "voltage_v": "cooler_voltage"
@@ -306,22 +302,22 @@
     },
     {
       "id": "flow_dmm_voltage_curve",
-      "name": "采集 DMM 电压曲线 (20点)",
+      "name": "采集 FPA 二极管电压曲线",
       "group": "万用表",
       "nodes": [
         {
           "id": "n_dmm_loop",
           "module_id": "flow.loop",
-          "name": "循环采集 20 点",
-          "params": {"count": 20, "var_name": "i"},
+          "name": "连续采集 600 点（可随时停止）",
+          "params": {"count": 600, "var_name": "i"},
           "children": [
             {
               "id": "n_dmm_read",
               "module_id": "dmm.read",
-              "name": "读取 DMM 直流电压",
+              "name": "读取 DMM 二极管电压 (Diode)",
               "params": {
                 "resource_id": "res_dmm",
-                "mode": "dcv",
+                "mode": "diode",
                 "_output_to_vars": {
                   "value": "dmm_voltage",
                   "unit": "dmm_unit"
@@ -331,8 +327,8 @@
             {
               "id": "n_dmm_interval",
               "module_id": "flow.countdown",
-              "name": "采样间隔 120 ms",
-              "params": {"duration_ms": 120}
+              "name": "采样间隔 200 ms",
+              "params": {"duration_ms": 200}
             }
           ]
         }

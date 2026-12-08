@@ -27,7 +27,7 @@ BUTTON_TITLES = (
     "探测器初始化",
     "开始实时看图",
     "停止看图",
-    "采集 DMM 电压曲线 (20点)",
+    "采集 FPA 二极管电压曲线",
 )
 
 
@@ -76,7 +76,7 @@ def test_real_bench_project_is_portable_and_renders_clean_canvas() -> None:
 
         kpi = _record(window, "kpi")
         assert kpi.value_label is not None
-        assert kpi.spec.title == "DMM 直流电压"
+        assert kpi.spec.title == "FPA 二极管电压 (Diode)"
         assert kpi.spec.props.get("unit") == "V"
 
         plot2d = _record(window, "plot2d")
@@ -142,12 +142,17 @@ def test_looped_dmm_read_streams_points_into_plot1d_and_updates_kpi() -> None:
                 "valid": True,
             }
 
+        for flow in window.project.flows:
+            if flow.id == "flow_dmm_voltage_curve":
+                flow.nodes[0].params["count"] = 15
+                flow.nodes[0].children[1].params["duration_ms"] = 45
+
         window.session.dmm_read = fake_dmm_read  # type: ignore[method-assign]
         plot1d = _record(window, "plot1d")
         kpi = _record(window, "kpi")
 
         window.run_flow("flow_dmm_voltage_curve")
-        assert window.wait_for_idle(30000) is True
+        assert window.wait_for_idle(15000) is True
         report = window.last_report
         assert report is not None
         assert report.state == RunnerState.COMPLETED, report.error

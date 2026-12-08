@@ -1019,7 +1019,12 @@ class DirectHardwareSession:
         else:
             resource_id = str(params.get("resource_id") or "")
             role_cfg = _as_dict(power.get(role)) if role else {}
-            requested = params.get("device") or params.get("device_id") or role_cfg.get("device")
+            requested = (
+                params.get("device")
+                or params.get("device_id")
+                or role_cfg.get("device_id")
+                or role_cfg.get("device")
+            )
             if not isinstance(requested, str) or not requested.strip():
                 requested = str((self.resource_meta.get(resource_id) or {}).get("device_id") or "")
             device_id = requested.strip() if isinstance(requested, str) else ""
