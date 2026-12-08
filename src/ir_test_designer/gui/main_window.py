@@ -59,7 +59,8 @@ from ir_test_designer.core.widgets import (
     WidgetRegistry,
     create_default_widget_registry,
 )
-from ir_test_designer.gui.canvas import WIDGET_MIME, PageCanvas, WidgetPaletteTree
+from ir_test_designer.gui.canvas import WIDGET_MIME, WidgetPaletteTree
+from ir_test_designer.gui.canvas_view import PageCanvas
 from ir_test_designer.gui.flow_editor import FlowEditor
 from ir_test_designer.gui.preview_dialog import PreviewDialog
 from ir_test_designer.gui.property_view import PropertyTreeView
@@ -428,12 +429,13 @@ class IrTestDesignerWindow(QMainWindow):
         self.act_save_as = QAction("另存为", self)
         self.act_close = QAction(load_ws_icon("close", 18, chip=False), "关闭", self)
 
+        # 撤销/重做：Ctrl+Z / Ctrl+Y（§2.4 ``FormManager.Undo`` / ``FormManager.Redo``）
         self.act_undo = self.undo_stack.createUndoAction(self, "撤销")
         self.act_undo.setIcon(load_ws_icon("undo", 18, chip=False))
-        self.act_undo.setShortcuts(QKeySequence.StandardKey.Undo)
+        self.act_undo.setShortcuts([QKeySequence(QKeySequence.StandardKey.Undo), QKeySequence("Ctrl+Z")])
         self.act_redo = self.undo_stack.createRedoAction(self, "重做")
         self.act_redo.setIcon(load_ws_icon("redo", 18, chip=False))
-        self.act_redo.setShortcuts(QKeySequence.StandardKey.Redo)
+        self.act_redo.setShortcuts([QKeySequence(QKeySequence.StandardKey.Redo), QKeySequence("Ctrl+Y")])
 
         self.act_run = QAction(load_ws_icon("run", 18, chip=False), "运行 (WsRunner)", self)
         self.act_run.setToolTip("直接打开 Runner 窗口；不做发布/预检阻塞")

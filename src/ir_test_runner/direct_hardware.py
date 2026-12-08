@@ -568,6 +568,9 @@ def create_runner_registry() -> ModuleRegistry:
     for spec in extras:
         if not registry.has(spec.module_id):
             registry.register(spec)
+    from ir_test_runner.instrument_modules import register_ws1000_instrument_modules
+
+    register_ws1000_instrument_modules(registry)
     return registry
 
 
@@ -1891,4 +1894,7 @@ class DirectHardwareSession:
             "analysis.noise3d": self.analysis_noise3d,
             "flow.countdown": self.flow_countdown,
         }
+        from ir_test_runner.instrument_modules import build_ws1000_instrument_handlers
+
+        table.update(build_ws1000_instrument_handlers(self))
         return {module_id: self._wrap(module_id, fn) for module_id, fn in table.items()}

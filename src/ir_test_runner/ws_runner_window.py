@@ -21,18 +21,23 @@ try:
 except Exception:
     pass
 
-from PySide6.QtCore import QObject, QThread, QTimer, Qt, Signal
+from PySide6.QtCore import QObject, QPoint, QSize, QThread, QTimer, Qt, Signal
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
     QFileDialog,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
+    QMenu,
+    QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSizePolicy,
     QStackedWidget,
+    QTableWidget,
+    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -50,6 +55,7 @@ from ir_test_runner.engine import RunReport, RunnerEngine, RunnerState
 from ir_test_runner.runner_presenter import ACTION_PREEMPT, ACTION_START, RunnerPresenter
 from ir_test_runner.snapshot import snapshot_from_project
 from ir_test_runner.telemetry_monitor import StationTelemetryMonitor
+from ir_test_runner.ws_runner_dialogs import AboutDlg, CmdDebugDlg
 
 try:  # ``np`` only formats live values; the window works without it.
     import numpy as np
@@ -65,6 +71,23 @@ TAB_MIN_HEIGHT = 600
 POLL_INTERVAL_MS = 40
 FRAME_POLL_INTERVAL_MS = 12
 PLOT_HISTORY_LIMIT = 1200
+HISTOGRAM_BINS = 64
+TABLE_ROW_LIMIT = 500
+
+#: Canvas widget kinds the operator can edit directly (values flow back into runtime vars).
+INPUT_KINDS: tuple[str, ...] = (
+    "text_input",
+    "number_input",
+    "combo",
+    "checkbox",
+    "radio",
+    "slider",
+)
+
+#: Title-bar ``moreBtn`` menu texts, in WS-1000 order (§5.4).
+MORE_MENU_DEBUG = "调试指令…"
+MORE_MENU_THEME = "切换深色/浅色主题"
+MORE_MENU_ABOUT = "关于…"
 
 RUNNER_FALLBACK_QSS = """
 #UcsRunnerClass, #centralWidget, #contentWidget { background-color: #252630; }
@@ -115,13 +138,13 @@ RUNNER_FALLBACK_QSS = """
     padding: 4px 10px;
 }
 #switchStationBtn:hover { border-color: #6877D4; color: #FFFFFF; }
-#minBtn, #maxBtn, #closeBtn {
+#minBtn, #maxBtn, #closeBtn, #moreBtn {
     color: #ABACAE;
     background: transparent;
     border: none;
     font-size: 10pt;
 }
-#minBtn:hover, #maxBtn:hover { color: #D0D0D1; background: #3F404B; }
+#minBtn:hover, #maxBtn:hover, #moreBtn:hover { color: #D0D0D1; background: #3F404B; }
 #closeBtn:hover { color: #FFFFFF; background: #C4123B; }
 """
 
@@ -340,6 +363,7 @@ class BoundWidget:
     history: deque[float] = field(default_factory=lambda: deque(maxlen=PLOT_HISTORY_LIMIT))
     last_render: str = ""
     image_ready: bool = False
+    log_count: int = 0
 
 
 class FlowWorker(QObject):
@@ -419,6 +443,7 @@ class WsRunnerWindow(QWidget):
         self.last_reports: list[RunReport] = []
         self._running_flow_name = ""
         self._live_frame_count = 0
+        self._dark_theme = False
 
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(POLL_INTERVAL_MS)
@@ -505,6 +530,19 @@ class WsRunnerWindow(QWidget):
         layout.addWidget(self.stop_btn)
         layout.addWidget(self.status_label)
 
+        # WS-1000 §5.1: moreBtn sits immediately left of minBtn (all 30×30).
+        self.more_btn = QPushButton("⋯", bar)
+        self.more_btn.setObjectName("moreBtn")
+        self.more_btn.setFixedSize(30, 30)
+        self.more_btn.setToolTip("更多")
+        more_icon = load_runner_icon("runner/topmenu_icon_more_def.png")
+        if more_icon is not None and not more_icon.isNull():
+            self.more_btn.setIcon(more_icon)
+            self.more_btn.setIconSize(QSize(16, 16))
+            self.more_btn.setText("")
+        self.more_btn.clicked.connect(self._show_more_menu)
+        layout.addWidget(self.more_btn)
+
         for object_name, text, slot in (
             ("minBtn", "—", self.showMinimized),
             ("maxBtn", "□", self._toggle_maximized),
@@ -516,6 +554,48 @@ class WsRunnerWindow(QWidget):
             button.clicked.connect(slot)
             layout.addWidget(button)
         return bar
+
+    # -- moreBtn menu (WS-1000 §5.4) --------------------------------------
+    def _build_more_menu(self) -> QMenu:
+        """Build the ``moreBtn`` menu: 调试指令… / 切换深色/浅色主题 / 关于…."""
+        menu = QMenu(self)
+        menu.setObjectName("moreMenu")
+        self.debug_action = menu.addAction(MORE_MENU_DEBUG)
+        self.debug_action.triggered.connect(self.open_debug_dialog)
+        self.theme_action = menu.addAction(MORE_MENU_THEME)
+        self.theme_action.setToolTip("当前：深色主题" if self._dark_theme else "当前：浅色主题")
+        self.theme_action.triggered.connect(self.toggle_theme)
+        self.about_action = menu.addAction(MORE_MENU_ABOUT)
+        self.about_action.triggered.connect(self.open_about_dialog)
+        return menu
+
+    def _show_more_menu(self) -> QMenu:
+        """Pop the ``moreBtn`` menu under the title-bar button."""
+        self.more_menu = self._build_more_menu()
+        self.more_menu.popup(self.more_btn.mapToGlobal(QPoint(0, self.more_btn.height())))
+        return self.more_menu
+
+    def toggle_theme(self) -> bool:
+        """Flip between the WS-1000 light and dark runner stylesheets; return dark state."""
+        self._dark_theme = not self._dark_theme
+        self.setStyleSheet(load_runner_theme(dark=self._dark_theme))
+        return self._dark_theme
+
+    def open_debug_dialog(self) -> CmdDebugDlg:
+        """Open the WS-1000 调试指令 dialog bound to the live session (non-modal)."""
+        dialog = CmdDebugDlg(self.session, self)
+        self.debug_dialog = dialog
+        dialog.show()
+        dialog.raise_()
+        return dialog
+
+    def open_about_dialog(self) -> AboutDlg:
+        """Open the WS-1000 关于 dialog (non-modal)."""
+        dialog = AboutDlg(self.project.name, self)
+        self.about_dialog = dialog
+        dialog.show()
+        dialog.raise_()
+        return dialog
 
     def _toggle_maximized(self) -> None:
         self.showNormal() if self.isMaximized() else self.showMaximized()
@@ -545,6 +625,8 @@ class WsRunnerWindow(QWidget):
                 widget.clicked.connect(lambda checked=False, s=spec: self._on_canvas_switch(s, checked))
             elif isinstance(widget, QPushButton):
                 widget.clicked.connect(lambda _checked=False, s=spec: self._on_canvas_button(s))
+            if spec.kind in INPUT_KINDS:
+                self._connect_input_signals(record)
             self.bound_widgets.append(record)
 
         scroll = QScrollArea(self.tab_widget.pages)
@@ -552,6 +634,63 @@ class WsRunnerWindow(QWidget):
         scroll.setWidgetResizable(True)
         scroll.setWidget(surface)
         return scroll
+
+    # -- editable canvas widgets ------------------------------------------
+    def _connect_input_signals(self, record: BoundWidget) -> None:
+        """Route each input widget's user-edit signal into the shared runtime vars."""
+        widget = record.widget
+        kind = record.spec.kind
+        handler = lambda *_args, r=record: self._on_input_edited(r)  # noqa: E731 - Qt slot
+        try:
+            if kind == "text_input":
+                widget.textChanged.connect(handler)
+            elif kind == "number_input":
+                widget.valueChanged.connect(handler)
+            elif kind == "combo":
+                widget.currentTextChanged.connect(handler)
+            elif kind in ("checkbox", "radio"):
+                widget.toggled.connect(handler)
+            elif kind == "slider":
+                widget.valueChanged.connect(handler)
+        except Exception:  # pragma: no cover - defensive: a widget without the signal
+            return
+
+    def _binding_var(self, spec: WidgetSpec) -> str:
+        """Canonical runtime variable name for a widget's ``source`` / ``param_id`` binding."""
+        bind = spec.bind or {}
+        source = str(bind.get("source") or "").strip()
+        for prefix in ("vars.", "var.", "ctx.", "$"):
+            if source.startswith(prefix):
+                source = source[len(prefix) :].strip()
+        if source:
+            return source
+        param_id = str(bind.get("param_id") or "").strip()
+        return self._param_names.get(param_id, param_id) if param_id else ""
+
+    def _widget_value(self, widget: QWidget, kind: str) -> Any:
+        """Read the operator-editable value out of a canvas input widget."""
+        if kind == "text_input":
+            return widget.text()
+        if kind == "number_input":
+            return int(widget.value())
+        if kind == "combo":
+            return widget.currentText()
+        if kind in ("checkbox", "radio"):
+            return bool(widget.isChecked())
+        if kind == "slider":
+            return int(widget.value())
+        return _MISSING
+
+    def _on_input_edited(self, record: BoundWidget) -> None:
+        """Publish a live operator edit so the next flow run reads the edited value."""
+        var_name = self._binding_var(record.spec)
+        if not var_name:
+            return
+        value = self._widget_value(record.widget, record.spec.kind)
+        if value is _MISSING:
+            return
+        self.session.runtime_vars[var_name] = value
+        record.last_render = repr(value)
 
     # -- station -----------------------------------------------------------
     def switch_station(self) -> None:
@@ -706,7 +845,7 @@ class WsRunnerWindow(QWidget):
             self._start_next_run()
             return
 
-        self._ctx = RunContext(initial_vars={param.name: param.default for param in self.project.parameters})
+        self._ctx = RunContext(initial_vars=self._initial_values())
         self.presenter.reset_trace_cursor()
         engine = RunnerEngine(registry=self.registry, handlers=self.session.handlers())
         self._running = True
@@ -737,6 +876,7 @@ class WsRunnerWindow(QWidget):
 
         self._consume_trace_scalars(report.trace)
         self._apply_values(self._values_from_report(report), skip_live_plot1d=True)
+        self._log_flow_result(report, flow_name)
 
         # Keep live image display visibly in sync with capture / detector lifecycle flows.
         if report.state == RunnerState.COMPLETED:
@@ -1124,6 +1264,270 @@ class WsRunnerWindow(QWidget):
                     return node
         return _MISSING
 
+    # -- generic widget rendering -----------------------------------------
+    def _render_input(self, record: BoundWidget, value: Any) -> None:
+        """Mirror a bound runtime value into an editable canvas widget (no re-entrancy)."""
+        kind = record.spec.kind
+        widget = record.widget
+        try:
+            if kind == "text_input":
+                text = "" if value is None else str(value)
+                if widget.text() == text:
+                    return
+                previous = widget.blockSignals(True)
+                try:
+                    widget.setText(text)
+                finally:
+                    widget.blockSignals(previous)
+                return
+            if kind == "combo":
+                text = format_value(value) if not isinstance(value, str) else value
+                if widget.currentText() == text:
+                    return
+                previous = widget.blockSignals(True)
+                try:
+                    index = widget.findText(text)
+                    if index < 0:
+                        widget.addItem(text)
+                        index = widget.findText(text)
+                    if index >= 0:
+                        widget.setCurrentIndex(index)
+                finally:
+                    widget.blockSignals(previous)
+                return
+            if kind in ("number_input", "slider"):
+                number = scalar_value(value)
+                if number is _MISSING:
+                    try:
+                        number = float(str(value).strip())
+                    except (TypeError, ValueError):
+                        return
+                if isinstance(number, bool) or not math.isfinite(float(number)):
+                    return
+                target = int(round(float(number)))
+                if int(widget.value()) == target:
+                    return
+                previous = widget.blockSignals(True)
+                try:
+                    widget.setValue(target)
+                finally:
+                    widget.blockSignals(previous)
+                return
+            if kind in ("checkbox", "radio"):
+                on = bool_value(value)
+                if on is _MISSING or bool(widget.isChecked()) is bool(on):
+                    return
+                previous = widget.blockSignals(True)
+                try:
+                    widget.setChecked(bool(on))
+                finally:
+                    widget.blockSignals(previous)
+        except Exception:  # pragma: no cover - defensive: never break the live canvas
+            return
+
+    def _render_table(self, record: BoundWidget, value: Any) -> None:
+        """Render ``list[dict]`` (columns + rows) or ``dict`` (参数 | 数值) into a table."""
+        widget = record.widget
+        headers: list[str] = []
+        rows: list[list[str]] = []
+        payload = value.tolist() if hasattr(value, "tolist") and not isinstance(value, (str, bytes)) else value
+        if isinstance(payload, dict):
+            headers = ["参数", "数值"]
+            rows = [[str(key), format_value(item)] for key, item in payload.items()]
+        elif isinstance(payload, (list, tuple)) and payload:
+            if all(isinstance(item, dict) for item in payload):
+                for item in payload:
+                    for key in item:
+                        if str(key) not in headers:
+                            headers.append(str(key))
+                if not headers:
+                    return
+                rows = [[format_value(item.get(key, "")) for key in headers] for item in payload]
+            elif all(isinstance(item, (list, tuple)) for item in payload):
+                width = max((len(item) for item in payload), default=0)
+                if width <= 0:
+                    return
+                headers = [f"列{index + 1}" for index in range(width)]
+                rows = [[format_value(cell) for cell in list(item) + [""] * (width - len(item))] for item in payload]
+            else:
+                headers = ["序号", "数值"]
+                rows = [[str(index + 1), format_value(item)] for index, item in enumerate(payload)]
+        elif payload is not None and not isinstance(payload, (list, tuple, dict)):
+            headers = ["参数", "数值"]
+            rows = [[record.spec.title or record.spec.id, format_value(payload)]]
+        if not headers:
+            return
+        rows = rows[:TABLE_ROW_LIMIT]
+        if not isinstance(widget, QTableWidget):  # pragma: no cover - defensive fallback
+            if isinstance(widget, QLabel):
+                widget.setText("\n".join(" | ".join(row) for row in rows))
+            return
+        previous = widget.blockSignals(True)
+        try:
+            widget.clear()
+            widget.setColumnCount(len(headers))
+            widget.setRowCount(len(rows))
+            widget.setHorizontalHeaderLabels(headers)
+            widget.verticalHeader().setVisible(False)
+            widget.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+            for row_index, row in enumerate(rows):
+                for column, text in enumerate(row):
+                    item = QTableWidgetItem(text)
+                    item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                    widget.setItem(row_index, column, item)
+        finally:
+            widget.blockSignals(previous)
+
+    def _render_log(self, record: BoundWidget, value: Any) -> None:
+        """Append formatted timestamped lines (never duplicates already shown lines)."""
+        widget = record.widget
+        if not isinstance(widget, QPlainTextEdit):  # pragma: no cover - defensive fallback
+            if isinstance(widget, QLabel):
+                widget.setText(format_value(value))
+            return
+        payload = value.tolist() if hasattr(value, "tolist") and not isinstance(value, (str, bytes)) else value
+        if isinstance(payload, (list, tuple)):
+            lines = [format_value(item) for item in payload]
+            for line in lines[record.log_count :]:
+                self._append_log_line(record, line)
+            record.log_count = len(lines)
+            return
+        self._append_log_line(record, format_value(payload))
+
+    def _append_log_line(self, record: BoundWidget, text: str) -> None:
+        """Append one ``[HH:MM:SS] text`` line to a canvas ``log`` widget."""
+        widget = record.widget
+        if not isinstance(widget, QPlainTextEdit):  # pragma: no cover - defensive fallback
+            return
+        stamp = time.strftime("%H:%M:%S")
+        line = text if text.startswith(f"[{stamp}]") else f"[{stamp}] {text}"
+        widget.appendPlainText(line)
+
+    def _render_histogram(self, record: BoundWidget, value: Any) -> None:
+        """Plot ``np.histogram(values, bins=64)`` via ``addHistogram`` / ``addCurve``."""
+        widget = record.widget
+        title = record.spec.title or "分布"
+        data = self._histogram_samples(value)
+        if not data:
+            return
+        if np is not None:
+            counts, edges = np.histogram(np.asarray(data, dtype=float), bins=HISTOGRAM_BINS)
+            centers = (edges[:-1] + edges[1:]) / 2.0
+        else:  # pragma: no cover - numpy is a hard dependency in practice
+            return
+        add_histogram = getattr(widget, "addHistogram", None)
+        if callable(add_histogram):
+            try:
+                add_histogram(
+                    counts,
+                    edges,
+                    legend=title,
+                    color="#6877D4",
+                    replace=True,
+                    resetzoom=True,
+                )
+                self._label_histogram_axes(widget, title)
+                return
+            except TypeError:  # pragma: no cover - older silx signature
+                try:
+                    widget.addHistogram(counts, edges, legend=title, color="#6877D4")
+                    self._label_histogram_axes(widget, title)
+                    return
+                except Exception:
+                    pass
+            except Exception:  # pragma: no cover - defensive
+                pass
+        add_curve = getattr(widget, "addCurve", None)
+        if callable(add_curve):
+            try:
+                add_curve(
+                    centers.tolist(),
+                    counts.tolist(),
+                    legend=title,
+                    color="#6877D4",
+                    replace=True,
+                    resetzoom=True,
+                )
+                self._label_histogram_axes(widget, title)
+                return
+            except TypeError:  # pragma: no cover - older silx
+                widget.clear()
+                widget.addCurve(centers.tolist(), counts.tolist(), legend=title, color="#6877D4")
+                return
+            except Exception:  # pragma: no cover - defensive
+                pass
+        self._histogram_fallback_label(widget, record, len(data), counts)
+
+    @staticmethod
+    def _label_histogram_axes(widget: QWidget, title: str) -> None:
+        try:
+            set_x_label = getattr(widget, "setGraphXLabel", None)
+            if callable(set_x_label):
+                set_x_label("数值")
+            set_y_label = getattr(widget, "setGraphYLabel", None)
+            if callable(set_y_label):
+                set_y_label("计数")
+            set_title = getattr(widget, "setGraphTitle", None)
+            if callable(set_title):
+                set_title(f"{title} 直方图")
+        except Exception:  # pragma: no cover - defensive
+            pass
+
+    @staticmethod
+    def _histogram_fallback_label(widget: QWidget, record: BoundWidget, samples: int, counts: Any) -> None:
+        """Degrade to a clean ``QLabel`` summary when no plot backend exists."""
+        total = int(getattr(counts, "sum", lambda: 0)()) if counts is not None else 0
+        text = f"{record.spec.title or '直方图'}：{samples} 个样本 / {HISTOGRAM_BINS} 桶 / 合计 {total}"
+        target = getattr(widget, "source_label", None)
+        if isinstance(target, QLabel):
+            target.setText(text)
+            return
+        if isinstance(widget, QLabel):
+            widget.setText(text)
+            return
+        labels = widget.findChildren(QLabel) if isinstance(widget, QWidget) else []
+        if labels:
+            labels[-1].setText(text)  # pragma: no cover - preview card only
+
+    @staticmethod
+    def _histogram_samples(value: Any) -> list[float]:
+        """Flatten a 1-D/2-D numeric payload into finite floats for ``np.histogram``."""
+        if value is None or isinstance(value, (str, bytes)):
+            return []
+        payload = value
+        if hasattr(payload, "tolist") and not isinstance(payload, (str, bytes)):
+            payload = payload.tolist()
+        if not isinstance(payload, (list, tuple)):
+            try:
+                payload = [float(payload)]
+            except (TypeError, ValueError):
+                return []
+        flat: list[Any] = []
+        stack = list(payload)
+        while stack:
+            item = stack.pop(0)
+            if isinstance(item, (list, tuple)):
+                stack = list(item) + stack
+                continue
+            if hasattr(item, "tolist") and not isinstance(item, (str, bytes)):
+                nested = item.tolist()
+                if isinstance(nested, list):
+                    stack = list(nested) + stack
+                    continue
+                item = nested
+            flat.append(item)
+        samples: list[float] = []
+        for item in flat:
+            if item is None or isinstance(item, bool):
+                continue
+            try:
+                number = float(item)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(number):
+                samples.append(number)
+        return samples
+
     def _render_value(self, record: BoundWidget, value: Any) -> None:
         kind = record.spec.kind
         title = record.spec.title or ""
@@ -1140,6 +1544,18 @@ class WsRunnerWindow(QWidget):
             if isinstance(widget, QLabel):
                 text = format_value(value)
                 widget.setText(f"{title}：{text}" if title else text)
+            return
+        if kind in INPUT_KINDS:
+            self._render_input(record, value)
+            return
+        if kind == "table":
+            self._render_table(record, value)
+            return
+        if kind == "log":
+            self._render_log(record, value)
+            return
+        if kind == "histogram":
+            self._render_histogram(record, value)
             return
         if kind == "switch":
             on = bool_value(value)
@@ -1264,6 +1680,22 @@ class WsRunnerWindow(QWidget):
             label.setStyleSheet("color:#F87171;")
         else:
             label.setStyleSheet("")
+
+    def _log_flow_result(self, report: RunReport, flow_name: str) -> None:
+        """Append a concise ``[HH:MM:SS] 完成/失败：<flow>`` line to unbound ``log`` widgets."""
+        if report.state == RunnerState.COMPLETED:
+            text = f"完成：{flow_name}（{len(report.trace)} 步）"
+        elif report.state == RunnerState.CANCELLED:
+            text = f"已停止：{flow_name}"
+        else:
+            text = f"失败：{flow_name}（{report.error or report.state.value}）"
+        for record in self.bound_widgets:
+            if record.spec.kind != "log":
+                continue
+            bind = record.spec.bind or {}
+            if str(bind.get("source") or "").strip() or str(bind.get("param_id") or "").strip():
+                continue  # a bound log mirrors its data source instead
+            self._append_log_line(record, text)
 
     # -- lifecycle ---------------------------------------------------------
     def _bind_session_frame_callback(self) -> None:
