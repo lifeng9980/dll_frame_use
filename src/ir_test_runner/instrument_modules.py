@@ -4,7 +4,8 @@ This module fills the WS-1000 workflow steps that sit outside the core power / d
 capture set: blackbody operations (``ProcessBlackBodyParamEditorDlg`` feeding
 ``BlackBodyOperationTask``), chamber / ventilator operations (``VentilatorOperationTask``),
 CSV export (``CsvOperationTask`` / ``ExportTableViewTask``), RAW + metadata persistence
-(``DatOperationTask``) and the gray-level histogram behind ``HistogramHost``.
+(``DatOperationTask``), the gray-level histogram behind ``HistogramHost`` and the same-batch
+mean / RMS dual image statistics (``FPA改`` R12/R14) surfaced by ``production_test.ui``.
 
 Design rules
 ------------
@@ -171,6 +172,31 @@ WS1000_EXTRA_MODULES: tuple[ModuleSpec, ...] = (
             OutputPortDef("frames", "int", unit="frames"),
             OutputPortDef("shape", "array"),
             OutputPortDef("mean_dn", "float", unit="DN"),
+        ),
+    ),
+    ModuleSpec(
+        module_id="analysis.frame_stats",
+        name="同批帧均值/RMS双图",
+        category="分析",
+        description="对同一批 RAW 帧计算二维均值图与 RMS 噪声图，并统计越限像素数",
+        inputs=(),
+        params=(
+            ParamDef("batch_ref", "str", "", description="可选批次引用；缺省取最新实时帧或最近批次"),
+            ParamDef("img_min", "float", None, "DN", description="均值图下限阈值；留空 / None 表示不判"),
+            ParamDef("img_max", "float", None, "DN", description="均值图上限阈值；留空 / None 表示不判"),
+            ParamDef("rms_min", "float", None, "DN", description="RMS 图下限阈值；留空 / None 表示不判"),
+            ParamDef("rms_max", "float", None, "DN", description="RMS 图上限阈值；留空 / None 表示不判"),
+        ),
+        outputs=(
+            OutputPortDef("mean_image", "array", unit="DN"),
+            OutputPortDef("rms_image", "array", unit="DN"),
+            OutputPortDef("mean_dn", "float", unit="DN"),
+            OutputPortDef("rms_mean_dn", "float", unit="DN"),
+            OutputPortDef("img_over_count", "int", unit="px"),
+            OutputPortDef("rms_over_count", "int", unit="px"),
+            OutputPortDef("pass_check", "bool"),
+            OutputPortDef("frames", "int", unit="frames"),
+            OutputPortDef("shape", "array"),
         ),
     ),
     ModuleSpec(
@@ -684,13 +710,66 @@ def build_ws1000_instrument_handlers(session: Any) -> dict[str, NodeHandler]:
             "mean_dn": float(flat.mean()),
         }
 
+    # -- analysis.frame_stats ----------------------------------------------
+    def frame_stats(_ctx: RunContext, params: dict[str, Any]) -> dict[str, Any]:
+        """One acquired batch -> 2D mean image + 2D RMS image + over-threshold pixel counts."""
+        if np is None:  # pragma: no cover - numpy is a declared dependency
+            raise RuntimeError("同批帧均值/RMS 双图需要 NumPy")
+        frames, _source = resolve_raw_frames(session, params)
+        if frames is None:
+            raise RuntimeError("尚未采集 RAW 数据，无法计算同批帧均值/RMS 双图")
+        data = np.asarray(frames, dtype="float64")
+        if data.ndim == 2:
+            data = data[None, ...]
+        if data.ndim != 3:
+            raise RuntimeError(
+                f"RAW 帧形状不受支持: {tuple(int(value) for value in data.shape)}"
+            )
+        if data.size == 0:  # pragma: no cover - defensive
+            raise RuntimeError("RAW 数据为空，无法计算同批帧均值/RMS 双图")
+
+        mean_image = data.mean(axis=0).astype(np.float32)
+        # ``std`` of a single frame is exactly 0 over the frame axis (the N == 1 fallback).
+        rms_image = data.std(axis=0).astype(np.float32)
+        img_min = _as_float(params.get("img_min"), None)
+        img_max = _as_float(params.get("img_max"), None)
+        rms_min = _as_float(params.get("rms_min"), None)
+        rms_max = _as_float(params.get("rms_max"), None)
+        img_over_count = _count_out_of_bounds(mean_image, img_min, img_max)
+        rms_over_count = _count_out_of_bounds(rms_image, rms_min, rms_max)
+        return {
+            "mean_image": mean_image,
+            "rms_image": rms_image,
+            "mean_dn": float(mean_image.mean()),
+            "rms_mean_dn": float(rms_image.mean()),
+            "img_over_count": img_over_count,
+            "rms_over_count": rms_over_count,
+            "pass_check": bool(img_over_count == 0 and rms_over_count == 0),
+            "frames": int(data.shape[0]),
+            "shape": [int(value) for value in data.shape],
+        }
+
     return {
         "blackbody.command": blackbody_command,
         "chamber.command": chamber_command,
         "file.export_csv": export_csv,
         "file.save_raw": save_raw,
         "analysis.histogram": histogram,
+        "analysis.frame_stats": frame_stats,
     }
+
+
+def _count_out_of_bounds(image: Any, lower: float | None, upper: float | None) -> int:
+    """Pixels outside ``[lower, upper]``; ``None`` bounds are disabled and never counted."""
+    if lower is None and upper is None:
+        return 0
+    values = np.asarray(image)
+    mask = np.zeros(values.shape, dtype=bool)
+    if lower is not None:
+        mask |= values < lower
+    if upper is not None:
+        mask |= values > upper
+    return int(np.count_nonzero(mask))
 
 
 def _chamber_stable(tracked: dict[str, Any], tolerance: float) -> bool:

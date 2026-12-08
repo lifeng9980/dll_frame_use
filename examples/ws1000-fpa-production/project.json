@@ -1,0 +1,443 @@
+{
+  "project_id": "proj_ws1000_fpa_production",
+  "name": "WS-1000 FPA 产测（室温/关断闭环）",
+  "schema_version": 1,
+  "description": "便携式 FPA 改产测示例：镜像 production_test.ui 的室温/关断闭环（flow.manual_gate 人工判定门控 → 采集一批 RAW → 同批帧均值/RMS 双图与越限统计 → 二极管电压 → 保存 RAW/CSV）。工程内不含任何本机路径、串口号或仪器地址；工位连接请在运行器的「切换工位」中加载本机 station.local.json。门控按钮通过 props.gate_action 声明动作（pass/retry/skip/fail/toggle_pause/cancel），等待时长由工程参数 manual_wait_s 控制。",
+  "pages": [
+    {
+      "id": "page_fpa_production",
+      "title": "FPA 产测主界面",
+      "widgets": [
+        {
+          "id": "w_btn_room_check",
+          "kind": "button",
+          "title": "开始室温/关断测试",
+          "x": 24,
+          "y": 20,
+          "w": 220,
+          "h": 42,
+          "props": {"variant": "primary"},
+          "bind": {"flow_id": "flow_fpa_room_check"}
+        },
+        {
+          "id": "w_btn_save_result",
+          "kind": "button",
+          "title": "保存本次结果",
+          "x": 256,
+          "y": 20,
+          "w": 170,
+          "h": 42,
+          "props": {"variant": "success"},
+          "bind": {"flow_id": "flow_save_result"}
+        },
+        {
+          "id": "w_btn_stop",
+          "kind": "button",
+          "title": "停止",
+          "x": 438,
+          "y": 20,
+          "w": 110,
+          "h": 42,
+          "props": {"variant": "danger", "gate_action": "cancel"},
+          "bind": {}
+        },
+        {
+          "id": "w_gate_pass",
+          "kind": "button",
+          "title": "通过并继续",
+          "x": 24,
+          "y": 74,
+          "w": 140,
+          "h": 38,
+          "props": {"variant": "success", "gate_action": "pass"},
+          "bind": {}
+        },
+        {
+          "id": "w_gate_retry",
+          "kind": "button",
+          "title": "重新采集",
+          "x": 176,
+          "y": 74,
+          "w": 130,
+          "h": 38,
+          "props": {"variant": "primary", "gate_action": "retry"},
+          "bind": {}
+        },
+        {
+          "id": "w_gate_skip",
+          "kind": "button",
+          "title": "跳过步骤",
+          "x": 318,
+          "y": 74,
+          "w": 130,
+          "h": 38,
+          "props": {"variant": "default", "gate_action": "skip"},
+          "bind": {}
+        },
+        {
+          "id": "w_gate_fail",
+          "kind": "button",
+          "title": "判定失败",
+          "x": 460,
+          "y": 74,
+          "w": 130,
+          "h": 38,
+          "props": {"variant": "danger", "gate_action": "fail"},
+          "bind": {}
+        },
+        {
+          "id": "w_gate_pause",
+          "kind": "button",
+          "title": "暂停倒计时",
+          "x": 602,
+          "y": 74,
+          "w": 150,
+          "h": 38,
+          "props": {"variant": "default", "gate_action": "toggle_pause"},
+          "bind": {}
+        },
+        {
+          "id": "w_in_manual_wait",
+          "kind": "number_input",
+          "title": "人工等待(s)",
+          "x": 24,
+          "y": 126,
+          "w": 170,
+          "h": 40,
+          "props": {"value": 3, "min_val": 0, "max_val": 600, "step": 1},
+          "bind": {"param_id": "prm_manual_wait_s"}
+        },
+        {
+          "id": "w_in_img_max",
+          "kind": "number_input",
+          "title": "IMG 上限",
+          "x": 206,
+          "y": 126,
+          "w": 170,
+          "h": 40,
+          "props": {"value": 6000, "min_val": 0, "max_val": 65535, "step": 100},
+          "bind": {"param_id": "prm_img_max"}
+        },
+        {
+          "id": "w_in_rms_max",
+          "kind": "number_input",
+          "title": "RMS 上限",
+          "x": 388,
+          "y": 126,
+          "w": 170,
+          "h": 40,
+          "props": {"value": 60, "min_val": 0, "max_val": 4096, "step": 1},
+          "bind": {"param_id": "prm_rms_max"}
+        },
+        {
+          "id": "w_in_integration_us",
+          "kind": "number_input",
+          "title": "积分时间(us)",
+          "x": 570,
+          "y": 126,
+          "w": 180,
+          "h": 40,
+          "props": {"value": 5000, "min_val": 100, "max_val": 20000, "step": 100},
+          "bind": {"param_id": "prm_integration_us"}
+        },
+        {
+          "id": "w_kpi_mean_dn",
+          "kind": "kpi",
+          "title": "均值 DN",
+          "x": 24,
+          "y": 180,
+          "w": 170,
+          "h": 76,
+          "props": {"unit": "DN"},
+          "bind": {"source": "mean_dn"}
+        },
+        {
+          "id": "w_kpi_rms_mean",
+          "kind": "kpi",
+          "title": "RMS 均值",
+          "x": 206,
+          "y": 180,
+          "w": 170,
+          "h": 76,
+          "props": {"unit": "DN"},
+          "bind": {"source": "rms_mean_dn"}
+        },
+        {
+          "id": "w_kpi_img_over",
+          "kind": "kpi",
+          "title": "IMG 超标像元",
+          "x": 388,
+          "y": 180,
+          "w": 170,
+          "h": 76,
+          "props": {"unit": "px"},
+          "bind": {"source": "img_over_count"}
+        },
+        {
+          "id": "w_kpi_rms_over",
+          "kind": "kpi",
+          "title": "RMS 超标像元",
+          "x": 570,
+          "y": 180,
+          "w": 170,
+          "h": 76,
+          "props": {"unit": "px"},
+          "bind": {"source": "rms_over_count"}
+        },
+        {
+          "id": "w_kpi_dmm_voltage",
+          "kind": "kpi",
+          "title": "FPA 二极管电压 (Diode)",
+          "x": 752,
+          "y": 180,
+          "w": 190,
+          "h": 76,
+          "props": {"unit": "V"},
+          "bind": {"source": "dmm_voltage"}
+        },
+        {
+          "id": "w_plot_mean_image",
+          "kind": "plot2d",
+          "title": "均值图 Mean",
+          "x": 24,
+          "y": 272,
+          "w": 460,
+          "h": 300,
+          "props": {},
+          "bind": {"source": "mean_image"}
+        },
+        {
+          "id": "w_plot_rms_image",
+          "kind": "plot2d",
+          "title": "RMS 噪声图",
+          "x": 496,
+          "y": 272,
+          "w": 460,
+          "h": 300,
+          "props": {},
+          "bind": {"source": "rms_image"}
+        },
+        {
+          "id": "w_plot_dmm_curve",
+          "kind": "plot1d",
+          "title": "FPA 二极管电压曲线 (Diode)",
+          "x": 24,
+          "y": 588,
+          "w": 460,
+          "h": 260,
+          "props": {},
+          "bind": {"source": "dmm_voltage"}
+        },
+        {
+          "id": "w_log_main",
+          "kind": "log",
+          "title": "测试日志",
+          "x": 496,
+          "y": 588,
+          "w": 460,
+          "h": 260,
+          "props": {},
+          "bind": {}
+        }
+      ]
+    }
+  ],
+  "flows": [
+    {
+      "id": "flow_fpa_room_check",
+      "name": "室温/关断测试闭环",
+      "group": "FPA 产测",
+      "nodes": [
+        {
+          "id": "n_room_gate",
+          "module_id": "flow.manual_gate",
+          "name": "人工判定：通过并继续 / 重新采集 / 跳过步骤 / 判定失败",
+          "params": {
+            "prompt": "请核对均值图 / RMS 噪声图与超标像元数后选择：通过并继续 / 重新采集 / 跳过步骤 / 判定失败",
+            "timeout_s": "${manual_wait_s}",
+            "max_retries": 5,
+            "allow_auto_pass": true
+          },
+          "children": [
+            {
+              "id": "n_room_acquire",
+              "module_id": "capture.acquire_batch",
+              "name": "采集一批 RAW",
+              "params": {
+                "resource_id": "res_fx3",
+                "frames": 100,
+                "discard": 12,
+                "_output_to_vars": {
+                  "batch_ref": "fpa_batch",
+                  "mean_dn": "fpa_live_mean_dn",
+                  "preview_curve": "fpa_preview_curve"
+                }
+              }
+            },
+            {
+              "id": "n_room_frame_stats",
+              "module_id": "analysis.frame_stats",
+              "name": "同批帧均值/RMS 双图与越限统计",
+              "params": {
+                "batch_ref": "${fpa_batch}",
+                "img_max": "${img_max}",
+                "rms_max": "${rms_max}",
+                "_output_to_vars": {
+                  "mean_image": "mean_image",
+                  "rms_image": "rms_image",
+                  "mean_dn": "mean_dn",
+                  "rms_mean_dn": "rms_mean_dn",
+                  "img_over_count": "img_over_count",
+                  "rms_over_count": "rms_over_count",
+                  "pass_check": "fpa_pass",
+                  "frames": "fpa_frames",
+                  "shape": "fpa_shape"
+                }
+              }
+            },
+            {
+              "id": "n_room_dmm_diode",
+              "module_id": "dmm.read",
+              "name": "读取 FPA 二极管电压 (Diode)",
+              "params": {
+                "resource_id": "res_dmm",
+                "mode": "diode",
+                "_output_to_vars": {
+                  "value": "dmm_voltage",
+                  "unit": "dmm_unit"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "id": "n_room_save_raw",
+          "module_id": "file.save_raw",
+          "name": "保存本次 RAW 与元数据",
+          "params": {
+            "output_path": "output/fpa_room_check.raw",
+            "batch_ref": "${fpa_batch}",
+            "_output_to_vars": {
+              "raw_path": "fpa_raw_path",
+              "meta_path": "fpa_meta_path",
+              "mean_dn": "fpa_saved_mean_dn"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "flow_save_result",
+      "name": "保存本次结果",
+      "group": "FPA 产测",
+      "nodes": [
+        {
+          "id": "n_result_save_raw",
+          "module_id": "file.save_raw",
+          "name": "另存本次 RAW 与元数据",
+          "params": {
+            "output_path": "output/fpa_result.raw",
+            "batch_ref": "${fpa_batch}",
+            "_output_to_vars": {
+              "raw_path": "fpa_result_raw",
+              "meta_path": "fpa_result_meta"
+            }
+          }
+        },
+        {
+          "id": "n_result_export_csv",
+          "module_id": "file.export_csv",
+          "name": "导出本次判定结论 CSV",
+          "params": {
+            "output_path": "output/fpa_result.csv",
+            "rows": "${fpa_pass}",
+            "columns": ["pass_check"],
+            "append": false,
+            "_output_to_vars": {
+              "path": "fpa_result_csv",
+              "row_count": "fpa_result_rows"
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "subflows": [],
+  "scripts": [],
+  "resources": [
+    {
+      "id": "res_detector_power",
+      "name": "探测器电源",
+      "kind": "power_supply",
+      "role": "detector_power",
+      "params": {}
+    },
+    {
+      "id": "res_cooler_power",
+      "name": "制冷机电源",
+      "kind": "power_supply",
+      "role": "cooler_power",
+      "params": {}
+    },
+    {
+      "id": "res_detector",
+      "name": "探测器控制",
+      "kind": "detector",
+      "role": "detector_ctrl",
+      "params": {}
+    },
+    {
+      "id": "res_fx3",
+      "name": "FX3 采集卡",
+      "kind": "camera",
+      "role": "capture_source",
+      "params": {}
+    },
+    {
+      "id": "res_dmm",
+      "name": "数字万用表",
+      "kind": "dmm",
+      "role": "dmm_main",
+      "params": {}
+    }
+  ],
+  "parameters": [
+    {
+      "id": "prm_manual_wait_s",
+      "name": "manual_wait_s",
+      "type": "int",
+      "default": 3,
+      "unit": "s",
+      "description": "人工门控等待时长（秒）"
+    },
+    {
+      "id": "prm_img_max",
+      "name": "img_max",
+      "type": "int",
+      "default": 6000,
+      "unit": "DN",
+      "description": "均值图上限阈值，超出计为超标像元"
+    },
+    {
+      "id": "prm_rms_max",
+      "name": "rms_max",
+      "type": "int",
+      "default": 60,
+      "unit": "DN",
+      "description": "RMS 噪声图上限阈值，超出计为超标像元"
+    },
+    {
+      "id": "prm_integration_us",
+      "name": "integration_us",
+      "type": "int",
+      "default": 5000,
+      "unit": "us",
+      "description": "探测器积分时间"
+    }
+  ],
+  "dut_profile": {
+    "name": "fpa_production_default",
+    "detector": "TC002A",
+    "config_path": ""
+  }
+}

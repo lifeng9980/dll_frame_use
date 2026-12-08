@@ -1,8 +1,9 @@
 """WS-1000 instrument / data-operation modules: zero-Qt guarantee, handlers, file formats.
 
 The module under test must stay importable without Qt, must run every WS-1000 instrument
-operation in simulation and hardware modes through the same handler table, and must write
-Excel-friendly CSV and byte-exact ``uint16`` RAW files with JSON metadata.
+operation in simulation and hardware modes through the same handler table, must write
+Excel-friendly CSV and byte-exact ``uint16`` RAW files with JSON metadata, and must derive
+the per-batch mean / RMS images with over-threshold pixel counts.
 """
 from __future__ import annotations
 
@@ -162,6 +163,7 @@ def test_extra_modules_are_registered_idempotently() -> None:
         "file.export_csv",
         "file.save_raw",
         "analysis.histogram",
+        "analysis.frame_stats",
     }
     assert {spec.module_id for spec in WS1000_EXTRA_MODULES} == expected
     for module_id in expected:
@@ -225,6 +227,28 @@ def test_module_specs_declare_ws1000_params_and_outputs() -> None:
         "min_dn",
         "max_dn",
         "mean_dn",
+    ]
+
+    frame_stats = specs["analysis.frame_stats"]
+    assert (frame_stats.name, frame_stats.category) == ("同批帧均值/RMS双图", "分析")
+    assert [(param.name, param.type) for param in frame_stats.params] == [
+        ("batch_ref", "str"),
+        ("img_min", "float"),
+        ("img_max", "float"),
+        ("rms_min", "float"),
+        ("rms_max", "float"),
+    ]
+    assert all(param.default is None for param in frame_stats.params[1:])
+    assert [out.name for out in frame_stats.outputs] == [
+        "mean_image",
+        "rms_image",
+        "mean_dn",
+        "rms_mean_dn",
+        "img_over_count",
+        "rms_over_count",
+        "pass_check",
+        "frames",
+        "shape",
     ]
 
 
@@ -689,6 +713,145 @@ def test_histogram_reads_direct_hardware_simulation_batch() -> None:
     assert outputs["mean_dn"] == pytest.approx(float(stored.mean()))
     assert outputs["min_dn"] == pytest.approx(float(stored.min()))
     assert outputs["max_dn"] == pytest.approx(float(stored.max()))
+
+
+# --------------------------------------------------------------------------- analysis.frame_stats
+
+
+def _stats_frames() -> np.ndarray:
+    """Three frames whose mean image is an exact integer pattern and RMS is 20*sqrt(2/3)."""
+    base = np.array(
+        [[0, 10, 20, 30], [40, 50, 60, 70], [80, 90, 100, 110]], dtype=np.uint16
+    )
+    return np.stack([base + np.uint16(offset) for offset in (1000, 1020, 1040)])
+
+
+def test_frame_stats_mean_and_rms_images_match_numpy() -> None:
+    frames = _stats_frames()
+    session = SimpleNamespace(_batches={"s": frames}, _last_batch_ref="s")
+    outputs = _handlers(session)["analysis.frame_stats"](RunContext(), {"batch_ref": "s"})
+
+    data = frames.astype("float64")
+    expected_mean = data.mean(axis=0).astype(np.float32)
+    expected_rms = data.std(axis=0).astype(np.float32)
+    assert outputs["mean_image"].shape == (3, 4)
+    assert outputs["rms_image"].shape == (3, 4)
+    assert outputs["mean_image"].dtype == np.float32
+    assert outputs["rms_image"].dtype == np.float32
+    np.testing.assert_array_equal(outputs["mean_image"], expected_mean)
+    np.testing.assert_array_equal(outputs["rms_image"], expected_rms)
+    assert outputs["mean_dn"] == pytest.approx(float(expected_mean.mean()))
+    assert outputs["rms_mean_dn"] == pytest.approx(float(expected_rms.mean()))
+    assert outputs["frames"] == 3
+    assert outputs["shape"] == [3, 3, 4]
+    # The mean image is the exact base + 20 pattern; every pixel carries the same RMS.
+    np.testing.assert_array_equal(
+        outputs["mean_image"],
+        (frames[0].astype("float32") + np.float32(20)),
+    )
+    assert outputs["rms_mean_dn"] == pytest.approx(20 * np.sqrt(2 / 3))
+
+
+def test_frame_stats_thresholds_count_pixels_and_drive_pass_check() -> None:
+    frames = _stats_frames()
+    session = SimpleNamespace(_batches={"s": frames}, _last_batch_ref="s")
+    handlers = _handlers(session)
+    data = frames.astype("float64")
+    mean_image = data.mean(axis=0).astype(np.float32)
+    rms_image = data.std(axis=0).astype(np.float32)
+
+    tight = handlers["analysis.frame_stats"](
+        RunContext(),
+        {"batch_ref": "s", "img_min": float(mean_image.min()), "img_max": float(mean_image.max())},
+    )
+    assert tight["img_over_count"] == 0
+    assert tight["rms_over_count"] == 0
+    assert tight["pass_check"] is True
+
+    banded = handlers["analysis.frame_stats"](
+        RunContext(),
+        {
+            "batch_ref": "s",
+            "img_min": 1050.0,
+            "img_max": 1100.0,
+            "rms_min": 10.0,
+            "rms_max": 100.0,
+        },
+    )
+    expected_img = int(np.count_nonzero((mean_image < 1050.0) | (mean_image > 1100.0)))
+    expected_rms = int(np.count_nonzero((rms_image < 10.0) | (rms_image > 100.0)))
+    assert expected_img == 6 and expected_rms == 0
+    assert banded["img_over_count"] == expected_img
+    assert banded["rms_over_count"] == expected_rms
+    assert banded["pass_check"] is False
+
+    noisy = handlers["analysis.frame_stats"](
+        RunContext(), {"batch_ref": "s", "rms_min": 100.0}
+    )
+    assert noisy["img_over_count"] == 0
+    assert noisy["rms_over_count"] == mean_image.size
+    assert noisy["pass_check"] is False
+
+
+def test_frame_stats_disabled_bounds_never_flag_pixels() -> None:
+    frames = _stats_frames()
+    session = SimpleNamespace(pop_latest_frame=lambda: frames)
+    # Blank / ``None`` disable a bound; ``-1e18`` is the documented "no lower bound" sentinel.
+    outputs = _handlers(session)["analysis.frame_stats"](
+        RunContext(),
+        {"img_min": "-1e18", "img_max": None, "rms_min": "  ", "rms_max": ""},
+    )
+    assert outputs["img_over_count"] == 0
+    assert outputs["rms_over_count"] == 0
+    assert outputs["pass_check"] is True
+
+
+@pytest.mark.parametrize("param", ["img_min", "img_max", "rms_min", "rms_max"])
+def test_frame_stats_single_frame_batch_has_zero_rms_image(param: str) -> None:
+    frame = np.arange(4 * 5, dtype=np.uint16).reshape(1, 4, 5) + np.uint16(700)
+    session = SimpleNamespace(pop_latest_frame=lambda: frame)
+    outputs = _handlers(session)["analysis.frame_stats"](RunContext(), {param: 0.0})
+
+    assert outputs["frames"] == 1
+    assert outputs["shape"] == [1, 4, 5]
+    np.testing.assert_array_equal(outputs["rms_image"], np.zeros((4, 5), dtype=np.float32))
+    assert outputs["rms_mean_dn"] == 0.0
+    np.testing.assert_array_equal(
+        outputs["mean_image"], frame[0].astype(np.float32)
+    )
+    # A zero RMS never exceeds a lower bound of 0 nor an upper bound of 0 (strict compare).
+    assert outputs["rms_over_count"] == 0
+
+
+def test_frame_stats_rejects_missing_data_and_unknown_batch() -> None:
+    handlers = _handlers(SimpleNamespace(pop_latest_frame=lambda: None))
+    with pytest.raises(RuntimeError, match="均值/RMS"):
+        handlers["analysis.frame_stats"](RunContext(), {})
+
+    with_batches = _handlers(SimpleNamespace(_batches={}))
+    with pytest.raises(KeyError, match="未找到 RAW 批次"):
+        with_batches["analysis.frame_stats"](RunContext(), {"batch_ref": "ghost"})
+
+
+def test_frame_stats_reads_direct_hardware_simulation_batch() -> None:
+    session = DirectHardwareSession(None)
+    handlers = _handlers(session)
+    ctx = RunContext()
+    batch = session.capture_acquire_batch(ctx, {"frames": 5, "discard": 0})
+    outputs = handlers["analysis.frame_stats"](
+        ctx, {"batch_ref": batch["batch_ref"], "img_min": -1e18, "rms_max": 1e18}
+    )
+    stored = np.asarray(session._batches[batch["batch_ref"]], dtype="float64")
+    assert outputs["shape"] == [5, 48, 64]
+    assert outputs["frames"] == 5
+    assert outputs["mean_image"].shape == (48, 64)
+    np.testing.assert_array_equal(
+        outputs["mean_image"], stored.mean(axis=0).astype(np.float32)
+    )
+    np.testing.assert_array_equal(
+        outputs["rms_image"], stored.std(axis=0).astype(np.float32)
+    )
+    assert outputs["pass_check"] is True
 
 
 # --------------------------------------------------------------------------- misc parity

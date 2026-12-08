@@ -932,6 +932,210 @@ class Fx3LiveCapture:
         return errors[0] if errors else None
 
 
+class RawReplayLiveCapture:
+    """Real-RAW16 replay capture with the exact same live/triple-buffer API as ``Fx3LiveCapture``.
+
+    Used when FX3 DirectShow is temporarily unavailable (e.g. plugged into a USB 2.0 port)
+    while all other station hardware (DP100, UDP6730, COM5 detector, VISA DMM) remains live.
+    Supports either a single ``frames.raw`` file or a run folder containing ``run_manifest.json``
+    and ``burst_*/frames.raw`` (selecting the largest burst automatically via ``np.memmap``).
+    """
+
+    def __init__(
+        self,
+        replay_path: Path | str,
+        *,
+        width: int = 640,
+        height: int = 512,
+        fps: float = 50.0,
+        invert_display: bool = False,
+    ) -> None:
+        self._replay_path = Path(replay_path)
+        self._width = int(width)
+        self._height = int(height)
+        self._fps = max(1.0, float(fps))
+        self._invert_display = bool(invert_display)
+        self._mmap: np.ndarray | None = None
+        self._frame_count = 0
+        self._cursor = 0
+        self._raw_file: Path | None = None
+        self._latest: np.ndarray | None = None
+        self._latest_lock = threading.Lock()
+        self._frame_notified = False
+        self._on_frame: Callable[[], None] | None = None
+        self._published = 0
+        self._display_pool: list[np.ndarray] = []
+        self._display_shape: tuple[int, int] | None = None
+        self._display_write: int | None = None
+        self._display_ready_idx: int | None = None
+        self._display_read: int | None = None
+        self._display_free: list[int] = []
+        self._display_ready = False
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._stopped = False
+        self._fatal: BaseException | None = None
+
+    @staticmethod
+    def _resolve_raw_source(path: Path, default_w: int, default_h: int) -> tuple[Path, int, int]:
+        w, h = default_w, default_h
+        if path.is_file():
+            return path, w, h
+        if not path.is_dir():
+            raise FileNotFoundError(f"未找到原始帧回放路径: {path}")
+        manifest = path / "run_manifest.json"
+        if manifest.is_file():
+            try:
+                meta = json.loads(manifest.read_text(encoding="utf-8"))
+                w = int(meta.get("width") or w)
+                h = int(meta.get("height") or h)
+            except Exception:
+                pass
+        candidates = sorted(path.rglob("frames.raw"), key=lambda p: p.stat().st_size, reverse=True)
+        if not candidates:
+            candidates = sorted(path.rglob("*.raw"), key=lambda p: p.stat().st_size, reverse=True)
+        if not candidates:
+            raise FileNotFoundError(f"目录下未找到 .raw 原始帧文件: {path}")
+        return candidates[0], w, h
+
+    def open(self) -> dict[str, Any]:
+        raw_file, w, h = self._resolve_raw_source(self._replay_path, self._width, self._height)
+        frame_bytes = w * h * 2
+        total_bytes = raw_file.stat().st_size
+        n_frames = total_bytes // frame_bytes
+        if n_frames < 1:
+            raise ValueError(f"原始帧文件长度不足一帧 ({total_bytes} bytes < {frame_bytes}): {raw_file}")
+        self._raw_file = raw_file
+        self._width = w
+        self._height = h
+        self._frame_count = n_frames
+        self._mmap = np.memmap(raw_file, dtype="<u2", mode="r", shape=(n_frames, h, w))
+        self._stop_event.clear()
+        self._stopped = False
+        if self._thread is None or not self._thread.is_alive():
+            self._thread = threading.Thread(target=self._run, name="ir-raw-replay-capture", daemon=True)
+            self._thread.start()
+        return {
+            "backend": "raw_replay",
+            "name": raw_file.parent.name,
+            "raw_file": str(raw_file),
+            "frames": n_frames,
+            "shape": [h, w],
+            "valid_bits": 16,
+        }
+
+    def set_frame_callback(self, callback: Callable[[], None] | None) -> None:
+        with self._latest_lock:
+            self._on_frame = callback
+            self._frame_notified = False
+
+    def pop_latest_frame(self) -> np.ndarray | None:
+        with self._latest_lock:
+            frame, self._latest = self._latest, None
+            self._frame_notified = False
+        return frame
+
+    def pop_latest_display_frame(self) -> np.ndarray | None:
+        with self._latest_lock:
+            if not self._display_ready or self._display_ready_idx is None:
+                return None
+            if self._display_read is not None:
+                self._display_free.append(self._display_read)
+            self._display_read = self._display_ready_idx
+            self._display_ready_idx = None
+            self._display_ready = False
+            self._frame_notified = False
+            return self._display_pool[self._display_read]
+
+    def acquire_batch(self, frame_count: int = 10, discard_count: int = 12, timeout_ms: int = 5000) -> np.ndarray:
+        if self._mmap is None or self._frame_count < 1:
+            raise RuntimeError("RAW 回放采集尚未打开")
+        count = max(1, int(frame_count))
+        with self._latest_lock:
+            start = (self._cursor + max(0, int(discard_count))) % self._frame_count
+            self._cursor = (start + count) % self._frame_count
+        indices = [(start + i) % self._frame_count for i in range(count)]
+        return np.array(self._mmap[indices], dtype=np.uint16, copy=True)
+
+    def stop(self) -> dict[str, Any]:
+        self._stopped = True
+        self._stop_event.set()
+        thread = self._thread
+        if thread is not None and thread.is_alive():
+            thread.join(2.0)
+        self._thread = None
+        self._mmap = None
+        return {"stopped": True, "closed": True, "frames": self._published, "error": None}
+
+    def _reserve_display_write(self, shape: tuple[int, int]) -> np.ndarray:
+        with self._latest_lock:
+            if self._display_shape != shape:
+                self._display_pool = [np.empty(shape, dtype=np.uint16) for _ in range(_DISPLAY_BUFFER_COUNT)]
+                self._display_shape = shape
+                self._display_write = 0
+                self._display_ready_idx = None
+                self._display_read = None
+                self._display_free = list(range(1, _DISPLAY_BUFFER_COUNT))
+                self._display_ready = False
+            elif self._display_write is None:
+                self._display_write = self._display_free.pop(0) if self._display_free else 0
+            return self._display_pool[self._display_write]
+
+    def _run(self) -> None:
+        winmm = None
+        if sys.platform == "win32":
+            try:
+                winmm = ctypes.WinDLL("winmm")
+                winmm.timeBeginPeriod(1)
+            except Exception:
+                winmm = None
+        period = 1.0 / self._fps
+        next_tick = time.perf_counter()
+        try:
+            while not self._stop_event.is_set():
+                mm = self._mmap
+                if mm is None or self._frame_count < 1:
+                    break
+                with self._latest_lock:
+                    idx = self._cursor % self._frame_count
+                    self._cursor = (idx + 1) % self._frame_count
+                frame = np.array(mm[idx], dtype=np.uint16, copy=True)
+                write = self._reserve_display_write((self._height, self._width))
+                if self._invert_display:
+                    np.subtract(np.uint16(65535), frame, out=write)
+                else:
+                    np.copyto(write, frame)
+                callback: Callable[[], None] | None = None
+                with self._latest_lock:
+                    self._latest = frame
+                    if self._display_ready_idx is not None:
+                        self._display_free.append(self._display_ready_idx)
+                    self._display_ready_idx = self._display_write
+                    self._display_write = None
+                    self._display_ready = True
+                    self._published += 1
+                    if not self._frame_notified and self._on_frame is not None:
+                        self._frame_notified = True
+                        callback = self._on_frame
+                if callback is not None:
+                    try:
+                        callback()
+                    except Exception:
+                        pass
+                next_tick += period
+                wait = next_tick - time.perf_counter()
+                if wait > 0:
+                    self._stop_event.wait(wait)
+                else:
+                    next_tick = time.perf_counter()
+        finally:
+            if winmm is not None:
+                try:
+                    winmm.timeEndPeriod(1)
+                except Exception:
+                    pass
+
+
 def _visa_io_error() -> tuple[type[BaseException], ...]:
     try:
         from pyvisa.errors import VisaIOError

@@ -175,6 +175,30 @@ def create_default_registry() -> ModuleRegistry:
             params=(ParamDef("duration_ms", "int", 1000, "ms", description="等待时长"),),
         ),
         ModuleSpec(
+            module_id="flow.manual_gate",
+            name="人工判定介入",
+            category="控制流",
+            description="先执行判定子步骤（采集/指标），再倒数等待人工判定：通过 / 重采 / 跳过 / 失败（可暂停倒计时）",
+            is_container=True,
+            allow_manual=False,
+            params=(
+                ParamDef(
+                    "prompt",
+                    "str",
+                    "请核对图像与指标后选择：通过 / 重采 / 跳过 / 失败",
+                    description="判定提示语",
+                ),
+                ParamDef("timeout_s", "float", 10.0, "s", description="自动通过等待时间"),
+                ParamDef("max_retries", "int", 5, description="最大重采次数"),
+                ParamDef("allow_auto_pass", "bool", True, description="倒计时结束自动通过"),
+            ),
+            outputs=(
+                OutputPortDef("decision", "str"),
+                OutputPortDef("attempts", "int"),
+                OutputPortDef("passed", "bool"),
+            ),
+        ),
+        ModuleSpec(
             module_id="flow.loop",
             name="循环容器",
             category="控制流",

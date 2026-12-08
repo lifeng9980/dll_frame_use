@@ -119,6 +119,67 @@ class RunnerEngine:
         except Exception as exc:
             return True, str(exc)
 
+    def _exec_manual_gate(
+        self,
+        node: FlowNodeSpec,
+        project: ProjectSpec,
+        ctx: RunContext,
+        subflow_stack: set[str],
+        params: dict[str, Any],
+    ) -> tuple[bool, str, dict[str, Any], str]:
+        """Run the judgment children, then wait for the operator decision.
+
+        Returns ``(raw_ok, error, outputs, status_override)``. Only "skip" and "cancel"
+        need a status override; pass/fail flow through the normal success mapping so the
+        node's ``result`` mode keeps working like any other node.
+        """
+        prompt = str(params.get("prompt") or "")
+        timeout_s = max(0.0, float(params.get("timeout_s", 10.0)))
+        max_retries = max(0, int(params.get("max_retries", 5)))
+        allow_auto_pass = bool(params.get("allow_auto_pass", True))
+        cancelled_outputs = {"decision": "cancel", "attempts": 0, "passed": False}
+        attempt = 0
+        while True:
+            attempt += 1
+            if ctx.is_stopped():
+                return True, "", dict(cancelled_outputs, attempts=attempt), "CANCELLED"
+            child_fail, child_err = self._exec_node_list(node.children, project, ctx, subflow_stack)
+            if ctx.is_stopped():
+                return True, "", dict(cancelled_outputs, attempts=attempt), "CANCELLED"
+            if child_fail:
+                return (
+                    False,
+                    child_err or "人工判定前的子步骤失败",
+                    {"decision": "fail", "attempts": attempt, "passed": False},
+                    "",
+                )
+            decision = ctx.manual_gate.wait_for_decision(
+                node.id,
+                prompt,
+                timeout_s,
+                ctx.cancel_event,
+                attempt=attempt,
+                allow_auto_pass=allow_auto_pass,
+            )
+            ctx.log(f"人工判定 {node.name} 第 {attempt} 次：{decision}")
+            outputs = {
+                "decision": decision,
+                "attempts": attempt,
+                "passed": decision in ("pass", "skip"),
+            }
+            if decision == "retry":
+                if attempt > max_retries:
+                    return False, "人工判定重试次数已用尽", outputs, ""
+                continue
+            if decision == "pass":
+                return True, "", outputs, ""
+            if decision == "skip":
+                return True, "", outputs, "SKIPPED"
+            if decision == "fail":
+                return False, "人工判定失败", outputs, ""
+            ctx.request_cancel()
+            return True, "", outputs, "CANCELLED"
+
     def _exec_script(self, project: ProjectSpec, script_id: str, ctx: RunContext, params: dict[str, Any]) -> dict[str, Any]:
         scr = next((s for s in project.scripts if s.id == script_id), None)
         if scr is None:
@@ -176,6 +237,7 @@ class RunnerEngine:
             outputs: dict[str, Any] = {}
             err_msg = ""
             raw_ok = True
+            gate_status = ""
             stopped_before_dispatch = ctx.is_stopped()
             cleanup_mode = stopped_at_gate and node.execution == "always"
             cancelled_before_dispatch = stopped_before_dispatch and not cleanup_mode
@@ -251,6 +313,10 @@ class RunnerEngine:
                             err_msg = child_err
                     finally:
                         subflow_stack.discard(sfid)
+                elif not cancelled_before_dispatch and node.module_id == "flow.manual_gate":
+                    raw_ok, err_msg, outputs, gate_status = self._exec_manual_gate(
+                        node, project, ctx, subflow_stack, params
+                    )
                 elif not cancelled_before_dispatch and node.module_id == "script.python":
                     outputs = self._exec_script(project, str(params.get("script_id") or ""), ctx, params)
                 elif not cancelled_before_dispatch and node.module_id in self.handlers:
@@ -264,7 +330,7 @@ class RunnerEngine:
                 ctx.active_attempt_id = ""
 
             cancelled_during_node = not stopped_at_gate and ctx.is_stopped()
-            if cancelled_during_node:
+            if cancelled_during_node and node.module_id != "flow.manual_gate":
                 outputs = {}
                 if node.module_id == "script.python" or node.module_id in self.handlers:
                     ctx.vars.clear()
@@ -287,7 +353,9 @@ class RunnerEngine:
                 if not first_err:
                     first_err = err_msg
 
-            status = "CANCELLED" if cancelled_during_node else ("COMPLETED" if raw_ok else "FAILED")
+            status = gate_status or (
+                "CANCELLED" if cancelled_during_node else ("COMPLETED" if raw_ok else "FAILED")
+            )
             ctx.trace.append(
                 ExecutionTraceItem(
                     ordinal=len(ctx.trace) + 1,

@@ -22,6 +22,143 @@ class ExecutionTraceItem:
     duration_ms: float = 0.0
 
 
+MANUAL_GATE_DECISIONS = ("pass", "retry", "skip", "fail", "cancel")
+
+
+@dataclass(frozen=True)
+class ManualGateState:
+    """Point-in-time snapshot of one waiting manual gate (goal: operator panel)."""
+
+    active: bool = False
+    node_id: str = ""
+    prompt: str = ""
+    remaining_s: float = 0.0
+    paused: bool = False
+    attempt: int = 1
+
+
+class ManualGateController:
+    """Thread-safe hand-off between the headless engine and the operator UI (zero Qt).
+
+    The run thread blocks in :meth:`wait_for_decision`; the UI thread polls
+    :meth:`state` and answers with :meth:`submit` / :meth:`toggle_pause`. A decision is
+    accepted only while a gate is active, so a stale click can never answer the next
+    gate. Decisions are never synthesized here beyond the configured auto-pass timeout.
+    """
+
+    DECISIONS = MANUAL_GATE_DECISIONS
+    POLL_INTERVAL_S = 0.02
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._wake = threading.Event()
+        self._active = False
+        self._decision = ""
+        self._node_id = ""
+        self._prompt = ""
+        self._remaining_s = 0.0
+        self._paused = False
+        self._attempt = 1
+
+    @staticmethod
+    def _normalize(decision: str) -> str:
+        return str(decision or "").strip().lower()
+
+    def submit(self, decision: str) -> bool:
+        """Answer the waiting gate; returns False when no gate is waiting."""
+        text = self._normalize(decision)
+        if text not in self.DECISIONS:
+            raise ValueError(f"未知的人工判定结果 {decision!r}，可选 {list(self.DECISIONS)}")
+        with self._lock:
+            if not self._active:
+                return False
+            self._decision = text
+            self._wake.set()
+            return True
+
+    def toggle_pause(self) -> bool:
+        """Pause/resume the countdown of the waiting gate; returns the new paused state."""
+        with self._lock:
+            if not self._active:
+                return False
+            self._paused = not self._paused
+            self._wake.set()
+            return self._paused
+
+    def state(self) -> ManualGateState:
+        """Thread-safe snapshot for the operator panel."""
+        with self._lock:
+            return ManualGateState(
+                active=self._active,
+                node_id=self._node_id,
+                prompt=self._prompt,
+                remaining_s=self._remaining_s,
+                paused=self._paused,
+                attempt=self._attempt,
+            )
+
+    def wait_for_decision(
+        self,
+        node_id: str,
+        prompt: str,
+        timeout_s: float,
+        cancel_event: threading.Event | None,
+        *,
+        attempt: int = 1,
+        allow_auto_pass: bool = True,
+    ) -> str:
+        """Activate one gate until a decision, cancellation, or the auto-pass timeout.
+
+        ``timeout_s <= 0`` waits indefinitely. When the timeout expires and
+        ``allow_auto_pass`` is False the gate stays open for an explicit decision.
+        """
+        timeout = max(0.0, float(timeout_s))
+        with self._lock:
+            self._active = True
+            self._node_id = str(node_id)
+            self._prompt = str(prompt)
+            self._remaining_s = timeout
+            self._paused = False
+            self._attempt = max(1, int(attempt))
+            self._decision = ""
+            self._wake.clear()
+        remaining = timeout
+        last_tick = time.monotonic()
+        try:
+            while True:
+                with self._lock:
+                    decision = self._decision
+                    paused = self._paused
+                    self._wake.clear()
+                if decision:
+                    return decision
+                if cancel_event is not None and cancel_event.is_set():
+                    return "cancel"
+                now = time.monotonic()
+                if not paused and timeout > 0.0:
+                    remaining = max(0.0, remaining - (now - last_tick))
+                last_tick = now
+                with self._lock:
+                    self._remaining_s = remaining
+                if timeout > 0.0 and not paused and remaining <= 0.0:
+                    if allow_auto_pass:
+                        return "pass"
+                    # No auto-pass: hold the gate open for an explicit operator choice.
+                    wait_s = self.POLL_INTERVAL_S
+                elif paused or timeout <= 0.0:
+                    wait_s = self.POLL_INTERVAL_S
+                else:
+                    wait_s = min(self.POLL_INTERVAL_S, remaining)
+                self._wake.wait(wait_s)
+        finally:
+            with self._lock:
+                self._active = False
+                self._decision = ""
+                self._paused = False
+                self._remaining_s = 0.0
+                self._wake.clear()
+
+
 class RunContext:
     """Runtime execution context shared across flow nodes (zero Qt)."""
 
@@ -34,6 +171,7 @@ class RunContext:
         self.active_attempt_id: str = ""
         self._finalized: bool = False
         self._cancel_event = threading.Event()
+        self.manual_gate = ManualGateController()
 
     def log(self, msg: str) -> None:
         self.logs.append(msg)
@@ -43,6 +181,11 @@ class RunContext:
 
     def is_stopped(self) -> bool:
         return self._cancel_event.is_set()
+
+    @property
+    def cancel_event(self) -> threading.Event:
+        """Cooperative cancellation event shared with manual gates and long waits."""
+        return self._cancel_event
 
     @property
     def is_finalized(self) -> bool:

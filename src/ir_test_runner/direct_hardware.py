@@ -1159,6 +1159,36 @@ class DirectHardwareSession:
                 self._capture_info = {}
         if stale_fx3 is not None:
             _release_driver(stale_fx3)
+        section = self._section("capture")
+        replay_dir = str(
+            params.get("replay_dir")
+            or section.get("replay_dir")
+            or os_environ("IR_RAW_REPLAY_DIR")
+            or ""
+        ).strip()
+        if replay_dir:
+            replay_factory = _driver_class(self._drivers(), "RawReplayLiveCapture")
+            if replay_factory is not None:
+                try:
+                    capture = replay_factory(
+                        _resolve_path_string(replay_dir, self._station_dir()),
+                        width=_as_channel(section.get("width"), 640),
+                        height=_as_channel(section.get("height"), 512),
+                        fps=_as_float(params.get("fps", section.get("replay_fps")), 50.0),
+                    )
+                    with self._lock:
+                        callback = self._frame_callback
+                    setter = getattr(capture, "set_frame_callback", None)
+                    if callable(setter) and callback is not None:
+                        setter(callback)
+                    info = _reading_dict(capture.open())
+                except Exception as exc:
+                    self._fx3 = None
+                    raise RuntimeError(f"打开原始帧回放失败: {exc}") from exc
+                with self._lock:
+                    self._fx3 = capture
+                    self._capture_info = info
+                return capture
         factory = _driver_class(self._drivers(), "Fx3LiveCapture")
         if factory is None:
             return None

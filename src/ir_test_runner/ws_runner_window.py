@@ -777,12 +777,38 @@ class WsRunnerWindow(QWidget):
 
     # -- flow dispatch -----------------------------------------------------
     def _on_canvas_button(self, spec: WidgetSpec) -> None:
-        flow_id = str((spec.bind or {}).get("flow_id") or "").strip()
         title = spec.title or spec.id
+        gate_action = str((spec.props or {}).get("gate_action") or "").strip().lower()
+        if gate_action:
+            self._handle_manual_gate_action(gate_action, title)
+            return
+        flow_id = str((spec.bind or {}).get("flow_id") or "").strip()
         if not flow_id:
             self._set_status(f"按钮「{title}」未绑定流程", error=True)
             return
         self._dispatch_flow(flow_id, title)
+
+    def _handle_manual_gate_action(self, action: str, title: str) -> None:
+        """Route canvas ``props.gate_action`` buttons into the active ``flow.manual_gate``."""
+        if action == "cancel":
+            self.stop_run()
+            return
+        ctx = self._ctx
+        if ctx is None or not ctx.manual_gate.state().active:
+            self._set_status(f"当前没有等待中的人工判定步骤（{title}）")
+            return
+        if action == "toggle_pause":
+            paused = ctx.manual_gate.toggle_pause()
+            self._set_status("人工判定倒计时已暂停" if paused else "人工判定倒计时已恢复")
+            return
+        try:
+            accepted = ctx.manual_gate.submit(action)
+        except ValueError as exc:
+            self._set_status(f"无效人工判定动作：{exc}", error=True)
+            return
+        if accepted:
+            labels = {"pass": "通过并继续", "retry": "重新采集", "skip": "跳过步骤", "fail": "判定失败"}
+            self._set_status(f"人工判定：{labels.get(action, action)}")
 
     def _on_canvas_switch(self, spec: WidgetSpec, checked: bool) -> None:
         """Run the ON/OFF flow bound to a canvas ``ModernToggleSwitch`` click."""
@@ -996,6 +1022,22 @@ class WsRunnerWindow(QWidget):
         self._stream_live_scalars(values)
         self._poll_live_frame()
         self._check_live_stream_watchdog()
+        self._poll_manual_gate_status()
+
+    def _poll_manual_gate_status(self) -> None:
+        """Surface active ``flow.manual_gate`` countdown in the title bar status."""
+        ctx = self._ctx
+        if ctx is None:
+            return
+        gate = ctx.manual_gate.state()
+        if not gate.active:
+            return
+        if gate.paused:
+            self._set_status(f"人工判定（第 {gate.attempt} 次 · 已暂停倒计时）：{gate.prompt}")
+        else:
+            self._set_status(
+                f"人工判定（第 {gate.attempt} 次 · {gate.remaining_s:.1f}s）：{gate.prompt}"
+            )
 
     def _set_plot2d_titles(self, title: str) -> None:
         for record in self.bound_widgets:
