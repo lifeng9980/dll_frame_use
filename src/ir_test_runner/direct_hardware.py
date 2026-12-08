@@ -2,15 +2,19 @@
 
 This module is deliberately free of pre-flight gates: a flow runs as soon as it is
 dispatched. Hardware is used when a local Workbench station profile is present and the
-frozen ``IR_station.dll`` can be loaded; otherwise the session degrades to a
-deterministic simulation without refusing to execute.
+device drivers from :mod:`ir_test_runner.hardware_drivers` (power / detector / FX3 live
+capture / VISA DMM) or the frozen ``IR_station.dll`` blackbody bridge can be loaded;
+otherwise the session degrades to a deterministic simulation without refusing to
+execute. Station paths are always resolved relative to the station profile folder.
 """
 from __future__ import annotations
 
 import ctypes
+import importlib
 import json
 import math
 from pathlib import Path
+import sys
 import threading
 import time
 from typing import Any
@@ -35,7 +39,43 @@ STATION_FILE_NAME = "station.local.json"
 MAX_DISCOVERY_PARENT_LEVELS = 3
 SDK_DLL_NAME = "IR_station.dll"
 SDK_DLL_ENV_VAR = "IR_STATION_DLL"
+DRIVERS_MODULE_NAME = "ir_test_runner.hardware_drivers"
 _WORKBENCH_SECTIONS = ("devices", "power", "blackbody", "detector", "capture", "dmm")
+#: Station fields that hold paths relative to the ``station.local.json`` folder.
+_POWER_PATH_KEYS = ("dll_path", "driver_path", "config_path", "library", "profile")
+_DETECTOR_PATH_KEYS = ("profile", "features", "dll_path", "driver_path", "config_path", "library")
+_CAPTURE_PATH_KEYS = (
+    "dll_path",
+    "driver_path",
+    "profile",
+    "features",
+    "firmware",
+    "config_path",
+    "library",
+    "bin_dir",
+)
+#: Logical power resources / roles -> ``power`` subsection name.
+_POWER_ROLE_ALIASES = {
+    "res_det_pwr": "detector",
+    "res_detector_pwr": "detector",
+    "detector_power": "detector",
+    "detector_pwr": "detector",
+    "det_pwr": "detector",
+    "det_power": "detector",
+    "detector": "detector",
+    "res_cooler_pwr": "cooler",
+    "cooler_power": "cooler",
+    "cooler_pwr": "cooler",
+    "tec_power": "cooler",
+    "cooler": "cooler",
+}
+_DMM_MODE_UNITS = {
+    "any": ("dcv", "V"),
+    "dcv": ("dcv", "V"),
+    "dci": ("dci", "A"),
+    "res": ("res", "ohm"),
+    "diode": ("diode", "V"),
+}
 
 # Frozen IR_station device kinds (see docs/ws1000-runner-spec.md R-02).
 _SDK_DEVICE_KINDS = {
@@ -47,6 +87,8 @@ _SDK_DEVICE_KINDS = {
     "external-power": 10,
 }
 _POWER_KINDS = frozenset({"it6332a", "udp6730", "external-power", "dp100"})
+#: Power kinds that only toggle their output; the driver rejects setpoint writes for them.
+_OUTPUT_ONLY_POWER_KINDS = frozenset({"dp100", "external-power", "udp6730"})
 _BLACKBODY_KINDS = frozenset({"pcn7-lt", "dcn1000"})
 _DMM_KINDS = frozenset({"dmm6500"})
 _ERROR_BYTES = 2048
@@ -60,6 +102,11 @@ def _as_dict(value: Any) -> dict[str, Any]:
 def _as_float(value: Any, default: float) -> float:
     if isinstance(value, bool) or value is None:
         return default
+    if isinstance(value, str):
+        try:
+            value = float(value.strip())
+        except ValueError:
+            return default
     if isinstance(value, (int, float)) and math.isfinite(float(value)):
         return float(value)
     return default
@@ -73,6 +120,239 @@ def _as_channel(value: Any, default: int = 1) -> int:
     except (TypeError, ValueError):
         return default
     return channel if channel >= 1 else default
+
+
+def _normalize_role(value: Any) -> str:
+    """Map a resource id / role label onto a ``power`` subsection name (``detector``/``cooler``)."""
+    text = str(value or "").strip().lower()
+    if not text:
+        return ""
+    alias = _POWER_ROLE_ALIASES.get(text)
+    if alias:
+        return alias
+    if "cool" in text or "tec" in text:
+        return "cooler"
+    if "det" in text:
+        return "detector"
+    return text
+
+
+# --------------------------------------------------------------------------- driver plumbing
+
+
+def _driver_module() -> Any | None:
+    """Import the optional real-hardware driver module (``None`` when it is not installed)."""
+    module = sys.modules.get(DRIVERS_MODULE_NAME)
+    if module is not None:
+        return module
+    try:
+        return importlib.import_module(DRIVERS_MODULE_NAME)
+    except Exception:  # pragma: no cover - depends on the installed driver package
+        return None
+
+
+def _driver_class(module: Any | None, name: str) -> Any | None:
+    factory = getattr(module, name, None) if module is not None else None
+    return factory if callable(factory) else None
+
+
+def _resolve_path_string(value: Any, base: Path | None) -> str:
+    """Resolve a station-relative path against the station folder; keep unknown text as-is."""
+    text = value.strip() if isinstance(value, str) else ""
+    if not text:
+        return ""
+    path = Path(text)
+    if path.is_absolute():
+        return str(path)
+    if base is not None:
+        candidate = base / path
+        try:
+            if candidate.exists():
+                return str(candidate.resolve())
+        except OSError:
+            pass
+    try:
+        if path.exists():
+            return str(path.resolve())
+    except OSError:
+        pass
+    return text
+
+
+def _resolved_section(
+    section: dict[str, Any], base: Path | None, keys: tuple[str, ...]
+) -> dict[str, Any]:
+    """Copy ``section`` with the given path-valued fields resolved against ``base``."""
+    resolved = dict(section)
+    for key in keys:
+        text = _resolve_path_string(resolved.get(key), base)
+        if text:
+            resolved[key] = text
+    return resolved
+
+
+def _resolved_power_device(device: dict[str, Any], base: Path | None) -> dict[str, Any]:
+    """Resolve power device paths, including nested ``connection.driver_config``."""
+    resolved = _resolved_section(device, base, _POWER_PATH_KEYS)
+    connection = _as_dict(resolved.get("connection"))
+    if connection:
+        connection = _resolved_section(
+            connection, base, ("driver_path", "dll_path", "config_path", "path")
+        )
+        details = _as_dict(connection.get("driver_config"))
+        if details:
+            connection["driver_config"] = _resolved_section(
+                details, base, ("dll_path", "config_path", "path")
+            )
+        resolved["connection"] = connection
+    return resolved
+
+
+def _reading_dict(result: Any) -> dict[str, Any]:
+    """Best-effort mapping view of a driver reply (dict / dataclass / plain object)."""
+    if isinstance(result, dict):
+        return dict(result)
+    data = getattr(result, "__dict__", None)
+    if isinstance(data, dict):
+        return {key: value for key, value in data.items() if not key.startswith("_")}
+    return {}
+
+
+def _reading_value(result: Any, names: tuple[str, ...], default: Any) -> Any:
+    if result is None:
+        return default
+    if isinstance(result, dict):
+        for name in names:
+            if result.get(name) is not None:
+                return result[name]
+    for name in names:
+        value = getattr(result, name, None)
+        if value is not None:
+            return value
+    return default
+
+
+def _power_outputs(
+    result: Any,
+    *,
+    enabled: bool,
+    voltage: float,
+    limit: float,
+    channel: int,
+    fallback_current: float,
+) -> dict[str, Any]:
+    """Normalise a ``PowerDriver`` reply (dict / dataclass / tuple / ``None``) into node outputs."""
+    measured_v: Any = None
+    measured_a: Any = None
+    reported: Any = None
+    if isinstance(result, (tuple, list)):
+        if len(result) >= 2:
+            measured_v, measured_a = result[0], result[1]
+        if len(result) >= 3:
+            reported = result[2]
+    if measured_v is None:
+        measured_v = _reading_value(result, ("voltage_v", "measured_v", "voltage", "v"), None)
+    if measured_a is None:
+        measured_a = _reading_value(result, ("current_a", "measured_a", "current", "i"), None)
+    if reported is None:
+        reported = _reading_value(result, ("output_enabled", "enabled", "output", "on"), None)
+    detail = _reading_dict(result)
+    outputs: dict[str, Any] = {
+        "output_enabled": bool(reported) if reported is not None else enabled,
+        "voltage_v": _as_float(measured_v, voltage if enabled else 0.0),
+        "current_a": _as_float(measured_a, fallback_current),
+        "setpoint_v": _as_float(detail.get("setpoint_v", detail.get("setpoint")), voltage),
+        "current_limit_a": _as_float(
+            detail.get("current_limit_a", detail.get("current_limit")), limit
+        ),
+        "channel": channel,
+    }
+    for key, value in detail.items():
+        if isinstance(key, str) and key not in outputs:
+            outputs[key] = value
+    return outputs
+
+
+def _dmm_outputs(result: Any, mode: str, resource: str) -> dict[str, Any]:
+    """Normalise a ``VisaDmmDriver.read`` reply into ``dmm.read`` node outputs."""
+    normalized, unit = _DMM_MODE_UNITS.get(mode, _DMM_MODE_UNITS["dcv"])
+    detail = _reading_dict(result)
+    value: Any = None
+    unit_override = ""
+    if isinstance(result, (int, float)) and not isinstance(result, bool):
+        value = result
+    elif isinstance(result, str):
+        value = result
+    elif isinstance(result, (tuple, list)) and result:
+        value = result[0]
+        if len(result) > 1 and isinstance(result[1], str):
+            unit_override = result[1]
+    if value is None:
+        value = _reading_value(result, ("value", "reading", "measurement", normalized), None)
+    number = _as_float(value, 0.0)
+    outputs: dict[str, Any] = {
+        "value": number,
+        "mode": str(detail.get("mode") or normalized),
+        "unit": str(detail.get("unit") or unit_override or unit),
+        "valid": bool(_reading_value(result, ("valid", "ok"), True)),
+        "resource": resource,
+    }
+    if outputs["unit"] == "V":
+        outputs["voltage_v"] = number
+    elif outputs["unit"] == "A":
+        outputs["current_a"] = number
+    else:
+        outputs["resistance_ohm"] = number
+    for key, extra in detail.items():
+        if isinstance(key, str) and key not in outputs:
+            outputs[key] = extra
+    return outputs
+
+
+def _frames_ndarray(value: Any) -> Any | None:
+    """Coerce an FX3 reply (ndarray / frame list / dict) into a ``(N, H, W)`` array."""
+    if np is None:
+        return None
+    if isinstance(value, dict):
+        value = value.get("frames", value.get("data", value.get("array")))
+    if value is None:
+        return None
+    if isinstance(value, (list, tuple)) and value and not isinstance(value[0], (int, float, bool)):
+        try:
+            value = np.stack([np.asarray(frame) for frame in value])
+        except Exception:
+            value = np.asarray(value)
+    array = np.asarray(value)
+    if array.ndim == 2:
+        array = array[None, ...]
+    return array if array.size else None
+
+
+def _batch_frames(batch: Any) -> Any:
+    """Read the frame array out of a stored batch (ndarray or ``{"frames": ...}``)."""
+    if isinstance(batch, dict):
+        return batch.get("frames", batch.get("data", batch))
+    frames = getattr(batch, "frames", None)
+    return frames if frames is not None else batch
+
+
+def _release_driver(driver: Any) -> None:
+    """Stop/close a driver, preferring ``stop`` (FX3 streaming) and ignoring release errors."""
+    if driver is None:
+        return
+    stop = getattr(driver, "stop", None)
+    if callable(stop):
+        try:
+            stop()
+        except Exception:
+            pass
+        return
+    close = getattr(driver, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            pass
 
 
 # --------------------------------------------------------------------------- station discovery
@@ -136,27 +416,44 @@ def resolve_station_path(candidate: Path | str | None = None) -> Path | None:
 
 
 def resolve_sdk_dll(station: dict[str, Any], station_path: Path | None = None) -> Path | None:
-    """Locate ``IR_station.dll`` from the station profile, environment, or nearby folders."""
-    candidates: list[Path] = []
-    for key in ("sdk_dll", "sdk_prefix"):
-        raw = station.get(key)
+    """Locate the station SDK/driver binary from the profile, environment, or nearby folders.
+
+    ``sdk_prefix`` / ``sdk_dll`` / ``dll_path`` / ``driver_path`` may name a DLL, a folder or
+    a bare prefix; relative values are always resolved against the station profile folder so
+    no machine path has to be written into the profile.
+    """
+    base = station_path.parent if station_path is not None else None
+    raw_values: list[Path] = []
+
+    def add(raw: Any) -> None:
         if isinstance(raw, str) and raw.strip():
-            prefix = Path(raw.strip())
-            candidates.append(prefix if prefix.suffix.lower() == ".dll" else prefix / SDK_DLL_NAME)
-            candidates.append(prefix.with_name(SDK_DLL_NAME))
-    env = os_environ(SDK_DLL_ENV_VAR)
-    if env:
-        candidates.append(Path(env))
-    if station_path is not None:
-        for folder in (station_path.parent, station_path.parent / "bin", station_path.parent / "sdk"):
-            candidates.append(folder / SDK_DLL_NAME)
-    candidates.append(Path.cwd() / SDK_DLL_NAME)
-    for candidate in candidates:
-        try:
-            if candidate.is_file():
-                return candidate.resolve()
-        except OSError:
-            continue
+            raw_values.append(Path(raw.strip()))
+
+    for section_name in ("", "power", "detector", "capture", "dmm", "blackbody"):
+        section = station if not section_name else _as_dict(station.get(section_name))
+        for key in ("sdk_dll", "sdk_prefix", "dll_path", "driver_path", "sdk_dir", "bin_dir", "library"):
+            add(section.get(key))
+    add(os_environ(SDK_DLL_ENV_VAR))
+
+    paths: list[Path] = []
+    for raw in raw_values:
+        paths.append(raw)
+        if raw.suffix.lower() != ".dll":
+            paths.append(raw / SDK_DLL_NAME)
+            paths.append(raw.with_name(SDK_DLL_NAME))
+    if base is not None:
+        for folder in (base, base / "bin", base / "sdk", base / "drivers", base / "lib"):
+            paths.append(folder / SDK_DLL_NAME)
+    paths.append(Path.cwd() / SDK_DLL_NAME)
+
+    for path in paths:
+        candidates = [path] if path.is_absolute() else ([base / path, path] if base is not None else [path])
+        for candidate in candidates:
+            try:
+                if candidate.is_file():
+                    return candidate.resolve()
+            except OSError:
+                continue
     return None
 
 
@@ -529,9 +826,12 @@ class DirectHardwareSession:
     """Station-aware node handlers used directly by ``RunnerEngine`` (no pre-flight gates).
 
     ``station_path`` may be ``None`` (simulation), a Workbench station JSON, or an invalid
-    file (recorded in ``load_error`` and simulated instead of refused). The frozen SDK DLL is
-    loaded on first real hardware call; if that fails the session falls back to simulation
-    and keeps a Chinese diagnostic in ``load_error``.
+    file (recorded in ``load_error`` and simulated instead of refused). Real hardware nodes
+    go through ``ir_test_runner.hardware_drivers`` (``PowerDriver``, ``DetectorDriver``,
+    ``Fx3LiveCapture``, ``VisaDmmDriver``) created lazily on first use; blackbody control and
+    the power compatibility path use the frozen ``IR_station.dll`` bridge. When no driver
+    binary can be resolved the session degrades to simulation and keeps a Chinese
+    diagnostic in ``load_error`` instead of refusing to run.
     """
 
     def __init__(
@@ -552,6 +852,7 @@ class DirectHardwareSession:
         self._power: dict[int, dict[str, Any]] = {}
         self._blackbody: dict[str, Any] = {"target_c": 25.0, "actual_c": 25.0, "stable": True}
         self._capture: dict[str, Any] = {"opened": False, "name": "", "frames": 0}
+        self._capture_info: dict[str, Any] = {}
         self._batches: dict[str, Any] = {}
         self._batch_order: list[str] = []
         self._last_batch_ref = ""
@@ -559,6 +860,19 @@ class DirectHardwareSession:
         self._sdk: _IrStationSdk | None = None
         self._sdk_checked = False
         self._sdk_dll = Path(sdk_dll) if sdk_dll is not None else None
+        self._dll_path: Path | None = None
+        self._dll_checked = False
+        self._drivers_module: Any | None = None
+        self._power_driver: Any | None = None
+        self._power_driver_checked = False
+        self._power_legacy = False
+        self._detector_driver: Any | None = None
+        self._detector_checked = False
+        self._fx3: Any | None = None
+        self._dmm_driver: Any | None = None
+        self._dmm_key: tuple[str, int] | None = None
+        self.resource_meta: dict[str, dict[str, Any]] = {}
+        self.resource_roles: dict[str, str] = {}
         if station_path is not None:
             self._load_station(Path(station_path))
 
@@ -585,7 +899,7 @@ class DirectHardwareSession:
         if self._sdk_checked:
             return None
         self._sdk_checked = True
-        dll = self._sdk_dll or resolve_sdk_dll(self.station, self.station_path)
+        dll = self._hardware_dll()
         if dll is None:
             self.load_error = f"未找到 {SDK_DLL_NAME}，已回退仿真模式"
             self.mode = "simulation"
@@ -599,15 +913,28 @@ class DirectHardwareSession:
         return self._sdk
 
     def map_project_resources(self, project: Any) -> None:
-        """Bind project resource roles to station channel numbers (for ``resource_id`` params)."""
+        """Bind project resource roles/addresses to station channels (for ``resource_id`` params)."""
         roles = _as_dict(self.station.get("roles"))
         for res in getattr(project, "resources", None) or []:
-            binding = _as_dict(
-                roles.get(str(getattr(res, "role", "") or "")) or roles.get(str(getattr(res, "id", "") or ""))
-            )
-            channel = _as_dict(binding.get("params")).get("channel")
+            res_id = str(getattr(res, "id", "") or "")
+            role = str(getattr(res, "role", "") or "")
+            kind = str(getattr(res, "kind", "") or "")
+            res_params = _as_dict(getattr(res, "params", None))
+            binding = _as_dict(roles.get(role) or roles.get(res_id))
+            merged = {**_as_dict(binding.get("params")), **res_params}
+            if not res_id:
+                continue
+            self.resource_roles[res_id] = role
+            self.resource_meta[res_id] = {
+                "id": res_id,
+                "role": role,
+                "kind": kind,
+                "device_id": str(binding.get("device_id") or ""),
+                "params": merged,
+            }
+            channel = merged.get("channel")
             if channel is not None:
-                self.resource_channels[str(getattr(res, "id", "") or "")] = _as_channel(channel)
+                self.resource_channels[res_id] = _as_channel(channel)
 
     def describe(self) -> str:
         """Short Chinese indicator text for the runner title bar."""
@@ -626,7 +953,237 @@ class DirectHardwareSession:
         return self.mode != "hardware"
 
     def close(self) -> None:
-        self._sdk = None
+        """Release every driver (FX3 streaming, DMM, detector, power); safe to call twice."""
+        with self._lock:
+            drivers = (self._fx3, self._dmm_driver, self._detector_driver, self._power_driver)
+            self._fx3 = None
+            self._dmm_driver = None
+            self._dmm_key = None
+            self._detector_driver = None
+            self._detector_checked = False
+            self._power_driver = None
+            self._power_driver_checked = False
+            self._power_legacy = False
+            self._sdk = None
+            self._sdk_checked = False
+            self._capture_info = {}
+            self._capture.update({"opened": False})
+        for driver in drivers:
+            _release_driver(driver)
+
+    # -- driver access -----------------------------------------------------
+    def _drivers(self) -> Any | None:
+        if self._drivers_module is None:
+            self._drivers_module = _driver_module()
+        return self._drivers_module
+
+    def _hardware_dll(self) -> Path | None:
+        """Resolve the station SDK/driver DLL once, relative to the station profile."""
+        if self._sdk_dll is not None:
+            return self._sdk_dll
+        if not self._dll_checked:
+            self._dll_checked = True
+            self._dll_path = resolve_sdk_dll(self.station, self.station_path)
+        return self._dll_path
+
+    def _station_dir(self) -> Path | None:
+        return self.station_path.parent if self.station_path is not None else None
+
+    def _power_role(self, params: dict[str, Any]) -> str:
+        """Logical power role (``detector`` / ``cooler``) for a node or resource."""
+        for key in ("role", "power_role", "resource_role"):
+            role = _normalize_role(params.get(key))
+            if role:
+                return role
+        resource_id = str(params.get("resource_id") or "")
+        if resource_id:
+            role = _normalize_role(self.resource_roles.get(resource_id, ""))
+            if role:
+                return role
+            role = _normalize_role(resource_id)
+            if role:
+                return role
+        return ""
+
+    def _power_device_cfg(self, params: dict[str, Any], channel: int) -> dict[str, Any]:
+        """Build the ``device_cfg`` handed to ``PowerDriver`` from the station profile."""
+        power = self._power_section()
+        devices = _as_dict(self.station.get("devices"))
+        role = self._power_role(params)
+        explicit = params.get("device_cfg")
+        if not isinstance(explicit, dict):
+            explicit = params.get("power") if isinstance(params.get("power"), dict) else None
+        device: dict[str, Any] = {}
+        if isinstance(explicit, dict):
+            device = dict(explicit)
+        else:
+            resource_id = str(params.get("resource_id") or "")
+            role_cfg = _as_dict(power.get(role)) if role else {}
+            requested = params.get("device") or params.get("device_id") or role_cfg.get("device")
+            if not isinstance(requested, str) or not requested.strip():
+                requested = str((self.resource_meta.get(resource_id) or {}).get("device_id") or "")
+            device_id = requested.strip() if isinstance(requested, str) else ""
+            if not device_id and role:
+                device_id = str(_as_dict(_as_dict(self.station.get("roles")).get(role)).get("device_id") or "")
+            if not device_id and resource_id:
+                device_id = str(
+                    _as_dict(_as_dict(self.station.get("roles")).get(resource_id)).get("device_id") or ""
+                )
+            bundle = _as_dict(devices.get(device_id)) if device_id else {}
+            if not role_cfg:
+                for key, value in power.items():
+                    if isinstance(value, dict) and _normalize_role(key) == role:
+                        role_cfg = dict(value)
+                        break
+            device = {**bundle, **role_cfg}
+            if not device:
+                device = {
+                    key: value
+                    for key, value in power.items()
+                    if not isinstance(value, dict) or key not in ("detector", "cooler")
+                }
+            if device_id:
+                device.setdefault("device_id", device_id)
+            kind = str(
+                device.get("kind")
+                or role_cfg.get("kind")
+                or role_cfg.get("device")
+                or power.get("kind")
+                or ""
+            ).strip().lower()
+            if kind:
+                device.setdefault("kind", kind)
+        base = self._station_dir()
+        device = _resolved_power_device(device, base)
+        dll = self._hardware_dll()
+        device.setdefault("station_dir", str(base) if base is not None else "")
+        device.setdefault("sdk_dll", str(dll) if dll is not None else "")
+        if role:
+            device.setdefault("role", role)
+        device.setdefault("channel", channel)
+        return device
+
+    @staticmethod
+    def _power_kind(driver: Any, config: dict[str, Any]) -> str:
+        """Ask the driver which power kind it sees (``dp100``/``udp6730``/``it6332a``...)."""
+        detect = getattr(type(driver), "device_kind", None) or getattr(driver, "device_kind", None)
+        if callable(detect):
+            try:
+                return str(detect(config) or "").strip().lower()
+            except Exception:
+                return ""
+        return (
+            str(config.get("kind") or config.get("model") or "").strip().lower().replace("_", "-")
+        )
+
+    def _ensure_power_driver(self) -> Any | None:
+        """Lazily create ``PowerDriver`` (or the legacy frozen SDK bridge); ``None`` = simulate."""
+        with self._lock:
+            if self._power_driver is not None or self._power_driver_checked:
+                return self._power_driver
+            self._power_driver_checked = True
+        dll = self._hardware_dll()
+        factory = _driver_class(self._drivers(), "PowerDriver")
+        if factory is not None and dll is not None:
+            try:
+                self._power_driver = factory(str(dll))
+            except Exception as exc:
+                self._power_driver = None
+                self.load_error = f"载入电源驱动 {dll.name} 失败: {exc}"
+        if self._power_driver is None:
+            self._power_driver = self._ensure_sdk()
+            self._power_legacy = self._power_driver is not None
+        return self._power_driver
+
+    def _ensure_detector_driver(self) -> Any | None:
+        with self._lock:
+            if self._detector_driver is not None or self._detector_checked:
+                return self._detector_driver
+            self._detector_checked = True
+        factory = _driver_class(self._drivers(), "DetectorDriver")
+        if factory is None:
+            return None
+        try:
+            self._detector_driver = factory()
+        except Exception as exc:
+            self._detector_driver = None
+            self.load_error = f"探测器驱动初始化失败: {exc}"
+        return self._detector_driver
+
+    def _sdk_prefix(self) -> str:
+        section = self._section("capture")
+        raw = self.station.get("sdk_prefix") or section.get("sdk_prefix") or ""
+        return _resolve_path_string(raw, self._station_dir())
+
+    def _capture_backend(self, params: dict[str, Any]) -> str:
+        section = self._section("capture")
+        return str(params.get("backend") or section.get("backend") or "").strip()
+
+    def _ensure_fx3(self, params: dict[str, Any]) -> Any | None:
+        """Open (once) and return the live FX3 capture; ``None`` when the session simulates."""
+        with self._lock:
+            if self._fx3 is not None:
+                return self._fx3
+        factory = _driver_class(self._drivers(), "Fx3LiveCapture")
+        if factory is None:
+            return None
+        section = self._section("capture")
+        config = _resolved_section(section, self._station_dir(), _CAPTURE_PATH_KEYS)
+        backend = self._capture_backend(params)
+        try:
+            if backend:
+                capture = factory(config, self._sdk_prefix(), backend=backend)
+            else:
+                capture = factory(config, self._sdk_prefix())
+            opener = getattr(capture, "open", None)
+            info = _reading_dict(opener()) if callable(opener) else {}
+        except Exception as exc:
+            self._fx3 = None
+            raise RuntimeError(f"打开采集设备失败: {exc}") from exc
+        with self._lock:
+            self._fx3 = capture
+            self._capture_info = info
+        return capture
+
+    def _resolve_visa_resource(self, params: dict[str, Any]) -> str:
+        """Explicit param -> project resource address -> station dmm section -> auto-discover."""
+        explicit = str(params.get("visa_resource") or "").strip()
+        if explicit:
+            return explicit
+        meta = self.resource_meta.get(str(params.get("resource_id") or "")) or {}
+        merged = _as_dict(meta.get("params"))
+        for key in ("address", "visa_resource", "visa"):
+            value = str(merged.get(key) or params.get(key) or "").strip()
+            if value:
+                return value
+        section = self._section("dmm")
+        for key in ("visa_resource", "address", "resource"):
+            value = str(section.get(key) or "").strip()
+            if value:
+                return value
+        return ""
+
+    def _ensure_dmm(self, params: dict[str, Any]) -> Any | None:
+        """Return the cached ``VisaDmmDriver`` (auto-discovering ``USB*::INSTR``)."""
+        factory = _driver_class(self._drivers(), "VisaDmmDriver")
+        if factory is None:
+            return None
+        visa = self._resolve_visa_resource(params)
+        section = self._section("dmm")
+        timeout_ms = int(_as_float(params.get("timeout_ms", section.get("timeout_ms")), 3000))
+        key = (visa, timeout_ms)
+        with self._lock:
+            if self._dmm_driver is not None and self._dmm_key == key:
+                return self._dmm_driver
+            previous = self._dmm_driver
+            self._dmm_driver = None
+            self._dmm_key = None
+        _release_driver(previous)
+        driver = factory(visa_resource=visa, timeout_ms=timeout_ms)
+        with self._lock:
+            self._dmm_driver = driver
+            self._dmm_key = key
+        return driver
 
     # -- helpers -----------------------------------------------------------
     def _section(self, name: str) -> dict[str, Any]:
@@ -642,14 +1199,28 @@ class DirectHardwareSession:
         resource_id = str(params.get("resource_id") or "")
         if resource_id and resource_id in self.resource_channels:
             return self.resource_channels[resource_id]
-        return _as_channel(self._power_section().get("channel"))
+        power = self._power_section()
+        role = self._power_role(params)
+        if role:
+            role_cfg = _as_dict(power.get(role))
+            if role_cfg.get("channel") is not None:
+                return _as_channel(role_cfg.get("channel"))
+            channels = _as_dict(power.get("channels"))
+            if channels.get(role) is not None:
+                return _as_channel(channels.get(role))
+        return _as_channel(power.get("channel"))
 
-    def _power_state(self, channel: int) -> dict[str, Any]:
+    def _power_state(self, channel: int, params: dict[str, Any] | None = None) -> dict[str, Any]:
         state = self._power.get(channel)
         if state is None:
+            defaults = self._power_section()
+            if params is not None:
+                role_cfg = _as_dict(defaults.get(self._power_role(params)))
+                if role_cfg:
+                    defaults = {**defaults, **role_cfg}
             state = {
-                "setpoint_v": _as_float(self._power_section().get("voltage_v"), 12.0),
-                "current_limit_a": _as_float(self._power_section().get("current_limit_a"), 2.0),
+                "setpoint_v": _as_float(defaults.get("voltage_v"), 12.0),
+                "current_limit_a": _as_float(defaults.get("current_limit_a"), 2.0),
                 "enabled": False,
                 "voltage_v": 0.0,
                 "current_a": 0.0,
@@ -664,19 +1235,39 @@ class DirectHardwareSession:
 
     # -- power -------------------------------------------------------------
     def power_set_output(self, ctx: RunContext, params: dict[str, Any]) -> dict[str, Any]:
-        """Switch a power channel on/off, keeping the panel setpoint when none is given."""
+        """Switch a power channel on/off through ``PowerDriver`` (keeping the panel setpoint)."""
         channel = self._channel(params)
         enabled = bool(params.get("enabled", True))
         voltage_raw = params.get("voltage_v", None)
         limit_raw = params.get("current_limit_a", None)
         with self._lock:
-            state = self._power_state(channel)
+            state = self._power_state(channel, params)
             voltage = state["setpoint_v"] if voltage_raw is None else _as_float(voltage_raw, state["setpoint_v"])
             limit = state["current_limit_a"] if limit_raw is None else _as_float(limit_raw, state["current_limit_a"])
-        sdk = self._ensure_sdk() if self.mode == "hardware" else None
-        if sdk is not None:
+        driver = self._ensure_power_driver() if self.mode == "hardware" else None
+        if driver is not None and not self._power_legacy:
+            config = self._power_device_cfg(params, channel)
+            kind = self._power_kind(driver, config)
+            command: dict[str, Any] = {"enabled": enabled}
+            if enabled and kind not in _OUTPUT_ONLY_POWER_KINDS:
+                command["voltage_v"] = voltage
+                command["current_limit_a"] = limit
             try:
-                outputs = sdk.power_set_output(channel, enabled, voltage, limit)
+                result = driver.set_output(config, channel, **command)
+            except Exception as exc:
+                raise RuntimeError(f"电源输出控制失败 (通道 {channel}): {exc}") from exc
+            fallback_a = min(limit, self._load_current(params)) if enabled else 0.0
+            outputs = _power_outputs(
+                result,
+                enabled=enabled,
+                voltage=voltage,
+                limit=limit,
+                channel=channel,
+                fallback_current=fallback_a,
+            )
+        elif driver is not None:
+            try:
+                outputs = driver.power_set_output(channel, enabled, voltage, limit)
             except Exception as exc:
                 raise RuntimeError(f"电源输出控制失败 (通道 {channel}): {exc}") from exc
         else:
@@ -690,7 +1281,7 @@ class DirectHardwareSession:
                 "channel": channel,
             }
         with self._lock:
-            state = self._power_state(channel)
+            state = self._power_state(channel, params)
             state.update(
                 {
                     "setpoint_v": voltage,
@@ -706,14 +1297,33 @@ class DirectHardwareSession:
     def power_read(self, ctx: RunContext, params: dict[str, Any]) -> dict[str, Any]:
         """Read the actual voltage/current/output state of one power channel."""
         channel = self._channel(params)
-        sdk = self._ensure_sdk() if self.mode == "hardware" else None
-        if sdk is not None:
+        driver = self._ensure_power_driver() if self.mode == "hardware" else None
+        if driver is not None and not self._power_legacy:
+            config = self._power_device_cfg(params, channel)
             try:
-                return sdk.power_read(channel)
+                result = driver.read(config, channel)
+            except Exception as exc:
+                raise RuntimeError(f"电源读数失败 (通道 {channel}): {exc}") from exc
+            with self._lock:
+                state = self._power_state(channel, params)
+            outputs = _power_outputs(
+                result,
+                enabled=bool(state.get("enabled")),
+                voltage=state["setpoint_v"],
+                limit=state["current_limit_a"],
+                channel=channel,
+                fallback_current=state["current_a"],
+            )
+            with self._lock:
+                state.update({"voltage_v": outputs["voltage_v"], "current_a": outputs["current_a"]})
+            return outputs
+        if driver is not None:
+            try:
+                return driver.power_read(channel)
             except Exception as exc:
                 raise RuntimeError(f"电源读数失败 (通道 {channel}): {exc}") from exc
         with self._lock:
-            state = self._power_state(channel)
+            state = self._power_state(channel, params)
             enabled = bool(state.get("enabled"))
             return {
                 "output_enabled": enabled,
@@ -752,25 +1362,52 @@ class DirectHardwareSession:
         return outputs
 
     def dmm_read(self, ctx: RunContext, params: dict[str, Any]) -> dict[str, Any]:
-        """Read a DMM value through pyvisa when configured, else a deterministic simulation."""
+        """Read a DMM through ``VisaDmmDriver`` (simulation only when the session simulates)."""
         mode = str(params.get("mode") or "dcv")
         dmm_section = self._section("dmm")
-        sdk = self._ensure_sdk() if self.mode == "hardware" else None
-        if sdk is not None and dmm_section:
-            try:
-                outputs = sdk.dmm_read(mode)
-            except Exception as exc:
-                raise RuntimeError(f"万用表读数失败: {exc}") from exc
-        else:
-            visa = str(params.get("visa_resource") or dmm_section.get("visa_resource") or "")
-            if visa and self.mode == "hardware":
-                value = self._visa_read(visa, mode, params)
-                outputs = {"value": value, "voltage_v": value, "mode": "dcv", "unit": "V", "valid": True}
+        if self.mode == "hardware":
+            driver = self._ensure_dmm(params)
+            if driver is not None:
+                visa = self._resolve_visa_resource(params)
+                try:
+                    result = driver.read(mode=mode)
+                except Exception as exc:
+                    target = visa or "自动发现 USB*::INSTR"
+                    raise RuntimeError(f"万用表读数失败 ({target}): {exc}") from exc
+                outputs = _dmm_outputs(result, mode, visa)
             else:
-                outputs = self._simulated_dmm(params)
+                outputs = self._dmm_legacy_read(params, mode, dmm_section)
+        else:
+            outputs = self._simulated_dmm(params)
         with self._lock:
             self._dmm_last = dict(outputs)
         return outputs
+
+    def _dmm_legacy_read(
+        self, params: dict[str, Any], mode: str, dmm_section: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Legacy frozen-SDK / pyvisa path used when ``hardware_drivers`` is unavailable."""
+        sdk = self._ensure_sdk()
+        if sdk is not None and dmm_section:
+            try:
+                return sdk.dmm_read(mode)
+            except Exception as exc:
+                raise RuntimeError(f"万用表读数失败: {exc}") from exc
+        visa = self._resolve_visa_resource(params)
+        if visa:
+            value = self._visa_read(visa, mode, params)
+            normalized, unit = _DMM_MODE_UNITS.get(mode, _DMM_MODE_UNITS["dcv"])
+            return {
+                "value": value,
+                "voltage_v": value,
+                "mode": normalized,
+                "unit": unit,
+                "valid": True,
+                "resource": visa,
+            }
+        raise RuntimeError(
+            "万用表读数失败：工位未配置 VISA 资源，且硬件模式下不做仿真回退"
+        )
 
     def _simulated_dmm(self, params: dict[str, Any]) -> dict[str, Any]:
         dmm_section = self._section("dmm")
@@ -820,40 +1457,130 @@ class DirectHardwareSession:
 
     # -- detector / capture ------------------------------------------------
     def detector_init(self, ctx: RunContext, params: dict[str, Any]) -> dict[str, Any]:
-        """Acknowledge detector initialisation with the requested integration/frame settings."""
+        """Initialise the detector through ``DetectorDriver`` (no inline power gate)."""
         section = self._section("detector")
+        integration_us = int(_as_float(params.get("integration_us"), 5000))
+        frame_hz = int(_as_float(params.get("frame_hz"), 50))
         outputs: dict[str, Any] = {
             "ack_ok": True,
             "connected": True,
-            "integration_us": int(_as_float(params.get("integration_us"), 5000)),
-            "frame_hz": int(_as_float(params.get("frame_hz"), 50)),
+            "integration_us": integration_us,
+            "frame_hz": frame_hz,
             "boot_wait_ms": int(_as_float(section.get("boot_wait_ms"), 0)),
             "mode": self.mode,
         }
-        sdk = self._ensure_sdk() if self.mode == "hardware" else None
-        if sdk is not None and section:
-            kind = str(section.get("sdk_kind") or section.get("kind") or "").strip().lower()
-            if kind in _SDK_DEVICE_KINDS:
+        if self.mode == "hardware":
+            driver = self._ensure_detector_driver()
+            if driver is not None:
+                base = self._station_dir()
+                config = _resolved_section(section, base, _DETECTOR_PATH_KEYS)
+                sdk_dll = self._hardware_dll()
+                if sdk_dll is None:
+                    config.setdefault("sdk_prefix", self._sdk_prefix())
+                kwargs: dict[str, Any] = {
+                    "integration_us": integration_us,
+                    "frame_hz": frame_hz,
+                }
+                if sdk_dll is not None:
+                    kwargs["sdk_dll_path"] = str(sdk_dll)
                 try:
-                    sdk.ping("detector", kind)
+                    result = driver.init_detector(config, str(base) if base else "", **kwargs)
                 except Exception as exc:
                     raise RuntimeError(f"探测器初始化失败: {exc}") from exc
+                for key, value in _reading_dict(result).items():
+                    if isinstance(key, str) and key != "mode":
+                        outputs[key] = value
+                outputs["mode"] = self.mode
+            else:
+                sdk = self._ensure_sdk()
+                if sdk is not None and section:
+                    kind = str(section.get("sdk_kind") or section.get("kind") or "").strip().lower()
+                    if kind in _SDK_DEVICE_KINDS:
+                        try:
+                            sdk.ping("detector", kind)
+                        except Exception as exc:
+                            raise RuntimeError(f"探测器初始化失败: {exc}") from exc
         return outputs
 
     def capture_open(self, ctx: RunContext, params: dict[str, Any]) -> dict[str, Any]:
-        """Open the acquisition source (simulation by default)."""
+        """Open the FX3 live capture (kept streaming until ``capture.stop`` / ``close``)."""
         section = self._section("capture")
         name = str(params.get("name") or section.get("name") or "FX3")
+        capture = None
         if self.mode == "hardware":
-            prefix = str(section.get("prefix") or section.get("backend") or "").strip().lower()
-            if prefix not in ("fx3", "ir_station.acquisition", "acquisition", "simulation"):
-                raise RuntimeError("采集设备未接入：工位 capture 配置缺少受支持的采集接口")
+            capture = self._ensure_fx3(params)
+            if capture is None:
+                prefix = str(section.get("prefix") or section.get("backend") or "").strip().lower()
+                if prefix not in ("fx3", "ir_station.acquisition", "acquisition", "simulation"):
+                    raise RuntimeError("采集设备未接入：工位 capture 配置缺少受支持的采集接口")
         with self._lock:
-            self._capture.update({"opened": True, "name": name, "frames": 0})
-        return {"opened": True, "name": name, "backend": "sdk" if self.mode == "hardware" else "simulation"}
+            self._capture.update(
+                {
+                    "opened": True,
+                    "name": name,
+                    "frames": 0,
+                    "backend": "fx3" if capture is not None else "simulation",
+                }
+            )
+        opened: dict[str, Any] = {
+            "opened": True,
+            "name": name,
+            "backend": "fx3" if capture is not None else ("sdk" if self.mode == "hardware" else "simulation"),
+            "sdk_prefix": self._sdk_prefix(),
+            "mode": self.mode,
+        }
+        height = _as_channel(section.get("height"), 512)
+        width = _as_channel(section.get("width"), 640)
+        opened["shape"] = [height, width]
+        with self._lock:
+            info = dict(self._capture_info)
+        for key, value in info.items():
+            if isinstance(key, str) and key not in opened:
+                opened[key] = value
+        return opened
+
+    def pop_latest_frame(self) -> Any | None:
+        """Return the newest raw 2D ``uint16`` frame, or ``None`` when no frame is available.
+
+        While an FX3 live capture is open every call drains the driver's latest slot; in
+        simulation mode an opened capture yields a deterministic synthetic frame so the plot
+        widgets keep updating without hardware.
+        """
+        with self._lock:
+            capture = self._fx3
+            opened = bool(self._capture.get("opened"))
+            section = self._section("capture")
+        if capture is not None:
+            try:
+                raw = capture.pop_latest_frame()
+            except Exception as exc:
+                raise RuntimeError(f"FX3 取帧失败: {exc}") from exc
+            array = _frames_ndarray(raw)
+            if array is None:
+                return None
+            frame = array[0] if array.ndim >= 3 else array
+            return frame.astype("uint16", copy=False) if np is not None else frame
+        if not opened or not self.is_simulation:
+            return None
+        return self._simulated_frame(section)
+
+    def _simulated_frame(self, section: dict[str, Any]) -> Any | None:
+        """Deterministic synthetic raw frame for simulation-mode live plots."""
+        if np is None:  # pragma: no cover - numpy is a declared dependency
+            return None
+        height = _as_channel(section.get("height"), 48)
+        width = _as_channel(section.get("width"), 64)
+        mean_dn = _as_float(section.get("mean_dn"), 3200.0)
+        sigma = _as_float(section.get("noise_sigma_dn"), 12.0)
+        with self._lock:
+            self._capture["frames"] = int(self._capture.get("frames") or 0) + 1
+            index = int(self._capture["frames"])
+        rng = np.random.default_rng(0x5EED + index)
+        frame = rng.normal(loc=mean_dn, scale=sigma, size=(height, width))
+        return frame.astype("uint16")
 
     def capture_acquire_batch(self, ctx: RunContext, params: dict[str, Any]) -> dict[str, Any]:
-        """Acquire a RAW batch and compute real NumPy statistics for KPIs and curve preview."""
+        """Acquire a RAW batch (FX3 live capture when in hardware mode) and compute NumPy stats."""
         section = self._section("capture")
         frames = max(1, int(_as_float(params.get("frames"), 100)))
         discard = max(0, int(_as_float(params.get("discard"), 12)))
@@ -863,6 +1590,51 @@ class DirectHardwareSession:
         mean_dn = _as_float(params.get("mean_dn", section.get("mean_dn")), 3200.0)
         sigma = _as_float(params.get("noise_sigma_dn", section.get("noise_sigma_dn")), 12.0)
         batch_ref = f"batch_{uuid4().hex[:8]}"
+        capture = None
+        if self.mode == "hardware":
+            capture = self._ensure_fx3(params)
+        if capture is not None:
+            timeout_ms = int(
+                _as_float(params.get("timeout_ms", section.get("timeout_ms")), 10000)
+            )
+            try:
+                result = capture.acquire_batch(frames, discard, timeout_ms)
+            except Exception as exc:
+                raise RuntimeError(f"采集 RAW 批次失败: {exc}") from exc
+            data = _frames_ndarray(result)
+            if data is None:
+                raise RuntimeError("采集 RAW 批次失败：采集设备未返回任何帧")
+            if np is None:  # pragma: no cover - numpy is a declared dependency
+                self._store_batch(batch_ref, data)
+                return {
+                    "batch_ref": batch_ref,
+                    "frames": int(data.shape[0]),
+                    "discarded": discard,
+                    "shape": [int(v) for v in data.shape],
+                    "dtype": "uint16",
+                    "mean_dn": 0.0,
+                    "preview_curve": [],
+                    "source": "fx3",
+                }
+            preview = data[0].astype("float64").mean(axis=0).tolist()
+            stats = {
+                "mean_dn": float(data.astype("float64").mean()),
+                "shape": [int(v) for v in data.shape],
+                "dtype": str(data.dtype),
+            }
+            self._store_batch(batch_ref, data)
+            with self._lock:
+                self._capture.update({"opened": True, "frames": int(data.shape[0])})
+            return {
+                "batch_ref": batch_ref,
+                "frames": int(data.shape[0]),
+                "discarded": discard,
+                "shape": stats["shape"],
+                "dtype": stats["dtype"],
+                "mean_dn": stats["mean_dn"],
+                "preview_curve": [float(v) for v in preview],
+                "source": "fx3",
+            }
         if np is not None:
             rng = np.random.default_rng(seed)
             data = rng.normal(loc=mean_dn, scale=sigma, size=(frames + discard, height, width)).astype("float32")
@@ -911,10 +1683,24 @@ class DirectHardwareSession:
             self._last_batch_ref = batch_ref
 
     def capture_stop(self, ctx: RunContext, params: dict[str, Any]) -> dict[str, Any]:
-        """Stop acquisition and release the capture source."""
+        """Stop acquisition, release the FX3 streaming handle, and report a safe result."""
         with self._lock:
+            capture = self._fx3
+            self._fx3 = None
+            self._capture_info = {}
+            name = str(self._capture.get("name", ""))
             self._capture.update({"opened": False})
-        return {"stopped": True, "opened": False, "name": self._capture.get("name", "")}
+        error = ""
+        stop = getattr(capture, "stop", None)
+        if callable(stop):
+            try:
+                stop()
+            except Exception as exc:  # releasing must stay idempotent for the operator
+                error = str(exc)
+        outputs: dict[str, Any] = {"stopped": True, "opened": False, "name": name}
+        if error:
+            outputs["stop_error"] = error
+        return outputs
 
     def analysis_noise3d(self, ctx: RunContext, params: dict[str, Any]) -> dict[str, Any]:
         """Compute mean and 3D noise over the latest RAW batch with NumPy."""
@@ -930,21 +1716,24 @@ class DirectHardwareSession:
                 batch = self._batches.get(ref)
         if batch is None:  # pragma: no cover - defensive
             raise RuntimeError("尚未采集 RAW 批次，无法计算 Noise3D")
+        frames_data = _batch_frames(batch)
         if np is not None:
-            array = np.asarray(batch, dtype="float64")
+            array = np.asarray(frames_data, dtype="float64")
+            if array.ndim == 2:
+                array = array[None, ...]
             mean_dn = float(array.mean())
             noise3d = float(array.std())
-            temporal = float(array.std(axis=0).mean())
-            spatial = float(array.std(axis=1).mean())
+            temporal = float(array.std(axis=0).mean()) if array.ndim == 3 else noise3d
+            spatial = float(array.std(axis=1).mean()) if array.ndim == 3 else noise3d
             frames = int(array.shape[0])
             preview = array[0].mean(axis=0).tolist()
         else:  # pragma: no cover
-            flat = [v for frame in batch for row in frame for v in row]
+            flat = [v for frame in frames_data for row in frame for v in row]
             mean_dn = sum(flat) / len(flat)
             noise3d = math.sqrt(sum((v - mean_dn) ** 2 for v in flat) / len(flat))
             temporal = spatial = noise3d
-            frames = len(batch)
-            preview = [sum(col) / len(col) for col in zip(*batch[0])]
+            frames = len(frames_data)
+            preview = [sum(col) / len(col) for col in zip(*frames_data[0])]
         return {
             "batch_ref": ref,
             "frames": frames,
