@@ -296,6 +296,7 @@ def test_comm_config_tabs_and_upward_station_discovery(tmp_path, monkeypatch) ->
         "串口设备（COM）",
         "VISA 仪器",
         "本机工位（Workbench）",
+        "TCP / 网口设备",
     ]
 
     comm.set_project_dir(nested)

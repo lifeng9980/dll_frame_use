@@ -19,6 +19,8 @@ import json
 import os
 from pathlib import Path
 import re
+import socket
+import time
 from typing import Any, Callable
 
 from PySide6.QtCore import QSettings, QSize, Qt, Signal
@@ -419,6 +421,13 @@ PINNED_CONNECTION_KEYS: dict[str, str] = {
     "visa": "connections/visa",
 }
 
+#: TCP / 网口设备（黑体、以太网仪器）固定在本机 QSettings 的同一命名空间下：
+#: JSON 列表 ``[{"label": ..., "address": "tcp://ip:port"}, ...]``。
+TCP_PINNED_KEY = "connections/tcp"
+TCP_DEFAULT_PORT = 502
+TCP_UNREACHABLE_DETAIL = "连接超时/拒绝"
+CONNECTION_TCP_UNREACHABLE_LABEL = "未检测到，请检查网线/IP 或先上电"
+
 #: “绑定连接”下拉中工位（Workbench）设备的写法：`工位:<设备或角色名>`。
 WORKBENCH_CONNECTION_PREFIX = "工位:"
 
@@ -739,6 +748,184 @@ def local_connection_options(connections: LocalConnections, *extra: str) -> list
         seen.add(key.lower())
         unique.append(key)
     return unique
+
+
+# --------------------------------------------------------------------------- TCP / 网口设备
+
+def list_local_ipv4_addresses() -> list[str]:
+    """Enumerate local non-loopback IPv4 addresses (best effort, never raises).
+
+    Shown above the TCP tab so the operator can immediately compare the blackbody
+    IP against the PC subnet(s) without opening a console.
+    """
+    addresses: list[str] = []
+    seen: set[str] = set()
+
+    def add(value: Any) -> None:
+        text = str(value or "").strip()
+        if not text or text.startswith("127.") or text == "0.0.0.0" or text in seen:
+            return
+        seen.add(text)
+        addresses.append(text)
+
+    try:
+        infos = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
+    except Exception:
+        infos = []
+    for info in infos:
+        try:
+            add(info[4][0])
+        except Exception:
+            continue
+    # 主路由网卡的地址（UDP connect 不发包，仅让内核选路）。
+    try:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            probe.connect(("8.8.8.8", 80))
+            add(probe.getsockname()[0])
+        finally:
+            probe.close()
+    except Exception:
+        pass
+    return addresses
+
+
+def probe_tcp_endpoint(host: str, port: int, timeout_s: float = 0.5) -> tuple[bool, str]:
+    """Try one TCP connect and close immediately; returns ``(reachable, detail)``.
+
+    Never raises: a refused / timed-out connect is reported as
+    ``(False, "连接超时/拒绝")`` so the caller only decorates a status column.
+    """
+    host_text = (host or "").strip()
+    try:
+        port_number = int(port)
+    except Exception:
+        return False, TCP_UNREACHABLE_DETAIL
+    if not host_text or not 0 < port_number <= 65535:
+        return False, TCP_UNREACHABLE_DETAIL
+    started = time.monotonic()
+    try:
+        connection = socket.create_connection((host_text, port_number), timeout=timeout_s)
+    except Exception:
+        return False, TCP_UNREACHABLE_DETAIL
+    try:
+        connection.close()
+    except Exception:
+        pass
+    elapsed_ms = max(1, int(round((time.monotonic() - started) * 1000)))
+    return True, f"TCP 可达 ({elapsed_ms} ms)"
+
+
+_TCP_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def parse_tcp_address(address: str) -> tuple[str, int] | None:
+    """Parse ``tcp://192.168.1.100:502`` or ``192.168.1.100:502`` -> ``(host, port)``."""
+    text = (address or "").strip()
+    if not text:
+        return None
+    lowered = text.lower()
+    if lowered.startswith("tcp://"):
+        text = text[len("tcp://"):].strip()
+    elif "://" in text:
+        return None
+    host_text, sep, port_text = text.rpartition(":")
+    if not sep:
+        return None
+    host_text = host_text.strip().strip("[]")
+    port_text = port_text.strip()
+    if not host_text or not _TCP_HOST_RE.fullmatch(host_text):
+        return None
+    if not re.fullmatch(r"\d{1,5}", port_text):
+        return None
+    port = int(port_text)
+    if not 0 < port <= 65535:
+        return None
+    return host_text, port
+
+
+def format_tcp_address(host: str, port: int) -> str:
+    """Canonical ``tcp://IP:Port`` spelling used in combos and QSettings."""
+    return f"tcp://{(host or '').strip()}:{int(port)}"
+
+
+def load_pinned_tcp_connections() -> list[dict[str, str]]:
+    """Read pinned ``tcp://IP:Port`` endpoints from ``QSettings`` (never raises)."""
+    settings = _qsettings()
+    if settings is None:
+        return []
+    try:
+        raw = settings.value(TCP_PINNED_KEY, "")
+    except Exception:  # pragma: no cover - defensive
+        return []
+    if raw is None:
+        return []
+    items: list[Any]
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return []
+        try:
+            data = json.loads(text)
+        except Exception:
+            return []
+        items = list(data) if isinstance(data, list) else []
+    elif isinstance(raw, (list, tuple)):
+        items = list(raw)
+    else:
+        items = []
+
+    result: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in items:
+        label = ""
+        address = ""
+        if isinstance(item, dict):
+            label = str(item.get("label") or "").strip()
+            address = str(item.get("address") or "").strip()
+        else:
+            address = str(item or "").strip()
+        parsed = parse_tcp_address(address)
+        if parsed is None:
+            continue
+        canonical = format_tcp_address(*parsed)
+        key = canonical.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append({"label": label, "address": canonical})
+    return result
+
+
+def save_pinned_tcp_connections(items: Sequence[dict[str, str]]) -> bool:
+    """Persist pinned ``tcp://IP:Port`` endpoints into ``QSettings`` (never raises)."""
+    settings = _qsettings()
+    if settings is None:
+        return False
+    normalised: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in items:
+        label = str((item or {}).get("label") or "").strip()
+        address = str((item or {}).get("address") or "").strip()
+        parsed = parse_tcp_address(address)
+        if parsed is None:
+            continue
+        canonical = format_tcp_address(*parsed)
+        if canonical.lower() in seen:
+            continue
+        seen.add(canonical.lower())
+        normalised.append({"label": label, "address": canonical})
+    try:
+        settings.setValue(TCP_PINNED_KEY, json.dumps(normalised, ensure_ascii=False))
+        settings.sync()
+    except Exception:  # pragma: no cover - defensive
+        return False
+    return True
+
+
+def pinned_tcp_addresses() -> list[str]:
+    """Pinned ``tcp://IP:Port`` strings in table order (for 绑定连接 dropdowns)."""
+    return [item["address"] for item in load_pinned_tcp_connections()]
 
 
 # --------------------------------------------------------------------------- 小部件
@@ -1107,6 +1294,7 @@ class CommCfgPage(QWidget):
 
     SERIAL_TAB = "serial"
     VISA_TAB = "visa"
+    TCP_TAB = "tcp"
 
     def __init__(self, project: ProjectSpec | None = None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -1114,6 +1302,8 @@ class CommCfgPage(QWidget):
         self._project_dir: Path | None = None
         self._station_path: Path | None = None
         self._pinned: dict[str, list[str]] = {self.SERIAL_TAB: [], self.VISA_TAB: []}
+        self._tcp_pinned: list[dict[str, str]] = []
+        self._tcp_status: dict[str, tuple[str, str]] = {}
         self._syncing = False
 
         lay = QVBoxLayout(self)
@@ -1162,6 +1352,7 @@ class CommCfgPage(QWidget):
             "VISA 仪器",
         )
         self.tabs.addTab(self._build_workbench_tab(), "本机工位（Workbench）")
+        self.tabs.addTab(self._build_tcp_tab(), "TCP / 网口设备")
         lay.addWidget(self.tabs, 1)
 
         lay.addWidget(
@@ -1251,6 +1442,75 @@ class CommCfgPage(QWidget):
         self.btn_pick.clicked.connect(self._pick_station_config)
         return host
 
+    @staticmethod
+    def _tcp_ip_hint_text() -> str:
+        """One subtle line listing the PC's own IPv4 addresses (subnet sanity check)."""
+        addresses = list_local_ipv4_addresses()
+        if not addresses:
+            return "本机网卡 IP：未检测到（TCP 黑体请确认与本机同网段）"
+        shown = "、".join(addresses[:4])
+        return f"本机网卡 IP：{shown}（TCP 黑体请确认与本机同网段）"
+
+    def _build_tcp_tab(self) -> QWidget:
+        host = QWidget(self)
+        vl = QVBoxLayout(host)
+        vl.setContentsMargins(8, 8, 8, 8)
+        vl.setSpacing(6)
+
+        self.tcp_ip_hint = _hint(self._tcp_ip_hint_text(), host)
+        self.tcp_ip_hint.setObjectName("TcpLocalIpHint")
+        vl.addWidget(self.tcp_ip_hint)
+
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        row.addWidget(QLabel("设备备注", host))
+        self.tcp_label_edit = QLineEdit(host)
+        self.tcp_label_edit.setObjectName("TcpLabelEdit")
+        self.tcp_label_edit.setPlaceholderText("主黑体 DCN1000")
+        self.tcp_label_edit.setMaximumWidth(180)
+        row.addWidget(self.tcp_label_edit)
+        row.addWidget(QLabel("IP 地址", host))
+        self.tcp_host_edit = QLineEdit(host)
+        self.tcp_host_edit.setObjectName("TcpHostEdit")
+        self.tcp_host_edit.setPlaceholderText("192.168.1.100")
+        self.tcp_host_edit.setMaximumWidth(160)
+        row.addWidget(self.tcp_host_edit)
+        row.addWidget(QLabel("端口", host))
+        self.tcp_port_spin = QSpinBox(host)
+        self.tcp_port_spin.setObjectName("TcpPortSpin")
+        self.tcp_port_spin.setRange(1, 65535)
+        self.tcp_port_spin.setValue(TCP_DEFAULT_PORT)
+        row.addWidget(self.tcp_port_spin)
+        self.btn_tcp_add = QPushButton("添加并固定", host)
+        self.btn_tcp_add.setToolTip("把 TCP 黑体 / 网口仪器固定到本机 QSettings，资源管理立即可绑定")
+        self.btn_tcp_remove = QPushButton("删除选中", host)
+        self.btn_tcp_remove.setToolTip("从本机 QSettings 移除选中的 TCP 地址")
+        self.btn_tcp_test = QPushButton("测试全部连通性", host)
+        self.btn_tcp_test.setToolTip("逐个尝试 TCP 连接（只作提示，不阻断编辑与运行）")
+        row.addWidget(self.btn_tcp_add)
+        row.addWidget(self.btn_tcp_remove)
+        row.addWidget(self.btn_tcp_test)
+        row.addStretch(1)
+        vl.addLayout(row)
+
+        table = QTableWidget(0, 3, host)
+        table.setObjectName("TcpConnectionTable")
+        table.setHorizontalHeaderLabels(["设备备注", "TCP 地址 (tcp://IP:Port)", "连通状态"])
+        table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.verticalHeader().setVisible(False)
+        vl.addWidget(table, 1)
+        self.tcp_table = table
+        self.connection_tables[self.TCP_TAB] = table
+
+        self.btn_tcp_add.clicked.connect(lambda: self.add_tcp_connection())
+        self.btn_tcp_remove.clicked.connect(lambda: self.remove_tcp_connection())
+        self.btn_tcp_test.clicked.connect(lambda: self.test_tcp_connections())
+        return host
+
     # ------------------------------------------------------------------ API
     @property
     def station_path(self) -> Path | None:
@@ -1268,13 +1528,113 @@ class CommCfgPage(QWidget):
         """Reload pinned connection strings from ``QSettings``."""
         self._pinned[self.SERIAL_TAB] = load_pinned_connections(self.SERIAL_TAB)
         self._pinned[self.VISA_TAB] = load_pinned_connections(self.VISA_TAB)
-        return self._pinned[self.SERIAL_TAB] + self._pinned[self.VISA_TAB]
+        self._tcp_pinned = load_pinned_tcp_connections()
+        return (
+            self._pinned[self.SERIAL_TAB]
+            + self._pinned[self.VISA_TAB]
+            + [item["address"] for item in self._tcp_pinned]
+        )
 
     def connection_options(self) -> list[str]:
         """All bindable connection strings for the project resource bindings."""
         connections = collect_local_connections(station_path=self._station_path, project_dir=self._project_dir)
-        extra = self._pinned[self.SERIAL_TAB] + self._pinned[self.VISA_TAB]
+        extra = self._pinned[self.SERIAL_TAB] + self._pinned[self.VISA_TAB] + self.tcp_addresses()
         return local_connection_options(connections, *extra)
+
+    def available_connections(self) -> list[str]:
+        """Bindable connection strings (COM / VISA / 工位 / 已固定 ``tcp://IP:Port``)."""
+        return self.connection_options()
+
+    # ------------------------------------------------------------------ TCP / 网口设备
+    def tcp_pinned_connections(self) -> list[dict[str, str]]:
+        """Fixed TCP endpoints in table order (``[{"label", "address"}, ...]``)."""
+        return [dict(item) for item in self._tcp_pinned]
+
+    def tcp_addresses(self) -> list[str]:
+        """Pinned ``tcp://IP:Port`` strings offered to 资源管理's 绑定连接 dropdown."""
+        return [item["address"] for item in self._tcp_pinned]
+
+    def add_tcp_connection(
+        self,
+        label: str | None = None,
+        host: str | None = None,
+        port: int | None = None,
+    ) -> bool:
+        """Pin one TCP endpoint (defaults read the form fields); never raises."""
+        label_text = (self.tcp_label_edit.text() if label is None else str(label)).strip()
+        host_text = (self.tcp_host_edit.text() if host is None else str(host)).strip()
+        try:
+            port_value = int(self.tcp_port_spin.value() if port is None else port)
+        except Exception:
+            return False
+        parsed = parse_tcp_address(format_tcp_address(host_text, port_value))
+        if parsed is None:
+            return False
+        address = format_tcp_address(*parsed)
+        entry = {"label": label_text, "address": address}
+        for index, item in enumerate(self._tcp_pinned):
+            if str(item.get("address") or "").lower() == address.lower():
+                self._tcp_pinned[index] = entry
+                break
+        else:
+            self._tcp_pinned.append(entry)
+        save_pinned_tcp_connections(self._tcp_pinned)
+        self._refresh_tcp_table()
+        self.modified.emit()
+        return True
+
+    def remove_tcp_connection(self, index: int | None = None) -> bool:
+        """Remove one pinned TCP endpoint (selected table row by default)."""
+        target = self.tcp_table.currentRow() if index is None else int(index)
+        if target is None or not 0 <= target < len(self._tcp_pinned):
+            return False
+        removed = self._tcp_pinned.pop(target)
+        self._tcp_status.pop(str(removed.get("address") or "").lower(), None)
+        save_pinned_tcp_connections(self._tcp_pinned)
+        self._refresh_tcp_table()
+        self.modified.emit()
+        return True
+
+    def test_tcp_connections(self) -> list[tuple[str, str]]:
+        """Probe every pinned endpoint; returns ``[(address, state), ...]`` (advisory only)."""
+        results: list[tuple[str, str]] = []
+        for entry in self._tcp_pinned:
+            address = str(entry.get("address") or "").strip()
+            parsed = parse_tcp_address(address)
+            if parsed is None:
+                continue
+            reachable, detail = probe_tcp_endpoint(parsed[0], parsed[1])
+            state = CONNECTION_ONLINE if reachable else CONNECTION_MISSING
+            label = detail if reachable else f"未检测到（{TCP_UNREACHABLE_DETAIL}）"
+            self._tcp_status[address.lower()] = (state, label)
+            results.append((address, state))
+        self._refresh_tcp_table()
+        return results
+
+    def _refresh_tcp_table(self) -> None:
+        table = getattr(self, "tcp_table", None)
+        if table is None:
+            return
+        table.setRowCount(0)
+        for entry in self._tcp_pinned:
+            address = str(entry.get("address") or "").strip()
+            row = table.rowCount()
+            table.insertRow(row)
+            label_item = QTableWidgetItem(str(entry.get("label") or "（未备注）"))
+            label_item.setFlags(label_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            table.setItem(row, 0, label_item)
+            address_item = QTableWidgetItem(address)
+            address_item.setFlags(address_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            table.setItem(row, 1, address_item)
+            state, label = self._tcp_status.get(
+                address.lower(),
+                (CONNECTION_UNCHECKED, CONNECTION_STATE_LABELS[CONNECTION_UNCHECKED]),
+            )
+            status_item = QTableWidgetItem(label)
+            status_item.setFlags(status_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            status_item.setForeground(QBrush(QColor(CONNECTION_STATE_COLORS.get(state, "#5b6470"))))
+            status_item.setToolTip("点击「测试全部连通性」尝试 TCP 连接；状态只作提示，不阻断编辑与运行。")
+            table.setItem(row, 2, status_item)
 
     def _resolve_station_path(self) -> Path | None:
         found = discover_station_config(self._project_dir)
@@ -1307,6 +1667,7 @@ class CommCfgPage(QWidget):
             self.VISA_TAB,
             list(visa) + self._pinned[self.VISA_TAB],
         )
+        self._refresh_tcp_table()
         self._resolve_station_path()
         self._refresh_workbench()
 
@@ -1734,6 +2095,8 @@ class ResourcePage(QWidget):
         self._address_options: list[str] = []
         self._options_loaded = False
         self._status_by_resource: dict[str, str] = {}
+        self._message_by_resource: dict[str, str] = {}
+        self._tcp_option_snapshot: list[str] = []
         self.last_check_results: list[tuple[str, str]] = []
 
         lay = QVBoxLayout(self)
@@ -1809,7 +2172,9 @@ class ResourcePage(QWidget):
 
     def showEvent(self, event: Any) -> None:  # noqa: D102 - Qt override
         super().showEvent(event)
-        if not self._options_loaded:
+        tcp_now = pinned_tcp_addresses()
+        if not self._options_loaded or tcp_now != self._tcp_option_snapshot:
+            # 刚从「通信配置」新固定的 tcp://IP:Port 立刻出现在绑定连接下拉里。
             self.refresh_address_options()
 
     @staticmethod
@@ -1885,7 +2250,12 @@ class ResourcePage(QWidget):
         self._connections = connections
         if self._station_path is None:
             self._station_path = connections.station_path
-        pinned = load_pinned_connections("serial") + load_pinned_connections("visa")
+        pinned = (
+            load_pinned_connections("serial")
+            + load_pinned_connections("visa")
+            + pinned_tcp_addresses()
+        )
+        self._tcp_option_snapshot = pinned_tcp_addresses()
         self._address_options = local_connection_options(connections, *pinned)
         self._options_loaded = True
         for row in range(self.table.rowCount()):
@@ -1908,6 +2278,7 @@ class ResourcePage(QWidget):
             params.pop("address", None)
         spec.params = params
         self._status_by_resource.pop(spec.id, None)
+        self._message_by_resource.pop(spec.id, None)
         self._set_status_cell(
             row,
             CONNECTION_UNCHECKED if value else CONNECTION_UNBOUND,
@@ -1919,13 +2290,14 @@ class ResourcePage(QWidget):
         state = self._status_by_resource.get(resource_id)
         if state not in CONNECTION_STATE_LABELS:
             state = CONNECTION_UNCHECKED if address else CONNECTION_UNBOUND
-        item = QTableWidgetItem(CONNECTION_STATE_LABELS[state])
+        label = self._message_by_resource.get(resource_id) or CONNECTION_STATE_LABELS[state]
+        item = QTableWidgetItem(label)
         item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
         item.setForeground(QBrush(QColor(CONNECTION_STATE_COLORS[state])))
-        item.setToolTip("点击「检查连接」对照本机枚举；状态只作提示，不阻断编辑与运行。")
+        item.setToolTip("点击「检查连接」对照本机枚举/TCP 探测；状态只作提示，不阻断编辑与运行。")
         return item
 
-    def _set_status_cell(self, row: int, state: str) -> None:
+    def _set_status_cell(self, row: int, state: str, label: str | None = None) -> None:
         item = self.table.item(row, 3)
         if item is None:
             item = QTableWidgetItem()
@@ -1933,15 +2305,26 @@ class ResourcePage(QWidget):
             self.table.setItem(row, 3, item)
         previous = self._syncing
         self._syncing = True
-        item.setText(CONNECTION_STATE_LABELS.get(state, ""))
+        item.setText(label or CONNECTION_STATE_LABELS.get(state, ""))
         item.setForeground(QBrush(QColor(CONNECTION_STATE_COLORS.get(state, "#5b6470"))))
-        item.setToolTip("点击「检查连接」对照本机枚举；状态只作提示，不阻断编辑与运行。")
+        item.setToolTip("点击「检查连接」对照本机枚举/TCP 探测；状态只作提示，不阻断编辑与运行。")
         self._syncing = previous
+
+    def _check_address(self, address: str) -> tuple[str, str]:
+        """Return ``(state, label)``: TCP binding is probed, other bindings are enumerated."""
+        tcp = parse_tcp_address(address)
+        if tcp is not None:
+            reachable, detail = probe_tcp_endpoint(tcp[0], tcp[1])
+            if reachable:
+                return CONNECTION_ONLINE, f"已连接（{detail}）"
+            return CONNECTION_MISSING, CONNECTION_TCP_UNREACHABLE_LABEL
+        return connection_state(address, self._connections)
 
     def check_connections(self) -> list[tuple[str, str]]:
         """Mark each bound address as 已连接 / 未检测到；returns ``[(address, state), ...]``.
 
         Purely advisory: no dialog, no modal block, no disabling of editing or running.
+        TCP bindings are probed with a short connect-and-close timeout.
         """
         self.refresh_address_options()
         results: list[tuple[str, str]] = []
@@ -1951,10 +2334,11 @@ class ResourcePage(QWidget):
             for row in range(self.table.rowCount()):
                 spec = self._spec_at(row)
                 address = self.resource_address(spec)
-                state, _label = connection_state(address, self._connections)
+                state, label = self._check_address(address)
                 if spec is not None:
                     self._status_by_resource[spec.id] = state
-                self._set_status_cell(row, state)
+                    self._message_by_resource[spec.id] = label
+                self._set_status_cell(row, state, label)
                 results.append((address, state))
         finally:
             self._syncing = previous
