@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import QMimeData, QSize, Qt, Signal
-from PySide6.QtGui import QAction, QDrag, QKeySequence, QUndoStack
+from PySide6.QtGui import QAction, QBrush, QColor, QDrag, QIcon, QKeySequence, QUndoStack
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -54,7 +54,11 @@ from ir_test_designer.core.project import (
 )
 from ir_test_designer.core.solution import SolutionSpec
 from ir_test_designer.core.validation import ValidationIssue, find_page_bindings, validate_project
-from ir_test_designer.core.widgets import WidgetRegistry, create_default_widget_registry
+from ir_test_designer.core.widgets import (
+    PALETTE_CATEGORIES,
+    WidgetRegistry,
+    create_default_widget_registry,
+)
 from ir_test_designer.gui.canvas import WIDGET_MIME, PageCanvas, WidgetPaletteTree
 from ir_test_designer.gui.flow_editor import FlowEditor
 from ir_test_designer.gui.preview_dialog import PreviewDialog
@@ -179,8 +183,57 @@ class TabBarEx(QTabWidget):
         self.setCurrentIndex(index)
 
 
+#: 控件箱图标：逻辑 kind -> ``ws_assets/icons/shared`` 素材名（先命中者优先）。
+#: 新增控件（开关/单选框/滑动条/表格/直方图）在这里补上 WS-1000 的 24x24 素材，
+#: 无需改动共享的 ``ws_navi_bar.load_ws_icon`` 别名表。
+_WIDGET_BOX_ICONS: dict[str, tuple[str, ...]] = {
+    "group_box": ("shared/groupbox",),
+    "label": ("shared/label",),
+    "switch": ("shared/switchbutton", "shared/switch-on"),
+    "button": ("shared/pushbutton",),
+    "radio": ("shared/radiobutton",),
+    "checkbox": ("shared/checkbox",),
+    "text_input": ("shared/lineedit",),
+    "log": ("shared/plaintextedit", "shared/textedit"),
+    "combo": ("shared/combobox",),
+    "number_input": ("shared/spinbox",),
+    "slider": ("shared/hslider", "shared/slideRail"),
+    "table": ("shared/table",),
+    "status_led": ("shared/indicationlamp",),
+    "plot1d": ("shared/lineChart", "shared/outputchart"),
+    "plot2d": ("shared/image", "shared/histogram"),
+    "histogram": ("shared/histogram",),
+    "kpi": ("shared/outputchart",),
+}
+
+
+def _widget_box_icon(kind: str, size: int = 24) -> QIcon:
+    """Return the 24x24 控件箱 icon for ``kind`` (shared asset bundle, vector fallback)."""
+    try:  # 主题/素材模块可能尚未就绪，保持惰性导入
+        from ir_test_designer.gui.ws_theme import ws_icon as _theme_icon
+    except Exception:  # pragma: no cover - only when ws_theme is missing
+        _theme_icon = None
+    if _theme_icon is not None:
+        for key in _WIDGET_BOX_ICONS.get(kind, ()):
+            try:
+                icon = _theme_icon(key)
+            except Exception:
+                icon = None
+            if isinstance(icon, QIcon) and not icon.isNull():
+                return icon
+    return load_ws_icon(kind, size, chip=False)
+
+
 class WidgetBoxTree(QTreeWidget):
-    """WS-1000 `WidgetBoxTreeWidget`: flat host list, 24x24 icons, no header/indentation."""
+    """WS-1000 `WidgetBoxTreeWidget`: 两组可折叠灰色标题 + 24x24 图标条目。
+
+    顶层两个分组标题为 ``基础控件`` 与 ``高级控件``（默认展开，与 WS-1000 控件箱
+    截图一致）；每个叶子条目既能拖拽到画布（``startDrag``），也能双击添加
+    （``widget_activated``）。
+    """
+
+    #: ``UserRole + 1`` marks a group header row (group title, no drag payload).
+    GROUP_ROLE = int(Qt.ItemDataRole.UserRole) + 1
 
     widget_activated = Signal(str, str, int, int)
 
@@ -188,8 +241,8 @@ class WidgetBoxTree(QTreeWidget):
         super().__init__(parent)
         self.setObjectName("WidgetBoxTreeWidget")
         self._registry = registry or create_default_widget_registry()
-        self.setIndentation(0)
-        self.setRootIsDecorated(False)
+        self.setIndentation(14)
+        self.setRootIsDecorated(True)
         self.setHeaderHidden(True)
         self.setIconSize(QSize(24, 24))
         self.setAlternatingRowColors(True)
@@ -200,30 +253,86 @@ class WidgetBoxTree(QTreeWidget):
         self.itemDoubleClicked.connect(self._on_double_click)
         self.rebuild()
 
+    # ------------------------------------------------------------------ 构建
     def rebuild(self) -> None:
         self.clear()
-        for spec in self._registry.list_all():
-            width, height = spec.default_size
-            item = QTreeWidgetItem([spec.display_name])
-            item.setData(0, Qt.ItemDataRole.UserRole, (spec.kind, spec.display_name, width, height))
-            item.setIcon(0, load_ws_icon(spec.kind, 24, chip=False))
-            self.addTopLevelItem(item)
+        grouped = self._registry.list_by_category()
+        categories = [cat for cat in PALETTE_CATEGORIES if cat in grouped]
+        categories += [cat for cat in grouped if cat not in categories]
+        if not categories:  # 空注册表也要显示两个 WS-1000 分组标题
+            categories = list(PALETTE_CATEGORIES)
 
+        for cat in categories:
+            specs = grouped.get(cat, [])
+            header = QTreeWidgetItem([cat])
+            header.setData(0, self.GROUP_ROLE, cat)
+            header.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            font = header.font(0)
+            font.setBold(True)
+            header.setFont(0, font)
+            header.setForeground(0, QBrush(QColor("#475569")))
+            header.setBackground(0, QBrush(QColor("#e5eaf1")))
+            header.setToolTip(0, f"{cat} · {len(specs)} 个控件")
+            self.addTopLevelItem(header)
+            header.setFirstColumnSpanned(True)
+            for spec in specs:
+                width, height = spec.default_size
+                item = QTreeWidgetItem([spec.display_name])
+                item.setData(0, Qt.ItemDataRole.UserRole, (spec.kind, spec.display_name, width, height))
+                item.setIcon(0, _widget_box_icon(spec.kind, 24))
+                item.setToolTip(0, f"{spec.display_name}（{spec.kind}）· 拖拽或双击添加到画布")
+                header.addChild(item)
+            header.setExpanded(True)
+
+    # ------------------------------------------------------------------ 查询
+    def topLevelItemCount(self) -> int:  # noqa: N802 - Qt override, 兼容旧断言
+        """Return the number of draggable entries (group headers are transparent)."""
+        total = QTreeWidget.topLevelItemCount(self)
+        entries = sum(self.topLevelItem(i).childCount() for i in range(total))
+        return entries or total
+
+    def group_titles(self) -> list[str]:
+        """Return the visible group header titles in display order."""
+        return [
+            self.topLevelItem(i).text(0) for i in range(QTreeWidget.topLevelItemCount(self))
+        ]
+
+    def entries(self) -> list[QTreeWidgetItem]:
+        """Return every draggable widget entry, across both groups."""
+        return [
+            self.topLevelItem(i).child(j)
+            for i in range(QTreeWidget.topLevelItemCount(self))
+            for j in range(self.topLevelItem(i).childCount())
+        ]
+
+    def find_entry(self, kind: str) -> QTreeWidgetItem | None:
+        """Return the palette entry for ``kind`` (``None`` when not registered)."""
+        for item in self.entries():
+            data = item.data(0, Qt.ItemDataRole.UserRole)
+            if data and data[0] == kind:
+                return item
+        return None
+
+    def item_mime(self, item: QTreeWidgetItem | None) -> QMimeData | None:
+        """Build the drag payload for a palette entry (``None`` for group headers)."""
+        data = item.data(0, Qt.ItemDataRole.UserRole) if item is not None else None
+        if not data:
+            return None
+        kind, title, width, height = data
+        mime = QMimeData()
+        mime.setData(WIDGET_MIME, json.dumps({"kind": kind, "title": title, "w": width, "h": height}).encode("utf-8"))
+        return mime
+
+    # ------------------------------------------------------------------ 交互
     def _on_double_click(self, item: QTreeWidgetItem, _column: int) -> None:
         data = item.data(0, Qt.ItemDataRole.UserRole)
         if data:
             self.widget_activated.emit(*data)
 
     def startDrag(self, _supported_actions) -> None:  # noqa: N802 - Qt override
-        current = self.currentItem()
-        if current is None:
+        mime = self.item_mime(self.currentItem())
+        if mime is None:
             return
-        data = current.data(0, Qt.ItemDataRole.UserRole)
-        if not data:
-            return
-        kind, title, width, height = data
-        mime = QMimeData()
-        mime.setData(WIDGET_MIME, json.dumps({"kind": kind, "title": title, "w": width, "h": height}).encode("utf-8"))
         drag = QDrag(self)
         drag.setMimeData(mime)
         drag.exec(Qt.DropAction.CopyAction)
