@@ -871,6 +871,7 @@ class DirectHardwareSession:
         self._detector_driver: Any | None = None
         self._detector_checked = False
         self._fx3: Any | None = None
+        self._frame_callback: Callable[[], None] | None = None
         self._dmm_driver: Any | None = None
         self._dmm_key: tuple[str, int] | None = None
         self.resource_meta: dict[str, dict[str, Any]] = {}
@@ -1126,6 +1127,15 @@ class DirectHardwareSession:
         section = self._section("capture")
         return str(params.get("backend") or section.get("backend") or "").strip()
 
+    def set_frame_callback(self, callback: Callable[[], None] | None) -> None:
+        """Forward a coalesced frame-ready callback to the active/future FX3 capture."""
+        with self._lock:
+            self._frame_callback = callback
+            fx3 = self._fx3
+        setter = getattr(fx3, "set_frame_callback", None) if fx3 is not None else None
+        if callable(setter):
+            setter(callback)
+
     def _ensure_fx3(self, params: dict[str, Any]) -> Any | None:
         """Open (once) and return the live FX3 capture; ``None`` when the session simulates."""
         with self._lock:
@@ -1142,6 +1152,11 @@ class DirectHardwareSession:
                 capture = factory(config, self._sdk_prefix(), backend=backend)
             else:
                 capture = factory(config, self._sdk_prefix())
+            with self._lock:
+                callback = self._frame_callback
+            setter = getattr(capture, "set_frame_callback", None)
+            if callable(setter) and callback is not None:
+                setter(callback)
             opener = getattr(capture, "open", None)
             info = _reading_dict(opener()) if callable(opener) else {}
         except Exception as exc:

@@ -38,6 +38,7 @@ from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
+import sys
 from queue import Empty, Queue
 import threading
 import time
@@ -606,10 +607,12 @@ class Fx3LiveCapture:
         self._valid_bits = valid_bits
         self._sdk_prefix = sdk_prefix
         self._backend = backend
-        self.preview_interval_s = 0.004
+        self.preview_interval_s = 0.001
         self.close_timeout_s = 15.0
         self._latest: np.ndarray | None = None
         self._latest_lock = threading.Lock()
+        self._frame_notified = False
+        self._on_frame: Callable[[], None] | None = None
         self._published = 0
         self._commands: Queue[_CaptureCommand] = Queue()
         self._ready = threading.Event()
@@ -639,10 +642,17 @@ class Fx3LiveCapture:
             raise RuntimeError(f"FX3 live capture startup failed: {self._fatal}") from self._fatal
         return dict(self._info)
 
+    def set_frame_callback(self, callback: Callable[[], None] | None) -> None:
+        """Register a coalesced callback invoked when a new preview frame arrives."""
+        with self._latest_lock:
+            self._on_frame = callback
+            self._frame_notified = False
+
     def pop_latest_frame(self) -> np.ndarray | None:
         """Return the newest unpublished (H, W) uint16 frame, or None if none is pending."""
         with self._latest_lock:
             frame, self._latest = self._latest, None
+            self._frame_notified = False
         return frame
 
     def acquire_batch(self, frame_count: int = 10, discard_count: int = 12,
@@ -736,6 +746,13 @@ class Fx3LiveCapture:
 
     def _run(self) -> None:
         session = None
+        winmm = None
+        if sys.platform == "win32":
+            try:
+                winmm = ctypes.WinDLL("winmm")
+                winmm.timeBeginPeriod(1)
+            except Exception:
+                winmm = None
         try:
             try:
                 session = self._backend if self._backend is not None else self._create_backend()
@@ -771,6 +788,11 @@ class Fx3LiveCapture:
             self._release(session)
             self._session = None
             self._ready.set()
+            if winmm is not None:
+                try:
+                    winmm.timeEndPeriod(1)
+                except Exception:
+                    pass
 
     def _preview(self) -> tuple[bool, bool]:
         session = self._session
@@ -784,9 +806,18 @@ class Fx3LiveCapture:
         except BaseException as error:
             self._fatal = error
             return False, False
+        callback: Callable[[], None] | None = None
         with self._latest_lock:
             self._latest = frame
             self._published += 1
+            if not self._frame_notified and self._on_frame is not None:
+                self._frame_notified = True
+                callback = self._on_frame
+        if callback is not None:
+            try:
+                callback()
+            except Exception:
+                pass
         return True, True
 
     def _run_batch(self, session: Any, command: _CaptureCommand) -> None:

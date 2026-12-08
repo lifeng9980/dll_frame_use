@@ -379,6 +379,7 @@ class WsRunnerWindow(QWidget):
     """Pure-canvas operator runner: title bar + ``#tabBar`` pages + live KPIs/plots."""
 
     flow_finished = Signal(object)
+    _live_frame_ready = Signal()
 
     def __init__(
         self,
@@ -427,6 +428,8 @@ class WsRunnerWindow(QWidget):
         self._frame_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._frame_timer.setInterval(FRAME_POLL_INTERVAL_MS)
         self._frame_timer.timeout.connect(self._poll_live_frame)
+        self._live_frame_ready.connect(self._poll_live_frame, Qt.ConnectionType.QueuedConnection)
+        self._bind_session_frame_callback()
 
         self.setStyleSheet(load_runner_theme(dark=False))
         self._build_ui()
@@ -576,6 +579,7 @@ class WsRunnerWindow(QWidget):
         self.session.close()
         self.session = DirectHardwareSession(station_path)
         self.session.map_project_resources(self.project)
+        self._bind_session_frame_callback()
         if hasattr(self, "station_label"):
             self.station_label.setText(self.session.describe())
         notice = self.session.load_error or "工位配置已加载"
@@ -1146,7 +1150,15 @@ class WsRunnerWindow(QWidget):
             label.setStyleSheet("")
 
     # -- lifecycle ---------------------------------------------------------
+    def _bind_session_frame_callback(self) -> None:
+        setter = getattr(self.session, "set_frame_callback", None)
+        if callable(setter):
+            setter(self._live_frame_ready.emit)
+
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        setter = getattr(self.session, "set_frame_callback", None)
+        if callable(setter):
+            setter(None)
         self._frame_timer.stop()
         self._poll_timer.stop()
         self._queue.clear()
