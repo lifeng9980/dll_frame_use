@@ -1,0 +1,26 @@
+QMenu {
+    color: #ABACAE;
+    border: 1px solid #15161C;
+    background-color: #212228;
+}
+
+QMenu::item {
+    padding: 5px 30px 5px 20px;
+}
+
+QMenu::item:selected {
+    background-color: #2D3046;
+}
+
+QMenu::item:checked {
+    background-color: #2D3046;
+}
+
+QMenu::indicator:checked {
+    padding-left: 10px;
+    background-image: url(:/res/images/menu-check.png);
+}
+
+QMenu::right-arrow {
+    border-image: url(:/res/images/top-menu_icon_down_sel.png);
+}

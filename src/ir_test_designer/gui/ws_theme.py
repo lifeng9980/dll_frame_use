@@ -1,0 +1,505 @@
+"""WS-1000 theme loader: original extracted QSS + real icon files.
+
+The WS-1000 Designer/Runner applications ship their look inside Qt resource
+bundles (``:/qss/*.qss`` and ``:/res/images/*.png``).  Those bundles were
+extracted into :data:`ASSETS_DIR` so the PySide6 rewrite can reuse the very
+same stylesheets instead of re-inventing them.
+
+Only the stylesheet text and the referenced icons live here; no Qt resource
+system is needed.  Every ``url(:/...)`` reference is rewritten to a real
+forward-slash file path, and declarations whose asset is missing (the original
+binaries referenced images that were never in the extracted bundles) are
+dropped so Qt never logs missing-resource warnings.
+
+Typical use::
+
+    from ir_test_designer.gui.ws_theme import load_designer_qss, ws_icon
+
+    window.setStyleSheet(load_designer_qss())
+    action.setIcon(ws_icon("new.png"))
+"""
+from __future__ import annotations
+
+import re
+from functools import lru_cache
+from pathlib import Path
+
+from PySide6.QtGui import QIcon
+
+__all__ = [
+    "ASSETS_DIR",
+    "ICONS_DIR",
+    "QSS_DIR",
+    "load_designer_qss",
+    "load_runner_qss",
+    "ws_icon",
+    "list_available_icons",
+]
+
+#: Root of the bundled WS-1000 assets (``qss/`` + ``icons/``).
+ASSETS_DIR: Path = Path(__file__).resolve().parent / "ws_assets"
+QSS_DIR: Path = ASSETS_DIR / "qss"
+ICONS_DIR: Path = ASSETS_DIR / "icons"
+
+#: Icon roots searched, in priority order.
+_ICON_ROOTS: tuple[str, ...] = ("designer", "runner", "shared")
+
+#: ``url(:/res/images/x.png)`` / ``url(":/images/a/1.png")`` / ``url(:/x.png)``
+_URL_RE = re.compile(
+    r"""url\(\s*(?P<quote>['"]?)(?P<path>[^'")]+)(?P=quote)\s*\)""",
+    re.IGNORECASE,
+)
+
+#: A single ``property: value;`` declaration that mentions ``url(...)``.
+_URL_DECL_RE = re.compile(
+    r"[^;{}]*url\([^)]*\)[^;{}]*;",
+    re.IGNORECASE,
+)
+
+#: A rule whose body became empty after dropping broken declarations.
+_EMPTY_RULE_RE = re.compile(r"[^{}]*\{\s*\}")
+
+#: Resource prefixes used by the original WS-1000 QSS files.
+_RESOURCE_PREFIXES: tuple[str, ...] = (
+    ":/res/images/",
+    ":/res/",
+    ":/images/",
+    ":/",
+    "qrc:/res/images/",
+    "qrc:/images/",
+    "qrc:/",
+)
+
+
+# --------------------------------------------------------------------------- #
+# Icon index
+# --------------------------------------------------------------------------- #
+@lru_cache(maxsize=1)
+def _icon_index() -> dict[str, Path]:
+    """Map lower-case relative paths/basenames -> real file inside ASSETS_DIR."""
+    index: dict[str, Path] = {}
+    if not ICONS_DIR.is_dir():
+        return index
+    for path in sorted(ICONS_DIR.rglob("*")):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(ICONS_DIR).as_posix()
+        index.setdefault(rel.lower(), path)
+        # First (priority-ordered) hit wins for bare basenames.
+        index.setdefault(path.name.lower(), path)
+    return index
+
+
+def _resource_rel(path: str) -> str:
+    """Strip any Qt resource prefix, keeping the in-bundle relative path."""
+    cleaned = path.strip()
+    lowered = cleaned.lower()
+    for prefix in _RESOURCE_PREFIXES:
+        if lowered.startswith(prefix.lower()):
+            return cleaned[len(prefix) :].lstrip("/")
+    return cleaned.lstrip("/")
+
+
+def _find_asset(resource_path: str) -> Path | None:
+    """Resolve a QSS resource path to a real file, or ``None`` when missing."""
+    rel = _resource_rel(resource_path)
+    if not rel:
+        return None
+    rel = rel.replace("\\", "/")
+    index = _icon_index()
+    lower = rel.lower()
+
+    roots = ("",) + _ICON_ROOTS
+    for root in roots:
+        candidate = f"{root}/{lower}" if root else lower
+        hit = index.get(candidate)
+        if hit is not None:
+            return hit
+    # Fall back to a bare filename match (``:/res/images/popup/x.png`` -> x.png).
+    return index.get(lower.rsplit("/", 1)[-1])
+
+
+def _qss_url(path: Path) -> str:
+    return 'url("{}")'.format(path.as_posix())
+
+
+# --------------------------------------------------------------------------- #
+# QSS post-processing
+# --------------------------------------------------------------------------- #
+def _resolve_qss_urls(qss: str) -> str:
+    """Rewrite every ``url(:/...)`` in ``qss`` to a real local file path.
+
+    Declarations whose referenced image is not present in :data:`ASSETS_DIR`
+    are removed entirely (leaving ``border-image: url(:/missing.png);`` behind
+    would make Qt complain about a missing resource on every repaint).
+    """
+
+    def _fix_declaration(match: re.Match[str]) -> str:
+        declaration = match.group(0)
+        broken = False
+
+        def _fix_url(url_match: re.Match[str]) -> str:
+            nonlocal broken
+            asset = _find_asset(url_match.group("path"))
+            if asset is None:
+                broken = True
+                return ""
+            return _qss_url(asset)
+
+        rewritten = _URL_RE.sub(_fix_url, declaration)
+        return "" if broken else rewritten
+
+    resolved_qss = _URL_DECL_RE.sub(_fix_declaration, qss)
+    # Drop rules that only held a broken image declaration.
+    return _EMPTY_RULE_RE.sub("", resolved_qss).strip() + "\n"
+
+
+def _read_qss(*names: str) -> str:
+    parts: list[str] = []
+    for name in names:
+        path = QSS_DIR / name
+        if path.is_file():
+            parts.append(path.read_text(encoding="utf-8", errors="replace"))
+    return _resolve_qss_urls("\n".join(parts))
+
+
+# --------------------------------------------------------------------------- #
+# Base (light) WS-1000 Designer look
+# --------------------------------------------------------------------------- #
+_DESIGNER_BASE_QSS = """
+/* WS-1000 Designer light base palette (Qt Creator-like) */
+QWidget {
+    font-family: "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", sans-serif;
+    font-size: 9pt;
+    color: #333333;
+    background-color: #f0f0f0;
+}
+
+QMainWindow, QDialog {
+    background-color: #f0f0f0;
+}
+
+QMainWindow::separator {
+    background-color: #dcdcdc;
+    width: 3px;
+    height: 3px;
+}
+
+QMenuBar {
+    background-color: #f0f0f0;
+    border-bottom: 1px solid #d6d6d6;
+}
+
+QMenuBar::item {
+    padding: 4px 10px;
+    background: transparent;
+}
+
+QMenuBar::item:selected {
+    background-color: #ffffff;
+}
+
+QMenu {
+    background-color: #ffffff;
+    border: 1px solid #c8c8c8;
+    padding: 3px;
+}
+
+QMenu::item {
+    padding: 5px 26px 5px 24px;
+}
+
+QMenu::item:selected {
+    background-color: #dbe6f6;
+    color: #1f1f1f;
+}
+
+QMenu::item:disabled {
+    color: #a0a0a0;
+}
+
+QToolBar {
+    background-color: #f0f0f0;
+    border: none;
+    border-bottom: 1px solid #d6d6d6;
+    spacing: 4px;
+    padding: 3px 4px;
+}
+
+QToolBar::separator {
+    background-color: #d6d6d6;
+    width: 1px;
+    margin: 4px 6px;
+}
+
+QToolButton {
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 2px;
+    padding: 3px;
+}
+
+QToolButton:hover {
+    background-color: #ffffff;
+    border: 1px solid #c8c8c8;
+}
+
+QToolButton:pressed, QToolButton:checked {
+    background-color: #e2e2e2;
+    border: 1px solid #b4b4b4;
+}
+
+QDockWidget {
+    titlebar-close-icon: none;
+    titlebar-normal-icon: none;
+    color: #333333;
+}
+
+QDockWidget::title {
+    background-color: #e8e8e8;
+    border-bottom: 1px solid #d6d6d6;
+    padding: 5px 8px;
+    font-weight: 600;
+}
+
+QTabWidget::pane {
+    border: 1px solid #c8c8c8;
+    background-color: #ffffff;
+    top: -1px;
+}
+
+QTabBar::tab {
+    background-color: #ececec;
+    border: 1px solid #c8c8c8;
+    border-bottom: none;
+    padding: 5px 12px;
+    margin-right: 1px;
+}
+
+QTabBar::tab:selected {
+    background-color: #ffffff;
+    color: #1f1f1f;
+}
+
+QTabBar::tab:hover:!selected {
+    background-color: #f5f5f5;
+}
+
+QTreeWidget, QTreeView, QListWidget, QListView, QTableWidget, QTableView {
+    background-color: #ffffff;
+    border: 1px solid #c8c8c8;
+    alternate-background-color: #f7f7f7;
+    selection-background-color: #dbe6f6;
+    selection-color: #1f1f1f;
+}
+
+QTreeView::item, QListView::item {
+    min-height: 22px;
+}
+
+QHeaderView::section {
+    background-color: #ececec;
+    border: 1px solid #d6d6d6;
+    border-left: none;
+    padding: 4px 6px;
+    font-weight: 600;
+}
+
+QPlainTextEdit, QTextEdit, QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {
+    background-color: #ffffff;
+    border: 1px solid #b4b4b4;
+    border-radius: 2px;
+    padding: 2px 4px;
+    selection-background-color: #cfe0f7;
+    selection-color: #1f1f1f;
+}
+
+QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus,
+QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {
+    border: 1px solid #6877d4;
+}
+
+QPushButton {
+    background-color: #ffffff;
+    border: 1px solid #b4b4b4;
+    border-radius: 3px;
+    padding: 4px 12px;
+    min-height: 18px;
+}
+
+QPushButton:hover {
+    background-color: #f5f7fb;
+    border-color: #6877d4;
+}
+
+QPushButton:pressed {
+    background-color: #e6ebf8;
+}
+
+QPushButton:disabled {
+    color: #a0a0a0;
+    background-color: #f2f2f2;
+    border-color: #d6d6d6;
+}
+
+QGroupBox {
+    border: 1px solid #d6d6d6;
+    border-radius: 3px;
+    margin-top: 8px;
+    padding-top: 6px;
+}
+
+QGroupBox::title {
+    subcontrol-origin: margin;
+    left: 8px;
+    padding: 0 3px;
+}
+
+QScrollBar:vertical {
+    background: #f0f0f0;
+    width: 12px;
+    margin: 0px;
+}
+
+QScrollBar::handle:vertical {
+    background: #c4c4c4;
+    border-radius: 4px;
+    min-height: 24px;
+    margin: 2px;
+}
+
+QScrollBar::handle:vertical:hover {
+    background: #a8a8a8;
+}
+
+QScrollBar:horizontal {
+    background: #f0f0f0;
+    height: 12px;
+    margin: 0px;
+}
+
+QScrollBar::handle:horizontal {
+    background: #c4c4c4;
+    border-radius: 4px;
+    min-width: 24px;
+    margin: 2px;
+}
+
+QScrollBar::handle:horizontal:hover {
+    background: #a8a8a8;
+}
+
+QScrollBar::add-line, QScrollBar::sub-line {
+    width: 0px;
+    height: 0px;
+    background: transparent;
+}
+
+QScrollBar::add-page, QScrollBar::sub-page {
+    background: transparent;
+}
+
+QStatusBar {
+    background-color: #f0f0f0;
+    border-top: 1px solid #d6d6d6;
+}
+
+QStatusBar::item {
+    border: none;
+}
+
+QSplitter::handle {
+    background-color: #dcdcdc;
+}
+
+QSplitter::handle:hover {
+    background-color: #b4b4b4;
+}
+
+QToolTip {
+    background-color: #ffffdc;
+    color: #1f1f1f;
+    border: 1px solid #c8c8c8;
+    padding: 4px;
+}
+"""
+
+
+# --------------------------------------------------------------------------- #
+# Public loaders
+# --------------------------------------------------------------------------- #
+def load_designer_qss() -> str:
+    """Return the WS-1000 Designer stylesheet (light base + original QSS)."""
+    return "\n".join(
+        part
+        for part in (
+            _DESIGNER_BASE_QSS,
+            _read_qss("UcsDesigner.qss"),
+            _read_qss("OpenSolutionDlg.qss"),
+        )
+        if part.strip()
+    )
+
+
+def load_runner_qss(dark: bool = False) -> str:
+    """Return the WS-1000 Runner stylesheet (``Common`` + ``UcsRunner``[+Dark])."""
+    names = ("Common.qss", "UcsRunner.qss")
+    if dark:
+        names = names + ("UcsRunnerDark.qss",)
+    return _read_qss(*names)
+
+
+def ws_icon(name: str) -> QIcon:
+    """Return the bundled WS-1000 icon called ``name`` (empty ``QIcon`` if absent).
+
+    ``name`` may be a bare filename (``"new.png"``), a bare stem
+    (``"new"`` with the search appended), or a path relative to an icon root
+    such as ``"runner/popup/select_icon_down_def.png"``.
+    """
+    if not name:
+        return QIcon()
+    if isinstance(name, Path):  # defensive: accept Path-like callers
+        name = str(name)
+    cleaned = str(name).strip().replace("\\", "/").lstrip("/")
+    if not cleaned:
+        return QIcon()
+
+    candidates = [cleaned]
+    if not Path(cleaned).suffix:
+        candidates += [f"{cleaned}.png", f"{cleaned}.ico"]
+
+    for candidate in candidates:
+        for root in _ICON_ROOTS:
+            path = ICONS_DIR / root / candidate
+            if path.is_file():
+                icon = QIcon(str(path))
+                if not icon.isNull():
+                    return icon
+        direct = ICONS_DIR / candidate
+        if direct.is_file():
+            icon = QIcon(str(direct))
+            if not icon.isNull():
+                return icon
+
+    # Last resort: basename / suffix search across all icon roots.
+    index = _icon_index()
+    base = cleaned.rsplit("/", 1)[-1]
+    for key in (cleaned.lower(), base.lower()):
+        hit = index.get(key)
+        if hit is not None:
+            icon = QIcon(str(hit))
+            if not icon.isNull():
+                return icon
+    return QIcon()
+
+
+def list_available_icons() -> list[str]:
+    """Return every bundled icon as a sorted ``root/relative`` posix path."""
+    if not ICONS_DIR.is_dir():
+        return []
+    names = [
+        path.relative_to(ICONS_DIR).as_posix()
+        for path in ICONS_DIR.rglob("*")
+        if path.is_file()
+    ]
+    return sorted(names)

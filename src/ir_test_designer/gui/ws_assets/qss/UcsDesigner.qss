@@ -1,0 +1,20 @@
+NaviBtn {
+    border: none;
+    background-color: transparent;
+}
+
+NaviBtn:hover {
+    background-color: white;
+}
+
+NaviBtn:checked {
+    background-color: white;
+}
+
+NaviBar>QMenu::item {
+    padding: 10px 30px;
+}
+
+NaviBar {
+    background-color: #404142;
+}

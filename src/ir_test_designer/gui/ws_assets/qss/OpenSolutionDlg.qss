@@ -1,0 +1,4 @@
+#recentSlnList {
+    border: none;
+    background-color: transparent;
+}

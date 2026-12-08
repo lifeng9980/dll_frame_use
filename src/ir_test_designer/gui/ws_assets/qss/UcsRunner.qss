@@ -1,0 +1,175 @@
+#tabBar > QPushButton {
+    color: #ABACAE;
+    border-radius: 0px;
+    background-color: transparent;
+    border-bottom: 2px solid transparent;
+}
+
+#tabBar > QPushButton:hover {
+    color: #D0D0D1;
+    background-color: qlineargradient(x1:0, y1:1, x2:0, y2:0, stop:0 rgba(104, 119, 212, 0.1), stop:1 rgba(104, 119, 212, 0));
+    border-bottom: 2px solid #6877D4;
+}
+
+#tabBar > QPushButton:checked {
+    color: #D0D0D1;
+    background-color: #3F404B;
+	border-bottom: 2px solid #6877D4;
+}
+
+#tabBar > QPushButton:unchecked {
+    border-bottom: 1px solid black;
+}
+
+#minBtn {
+    border: none;
+    background-color: transparent;
+    background: url(:/res/images/topmenu_icon_zoom-out_def.png) no-repeat center center;
+}
+
+#minBtn:hover {
+    border: none;
+    background-color: transparent;
+    background: url(:/res/images/topmenu_icon_zoom-out_sel.png) no-repeat center center;
+}
+
+#maxBtn {
+    border: none;
+    background-color: transparent;
+    background: url(:/res/images/topmenu_icon_zoom-in_def.png) no-repeat center center;
+}
+
+#maxBtn:hover {
+    border: none;
+    background-color: transparent;
+    background: url(:/res/images/topmenu_icon_zoom-in_sel.png) no-repeat center center;
+}
+
+#closeBtn {
+    border: none;
+    background-color: transparent;
+    background: url(:/res/images/topmenu_icon_close_def.png) no-repeat center center;
+}
+
+#closeBtn:hover {
+    border: none;
+    background-color: transparent;
+    background: url(:/res/images/topmenu_icon_close_sel.png) no-repeat center center;
+}
+
+#moreBtn {
+    border: none;
+    background-color: transparent;
+    background: url(:/res/images/topmenu_icon_more_def.png) no-repeat center center;
+}
+
+#moreBtn:hover {
+    border: none;
+    background-color: transparent;
+    background: url(:/res/images/topmenu_icon_more_sel.png) no-repeat center center;
+}
+
+
+QScrollBar:vertical {
+    width: 6px;
+    background: rgba(255, 255, 255, 0%);
+    margin: 0px, 0px, 0px, 0px;
+}
+
+QScrollBar::handle:vertical {
+    width: 6px;
+    background: rgba(255, 255, 255, 25%);
+    border-radius: 3px;
+    min-height: 20;
+}
+
+QScrollBar::handle:vertical:hover {
+    width: 6px;
+    background: rgba(255, 255, 255, 50%);
+    border-radius: 3px;
+    min-height: 20;
+}
+
+QScrollBar::add-line:vertical {
+    height: 6px;
+    width: 6px;
+    border-image: url(:/images/a/3.png);
+    subcontrol-position: bottom;
+}
+
+QScrollBar::sub-line:vertical {
+    height: 6px;
+    width: 6px;
+    border-image: url(:/images/a/1.png);
+    subcontrol-position: top;
+}
+
+QScrollBar::add-line:vertical:hover {
+    height: 6px;
+    width: 6px;
+    border-image: url(:/images/a/4.png);
+    subcontrol-position: bottom;
+}
+
+QScrollBar::sub-line:vertical:hover {
+    height: 6px;
+    width: 6px;
+    border-image: url(:/images/a/2.png);
+    subcontrol-position: top;
+}
+
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
+    background: rgba(255, 255, 255, 0%);
+}
+
+QScrollBar:horizontal {
+    height: 6px;
+    background: rgba(255, 255, 255, 0%);
+    margin: 0px, 0px, 0px, 0px;
+}
+
+QScrollBar::handle:horizontal {
+    height: 6px;
+    background: rgba(255, 255, 255, 25%);
+    border-radius: 3px;
+    min-width: 20;
+}
+
+QScrollBar::handle:horizontal:hover {
+    height: 6px;
+    background: rgba(255, 255, 255, 50%);
+    border-radius: 3px;
+    min-width: 20;
+}
+
+QScrollBar::add-line:horizontal {
+    width: 6px;
+    height: 6px;
+    border-image: url(:/images/a/3.png);
+    subcontrol-position: right;
+}
+
+QScrollBar::sub-line:horizontal {
+    width: 6px;
+    height: 6px;
+    border-image: url(:/images/a/1.png);
+    subcontrol-position: left;
+}
+
+QScrollBar::add-line:horizontal:hover {
+    width: 6px;
+    height: 6px;
+    border-image: url(:/images/a/3.png);
+    subcontrol-position: right;
+}
+
+QScrollBar::sub-line:horizontal:hover {
+    width: 6px;
+    height: 6px;
+    border-image: url(:/images/a/1.png);
+    subcontrol-position: left;
+}
+
+QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
+    background: rgba(255, 255, 255, 0%);
+}
