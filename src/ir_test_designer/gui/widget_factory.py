@@ -685,16 +685,22 @@ def _try_create_silx_plot(kind: str, parent: QWidget) -> QWidget | None:
     colormap, profile, mask, save); fall back to matplotlib only when OpenGL is unavailable.
     """
     try:
+        import os
+
+        use_gl = os.environ.get("QT_QPA_PLATFORM", "").strip().lower() != "offscreen"
         if kind == "plot1d":
             from silx.gui.plot import Plot1D
 
+            if use_gl:
+                try:
+                    return Plot1D(parent, backend="gl")
+                except Exception:
+                    pass
             return Plot1D(parent, backend="matplotlib")
         if kind == "plot2d":
-            import os
-
             from silx.gui.plot import Plot2D
 
-            if os.environ.get("QT_QPA_PLATFORM", "").strip().lower() != "offscreen":
+            if use_gl:
                 try:
                     return Plot2D(parent, backend="gl")
                 except Exception:

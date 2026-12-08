@@ -868,6 +868,7 @@ class DirectHardwareSession:
         self._power_driver: Any | None = None
         self._power_driver_checked = False
         self._power_legacy = False
+        self._power_io_lock = threading.Lock()
         self._detector_driver: Any | None = None
         self._detector_checked = False
         self._fx3: Any | None = None
@@ -1275,7 +1276,8 @@ class DirectHardwareSession:
                 command["voltage_v"] = voltage
                 command["current_limit_a"] = limit
             try:
-                result = driver.set_output(config, channel, **command)
+                with self._power_io_lock:
+                    result = driver.set_output(config, channel, **command)
             except Exception as exc:
                 raise RuntimeError(f"电源输出控制失败 (通道 {channel}): {exc}") from exc
             fallback_a = min(limit, self._load_current(params)) if enabled else 0.0
@@ -1323,7 +1325,8 @@ class DirectHardwareSession:
         if driver is not None and not self._power_legacy:
             config = self._power_device_cfg(params, channel)
             try:
-                result = driver.read(config, channel)
+                with self._power_io_lock:
+                    result = driver.read(config, channel)
             except Exception as exc:
                 raise RuntimeError(f"电源读数失败 (通道 {channel}): {exc}") from exc
             with self._lock:

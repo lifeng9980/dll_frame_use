@@ -417,6 +417,9 @@ class WsRunnerWindow(QWidget):
         self._running_flow_name = ""
         self._live_frame_count = 0
         self._frame_times: deque[float] = deque(maxlen=60)
+        self._last_frame_at = 0.0
+        self._last_fps_status_at = 0.0
+        self._stream_state = "stopped"
         self._status_hold_until = 0.0
         self._stream_trace_cursor = 0
 
@@ -437,6 +440,7 @@ class WsRunnerWindow(QWidget):
         # Separate 12 ms PreciseTimer for live FX3 frames (50+ FPS) and 40 ms timer for scalar/DMM UI.
         self._poll_timer.start()
         self._frame_timer.start()
+        self._sync_initial_hardware_state()
 
     # -- construction ------------------------------------------------------
     def _build_ui(self) -> None:
@@ -554,18 +558,20 @@ class WsRunnerWindow(QWidget):
 
     # -- station -----------------------------------------------------------
     def switch_station(self) -> None:
-        """Prefer the auto-discovered local ``station.local.json``, else ask for a file."""
+        """Auto-discover local ``station.local.json`` when unloaded, or pick another station file."""
         if self._running:
             self._set_status("正在执行，停止后再切换工位")
             return
-        discovered = discover_local_station()
-        if discovered is not None:
-            self.set_station_path(discovered)
-            return
+        if self.session.station_path is None:
+            discovered = discover_local_station()
+            if discovered is not None:
+                self.set_station_path(discovered)
+                return
+        start_dir = str(self.session.station_path.parent) if self.session.station_path is not None else str(Path.cwd())
         path, _selected = QFileDialog.getOpenFileName(
             self,
             "选择工位配置",
-            str(Path.cwd()),
+            start_dir,
             "工位配置 (*.json *.jsonc);;所有文件 (*.*)",
         )
         if path:
@@ -577,14 +583,46 @@ class WsRunnerWindow(QWidget):
             self._set_status("正在执行，停止后再切换工位")
             return
         self.session.close()
+        self._clear_live_plots("FX3 实时图像（未取流）")
         self.session = DirectHardwareSession(station_path)
         self.session.map_project_resources(self.project)
+        self.session.runtime_vars["live_view_on"] = False
         self._bind_session_frame_callback()
         if hasattr(self, "station_label"):
             self.station_label.setText(self.session.describe())
         notice = self.session.load_error or "工位配置已加载"
-        self._set_status(notice)
+        self._set_status(notice, hold_s=2.5)
         self._apply_values(self._initial_values())
+        self._sync_initial_hardware_state()
+
+    def _sync_initial_hardware_state(self) -> None:
+        """Read actual detector power state in background so the LED matches hardware on launch."""
+        import os
+
+        if self.session.mode != "hardware" or os.environ.get("QT_QPA_PLATFORM", "").strip().lower() == "offscreen":
+            return
+        det_res = next(
+            (r for r in self.project.resources if r.role == "detector_power" or r.id == "res_detector_power"),
+            None,
+        )
+        if det_res is None:
+            return
+        session = self.session
+        res_id = det_res.id
+
+        def _probe() -> None:
+            try:
+                reading = session.power_read(RunContext(), {"resource_id": res_id})
+                if isinstance(reading, dict) and "output_enabled" in reading:
+                    session.runtime_vars["detector_on"] = bool(reading["output_enabled"])
+                    if "voltage_v" in reading:
+                        session.runtime_vars["detector_voltage"] = reading["voltage_v"]
+            except Exception:
+                pass
+
+        import threading
+
+        threading.Thread(target=_probe, name="ir-init-power-probe", daemon=True).start()
 
     # -- flow dispatch -----------------------------------------------------
     def _on_canvas_button(self, spec: WidgetSpec) -> None:
@@ -694,6 +732,36 @@ class WsRunnerWindow(QWidget):
         self._consume_trace_scalars(report.trace)
         self._apply_values(self._values_from_report(report), skip_live_plot1d=True)
 
+        # Keep live image display visibly in sync with capture / detector lifecycle flows.
+        if report.state == RunnerState.COMPLETED:
+            executed_modules = {item.module_id for item in report.trace}
+            if "capture.stop" in executed_modules:
+                self._clear_live_plots("FX3 实时图像（已停止）")
+            elif "capture.open" in executed_modules:
+                self._stream_state = "waiting"
+                self._last_frame_at = 0.0
+                self._set_plot2d_titles("FX3 实时图像（已开启，等待出图…）")
+            elif "detector.init" in executed_modules or (
+                "power.set_output" in executed_modules
+                and any(
+                    item.module_id == "power.set_output" and item.outputs.get("output_enabled") is True
+                    for item in report.trace
+                )
+            ):
+                # Re-seed 2%–98% contrast on the next incoming frame after power-on or detector init.
+                for record in self.bound_widgets:
+                    if record.spec.kind == "plot2d":
+                        record.image_ready = False
+            elif "power.set_output" in executed_modules and any(
+                item.module_id == "power.set_output" and item.outputs.get("output_enabled") is False
+                for item in report.trace
+            ):
+                if self.session.runtime_vars.get("live_view_on"):
+                    self._set_plot2d_titles("FX3 实时图像（探测器已断电 / 无信号）")
+                for record in self.bound_widgets:
+                    if record.spec.kind == "plot2d":
+                        record.image_ready = False
+
         thread = self._thread
         self._thread = None
         self._worker = None
@@ -766,6 +834,56 @@ class WsRunnerWindow(QWidget):
         self._apply_values(values, skip_live_plot1d=self._running)
         self._stream_live_scalars(values)
         self._poll_live_frame()
+        self._check_live_stream_watchdog()
+
+    def _set_plot2d_titles(self, title: str) -> None:
+        for record in self.bound_widgets:
+            if record.spec.kind != "plot2d":
+                continue
+            setter = getattr(record.widget, "setGraphTitle", None)
+            if callable(setter):
+                try:
+                    setter(title)
+                except Exception:
+                    pass
+
+    def _clear_live_plots(self, title: str = "FX3 实时图像（已停止）") -> None:
+        self._live_frame_count = 0
+        self._frame_times.clear()
+        self._last_frame_at = 0.0
+        self._last_fps_status_at = 0.0
+        self._stream_state = "stopped"
+        for record in self.bound_widgets:
+            if record.spec.kind != "plot2d":
+                continue
+            record.image_ready = False
+            clear_fn = getattr(record.widget, "clear", None)
+            if callable(clear_fn):
+                try:
+                    clear_fn()
+                except Exception:
+                    pass
+        self._set_plot2d_titles(title)
+
+    def _check_live_stream_watchdog(self) -> None:
+        """Surface clearly when FX3 is open but no frames arrive (e.g. detector off / uninitialized)."""
+        live_on = bool(self.session.runtime_vars.get("live_view_on"))
+        if not live_on:
+            return
+        now = time.monotonic()
+        if self._last_frame_at > 0.0 and (now - self._last_frame_at) <= 0.6:
+            return
+        if self._stream_state != "no_signal":
+            self._stream_state = "no_signal"
+            self._frame_times.clear()
+            for record in self.bound_widgets:
+                if record.spec.kind == "plot2d":
+                    record.image_ready = False
+            det_on = self.session.runtime_vars.get("detector_on")
+            reason = "探测器未上电" if det_on is False else "等待出图 / 无信号"
+            self._set_plot2d_titles(f"FX3 实时图像（{reason}）")
+            if now >= self._status_hold_until:
+                self._set_status(f"实时取流已开 · {reason}")
 
     def _consume_trace_scalars(self, trace: list[Any]) -> None:
         """Append one exact point per completed trace step into bound scalar ``plot1d`` widgets."""
@@ -861,6 +979,7 @@ class WsRunnerWindow(QWidget):
 
         self._live_frame_count += 1
         now = time.monotonic()
+        self._last_frame_at = now
         self._frame_times.append(now)
         fps = 0.0
         if len(self._frame_times) >= 2:
@@ -888,16 +1007,26 @@ class WsRunnerWindow(QWidget):
                     continue
             self._add_live_image(record, inverted_cache)
             rendered = True
-        if rendered and now >= self._status_hold_until:
-            prefix = (
-                f"执行中：{self._running_flow_name}"
-                if self._running and self._running_flow_name
-                else "运行中"
-            )
-            fps_text = f"{fps:.1f} FPS" if fps > 0 else "-- FPS"
-            self._set_status(
-                f"{prefix} · 实时图像 {width}×{height} · {fps_text} · 第 {self._live_frame_count} 帧"
-            )
+        if rendered:
+            state_changed = self._stream_state != "streaming"
+            self._stream_state = "streaming"
+            # Throttle text/title relayouts to 4 Hz (plus frame 1 & state transitions) so 50 FPS
+            # streaming never spends GUI time re-laying out QLabels 50 times/sec.
+            if state_changed or self._live_frame_count <= 2 or (now - self._last_fps_status_at) >= 0.25:
+                self._last_fps_status_at = now
+                fps_text = f"{fps:.1f} FPS" if fps > 0 else "-- FPS"
+                self._set_plot2d_titles(
+                    f"FX3 实时图像 · 出图中 {width}×{height} · {fps_text} · 第 {self._live_frame_count} 帧"
+                )
+                if now >= self._status_hold_until:
+                    prefix = (
+                        f"执行中：{self._running_flow_name}"
+                        if self._running and self._running_flow_name
+                        else "运行中"
+                    )
+                    self._set_status(
+                        f"{prefix} · 实时图像 {width}×{height} · {fps_text} · 第 {self._live_frame_count} 帧"
+                    )
 
     def _add_live_image(self, record: BoundWidget, image: Any) -> None:
         """Update the live silx Plot2D image in-place (GPU OpenGL fast path when available).
