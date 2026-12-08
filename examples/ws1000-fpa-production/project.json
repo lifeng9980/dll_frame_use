@@ -42,6 +42,17 @@
           "bind": {}
         },
         {
+          "id": "w_btn_dmm_curve",
+          "kind": "button",
+          "title": "采集 FPA 二极管曲线",
+          "x": 560,
+          "y": 20,
+          "w": 210,
+          "h": 42,
+          "props": {"variant": "primary"},
+          "bind": {"flow_id": "flow_dmm_voltage_curve"}
+        },
+        {
           "id": "w_gate_pass",
           "kind": "button",
           "title": "通过并继续",
@@ -359,6 +370,40 @@
               "row_count": "fpa_result_rows"
             }
           }
+        }
+      ]
+    },
+    {
+      "id": "flow_dmm_voltage_curve",
+      "name": "采集 FPA 二极管电压曲线",
+      "group": "万用表",
+      "nodes": [
+        {
+          "id": "n_dmm_loop",
+          "module_id": "flow.loop",
+          "name": "连续采集 600 点（可随时停止）",
+          "params": {"count": 600, "var_name": "i"},
+          "children": [
+            {
+              "id": "n_dmm_read",
+              "module_id": "dmm.read",
+              "name": "读取 DMM 二极管电压 (Diode)",
+              "params": {
+                "resource_id": "res_dmm",
+                "mode": "diode",
+                "_output_to_vars": {
+                  "value": "dmm_voltage",
+                  "unit": "dmm_unit"
+                }
+              }
+            },
+            {
+              "id": "n_dmm_interval",
+              "module_id": "flow.countdown",
+              "name": "采样间隔 200 ms",
+              "params": {"duration_ms": 200}
+            }
+          ]
         }
       ]
     }

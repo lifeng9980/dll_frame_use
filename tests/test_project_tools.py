@@ -155,7 +155,7 @@ def test_inspect_lists_fpa_page_widgets_and_flows() -> None:
     assert gate_actions == set(GATE_ACTIONS)
 
     flows = {flow["id"]: flow for flow in report["flows"]}
-    assert set(flows) == {"flow_fpa_room_check", "flow_save_result"}
+    assert set(flows) == {"flow_fpa_room_check", "flow_save_result", "flow_dmm_voltage_curve"}
 
     gate = flows["flow_fpa_room_check"]["nodes"][0]
     assert gate["module_id"] == "flow.manual_gate"
