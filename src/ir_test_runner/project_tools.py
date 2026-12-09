@@ -42,13 +42,15 @@ import os
 from pathlib import Path
 import re
 import uuid
-from typing import Any, Iterable, Iterator
+from typing import Any, Iterable, Iterator, Mapping
 
 from ir_test_designer.core.modules import ModuleSpec
 from ir_test_designer.core.project import (
     FlowNodeSpec,
+    FlowSpec,
     KNOWN_WIDGET_BIND_KEYS,
     ProjectSpec,
+    ScriptSpec,
     WidgetSpec,
     canonical_bind_flow,
     canonical_bind_param,
@@ -57,10 +59,16 @@ from ir_test_designer.core.project import (
     normalize_widget_bind,
     project_revision as _core_project_revision,
     project_write_lock as _core_project_write_lock,
+    resolve_project_script_path,
     save_project,
 )
-from ir_test_designer.core.validation import ValidationIssue, validate_project
+from ir_test_designer.core.validation import (
+    ValidationIssue,
+    find_references,
+    validate_project,
+)
 from ir_test_runner.direct_hardware import create_runner_registry
+from ir_test_runner.script_tester import test_ws_script, validate_script_source
 
 __all__ = [
     "DMM_MODE_UNITS",
@@ -72,6 +80,8 @@ __all__ = [
     "validate_ws_project",
     "edit_ws_project",
     "render_project_preview",
+    "test_ws_script",
+    "validate_script_source",
 ]
 
 #: ``dmm.read`` mode -> (normalised mode, measurement unit) — mirrors the runner contract.
@@ -930,13 +940,23 @@ def inspect_detector_profile(profile_path: str | Path) -> dict[str, Any]:
     return {"ok": True, "profile_path": str(path), **summary}
 
 
-def _validate_project_model(project: ProjectSpec, root: Path) -> dict[str, Any]:
+def _validate_project_model(
+    project: ProjectSpec,
+    root: Path,
+    *,
+    pending_script_paths: Iterable[str] | None = None,
+) -> dict[str, Any]:
     """Validate an in-memory project model, resolving script paths against ``root``.
 
     Splitting the model checks out of :func:`validate_ws_project` lets callers validate a
     candidate project that is **not** on disk yet (``edit_ws_project``) while still
     checking its scripts against the real project root, so editing a project that owns
     external ``scripts/*.py`` files no longer requires copying those files to a temp dir.
+
+    ``pending_script_paths`` declares scripts that this same atomic batch is about to write
+    (``upsert_script``).  They are treated as present, which is exactly what makes
+    ``upsert_script`` + ``add_flow`` + ``add_widget`` validatable in **one** atomic call
+    without touching disk first.
     """
     registry = create_runner_registry()
     issues = validate_project(project, registry)
@@ -947,12 +967,25 @@ def _validate_project_model(project: ProjectSpec, root: Path) -> dict[str, Any]:
     declared_vars = _declared_variables(project)
 
     resolved_root = Path(root).resolve()
+    pending_keys: set[str] = set()
+    for raw in pending_script_paths or ():
+        candidate = Path(str(raw))
+        target = (
+            candidate.resolve()
+            if candidate.is_absolute()
+            else resolve_project_script_path(resolved_root, str(raw))
+        )
+        pending_keys.add(os.path.normcase(str(target)))
+
     for script in project.scripts:
         rel = Path(script.path)
         if rel.is_absolute() or ".." in rel.parts:
             errors.append(f"[script] {script.id}: 脚本路径必须为工程内相对路径: {script.path}")
             continue
-        if not (resolved_root / rel).is_file():
+        target = resolved_root / rel
+        if os.path.normcase(str(target.resolve())) in pending_keys:
+            continue  # written by this very batch, validated from memory
+        if not target.is_file():
             errors.append(f"[script] {script.id}: 工程内缺少脚本文件: {script.path}")
 
     for page in project.pages:
@@ -1340,6 +1373,16 @@ _BUILTIN_RUNTIME_VARS: frozenset[str] = frozenset(
         "last_module",
     }
 )
+#: Fields an ``upsert_script`` entry may carry (content travels as a sibling key).
+_ALLOWED_SCRIPT_KEYS: frozenset[str] = frozenset({"id", "name", "path", "entry"})
+#: Fields an ``add_flow`` entry may carry; nested nodes are parsed recursively.
+_ALLOWED_FLOW_KEYS: frozenset[str] = frozenset({"id", "name", "group", "nodes"})
+#: Fields an ``update_flow`` patch may carry.
+_ALLOWED_FLOW_PATCH_KEYS: frozenset[str] = frozenset({"name", "nodes"})
+#: Fields one ``FlowNodeSpec`` (including nested children) may carry.
+_ALLOWED_FLOW_NODE_KEYS: frozenset[str] = frozenset(
+    {"id", "module_id", "name", "params", "execution", "result", "children"}
+)
 
 
 def project_revision(project_dir: Path | str, *, manifest_bytes: bytes | None = None) -> str:
@@ -1398,6 +1441,77 @@ def _project_write_lock(
     return _core_project_write_lock(project_dir, timeout_s=timeout_s)
 
 
+def _unknown_fields(mapping: Mapping[str, Any], allowed: frozenset[str], *, op: str) -> None:
+    """Reject typo'd keys instead of silently dropping them."""
+    unknown = sorted(set(mapping) - set(allowed))
+    if unknown:
+        raise ValueError(f"{op} 包含未知字段 {unknown}（允许: {sorted(allowed)}）")
+
+
+def _flow_node_from_dict(data: Any, *, location: str) -> FlowNodeSpec:
+    """Strict recursive parser for one flow node (unknown fields rejected, ids mandatory)."""
+    if not isinstance(data, dict):
+        raise ValueError(f"{location} 必须是对象")
+    _unknown_fields(data, _ALLOWED_FLOW_NODE_KEYS, op=location)
+    node_id = _text(data.get("id"))
+    if not node_id:
+        raise ValueError(f"{location} 缺少 id")
+    module_id = _text(data.get("module_id"))
+    if not module_id:
+        raise ValueError(f"{location} 缺少 module_id")
+    params = data.get("params")
+    if params is None:
+        params = {}
+    if not isinstance(params, dict):
+        raise ValueError(f"{location}.params 必须是对象")
+    children_data = data.get("children")
+    if children_data is None:
+        children_data = []
+    if not isinstance(children_data, list):
+        raise ValueError(f"{location}.children 必须是数组")
+    return FlowNodeSpec(
+        id=node_id,
+        module_id=module_id,
+        name=str(data.get("name") or ""),
+        params=dict(params),
+        execution=_text(data.get("execution")) or "on_prev_success",
+        result=_text(data.get("result")) or "self",
+        children=[
+            _flow_node_from_dict(child, location=f"{location}.children[{index}]")
+            for index, child in enumerate(children_data)
+        ],
+    )
+
+
+def _flow_from_dict(data: Any, *, op: str) -> FlowSpec:
+    """Strict parser for a new flow (``add_flow``), including nested nodes."""
+    if not isinstance(data, dict):
+        raise ValueError(f"{op} 缺少 flow 对象")
+    _unknown_fields(data, _ALLOWED_FLOW_KEYS, op=op)
+    flow_id = _text(data.get("id"))
+    if not flow_id:
+        raise ValueError(f"{op}.flow 缺少 id")
+    nodes_data = data.get("nodes")
+    if nodes_data is None:
+        nodes_data = []
+    if not isinstance(nodes_data, list):
+        raise ValueError(f"{op}.flow.nodes 必须是数组")
+    return FlowSpec(
+        id=flow_id,
+        name=str(data.get("name") or "未命名流程"),
+        group=str(data.get("group") or "默认分组"),
+        nodes=[
+            _flow_node_from_dict(node, location=f"{op}.flow.nodes[{index}]")
+            for index, node in enumerate(nodes_data)
+        ],
+    )
+
+
+def _script_path_key(root: Path, rel_path: str) -> str:
+    """Case-insensitive identity of a script path (Windows-safe collision detection)."""
+    return os.path.normcase(str(resolve_project_script_path(root, rel_path)))
+
+
 def edit_ws_project(
     project_dir: Path | str,
     operations: list[dict[str, Any]],
@@ -1409,11 +1523,28 @@ def edit_ws_project(
     Shared by MCP, CLI, and external tools so concurrent editors (e.g. Codex + Pi) never
     silently overwrite each other or rewrite untouched ``scripts/*.py`` files.
 
+    Supported operations (all validated against the **final candidate graph** before a byte
+    is written, so a single batch may create a script, the flow that calls it and the button
+    that starts the flow):
+
+    * ``add_widget`` / ``update_widget`` / ``remove_widget`` / ``update_parameter``;
+    * ``upsert_script`` — ``{"op", "script": {id, name, path, entry}, "content",
+      "allow_overwrite_untracked"}``: pre-flight ``ast`` syntax + zero-Qt + top-level
+      ``def <entry>`` guard, ``scripts/*.py`` path confinement, and a refusal to silently
+      overwrite an untracked orphan file left on disk by an earlier ``delete_file=false``;
+    * ``delete_script`` — ``{"op", "script_id", "delete_file"}``: refused while any flow or
+      subflow node still references the script;
+    * ``add_flow`` — ``{"op", "flow": {...}}``: rejects a duplicate flow id and parses nested
+      ``FlowNodeSpec`` children with unknown-field rejection;
+    * ``update_flow`` — ``{"op", "flow_id", "patch": {"name"?, "nodes"?}}``.
+
     The baseline ``(revision, model)`` comes from the Designer's own atomic snapshot, so the
     revision hashes ``project.json`` **and** external scripts.  Mutation + validation + save
     run under the Designer's shared cross-process lock, and the revision is re-checked right
-    before ``save_project``: any write that landed in between yields ``conflict=True`` with
-    nothing written, and the caller simply re-inspects and retries.
+    before the commit: any write that landed in between yields ``conflict=True`` with nothing
+    written.  The commit writes only ``project.json`` plus the scripts this batch touched
+    (``save_project(only_script_ids=…)``), and the returned ``revision`` is recomputed from
+    the bytes now on disk.
     """
     if not isinstance(operations, list) or not operations:
         raise ValueError("operations 必须是非空列表")
@@ -1451,6 +1582,12 @@ def edit_ws_project(
 
         candidate = deepcopy(project)
         applied: list[str] = []
+        touched_script_ids: list[str] = []
+        pending_script_paths: list[str] = []
+        deleted_script_paths: list[str] = []
+        baseline_script_keys = {
+            _script_path_key(root, script.path) for script in project.scripts
+        }
 
         for raw_op in operations:
             if not isinstance(raw_op, dict) or "op" not in raw_op:
@@ -1520,12 +1657,132 @@ def edit_ws_project(
                     raise ValueError("update_parameter 缺少 default 字段")
                 param.default = raw_op["default"]
                 applied.append(f"update_parameter:{pname}")
+            elif kind == "upsert_script":
+                script_data = raw_op.get("script")
+                if not isinstance(script_data, dict):
+                    raise ValueError("upsert_script 缺少 script 对象")
+                _unknown_fields(script_data, _ALLOWED_SCRIPT_KEYS, op="upsert_script")
+                script_id = _text(script_data.get("id"))
+                if not script_id:
+                    raise ValueError("upsert_script.script 缺少 id")
+                rel_path = _text(script_data.get("path")) or f"scripts/{script_id}.py"
+                target_path = resolve_project_script_path(root, rel_path)
+                if target_path.exists() and not target_path.is_file():
+                    raise ValueError(f"脚本目标不是常规文件: {rel_path}")
+                content = raw_op.get("content")
+                if not isinstance(content, str) or not content.strip():
+                    raise ValueError(f"upsert_script 缺少 content 文本: {script_id}")
+                script_entry = _text(script_data.get("entry")) or "run"
+                # Pre-flight contract: valid syntax, zero Qt, top-level ``def <entry>``.
+                validate_script_source(content, script_entry)
+                target_key = os.path.normcase(str(target_path))
+                for other in candidate.scripts:
+                    if other.id == script_id:
+                        continue
+                    if _script_path_key(root, other.path) == target_key:
+                        raise ValueError(
+                            f"重复的脚本路径（大小写不敏感冲突）: {rel_path} 已被 {other.id} 使用"
+                        )
+                allow_overwrite = raw_op.get("allow_overwrite_untracked") is True
+                if (
+                    target_path.exists()
+                    and target_key not in baseline_script_keys
+                    and not allow_overwrite
+                ):
+                    raise ValueError(
+                        f"目标脚本文件已存在但未被工程清单跟踪（无主文件），默认拒绝静默覆盖: "
+                        f"{rel_path}；如确认覆盖请显式传 allow_overwrite_untracked=true"
+                    )
+                existing = next(
+                    (item for item in candidate.scripts if item.id == script_id), None
+                )
+                if existing is None:
+                    candidate.scripts.append(
+                        ScriptSpec(
+                            id=script_id,
+                            name=_text(script_data.get("name")) or script_id,
+                            path=rel_path,
+                            entry=script_entry,
+                            content=content,
+                        )
+                    )
+                else:
+                    existing.name = _text(script_data.get("name")) or existing.name
+                    existing.path = rel_path
+                    existing.entry = script_entry
+                    existing.content = content
+                if script_id not in touched_script_ids:
+                    touched_script_ids.append(script_id)
+                if rel_path not in pending_script_paths:
+                    pending_script_paths.append(rel_path)
+                applied.append(f"upsert_script:{script_id}")
+            elif kind == "delete_script":
+                script_id = _text(raw_op.get("script_id"))
+                if not script_id:
+                    raise ValueError("delete_script 需要 script_id")
+                script = next(
+                    (item for item in candidate.scripts if item.id == script_id), None
+                )
+                if script is None:
+                    raise ValueError(f"未找到待删除脚本: {script_id}")
+                references = find_references(candidate, "script", script_id)
+                if references:
+                    detail = "；".join(
+                        f"{ref_kind}:{ref_id}" for ref_kind, ref_id, _desc in references
+                    )
+                    raise ValueError(
+                        f"脚本仍被流程引用，禁止删除: {script_id}（{detail}）"
+                    )
+                remove_file = raw_op.get("delete_file") is True
+                script_path = script.path
+                candidate.scripts = [
+                    item for item in candidate.scripts if item.id != script_id
+                ]
+                if remove_file:
+                    remaining_keys = {
+                        _script_path_key(root, other.path) for other in candidate.scripts
+                    }
+                    if _script_path_key(root, script_path) not in remaining_keys:
+                        deleted_script_paths.append(script_path)
+                if script_id in touched_script_ids:
+                    touched_script_ids.remove(script_id)
+                applied.append(f"delete_script:{script_id}")
+            elif kind == "add_flow":
+                flow = _flow_from_dict(raw_op.get("flow"), op="add_flow")
+                existing_ids = {item.id for item in (*candidate.flows, *candidate.subflows)}
+                if flow.id in existing_ids:
+                    raise ValueError(f"流程 ID 已存在: {flow.id}")
+                candidate.flows.append(flow)
+                applied.append(f"add_flow:{flow.id}")
+            elif kind == "update_flow":
+                flow_id = _text(raw_op.get("flow_id"))
+                patch = raw_op.get("patch")
+                if not flow_id or not isinstance(patch, dict):
+                    raise ValueError("update_flow 需要 flow_id 和 patch 对象")
+                _unknown_fields(patch, _ALLOWED_FLOW_PATCH_KEYS, op="update_flow")
+                flow = next((item for item in candidate.flows if item.id == flow_id), None)
+                if flow is None:
+                    raise ValueError(f"未找到流程: {flow_id}")
+                if "name" in patch:
+                    flow.name = str(patch.get("name") or flow.name)
+                if "nodes" in patch:
+                    nodes_data = patch.get("nodes")
+                    if not isinstance(nodes_data, list):
+                        raise ValueError("update_flow.patch.nodes 必须是数组")
+                    flow.nodes = [
+                        _flow_node_from_dict(node, location=f"update_flow.nodes[{index}]")
+                        for index, node in enumerate(nodes_data)
+                    ]
+                applied.append(f"update_flow:{flow_id}")
             else:
                 raise ValueError(f"不支持的操作类型: {kind}")
 
         # Validate the in-memory candidate against the real root so external scripts
-        # referenced by the manifest resolve there; nothing is copied or written yet.
-        validation = _validate_project_model(candidate, root)
+        # referenced by the manifest resolve there; scripts created by this batch are
+        # validated from memory (``pending_script_paths``), nothing is copied or written yet.
+        validation = _validate_project_model(
+            candidate, root, pending_script_paths=pending_script_paths
+        )
 
         if not validation["ok"]:
             return {
@@ -1537,7 +1794,12 @@ def edit_ws_project(
                 "reason": "校验未通过，未写入磁盘",
             }
 
-        save_project(candidate, root, write_scripts=False)
+        save_project(
+            candidate,
+            root,
+            only_script_ids=touched_script_ids,
+            delete_script_paths=deleted_script_paths or None,
+        )
         new_rev = project_revision(root)
         return {
             "saved": True,
@@ -1545,5 +1807,7 @@ def edit_ws_project(
             "previous_revision": current_rev,
             "revision": new_rev,
             "applied": applied,
+            "scripts_written": list(touched_script_ids),
+            "script_files_deleted": list(deleted_script_paths),
             "validation": validation,
         }

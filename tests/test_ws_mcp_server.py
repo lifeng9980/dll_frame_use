@@ -471,7 +471,9 @@ def test_mcp_stdio_handshake_lists_and_calls_tools() -> None:
             "validate_ws_project",
             "render_ws_preview",
             "apply_ws_project_edits",
+            "test_ws_script",
         }
+        assert len(list_resp["result"]["tools"]) == 7
 
         _send({
             "jsonrpc": "2.0",

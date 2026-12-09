@@ -1,0 +1,195 @@
+"""无损 TIFF 导出脚本（自包含 · 零 Qt · 仅标准库 + NumPy）。
+
+不引入 Pillow / tifffile 等任何新依赖：直接按 TIFF 6.0 规范写出**未压缩、单页、小端**
+（``II`` + 42）灰度 TIFF。
+
+* ``<prefix>_mean.tiff``：均值图，``uint16``（SampleFormat=1）或 ``float32``（SampleFormat=3）；
+* ``<prefix>_rms.tiff``：RMS 噪声图，恒为 ``float32``（SampleFormat=3，保留亚 DN 精度）。
+
+两文件都先写同目录临时文件再 ``os.replace`` 原子落盘，断电/异常不会留下半个 TIFF。
+
+契约::
+
+    def run(ctx, inputs, params) -> dict
+
+参数（``params``）：
+    output_dir    输出目录（默认 ``output``），**必须严格位于 ``base_dir`` 内**（拒绝 ``..`` 逃逸）
+    base_dir      输出根目录；缺省取 ``inputs["base_dir"]``，再缺省取当前工作目录
+    prefix        文件名前缀（默认 ``fpa``），只允许纯文件名，不含路径分隔符
+    mean_var      均值图变量名（默认 ``mean_image``）
+    rms_var       RMS 图变量名（默认 ``rms_image``）
+    mean_dtype    均值图位深 ``uint16``（默认）或 ``float32``
+
+返回：
+    ``mean_tiff_path``、``rms_tiff_path``、``width``、``height``、``saved_ok``
+    （另附 ``mean_sample_format`` / ``rms_sample_format`` / ``mean_bytes`` 便于报告引用）。
+"""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import struct
+from typing import Any, Mapping
+from uuid import uuid4
+
+import numpy as np
+
+SAMPLE_FORMAT_UINT = 1
+SAMPLE_FORMAT_IEEE_FLOAT = 3
+
+
+# --------------------------------------------------------------------------- 参数与路径
+def _text(value: Any, default: str = "") -> str:
+    if value is None or isinstance(value, (dict, list, tuple, set)):
+        return default
+    text = str(value).strip()
+    return text or default
+
+
+def _base_dir(params: Mapping[str, Any], inputs: Mapping[str, Any]) -> Path:
+    raw = _text(params.get("base_dir")) or _text(inputs.get("base_dir")) or os.getcwd()
+    return Path(raw).expanduser().resolve()
+
+
+def _safe_prefix(params: Mapping[str, Any]) -> str:
+    prefix = _text(params.get("prefix"), "fpa")
+    if prefix in (".", "..") or "/" in prefix or "\\" in prefix or Path(prefix).name != prefix:
+        raise ValueError(f"文件名前缀不能包含路径分隔符: {prefix!r}")
+    return prefix
+
+
+def _output_dir(params: Mapping[str, Any], base_dir: Path) -> Path:
+    """Resolve ``output_dir`` and prove it stays strictly inside ``base_dir``."""
+    raw = _text(params.get("output_dir"), "output")
+    if ".." in Path(raw).parts:
+        raise ValueError(f"输出目录禁止包含 .. 路径逃逸: {raw!r}")
+    candidate = Path(raw)
+    target = candidate.resolve() if candidate.is_absolute() else (base_dir / candidate).resolve()
+    if target != base_dir and not target.is_relative_to(base_dir):
+        raise ValueError(f"输出目录必须位于工程输出根目录内: {target}（根目录 {base_dir}）")
+    return target
+
+
+# --------------------------------------------------------------------------- TIFF 编码
+def _image_array(value: Any, name: str) -> np.ndarray:
+    if value is None:
+        raise ValueError(f"缺少图像数据: {name}（请先完成一次采集/统计）")
+    array = np.asarray(value)
+    if array.ndim != 2 or array.size == 0:
+        raise ValueError(f"图像数据必须是二维非空数组: {name} 当前形状 {array.shape}")
+    return array
+
+
+def tiff_bytes(array: np.ndarray, *, sample_format: int) -> bytes:
+    """Serialize one 2-D array as an uncompressed single-strip little-endian TIFF."""
+    if array.ndim != 2 or array.size == 0:
+        raise ValueError("TIFF 只支持二维非空图像")
+    height, width = int(array.shape[0]), int(array.shape[1])
+    if sample_format == SAMPLE_FORMAT_IEEE_FLOAT:
+        pixels = np.ascontiguousarray(array, dtype="<f4").tobytes()
+        bits_per_sample = 32
+    else:
+        # NaN / Inf / 负值 / 超 65535 一律夹到合法 uint16 范围，绝不写出未定义字节。
+        finite = np.nan_to_num(
+            np.asarray(array, dtype="float64"), nan=0.0, posinf=65535.0, neginf=0.0
+        )
+        clamped = np.clip(np.rint(finite), 0.0, 65535.0)
+        pixels = np.ascontiguousarray(clamped, dtype="<u2").tobytes()
+        bits_per_sample = 16
+
+    entries = [
+        (256, 4, 1, width),                     # ImageWidth
+        (257, 4, 1, height),                    # ImageLength
+        (258, 3, 1, bits_per_sample),           # BitsPerSample
+        (259, 3, 1, 1),                         # Compression = none
+        (262, 3, 1, 1),                         # PhotometricInterpretation = BlackIsZero
+        (273, 4, 1, 0),                         # StripOffsets (patched below)
+        (277, 3, 1, 1),                         # SamplesPerPixel
+        (278, 4, 1, height),                    # RowsPerStrip (single strip)
+        (279, 4, 1, len(pixels)),               # StripByteCounts
+        (282, 5, 1, 0),                         # XResolution (offset patched below)
+        (283, 5, 1, 0),                         # YResolution (offset patched below)
+        (296, 3, 1, 2),                         # ResolutionUnit = inch
+        (339, 3, 1, sample_format),             # SampleFormat
+    ]
+    ifd_offset = 8
+    resolution_offset = ifd_offset + 2 + 12 * len(entries) + 4
+    strip_offset = resolution_offset + 16  # two RATIONAL (numerator/denominator) pairs
+
+    header = b"II" + struct.pack("<H", 42) + struct.pack("<I", ifd_offset)
+    body = bytearray(struct.pack("<H", len(entries)))
+    for tag, field_type, count, value in entries:
+        if tag == 273:
+            value = strip_offset
+        elif tag == 282:
+            value = resolution_offset
+        elif tag == 283:
+            value = resolution_offset + 8
+        if field_type == 3 and count == 1:
+            # SHORT value is left-justified inside the 4-byte value field.
+            body += struct.pack("<HHI", tag, field_type, count) + struct.pack("<H", value) + b"\x00\x00"
+        else:
+            body += struct.pack("<HHII", tag, field_type, count, value)
+    body += struct.pack("<I", 0)  # no next IFD
+    body += struct.pack("<II", 72, 1)  # XResolution = 72/1 dpi
+    body += struct.pack("<II", 72, 1)  # YResolution = 72/1 dpi
+    return header + bytes(body) + pixels
+
+
+def _atomic_write(target: Path, payload: bytes) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    token = uuid4().hex
+    temp = target.with_name(f".{target.name}.{token}.tmp")
+    try:
+        temp.write_bytes(payload)
+        os.replace(temp, target)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+# --------------------------------------------------------------------------- 入口
+def run(ctx: Any, inputs: Mapping[str, Any] | None, params: Mapping[str, Any] | None) -> dict:
+    """Write ``<prefix>_mean.tiff`` (uint16/float32) and ``<prefix>_rms.tiff`` (float32)."""
+    inputs = inputs if isinstance(inputs, Mapping) else {}
+    params = params if isinstance(params, Mapping) else {}
+    base_dir = _base_dir(params, inputs)
+    output_dir = _output_dir(params, base_dir)
+    prefix = _safe_prefix(params)
+
+    mean_name = _text(params.get("mean_var"), "mean_image")
+    rms_name = _text(params.get("rms_var"), "rms_image")
+    mean_dtype = _text(params.get("mean_dtype"), "uint16").lower()
+    if mean_dtype not in ("uint16", "float32"):
+        raise ValueError(f"mean_dtype 只支持 uint16 / float32: {mean_dtype!r}")
+
+    mean_array = _image_array(inputs.get(mean_name), mean_name)
+    rms_array = _image_array(inputs.get(rms_name), rms_name)
+    if mean_array.shape != rms_array.shape:
+        raise ValueError(
+            f"均值图与 RMS 图形状必须一致: {mean_array.shape} != {rms_array.shape}"
+        )
+
+    mean_payload = tiff_bytes(mean_array, sample_format=(
+        SAMPLE_FORMAT_IEEE_FLOAT if mean_dtype == "float32" else SAMPLE_FORMAT_UINT
+    ))
+    rms_payload = tiff_bytes(rms_array, sample_format=SAMPLE_FORMAT_IEEE_FLOAT)
+
+    mean_path = output_dir / f"{prefix}_mean.tiff"
+    rms_path = output_dir / f"{prefix}_rms.tiff"
+    _atomic_write(mean_path, mean_payload)
+    _atomic_write(rms_path, rms_payload)
+
+    height, width = int(mean_array.shape[0]), int(mean_array.shape[1])
+    return {
+        "mean_tiff_path": str(mean_path),
+        "rms_tiff_path": str(rms_path),
+        "width": width,
+        "height": height,
+        "saved_ok": True,
+        "mean_sample_format": (
+            SAMPLE_FORMAT_IEEE_FLOAT if mean_dtype == "float32" else SAMPLE_FORMAT_UINT
+        ),
+        "rms_sample_format": SAMPLE_FORMAT_IEEE_FLOAT,
+        "mean_bytes": len(mean_payload),
+        "rms_bytes": len(rms_payload),
+    }

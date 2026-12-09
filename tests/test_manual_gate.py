@@ -19,6 +19,7 @@ import ir_test_runner.context as context_module
 import ir_test_runner.engine as engine_module
 from ir_test_designer.core.modules import create_default_registry
 from ir_test_designer.core.project import FlowNodeSpec, ProjectSpec, new_default_project
+from ir_test_designer.core.validation import validate_project
 from ir_test_runner.context import ManualGateController, ManualGateState, RunContext
 from ir_test_runner.engine import RunnerEngine, RunnerState
 
@@ -103,21 +104,43 @@ def _project(nodes: list[FlowNodeSpec]) -> ProjectSpec:
 
 
 def _gate(*, timeout_s: float = 3.0, max_retries: int = 5, allow_auto_pass: bool = True,
-          children: list[FlowNodeSpec] | None = None) -> FlowNodeSpec:
+          children: list[FlowNodeSpec] | None = None,
+          only_when: object = None) -> FlowNodeSpec:
+    params: dict[str, object] = {
+        "prompt": GATE_PROMPT,
+        "timeout_s": timeout_s,
+        "max_retries": max_retries,
+        "allow_auto_pass": allow_auto_pass,
+    }
+    if only_when is not None:
+        params["only_when"] = only_when
     return FlowNodeSpec(
         id="n_gate",
         module_id="flow.manual_gate",
         name="人工判定",
-        params={
-            "prompt": GATE_PROMPT,
-            "timeout_s": timeout_s,
-            "max_retries": max_retries,
-            "allow_auto_pass": allow_auto_pass,
-        },
+        params=params,
         children=list(children if children is not None else [
             FlowNodeSpec(id="n_child", module_id="comm.connect", name="采集与指标"),
         ]),
     )
+
+
+def _kpi_engine(values: list[object]) -> RunnerEngine:
+    """Engine whose judgment child publishes one ``rms_over_count`` per attempt.
+
+    ``None`` entries mean "this attempt produces nothing" (a skipped measurement), so a
+    previously published ``rms_over_count`` may linger in ``ctx.vars`` as a stale KPI.
+    """
+    script = list(values)
+    calls = {"n": 0}
+
+    def handler(_ctx: RunContext, _params: dict) -> dict:
+        index = min(calls["n"], len(script) - 1)
+        calls["n"] += 1
+        value = script[index]
+        return {} if value is None else {"rms_over_count": value}
+
+    return RunnerEngine(handlers={"comm.connect": handler})
 
 
 def _follow() -> FlowNodeSpec:
@@ -169,7 +192,7 @@ def test_manual_gate_module_spec() -> None:
     assert spec.category == "控制流"
     assert spec.is_container is True
     params = {param.name: param for param in spec.params}
-    assert set(params) == {"prompt", "timeout_s", "max_retries", "allow_auto_pass"}
+    assert set(params) == {"prompt", "timeout_s", "max_retries", "allow_auto_pass", "only_when"}
     assert params["prompt"].type == "str"
     assert params["prompt"].default == GATE_PROMPT
     assert params["timeout_s"].type == "float"
@@ -179,11 +202,18 @@ def test_manual_gate_module_spec() -> None:
     assert params["max_retries"].default == 5
     assert params["allow_auto_pass"].type == "bool"
     assert params["allow_auto_pass"].default is True
-    assert {out.name: out.value_type for out in spec.outputs} == {
+    assert params["only_when"].type == "str"
+    assert params["only_when"].default == ""
+    assert params["only_when"].description == "仅条件满足时弹出人工判定（留空表示每次弹窗）"
+    assert params["only_when"].unit == ""
+    outputs = {out.name: out for out in spec.outputs}
+    assert {name: out.value_type for name, out in outputs.items()} == {
         "decision": "str",
         "attempts": "int",
         "passed": "bool",
+        "triggered": "bool",
     }
+    assert outputs["triggered"].description == "本次是否触发了人工弹窗等待"
 
 
 # ---------------------------------------------------------------- controller
@@ -345,7 +375,7 @@ def test_engine_gate_auto_passes_after_the_timeout() -> None:
     item = _trace(report, "n_gate")
     assert report.state == RunnerState.COMPLETED
     assert item.status == "COMPLETED"
-    assert item.outputs == {"decision": "pass", "attempts": 1, "passed": True}
+    assert item.outputs == {"decision": "pass", "attempts": 1, "passed": True, "triggered": True}
     assert counter.calls == 1
     assert time.monotonic() - started >= 0.1
 
@@ -379,7 +409,7 @@ def test_engine_gate_retry_reruns_the_judgment_children() -> None:
     item = _trace(report, "n_gate")
     assert report.state == RunnerState.COMPLETED
     assert item.status == "COMPLETED"
-    assert item.outputs == {"decision": "pass", "attempts": 2, "passed": True}
+    assert item.outputs == {"decision": "pass", "attempts": 2, "passed": True, "triggered": True}
     assert counter.calls == 2
     # Children are recorded per attempt; the gate itself gets exactly one trace item.
     assert _trace_ids(report) == ["n_child", "n_child", "n_gate"]
@@ -415,7 +445,7 @@ def test_engine_gate_skip_continues_to_the_next_node() -> None:
     item = _trace(report, "n_gate")
     assert report.state == RunnerState.COMPLETED
     assert item.status == "SKIPPED"
-    assert item.outputs == {"decision": "skip", "attempts": 1, "passed": True}
+    assert item.outputs == {"decision": "skip", "attempts": 1, "passed": True, "triggered": True}
     assert _trace_ids(report) == ["n_child", "n_gate", "n_follow"]
     assert _trace(report, "n_follow").status == "COMPLETED"
     assert counter.calls == 2
@@ -435,7 +465,7 @@ def test_engine_gate_fail_fails_the_flow_and_stops_successors() -> None:
     assert report.error == "人工判定失败"
     assert item.status == "FAILED"
     assert item.error == "人工判定失败"
-    assert item.outputs == {"decision": "fail", "attempts": 1, "passed": False}
+    assert item.outputs == {"decision": "fail", "attempts": 1, "passed": False, "triggered": True}
     assert counter.calls == 1
     assert _trace(report, "n_follow").status == "SKIPPED"
 
@@ -452,7 +482,7 @@ def test_engine_gate_request_cancel_cancels_cleanly() -> None:
     item = _trace(report, "n_gate")
     assert report.state == RunnerState.CANCELLED
     assert item.status == "CANCELLED"
-    assert item.outputs == {"decision": "cancel", "attempts": 1, "passed": False}
+    assert item.outputs == {"decision": "cancel", "attempts": 1, "passed": False, "triggered": True}
     assert item.error == ""
     assert counter.calls == 1
     assert _trace(report, "n_follow").status == "SKIPPED"
@@ -471,7 +501,7 @@ def test_engine_gate_cancel_decision_cancels_the_run() -> None:
     item = _trace(report, "n_gate")
     assert report.state == RunnerState.CANCELLED
     assert item.status == "CANCELLED"
-    assert item.outputs == {"decision": "cancel", "attempts": 1, "passed": False}
+    assert item.outputs == {"decision": "cancel", "attempts": 1, "passed": False, "triggered": True}
     assert _trace(report, "n_follow").status == "SKIPPED"
     assert ctx.is_stopped() is True
 
@@ -520,5 +550,234 @@ def test_engine_gate_children_failure_fails_without_waiting() -> None:
     assert report.state == RunnerState.FAILED
     assert item.status == "FAILED"
     assert item.error == "采集失败"
-    assert item.outputs == {"decision": "fail", "attempts": 1, "passed": False}
+    assert item.outputs == {
+        "decision": "child_failed",
+        "attempts": 1,
+        "passed": False,
+        "triggered": False,
+    }
     assert time.monotonic() - started < 2.0
+
+
+# --------------------------------------------------------- only_when (条件触发门)
+
+
+def test_engine_gate_only_when_false_auto_bypasses_without_waiting() -> None:
+    ctx = RunContext()
+    started = time.monotonic()
+
+    report = _kpi_engine([0]).run(
+        _project([_gate(timeout_s=5.0, only_when="rms_over_count > 0"), _follow()]), ctx=ctx)
+
+    item = _trace(report, "n_gate")
+    assert report.state == RunnerState.COMPLETED
+    assert item.status == "COMPLETED"
+    assert item.outputs == {
+        "decision": "auto_bypass",
+        "attempts": 1,
+        "passed": True,
+        "triggered": False,
+    }
+    # A 5 s auto-pass timeout would need ~5 s, so an immediate return proves "no wait".
+    assert time.monotonic() - started < 2.0
+    assert ctx.manual_gate.state().active is False
+    assert any("条件未触发，自动放行" in line for line in ctx.logs)
+    assert _trace(report, "n_follow").status == "COMPLETED"
+
+
+def test_engine_gate_only_when_false_still_records_the_judgment_children() -> None:
+    ctx = RunContext()
+
+    report = _kpi_engine([0]).run(
+        _project([_gate(timeout_s=5.0, only_when="rms_over_count > 0")]), ctx=ctx)
+
+    assert report.state == RunnerState.COMPLETED
+    assert _trace_ids(report) == ["n_child", "n_gate"]
+    assert _trace(report, "n_child").status == "COMPLETED"
+
+
+def test_engine_gate_only_when_retry_then_auto_bypasses_on_the_second_attempt() -> None:
+    ctx = RunContext()
+    thread = _feed_decisions(ctx.manual_gate, {1: "retry"})
+
+    report = _kpi_engine([5, 0]).run(
+        _project([_gate(timeout_s=5.0, only_when="rms_over_count > 0")]), ctx=ctx)
+    thread.join(5.0)
+
+    item = _trace(report, "n_gate")
+    assert report.state == RunnerState.COMPLETED
+    assert item.status == "COMPLETED"
+    assert item.outputs == {
+        "decision": "auto_bypass",
+        "attempts": 2,
+        "passed": True,
+        "triggered": False,
+    }
+    # Attempt 1 really did block on the operator before attempt 2 auto-bypassed.
+    assert any("第 1 次：retry" in line for line in ctx.logs)
+    assert _trace_ids(report) == ["n_child", "n_child", "n_gate"]
+
+
+def test_engine_gate_only_when_true_waits_for_the_operator() -> None:
+    ctx = RunContext()
+    thread = _feed_decisions(ctx.manual_gate, {1: "pass"})
+
+    report = _kpi_engine([5]).run(
+        _project([_gate(timeout_s=5.0, only_when="rms_over_count > 0")]), ctx=ctx)
+    thread.join(5.0)
+
+    item = _trace(report, "n_gate")
+    assert report.state == RunnerState.COMPLETED
+    assert item.outputs == {
+        "decision": "pass",
+        "attempts": 1,
+        "passed": True,
+        "triggered": True,
+    }
+
+
+def test_engine_gate_only_when_empty_string_always_waits() -> None:
+    ctx = RunContext()
+    started = time.monotonic()
+
+    report = _kpi_engine([0]).run(
+        _project([_gate(timeout_s=0.1, only_when="  ")]), ctx=ctx)
+
+    item = _trace(report, "n_gate")
+    assert report.state == RunnerState.COMPLETED
+    assert item.outputs["triggered"] is True
+    assert item.outputs["decision"] == "pass"
+    assert time.monotonic() - started >= 0.1
+
+
+def test_engine_gate_only_when_structured_group_auto_bypasses() -> None:
+    ctx = RunContext()
+    group = {"logic": "and", "items": [{"left": "rms_over_count", "op": ">", "right": 0}]}
+
+    report = _kpi_engine([0]).run(
+        _project([_gate(timeout_s=5.0, only_when=group)]), ctx=ctx)
+
+    item = _trace(report, "n_gate")
+    assert report.state == RunnerState.COMPLETED
+    assert item.outputs == {
+        "decision": "auto_bypass",
+        "attempts": 1,
+        "passed": True,
+        "triggered": False,
+    }
+
+
+def test_engine_gate_only_when_rejects_stale_kpi_after_retry() -> None:
+    ctx = RunContext()
+    thread = _feed_decisions(ctx.manual_gate, {1: "retry"})
+
+    report = _kpi_engine([5, None]).run(
+        _project([_gate(timeout_s=5.0, only_when="rms_over_count > 0")]), ctx=ctx)
+    thread.join(5.0)
+
+    item = _trace(report, "n_gate")
+    assert report.state == RunnerState.FAILED
+    assert item.status == "FAILED"
+    assert item.error == "人工判定条件变量 rms_over_count 未在本轮测量中产出"
+    # The attempt-1 value is still in ctx.vars, but it must never be reused.
+    assert ctx.vars["rms_over_count"] == 5
+
+
+def test_engine_gate_only_when_missing_variable_fails_the_node() -> None:
+    started = time.monotonic()
+
+    report = _kpi_engine([0]).run(
+        _project([_gate(timeout_s=5.0, only_when="missing_var == 0")]))
+
+    item = _trace(report, "n_gate")
+    assert report.state == RunnerState.FAILED
+    assert item.status == "FAILED"
+    assert item.error == "人工判定条件变量 missing_var 不存在，禁止静默放行"
+    assert item.outputs.get("decision") != "auto_bypass"
+    assert time.monotonic() - started < 2.0
+
+
+def test_engine_gate_only_when_never_bypasses_a_failed_child() -> None:
+    def failing(_ctx: RunContext, _params: dict) -> dict:
+        raise RuntimeError("采集失败")
+
+    started = time.monotonic()
+
+    report = RunnerEngine(handlers={"comm.connect": failing}).run(
+        _project([_gate(timeout_s=5.0, only_when="rms_over_count > 0")]))
+
+    item = _trace(report, "n_gate")
+    assert report.state == RunnerState.FAILED
+    assert item.status == "FAILED"
+    assert item.error == "采集失败"
+    assert item.outputs == {
+        "decision": "child_failed",
+        "attempts": 1,
+        "passed": False,
+        "triggered": False,
+    }
+    assert time.monotonic() - started < 2.0
+
+
+@pytest.mark.parametrize(
+    "only_when, fragment",
+    [
+        ({"logic": "and", "items": []}, "不能为空"),
+        ({"op": "and", "rules": []}, "不能为空"),
+        ("rms_over_count >", "语法"),
+        ("__import__('os').system('ls')", "不允许的语法"),
+        (["rms_over_count"], "类型"),
+        (5, "类型"),
+    ],
+)
+def test_validate_project_rejects_bad_only_when(only_when: object, fragment: str) -> None:
+    issues = validate_project(_project([_gate(only_when=only_when)]), create_default_registry())
+
+    errors = [issue for issue in issues if issue.severity == "error" and issue.location_id == "n_gate"]
+    assert any(fragment in issue.message for issue in errors), [i.message for i in issues]
+
+
+def test_validate_project_accepts_a_valid_only_when() -> None:
+    for only_when in (
+        "",
+        "rms_over_count > 0",
+        {"logic": "or", "items": [{"left": "rms_over_count", "op": ">", "right": 0}]},
+    ):
+        issues = validate_project(_project([_gate(only_when=only_when)]), create_default_registry())
+        assert [i.message for i in issues if i.severity == "error"] == []
+
+
+@pytest.mark.parametrize(
+    "only_when",
+    [
+        {"logic": "and", "items": []},
+        {"op": "and", "rules": []},
+        "rms_over_count >",
+        ["rms_over_count"],
+    ],
+)
+def test_runtime_gate_rejects_bad_only_when(only_when: object) -> None:
+    engine = RunnerEngine()
+    ctx = RunContext()
+    node = _gate(only_when=only_when)
+
+    with pytest.raises(ValueError):
+        engine._exec_manual_gate(node, _project([node]), ctx, set(), dict(node.params))
+
+    assert ctx.trace == []  # no measurement child ran with a broken gate config
+    assert ctx.manual_gate.state().active is False
+
+
+@pytest.mark.parametrize(
+    "only_when, fragment",
+    [
+        ({"logic": "and", "items": []}, "不能为空"),
+        ("rms_over_count >", "语法"),
+    ],
+)
+def test_engine_run_rejects_bad_only_when_before_executing(only_when: object, fragment: str) -> None:
+    report = RunnerEngine().run(_project([_gate(timeout_s=5.0, only_when=only_when)]))
+
+    assert report.state == RunnerState.FAILED
+    assert fragment in report.error
+    assert report.trace == []

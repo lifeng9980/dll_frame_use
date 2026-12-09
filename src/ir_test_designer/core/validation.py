@@ -34,6 +34,45 @@ def _iter_nodes(nodes: list[FlowNodeSpec]):
         yield from _iter_nodes(node.children)
 
 
+#: Comparison operators accepted inside a structured ``ConditionGroup``.
+_GROUP_OPS: tuple[str, ...] = ("==", "!=", "<", "<=", ">", ">=", "in", "contains")
+
+
+def manual_gate_only_when_issues(raw: object) -> list[str]:
+    """Static issues for the ``only_when`` gate condition of ``flow.manual_gate``.
+
+    ``None`` / empty text means "wait on every attempt" (no condition). A structured
+    ``ConditionGroup`` without rules is rejected outright: an empty group evaluates to
+    ``True``, which would silently turn a conditional gate into an unconditional one.
+    """
+    if raw is None:
+        return []
+    if isinstance(raw, dict):
+        try:
+            group = ConditionGroup.from_dict(raw)
+        except Exception as exc:  # noqa: BLE001 - 任何异常都转为校验错误
+            return [f"人工判定 only_when 结构化条件无效: {exc}"]
+        if not group.items:
+            return ["人工判定 only_when 结构化条件不能为空（空条件组会恒为真）"]
+        problems: list[str] = []
+        for item in group.items:
+            if item.op not in _GROUP_OPS:
+                problems.append(f"不支持的条件运算符: {item.op}")
+            if not str(item.left or "").strip():
+                problems.append("人工判定 only_when 条件缺少被比较的变量名")
+        return problems
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return []
+        err = validate_condition_expr(text)
+        return [f"人工判定 only_when {err}"] if err else []
+    return [
+        "人工判定 only_when 类型必须为字符串或结构化条件组，"
+        f"实际为 {type(raw).__name__}"
+    ]
+
+
 def validate_project(project: ProjectSpec, registry: ModuleRegistry) -> list[ValidationIssue]:
     """Validate project structure, module references, and bindings."""
     issues: list[ValidationIssue] = []
@@ -160,6 +199,9 @@ def validate_project(project: ProjectSpec, registry: ModuleRegistry) -> list[Val
                     issues.append(ValidationIssue("error", "node", node.id, f"引用的脚本不存在: {sid}", parent_id=flow.id))
             if node.module_id == "flow.loop" and not node.children:
                 issues.append(ValidationIssue("warning", "node", node.id, "循环容器当前没有子节点", parent_id=flow.id))
+            if node.module_id == "flow.manual_gate":
+                for message in manual_gate_only_when_issues(node.params.get("only_when")):
+                    issues.append(ValidationIssue("error", "node", node.id, message, parent_id=flow.id))
             if node.module_id == "flow.branch":
                 raw_cond = node.params.get("condition")
                 if isinstance(raw_cond, dict):

@@ -273,11 +273,18 @@ def create_default_registry() -> ModuleRegistry:
                 ParamDef("timeout_s", "float", 10.0, "s", description="自动通过等待时间"),
                 ParamDef("max_retries", "int", 5, description="最大重采次数"),
                 ParamDef("allow_auto_pass", "bool", True, description="倒计时结束自动通过"),
+                ParamDef(
+                    "only_when",
+                    "str",
+                    "",
+                    description="仅条件满足时弹出人工判定（留空表示每次弹窗）",
+                ),
             ),
             outputs=(
                 OutputPortDef("decision", "str"),
                 OutputPortDef("attempts", "int"),
                 OutputPortDef("passed", "bool"),
+                OutputPortDef("triggered", "bool", description="本次是否触发了人工弹窗等待"),
             ),
         ),
         ModuleSpec(

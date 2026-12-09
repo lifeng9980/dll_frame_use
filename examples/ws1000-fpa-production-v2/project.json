@@ -1,0 +1,1219 @@
+{
+  "project_id": "proj_ws1000_fpa_production_v2",
+  "name": "WS-1000 FPA 产测 2.0（扫描选点 / 条件门 / 离线报告）",
+  "schema_version": 1,
+  "description": "WS-1000 FPA 产测 2.0 样板工程（3 页签，统一 1008 px 内容栅格：x=16..1024，12 px 栏距，8 px 行距）：① 自动扫描与选点——flow_scan_cmax 清空 scan_points 后按 items 模式循环 6 个积分时间（1000/3000/5000/7000/9000/11000 us），每点下发积分时间 → 采集 → 同批均值/RMS → append_scan_point.py 累加，循环结束后由 cmax_knee.py 用二阶差分最小值选 Cmax 并投影半阱积分时间与推荐帧频；flow_scan_gpol3 清空 gpol_points 后循环 14 个 GPOL 电压（1.00→2.95 V，0.15 V 等间隔）并由 gpol3_select.py 按「平滑主下降段 10% 斜率前缘」选 Gpol3；② 室温条件门与图像——flow.manual_gate 显式设置 only_when=rms_over_count > 0、allow_auto_pass=false、result=self，RMS 未超标时自动放行、超标才弹窗等待人工判定（5 个 gate_action 按钮），配套均值/RMS 双图与 4 个 KPI；③ TIFF 与 HTML 报告——导出脚本复用前面按钮留下的会话变量（mean_image/rms_image/scan_points/gpol_points/cmax_result/gpol3_result），原子写出 <prefix>_mean.tiff（uint16）与 <prefix>_rms.tiff（float32），并生成单文件离线 HTML 报告（纯内嵌 SVG 折线，无任何外部链接）与 JSONC 测试信息。全部脚本零 Qt、零新增依赖，工程内不含任何本机路径、串口号或仪器地址；工位连接请在运行器的「切换工位」中加载本机 station.local.json。仿真模式的采集不建模探测器对积分时间/GPOL 的响应，因此仿真扫描曲线为恒定值：Cmax 仍可选出转折点，GPOL3 会如实返回「缺少明显的主下降段」；实机验收必须按 docs/current-phase.md 的人工门禁流程执行。",
+  "pages": [
+    {
+      "id": "page_v2_scan",
+      "title": "自动扫描与选点",
+      "widgets": [
+        {
+          "id": "w_v2_btn_scan_cmax",
+          "kind": "button",
+          "title": "① 积分时间扫描选 Cmax",
+          "x": 16,
+          "y": 12,
+          "w": 328,
+          "h": 40,
+          "props": {
+            "variant": "primary"
+          },
+          "bind": {
+            "flow_id": "flow_scan_cmax"
+          }
+        },
+        {
+          "id": "w_v2_btn_scan_gpol3",
+          "kind": "button",
+          "title": "② GPOL3 自动选点",
+          "x": 356,
+          "y": 12,
+          "w": 328,
+          "h": 40,
+          "props": {
+            "variant": "primary"
+          },
+          "bind": {
+            "flow_id": "flow_scan_gpol3"
+          }
+        },
+        {
+          "id": "w_v2_btn_stop",
+          "kind": "button",
+          "title": "停止",
+          "x": 696,
+          "y": 12,
+          "w": 328,
+          "h": 40,
+          "props": {
+            "variant": "danger",
+            "gate_action": "cancel"
+          },
+          "bind": {}
+        },
+        {
+          "id": "w_v2_in_frame_hz",
+          "kind": "number_input",
+          "title": "帧频(Hz)",
+          "x": 16,
+          "y": 60,
+          "w": 243,
+          "h": 36,
+          "props": {
+            "value": 50,
+            "min_val": 1,
+            "max_val": 100,
+            "step": 1
+          },
+          "bind": {
+            "param_id": "prm_cmax_frame_hz"
+          }
+        },
+        {
+          "id": "w_v2_in_scan_frames",
+          "kind": "number_input",
+          "title": "每点帧数",
+          "x": 271,
+          "y": 60,
+          "w": 243,
+          "h": 36,
+          "props": {
+            "value": 40,
+            "min_val": 2,
+            "max_val": 500,
+            "step": 2
+          },
+          "bind": {
+            "param_id": "prm_scan_frames"
+          }
+        },
+        {
+          "id": "w_v2_in_gpol_tint",
+          "kind": "number_input",
+          "title": "GPOL 积分(us)",
+          "x": 526,
+          "y": 60,
+          "w": 243,
+          "h": 36,
+          "props": {
+            "value": 5000,
+            "min_val": 100,
+            "max_val": 19500,
+            "step": 100
+          },
+          "bind": {
+            "param_id": "prm_gpol_tint_us"
+          }
+        },
+        {
+          "id": "w_v2_in_cmax_gpol_v",
+          "kind": "text_input",
+          "title": "Cmax GPOL(V)",
+          "x": 781,
+          "y": 60,
+          "w": 243,
+          "h": 36,
+          "props": {},
+          "bind": {
+            "param_id": "prm_cmax_gpol_v"
+          }
+        },
+        {
+          "id": "w_v2_kpi_cmax_tint",
+          "kind": "kpi",
+          "title": "Cmax 积分时间",
+          "x": 16,
+          "y": 104,
+          "w": 243,
+          "h": 72,
+          "props": {
+            "unit": "us"
+          },
+          "bind": {
+            "source": "cmax_turning_integration_us"
+          }
+        },
+        {
+          "id": "w_v2_kpi_half_well",
+          "kind": "kpi",
+          "title": "半阱积分时间",
+          "x": 271,
+          "y": 104,
+          "w": 243,
+          "h": 72,
+          "props": {
+            "unit": "us"
+          },
+          "bind": {
+            "source": "tint_half_well_us"
+          }
+        },
+        {
+          "id": "w_v2_kpi_gpol3",
+          "kind": "kpi",
+          "title": "GPOL3 电压",
+          "x": 526,
+          "y": 104,
+          "w": 243,
+          "h": 72,
+          "props": {
+            "unit": "V"
+          },
+          "bind": {
+            "source": "gpol3_v"
+          }
+        },
+        {
+          "id": "w_v2_kpi_recommended_hz",
+          "kind": "kpi",
+          "title": "推荐帧频",
+          "x": 781,
+          "y": 104,
+          "w": 243,
+          "h": 72,
+          "props": {
+            "unit": "Hz"
+          },
+          "bind": {
+            "source": "recommended_hz"
+          }
+        },
+        {
+          "id": "w_v2_plot_cmax",
+          "kind": "plot1d",
+          "title": "Cmax 积分时间扫描曲线",
+          "x": 16,
+          "y": 184,
+          "w": 498,
+          "h": 248,
+          "props": {
+            "unit": "DN"
+          },
+          "bind": {
+            "source": "cmax_mean_dn"
+          }
+        },
+        {
+          "id": "w_v2_plot_gpol3",
+          "kind": "plot1d",
+          "title": "GPOL 电压扫描曲线",
+          "x": 526,
+          "y": 184,
+          "w": 498,
+          "h": 248,
+          "props": {
+            "unit": "DN"
+          },
+          "bind": {
+            "source": "gpol_mean_dn"
+          }
+        },
+        {
+          "id": "w_v2_table_scan",
+          "kind": "table",
+          "title": "扫描点汇总（积分时间 / GPOL / 均值 / RMS）",
+          "x": 16,
+          "y": 440,
+          "w": 1008,
+          "h": 240,
+          "props": {},
+          "bind": {
+            "source": "scan_points"
+          }
+        }
+      ]
+    },
+    {
+      "id": "page_v2_room",
+      "title": "室温条件门与图像",
+      "widgets": [
+        {
+          "id": "w_v2_btn_room_gate",
+          "kind": "button",
+          "title": "室温测试（条件人工判定门）",
+          "x": 16,
+          "y": 12,
+          "w": 498,
+          "h": 40,
+          "props": {
+            "variant": "primary"
+          },
+          "bind": {
+            "flow_id": "flow_room_conditional_gate"
+          }
+        },
+        {
+          "id": "w_v2_btn_room_stop",
+          "kind": "button",
+          "title": "停止",
+          "x": 526,
+          "y": 12,
+          "w": 498,
+          "h": 40,
+          "props": {
+            "variant": "danger",
+            "gate_action": "cancel"
+          },
+          "bind": {}
+        },
+        {
+          "id": "w_v2_gate_pass",
+          "kind": "button",
+          "title": "通过并继续",
+          "x": 16,
+          "y": 60,
+          "w": 192,
+          "h": 36,
+          "props": {
+            "variant": "success",
+            "gate_action": "pass"
+          },
+          "bind": {}
+        },
+        {
+          "id": "w_v2_gate_retry",
+          "kind": "button",
+          "title": "重新采集",
+          "x": 220,
+          "y": 60,
+          "w": 192,
+          "h": 36,
+          "props": {
+            "variant": "primary",
+            "gate_action": "retry"
+          },
+          "bind": {}
+        },
+        {
+          "id": "w_v2_gate_skip",
+          "kind": "button",
+          "title": "跳过步骤",
+          "x": 424,
+          "y": 60,
+          "w": 192,
+          "h": 36,
+          "props": {
+            "variant": "default",
+            "gate_action": "skip"
+          },
+          "bind": {}
+        },
+        {
+          "id": "w_v2_gate_fail",
+          "kind": "button",
+          "title": "判定失败",
+          "x": 628,
+          "y": 60,
+          "w": 192,
+          "h": 36,
+          "props": {
+            "variant": "danger",
+            "gate_action": "fail"
+          },
+          "bind": {}
+        },
+        {
+          "id": "w_v2_gate_pause",
+          "kind": "button",
+          "title": "暂停倒计时",
+          "x": 832,
+          "y": 60,
+          "w": 192,
+          "h": 36,
+          "props": {
+            "variant": "default",
+            "gate_action": "toggle_pause"
+          },
+          "bind": {}
+        },
+        {
+          "id": "w_v2_in_manual_wait",
+          "kind": "number_input",
+          "title": "人工等待(s)",
+          "x": 16,
+          "y": 104,
+          "w": 243,
+          "h": 36,
+          "props": {
+            "value": 3,
+            "min_val": 0,
+            "max_val": 600,
+            "step": 1
+          },
+          "bind": {
+            "param_id": "prm_manual_wait_s"
+          }
+        },
+        {
+          "id": "w_v2_in_img_max",
+          "kind": "number_input",
+          "title": "IMG 上限",
+          "x": 271,
+          "y": 104,
+          "w": 243,
+          "h": 36,
+          "props": {
+            "value": 50000,
+            "min_val": 0,
+            "max_val": 65535,
+            "step": 100
+          },
+          "bind": {
+            "param_id": "prm_img_max"
+          }
+        },
+        {
+          "id": "w_v2_in_rms_max",
+          "kind": "number_input",
+          "title": "RMS 上限",
+          "x": 526,
+          "y": 104,
+          "w": 243,
+          "h": 36,
+          "props": {
+            "value": 300,
+            "min_val": 0,
+            "max_val": 4096,
+            "step": 10
+          },
+          "bind": {
+            "param_id": "prm_rms_max"
+          }
+        },
+        {
+          "id": "w_v2_in_room_frames",
+          "kind": "number_input",
+          "title": "室温帧数",
+          "x": 781,
+          "y": 104,
+          "w": 243,
+          "h": 36,
+          "props": {
+            "value": 60,
+            "min_val": 2,
+            "max_val": 500,
+            "step": 2
+          },
+          "bind": {
+            "param_id": "prm_room_frames"
+          }
+        },
+        {
+          "id": "w_v2_kpi_mean_dn",
+          "kind": "kpi",
+          "title": "均值 DN",
+          "x": 16,
+          "y": 148,
+          "w": 243,
+          "h": 72,
+          "props": {
+            "unit": "DN"
+          },
+          "bind": {
+            "source": "mean_dn"
+          }
+        },
+        {
+          "id": "w_v2_kpi_rms_mean_dn",
+          "kind": "kpi",
+          "title": "RMS 均值",
+          "x": 271,
+          "y": 148,
+          "w": 243,
+          "h": 72,
+          "props": {
+            "unit": "DN"
+          },
+          "bind": {
+            "source": "rms_mean_dn"
+          }
+        },
+        {
+          "id": "w_v2_kpi_img_over",
+          "kind": "kpi",
+          "title": "IMG 超标像元",
+          "x": 526,
+          "y": 148,
+          "w": 243,
+          "h": 72,
+          "props": {
+            "unit": "px"
+          },
+          "bind": {
+            "source": "img_over_count"
+          }
+        },
+        {
+          "id": "w_v2_kpi_rms_over",
+          "kind": "kpi",
+          "title": "RMS 超标像元",
+          "x": 781,
+          "y": 148,
+          "w": 243,
+          "h": 72,
+          "props": {
+            "unit": "px"
+          },
+          "bind": {
+            "source": "rms_over_count"
+          }
+        },
+        {
+          "id": "w_v2_plot_mean_image",
+          "kind": "plot2d",
+          "title": "同批帧均值图",
+          "x": 16,
+          "y": 228,
+          "w": 498,
+          "h": 452,
+          "props": {},
+          "bind": {
+            "source": "mean_image"
+          }
+        },
+        {
+          "id": "w_v2_plot_rms_image",
+          "kind": "plot2d",
+          "title": "同批帧 RMS 图",
+          "x": 526,
+          "y": 228,
+          "w": 498,
+          "h": 452,
+          "props": {},
+          "bind": {
+            "source": "rms_image"
+          }
+        }
+      ]
+    },
+    {
+      "id": "page_v2_report",
+      "title": "TIFF 与 HTML 报告",
+      "widgets": [
+        {
+          "id": "w_v2_btn_export_tiff",
+          "kind": "button",
+          "title": "导出无损 TIFF",
+          "x": 16,
+          "y": 12,
+          "w": 498,
+          "h": 40,
+          "props": {
+            "variant": "success"
+          },
+          "bind": {
+            "flow_id": "flow_export_tiff"
+          }
+        },
+        {
+          "id": "w_v2_btn_export_html",
+          "kind": "button",
+          "title": "生成离线 HTML 报告",
+          "x": 526,
+          "y": 12,
+          "w": 498,
+          "h": 40,
+          "props": {
+            "variant": "primary"
+          },
+          "bind": {
+            "flow_id": "flow_export_html"
+          }
+        },
+        {
+          "id": "w_v2_in_output_dir",
+          "kind": "text_input",
+          "title": "输出目录",
+          "x": 16,
+          "y": 60,
+          "w": 498,
+          "h": 36,
+          "props": {},
+          "bind": {
+            "param_id": "prm_output_dir"
+          }
+        },
+        {
+          "id": "w_v2_in_output_prefix",
+          "kind": "text_input",
+          "title": "文件前缀",
+          "x": 526,
+          "y": 60,
+          "w": 498,
+          "h": 36,
+          "props": {},
+          "bind": {
+            "param_id": "prm_output_prefix"
+          }
+        },
+        {
+          "id": "w_v2_kpi_half_well_dn",
+          "kind": "kpi",
+          "title": "半阱目标",
+          "x": 16,
+          "y": 104,
+          "w": 243,
+          "h": 72,
+          "props": {
+            "unit": "DN"
+          },
+          "bind": {
+            "source": "half_well_dn"
+          }
+        },
+        {
+          "id": "w_v2_kpi_report_hz",
+          "kind": "kpi",
+          "title": "推荐帧频",
+          "x": 271,
+          "y": 104,
+          "w": 243,
+          "h": 72,
+          "props": {
+            "unit": "Hz"
+          },
+          "bind": {
+            "source": "recommended_hz"
+          }
+        },
+        {
+          "id": "w_v2_kpi_report_cmax",
+          "kind": "kpi",
+          "title": "Cmax 积分时间",
+          "x": 526,
+          "y": 104,
+          "w": 243,
+          "h": 72,
+          "props": {
+            "unit": "us"
+          },
+          "bind": {
+            "source": "cmax_turning_integration_us"
+          }
+        },
+        {
+          "id": "w_v2_kpi_report_gpol3",
+          "kind": "kpi",
+          "title": "GPOL3 电压",
+          "x": 781,
+          "y": 104,
+          "w": 243,
+          "h": 72,
+          "props": {
+            "unit": "V"
+          },
+          "bind": {
+            "source": "gpol3_v"
+          }
+        },
+        {
+          "id": "w_v2_table_cmax_points",
+          "kind": "table",
+          "title": "Cmax 扫描点",
+          "x": 16,
+          "y": 184,
+          "w": 498,
+          "h": 248,
+          "props": {},
+          "bind": {
+            "source": "scan_points"
+          }
+        },
+        {
+          "id": "w_v2_table_gpol_points",
+          "kind": "table",
+          "title": "GPOL 扫描点",
+          "x": 526,
+          "y": 184,
+          "w": 498,
+          "h": 248,
+          "props": {},
+          "bind": {
+            "source": "gpol_points"
+          }
+        },
+        {
+          "id": "w_v2_label_report_path",
+          "kind": "label",
+          "title": "HTML 报告",
+          "x": 16,
+          "y": 440,
+          "w": 498,
+          "h": 112,
+          "props": {},
+          "bind": {
+            "source": "html_report_path"
+          }
+        },
+        {
+          "id": "w_v2_label_tiff_path",
+          "kind": "label",
+          "title": "均值 TIFF",
+          "x": 526,
+          "y": 440,
+          "w": 498,
+          "h": 112,
+          "props": {},
+          "bind": {
+            "source": "mean_tiff_path"
+          }
+        },
+        {
+          "id": "w_v2_log_report",
+          "kind": "log",
+          "title": "导出日志",
+          "x": 16,
+          "y": 560,
+          "w": 1008,
+          "h": 120,
+          "props": {},
+          "bind": {}
+        }
+      ]
+    }
+  ],
+  "flows": [
+    {
+      "id": "flow_scan_cmax",
+      "name": "① 积分时间扫描 → 二阶差分选 Cmax",
+      "group": "FPA 产测 2.0 扫描",
+      "nodes": [
+        {
+          "id": "n_v2_cmax_reset",
+          "module_id": "script.python",
+          "name": "清空积分时间扫描点",
+          "params": {
+            "script_id": "scr_append_scan_point",
+            "list_var": "scan_points",
+            "reset": true,
+            "_output_to_vars": {
+              "scan_points": "scan_points",
+              "scan_count": "scan_count",
+              "last_scan_mean_dn": "last_scan_mean_dn"
+            }
+          }
+        },
+        {
+          "id": "n_v2_cmax_loop",
+          "module_id": "flow.loop",
+          "name": "积分时间扫描（6 点，列表累加）",
+          "params": {
+            "mode": "items",
+            "items": [
+              1000,
+              3000,
+              5000,
+              7000,
+              9000,
+              11000
+            ],
+            "var_name": "cmax_tint"
+          },
+          "children": [
+            {
+              "id": "n_v2_cmax_set_tint",
+              "module_id": "detector.set_integration_time",
+              "name": "下发积分时间 / 帧频",
+              "params": {
+                "integration_us": "${cmax_tint}",
+                "frame_hz": "${cmax_frame_hz}"
+              }
+            },
+            {
+              "id": "n_v2_cmax_acquire",
+              "module_id": "capture.acquire_batch",
+              "name": "采集一批 RAW",
+              "params": {
+                "resource_id": "res_fx3",
+                "frames": "${scan_frames}",
+                "discard": 12,
+                "_output_to_vars": {
+                  "batch_ref": "v2_cmax_batch"
+                }
+              }
+            },
+            {
+              "id": "n_v2_cmax_stats",
+              "module_id": "analysis.frame_stats",
+              "name": "同批帧均值/RMS 双图",
+              "params": {
+                "batch_ref": "${v2_cmax_batch}",
+                "img_max": "${img_max}",
+                "rms_max": "${rms_max}",
+                "_output_to_vars": {
+                  "mean_image": "mean_image",
+                  "rms_image": "rms_image",
+                  "mean_dn": "cmax_mean_dn",
+                  "rms_mean_dn": "cmax_rms_mean_dn",
+                  "img_over_count": "img_over_count",
+                  "rms_over_count": "rms_over_count"
+                }
+              }
+            },
+            {
+              "id": "n_v2_cmax_append",
+              "module_id": "script.python",
+              "name": "累加扫描点",
+              "params": {
+                "script_id": "scr_append_scan_point",
+                "list_var": "scan_points",
+                "integration_us": "${cmax_tint}",
+                "gpol_v": "${cmax_gpol_v}",
+                "frame_rate_hz": "${cmax_frame_hz}",
+                "mean_dn": "${cmax_mean_dn}",
+                "rms_mean_dn": "${cmax_rms_mean_dn}",
+                "_output_to_vars": {
+                  "scan_points": "scan_points",
+                  "scan_count": "scan_count",
+                  "last_scan_mean_dn": "last_scan_mean_dn"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "id": "n_v2_cmax_knee",
+          "module_id": "script.python",
+          "name": "二阶差分选 Cmax + 半阱投影",
+          "params": {
+            "script_id": "scr_cmax_knee",
+            "points": "${scan_points}",
+            "frame_rate_hz": "${cmax_frame_hz}",
+            "_output_to_vars": {
+              "cmax_valid": "cmax_valid",
+              "cmax_method": "cmax_method",
+              "cmax_turning_point": "cmax_turning_point",
+              "cmax_turning_integration_us": "cmax_turning_integration_us",
+              "cmax_second_difference_dn": "cmax_second_difference_dn",
+              "cmax_dn": "cmax_dn",
+              "gpol_v": "cmax_gpol_v_result",
+              "half_well_dn": "half_well_dn",
+              "tint_half_well_us": "tint_half_well_us",
+              "recommended_hz": "recommended_hz",
+              "cmax_invalid_reason": "cmax_invalid_reason",
+              "cmax_result": "cmax_result"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "flow_scan_gpol3",
+      "name": "② GPOL 电压扫描 → 自动选 Gpol3",
+      "group": "FPA 产测 2.0 扫描",
+      "nodes": [
+        {
+          "id": "n_v2_gpol_reset",
+          "module_id": "script.python",
+          "name": "清空 GPOL 扫描点",
+          "params": {
+            "script_id": "scr_append_scan_point",
+            "list_var": "gpol_points",
+            "reset": true,
+            "_output_to_vars": {
+              "gpol_points": "gpol_points",
+              "scan_count": "scan_count",
+              "last_scan_mean_dn": "last_scan_mean_dn"
+            }
+          }
+        },
+        {
+          "id": "n_v2_gpol_set_tint",
+          "module_id": "detector.set_integration_time",
+          "name": "固定 GPOL 扫描积分时间",
+          "params": {
+            "integration_us": "${gpol_tint_us}",
+            "frame_hz": "${cmax_frame_hz}"
+          }
+        },
+        {
+          "id": "n_v2_gpol_loop",
+          "module_id": "flow.loop",
+          "name": "GPOL 电压扫描（14 点，列表累加）",
+          "params": {
+            "mode": "items",
+            "items": [
+              1.0,
+              1.15,
+              1.3,
+              1.45,
+              1.6,
+              1.75,
+              1.9,
+              2.05,
+              2.2,
+              2.35,
+              2.5,
+              2.65,
+              2.8,
+              2.95
+            ],
+            "var_name": "gpol_v"
+          },
+          "children": [
+            {
+              "id": "n_v2_gpol_set",
+              "module_id": "detector.set_gpol",
+              "name": "下发 GPOL 偏压",
+              "params": {
+                "voltage_v": "${gpol_v}"
+              }
+            },
+            {
+              "id": "n_v2_gpol_acquire",
+              "module_id": "capture.acquire_batch",
+              "name": "采集一批 RAW",
+              "params": {
+                "resource_id": "res_fx3",
+                "frames": "${scan_frames}",
+                "discard": 12,
+                "_output_to_vars": {
+                  "batch_ref": "v2_gpol_batch"
+                }
+              }
+            },
+            {
+              "id": "n_v2_gpol_stats",
+              "module_id": "analysis.frame_stats",
+              "name": "同批帧均值/RMS 双图",
+              "params": {
+                "batch_ref": "${v2_gpol_batch}",
+                "img_max": "${img_max}",
+                "rms_max": "${rms_max}",
+                "_output_to_vars": {
+                  "mean_image": "mean_image",
+                  "rms_image": "rms_image",
+                  "mean_dn": "gpol_mean_dn",
+                  "rms_mean_dn": "gpol_rms_mean_dn",
+                  "img_over_count": "img_over_count",
+                  "rms_over_count": "rms_over_count"
+                }
+              }
+            },
+            {
+              "id": "n_v2_gpol_append",
+              "module_id": "script.python",
+              "name": "累加扫描点",
+              "params": {
+                "script_id": "scr_append_scan_point",
+                "list_var": "gpol_points",
+                "integration_us": "${gpol_tint_us}",
+                "gpol_v": "${gpol_v}",
+                "frame_rate_hz": "${cmax_frame_hz}",
+                "mean_dn": "${gpol_mean_dn}",
+                "rms_mean_dn": "${gpol_rms_mean_dn}",
+                "_output_to_vars": {
+                  "gpol_points": "gpol_points",
+                  "scan_count": "scan_count",
+                  "last_scan_mean_dn": "last_scan_mean_dn"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "id": "n_v2_gpol_select",
+          "module_id": "script.python",
+          "name": "平滑主下降段 10% 前缘选 Gpol3",
+          "params": {
+            "script_id": "scr_gpol3_select",
+            "points": "${gpol_points}",
+            "_output_to_vars": {
+              "gpol3_valid": "gpol3_valid",
+              "gpol3_method": "gpol3_method",
+              "gpol3_v": "gpol3_v",
+              "gpol3_point_index": "gpol3_point_index",
+              "gpol3_mean_dn": "gpol3_mean_dn",
+              "gpol3_steepest_slope_dn_per_v": "gpol3_steepest_slope_dn_per_v",
+              "gpol3_threshold_slope_dn_per_v": "gpol3_threshold_slope_dn_per_v",
+              "gpol3_invalid_reason": "gpol3_invalid_reason",
+              "gpol3_result": "gpol3_result"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "flow_room_conditional_gate",
+      "name": "③ 室温测试（条件人工判定门）",
+      "group": "FPA 产测 2.0 判定",
+      "nodes": [
+        {
+          "id": "n_v2_room_gate",
+          "module_id": "flow.manual_gate",
+          "name": "条件人工判定门（RMS 超标才弹窗）",
+          "params": {
+            "prompt": "请核对均值图 / RMS 图与超标像元：通过并继续 / 重新采集 / 跳过 / 判定失败",
+            "timeout_s": "${manual_wait_s}",
+            "max_retries": 5,
+            "allow_auto_pass": false,
+            "only_when": "rms_over_count > 0",
+            "_output_to_vars": {
+              "decision": "gate_decision",
+              "attempts": "gate_attempts",
+              "passed": "gate_passed",
+              "triggered": "gate_triggered"
+            }
+          },
+          "result": "self",
+          "children": [
+            {
+              "id": "n_v2_room_acquire",
+              "module_id": "capture.acquire_batch",
+              "name": "采集一批 RAW",
+              "params": {
+                "resource_id": "res_fx3",
+                "frames": "${room_frames}",
+                "discard": 12,
+                "_output_to_vars": {
+                  "batch_ref": "v2_room_batch"
+                }
+              }
+            },
+            {
+              "id": "n_v2_room_stats",
+              "module_id": "analysis.frame_stats",
+              "name": "同批帧均值/RMS 双图与越限统计",
+              "params": {
+                "batch_ref": "${v2_room_batch}",
+                "img_max": "${img_max}",
+                "rms_max": "${rms_max}",
+                "_output_to_vars": {
+                  "mean_image": "mean_image",
+                  "rms_image": "rms_image",
+                  "mean_dn": "mean_dn",
+                  "rms_mean_dn": "rms_mean_dn",
+                  "img_over_count": "img_over_count",
+                  "rms_over_count": "rms_over_count",
+                  "pass_check": "v2_room_pass"
+                }
+              }
+            },
+            {
+              "id": "n_v2_room_dmm_diode",
+              "module_id": "dmm.read",
+              "name": "读取 FPA 二极管压降",
+              "params": {
+                "resource_id": "res_dmm",
+                "mode": "diode",
+                "_output_to_vars": {
+                  "value": "dmm_voltage",
+                  "unit": "dmm_unit"
+                }
+              },
+              "result": "force_pass"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "flow_export_tiff",
+      "name": "④ 导出无损 TIFF（uint16 均值 + float32 RMS）",
+      "group": "FPA 产测 2.0 导出",
+      "nodes": [
+        {
+          "id": "n_v2_export_tiff",
+          "module_id": "script.python",
+          "name": "无损 TIFF 原子落盘",
+          "params": {
+            "script_id": "scr_save_tiff",
+            "output_dir": "${output_dir}",
+            "prefix": "${output_prefix}",
+            "mean_var": "mean_image",
+            "rms_var": "rms_image",
+            "mean_dtype": "uint16",
+            "_output_to_vars": {
+              "mean_tiff_path": "mean_tiff_path",
+              "rms_tiff_path": "rms_tiff_path",
+              "width": "tiff_width",
+              "height": "tiff_height",
+              "saved_ok": "tiff_saved_ok"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "flow_export_html",
+      "name": "⑤ 生成单文件离线 HTML 报告",
+      "group": "FPA 产测 2.0 导出",
+      "nodes": [
+        {
+          "id": "n_v2_export_html",
+          "module_id": "script.python",
+          "name": "离线报告 + JSONC 测试信息",
+          "params": {
+            "script_id": "scr_export_html_report",
+            "output_dir": "${output_dir}",
+            "prefix": "${output_prefix}",
+            "title": "WS-1000 FPA 产测报告（离线）",
+            "_output_to_vars": {
+              "html_report_path": "html_report_path",
+              "info_json_path": "info_json_path",
+              "report_ok": "report_ok"
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "subflows": [],
+  "scripts": [
+    {
+      "id": "scr_append_scan_point",
+      "name": "扫描点累加",
+      "path": "scripts/append_scan_point.py",
+      "entry": "run"
+    },
+    {
+      "id": "scr_cmax_knee",
+      "name": "Cmax 二阶差分选点",
+      "path": "scripts/cmax_knee.py",
+      "entry": "run"
+    },
+    {
+      "id": "scr_gpol3_select",
+      "name": "GPOL3 主下降段选点",
+      "path": "scripts/gpol3_select.py",
+      "entry": "run"
+    },
+    {
+      "id": "scr_save_tiff",
+      "name": "无损 TIFF 导出",
+      "path": "scripts/save_tiff.py",
+      "entry": "run"
+    },
+    {
+      "id": "scr_export_html_report",
+      "name": "离线 HTML 报告",
+      "path": "scripts/export_html_report.py",
+      "entry": "run"
+    }
+  ],
+  "resources": [
+    {
+      "id": "res_detector_power",
+      "name": "探测器电源",
+      "kind": "power_supply",
+      "role": "detector_power",
+      "params": {}
+    },
+    {
+      "id": "res_cooler_power",
+      "name": "制冷机电源",
+      "kind": "power_supply",
+      "role": "cooler_power",
+      "params": {}
+    },
+    {
+      "id": "res_detector",
+      "name": "探测器控制",
+      "kind": "detector",
+      "role": "detector_ctrl",
+      "params": {}
+    },
+    {
+      "id": "res_fx3",
+      "name": "FX3 采集卡",
+      "kind": "camera",
+      "role": "capture_source",
+      "params": {}
+    },
+    {
+      "id": "res_dmm",
+      "name": "工位万用表",
+      "kind": "dmm",
+      "role": "dmm_diode",
+      "params": {}
+    }
+  ],
+  "parameters": [
+    {
+      "id": "prm_cmax_frame_hz",
+      "name": "cmax_frame_hz",
+      "type": "int",
+      "default": 50,
+      "unit": "Hz",
+      "description": "积分时间扫描与 GPOL 扫描的帧频"
+    },
+    {
+      "id": "prm_scan_frames",
+      "name": "scan_frames",
+      "type": "int",
+      "default": 40,
+      "unit": "frames",
+      "description": "每个扫描点的采集帧数"
+    },
+    {
+      "id": "prm_gpol_tint_us",
+      "name": "gpol_tint_us",
+      "type": "int",
+      "default": 5000,
+      "unit": "us",
+      "description": "GPOL 扫描使用的积分时间（不超过 50 Hz 帧周期 20000 us）"
+    },
+    {
+      "id": "prm_cmax_gpol_v",
+      "name": "cmax_gpol_v",
+      "type": "float",
+      "default": 3.3,
+      "unit": "V",
+      "description": "积分时间扫描使用的 GPOL 偏压（全程必须一致）"
+    },
+    {
+      "id": "prm_manual_wait_s",
+      "name": "manual_wait_s",
+      "type": "int",
+      "default": 3,
+      "unit": "s",
+      "description": "条件人工判定门的倒计时显示时长（allow_auto_pass=false 时不自动放行）"
+    },
+    {
+      "id": "prm_img_max",
+      "name": "img_max",
+      "type": "int",
+      "default": 50000,
+      "unit": "DN",
+      "description": "均值图越限阈值，超出记为超标像元"
+    },
+    {
+      "id": "prm_rms_max",
+      "name": "rms_max",
+      "type": "int",
+      "default": 300,
+      "unit": "DN",
+      "description": "RMS 图越限阈值，超出记为超标像元并触发人工判定门"
+    },
+    {
+      "id": "prm_room_frames",
+      "name": "room_frames",
+      "type": "int",
+      "default": 60,
+      "unit": "frames",
+      "description": "室温条件门每个判定批次的采集帧数"
+    },
+    {
+      "id": "prm_output_dir",
+      "name": "output_dir",
+      "type": "str",
+      "default": "output",
+      "unit": "",
+      "description": "TIFF / HTML / JSONC 输出目录（严格限制在运行目录内，拒绝 .. 逃逸）"
+    },
+    {
+      "id": "prm_output_prefix",
+      "name": "output_prefix",
+      "type": "str",
+      "default": "ws1000_fpa",
+      "unit": "",
+      "description": "输出文件名前缀：<prefix>_mean.tiff / _rms.tiff / _report.html / _test_information.jsonc"
+    }
+  ],
+  "dut_profile": {
+    "name": "ws1000_fpa_production_v2",
+    "detector": "TC002A",
+    "config_path": ""
+  }
+}

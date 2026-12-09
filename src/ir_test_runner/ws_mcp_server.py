@@ -1,12 +1,14 @@
 """Thin local stdio MCP server for WS-1000 IR Test Platform (zero Qt at import).
 
-Exposes 6 cohesive tools shared by Codex, Pi, and other MCP clients:
+Exposes 7 cohesive tools shared by Codex, Pi, and other MCP clients:
 - ``list_ws_modules``        — query all registered Runner/Designer modules & schemas
 - ``inspect_ws_project``     — inspect pages, widgets, resolved DMM modes/units, flows, revision
 - ``inspect_detector_profile`` — read-only summary of a detector ``0x52`` CC ``.jsonc`` profile
 - ``validate_ws_project``    — static validation + binding + layout checks
 - ``render_ws_preview``      — isolated offscreen subprocess PNG render in a dedicated preview dir
-- ``apply_ws_project_edits`` — atomic revision-checked edits delegating to ``project_tools.edit_ws_project``
+- ``apply_ws_project_edits`` — atomic revision-checked edits (widgets / parameters / scripts /
+  flows) delegating to ``project_tools.edit_ws_project``
+- ``test_ws_script``         — offline contract test of a script (candidate source or on-disk)
 
 Safety & concurrency guarantees:
 1. ``render_ws_preview`` writes ONLY into a dedicated temp preview folder (never touches
@@ -16,7 +18,12 @@ Safety & concurrency guarantees:
    (``--sample-vars-stdin``), so a 60KB+ curve payload never hits Windows' ~32KB
    command-line limit (``WinError 206``).
 2. ``apply_ws_project_edits`` accepts ``expected_revision`` (from ``inspect_ws_project``)
-   and executes inside a cross-process lock without rewriting untouched ``scripts/*.py``.
+   and executes inside a cross-process lock, writing only ``project.json`` plus the scripts
+   the batch actually touched (untouched ``scripts/*.py`` keep their exact bytes).
+3. ``test_ws_script`` runs the candidate script in an isolated ``python -I -B -X utf8``
+   child with a fresh temporary ``cwd`` and the payload streamed over stdin.  It is a
+   **functional contract runner for trusted candidate code, NOT an OS sandbox**: ``-I``
+   isolates imports only, so it never gets hardware handles but is not jailed either.
 
 Run via stdio:
     <venv-python> -m ir_test_runner.ws_mcp_server
@@ -37,6 +44,7 @@ from ir_test_runner.project_tools import (
     edit_ws_project as _edit_ws_project,
     inspect_detector_profile as _inspect_detector_profile,
     inspect_ws_project as _inspect_ws_project,
+    test_ws_script as _test_ws_script,
     validate_ws_project as _validate_ws_project,
 )
 
@@ -48,6 +56,7 @@ __all__ = [
     "list_ws_modules",
     "main",
     "render_ws_preview",
+    "test_ws_script",
     "validate_ws_project",
 ]
 
@@ -201,6 +210,50 @@ def apply_ws_project_edits(
     )
 
 
+def test_ws_script(
+    test_vectors_json: str,
+    project_dir: str = "",
+    script_id: str = "",
+    script_content: str = "",
+    entry: str = "run",
+    timeout_s: float = 5.0,
+) -> dict[str, Any]:
+    """Offline contract test of one Python extension script (never writes into the project).
+
+    Target: ``script_content`` (candidate source, proven **before** any commit — the result
+    carries ``source_sha256``) **or** ``project_dir`` + ``script_id`` (the script on disk).
+    ``test_vectors_json`` is a JSON array of
+    ``{name, inputs, params, expected, rtol, atol, expect_error, check_files}``.
+
+    The script runs in an isolated ``python -I -B -X utf8`` child process, with the payload
+    streamed over stdin, a fresh temporary ``cwd`` (so output files never pollute the
+    project) and a hard ``timeout_s`` kill.  ``check_files`` asserts produced artifacts exist
+    and are non-empty inside that temporary directory.
+
+    Boundary: this is a **contract runner for trusted candidate code, NOT an OS sandbox**; it
+    never grants hardware access, and production only deploys reviewed project revisions.
+    Never raises: invalid input returns ``{"ok": False, "error": ...}``.
+    """
+    raw = test_vectors_json if isinstance(test_vectors_json, str) else ""
+    try:
+        vectors = json.loads(raw) if raw.strip() else []
+    except json.JSONDecodeError as exc:
+        return {"ok": False, "error": f"test_vectors_json 不是合法 JSON: {exc}"}
+    if not isinstance(vectors, list):
+        return {"ok": False, "error": "test_vectors_json 必须是 JSON 数组"}
+    try:
+        return _test_ws_script(
+            script_content=script_content or None,
+            entry=entry or "run",
+            project_dir=project_dir or None,
+            script_id=script_id or None,
+            test_vectors=vectors,
+            timeout_s=float(timeout_s),
+        )
+    except (ValueError, OSError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
 def build_mcp_server() -> Any:
     """Construct the ``MCPServer`` instance (supports ``mcp`` 2.x)."""
     from mcp.server.mcpserver import MCPServer
@@ -210,7 +263,9 @@ def build_mcp_server() -> Any:
         instructions=(
             "WS-1000 IR Test Platform MCP server: inspect projects/modules/detector 0x52 "
             "profiles (with revision), validate layouts and bindings, apply revision-checked "
-            "atomic edits, and render isolated offscreen PNG previews."
+            "atomic edits (widgets, parameters, scripts, flows), contract-test a candidate "
+            "script offline in an isolated child process, and render isolated offscreen PNG "
+            "previews."
         ),
     )
     server.tool()(list_ws_modules)
@@ -219,6 +274,7 @@ def build_mcp_server() -> Any:
     server.tool()(validate_ws_project)
     server.tool()(render_ws_preview)
     server.tool()(apply_ws_project_edits)
+    server.tool()(test_ws_script)
     return server
 
 

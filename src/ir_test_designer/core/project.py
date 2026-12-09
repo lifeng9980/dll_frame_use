@@ -10,7 +10,7 @@ from pathlib import Path
 import tempfile
 import threading
 import time
-from typing import Any, Iterator, Mapping
+from typing import Any, Iterable, Iterator, Mapping
 from uuid import uuid4
 
 
@@ -234,6 +234,114 @@ def _resolve_script_path(root: Path, rel_path: str) -> Path:
     except ValueError as exc:
         raise ValueError(f"脚本路径不得越出工程目录: {rel_path}") from exc
     return target
+
+
+def resolve_project_script_path(project_dir: Path | str, rel_path: str) -> Path:
+    """Resolve one script path, guaranteeing it stays strictly inside ``scripts/``.
+
+    Every write path of a project document funnels through this single guard so an
+    agent-supplied ``script.path`` can never:
+
+    * be absolute (``C:\\x.py``, ``/etc/x.py``) or drive-relative (``C:x.py``);
+    * climb out with ``..`` (``../evil.py``, ``scripts/../../evil.py``) — the resolved
+      target is compared against the resolved ``<project_dir>/scripts`` folder, which
+      also catches symlink / directory-junction escapes;
+    * point at anything that is not a ``.py`` file (``project.json``, ``scripts/notes.txt``).
+
+    Raises :class:`ValueError` with an operator-readable Chinese message.
+    """
+    root = Path(project_dir).resolve()
+    text = str(rel_path or "").strip()
+    if not text:
+        raise ValueError("脚本路径不能为空")
+    rel = Path(text)
+    if rel.is_absolute() or rel.drive:
+        raise ValueError(f"脚本路径必须为相对路径: {text}")
+    if ".." in rel.parts:
+        raise ValueError(f"脚本路径不得包含 '..': {text}")
+    scripts_root = (root / "scripts").resolve()
+    target = (root / rel).resolve()
+    if os.path.normcase(str(target)) == os.path.normcase(str(root / "project.json")):
+        raise ValueError(f"脚本路径不得覆盖工程清单 project.json: {text}")
+    if target == scripts_root:
+        raise ValueError(f"脚本路径必须指向 .py 文件: {text}")
+    try:
+        target.relative_to(scripts_root)
+    except ValueError as exc:
+        raise ValueError(f"脚本路径必须位于工程 scripts/ 目录内: {text}") from exc
+    if target.suffix.lower() != ".py":
+        raise ValueError(f"脚本路径必须以 .py 结尾: {text}")
+    return target
+
+
+def plan_script_targets(
+    project: ProjectSpec, project_dir: Path | str
+) -> list[tuple[ScriptSpec, Path]]:
+    """Validate **every** script path of a candidate project; return ``(script, target)``.
+
+    Runs before anything is staged so a single bad path (escape, non-``.py``, directory
+    target) aborts the whole save with the previous files untouched.  Paths are
+    deduplicated case-insensitively (``os.path.normcase``) because ``scripts/A.py`` and
+    ``scripts/a.py`` are the *same* file on Windows and would otherwise silently clobber
+    each other, leaving two manifest entries describing one file.
+    """
+    root = Path(project_dir).resolve()
+    targets: list[tuple[ScriptSpec, Path]] = []
+    seen: dict[str, ScriptSpec] = {}
+    for scr in project.scripts:
+        target = resolve_project_script_path(root, scr.path)
+        key = os.path.normcase(str(target))
+        previous = seen.get(key)
+        if previous is not None:
+            raise ValueError(
+                f"重复的脚本路径: {scr.path}（与 {previous.path} 大小写不敏感冲突）"
+            )
+        seen[key] = scr
+        if target.exists() and not target.is_file():
+            raise ValueError(f"脚本目标不是常规文件: {scr.path}")
+        targets.append((scr, target))
+    return targets
+
+
+def _selected_script_ids(
+    project: ProjectSpec,
+    only_script_ids: Iterable[str] | None,
+    write_scripts: bool,
+) -> set[str] | None:
+    """Which scripts this save writes: ``None`` = all, ``set()`` = none."""
+    if only_script_ids is None:
+        return None if write_scripts else set()
+    if isinstance(only_script_ids, (str, bytes)):
+        raise ValueError("only_script_ids 必须是脚本 ID 的可迭代对象（不能是字符串）")
+    requested = {str(item).strip() for item in only_script_ids if str(item).strip()}
+    known = {scr.id for scr in project.scripts}
+    unknown = sorted(requested - known)
+    if unknown:
+        raise ValueError(f"only_script_ids 包含未在工程中声明的脚本: {unknown}")
+    return requested
+
+
+def _plan_script_removals(
+    project_dir: Path | str, delete_script_paths: Iterable[str] | None
+) -> list[Path]:
+    """Resolve every path scheduled for deletion through the same ``scripts/`` guard."""
+    if not delete_script_paths:
+        return []
+    if isinstance(delete_script_paths, (str, bytes)):
+        raise ValueError("delete_script_paths 必须是相对路径的可迭代对象（不能是字符串）")
+    root = Path(project_dir).resolve()
+    planned: list[Path] = []
+    seen: set[str] = set()
+    for raw in delete_script_paths:
+        target = resolve_project_script_path(root, str(raw))
+        key = os.path.normcase(str(target))
+        if key in seen:
+            continue
+        seen.add(key)
+        if target.exists() and not target.is_file():
+            raise ValueError(f"待删除的脚本目标不是常规文件: {raw}")
+        planned.append(target)
+    return planned
 
 
 @dataclass
@@ -549,21 +657,47 @@ def save_project(
     project_dir: Path | str,
     *,
     write_scripts: bool = True,
+    only_script_ids: Iterable[str] | None = None,
+    delete_script_paths: Iterable[str] | None = None,
 ) -> Path:
-    """Atomically save project.json (and optionally relative script files) under project_dir."""
+    """Atomically save project.json (and optionally relative script files) under project_dir.
+
+    ``write_scripts=True`` (default) rewrites **every** declared script file, exactly like
+    before.  ``write_scripts=False`` writes only ``project.json``.
+
+    Incremental commit (MCP / Designer edits):
+
+    * ``only_script_ids=<ids>`` stages and ``os.replace``s *only* ``project.json`` plus the
+      scripts with those ids.  Every other ``scripts/*.py`` keeps its exact bytes — including
+      CRLF/LF line endings — because it is never opened for writing, so an agent patch of
+      one script can never rewrite (or silently reformat) its siblings.
+    * ``delete_script_paths=<rel paths>`` removes those script files *after* a successful
+      commit (an orphan file is harmless; a half-written project is not).
+
+    Safety:
+
+    * every script path of the **entire candidate project** is validated up front by
+      :func:`plan_script_targets` (relative, ``.py``, strictly inside ``scripts/``, no
+      symlink/junction escape, case-insensitive dedupe), so one bad path aborts the save
+      before a single byte is staged;
+    * if any ``os.replace`` fails, every already-replaced file is rolled back from its
+      backup; **if a rollback itself fails the backup file is deliberately kept on disk**
+      and its path is reported in the raised error, so data is never deleted.
+    """
     root = Path(project_dir).resolve()
-    script_targets: list[tuple[ScriptSpec, Path]] = []
-    if write_scripts:
-        seen_targets: set[str] = set()
-        for scr in project.scripts:
-            target = _resolve_script_path(root, scr.path)
-            target_key = os.path.normcase(str(target))
-            if target_key in seen_targets:
-                raise ValueError(f"重复的脚本路径: {scr.path}")
-            seen_targets.add(target_key)
-            if target.exists() and not target.is_file():
-                raise ValueError(f"脚本目标不是常规文件: {scr.path}")
-            script_targets.append((scr, target))
+    # Validate the whole candidate project before staging anything (fail fast, no writes).
+    all_targets = plan_script_targets(project, root)
+    selected = _selected_script_ids(project, only_script_ids, write_scripts)
+    script_targets = [
+        (scr, target)
+        for scr, target in all_targets
+        if selected is None or scr.id in selected
+    ]
+    removals = _plan_script_removals(root, delete_script_paths)
+    write_keys = {os.path.normcase(str(target)) for _scr, target in script_targets}
+    for removal in removals:
+        if os.path.normcase(str(removal)) in write_keys:
+            raise ValueError(f"同一脚本路径不能同时写入与删除: {removal.name}")
 
     manifest_path = root / "project.json"
     if manifest_path.exists() and not manifest_path.is_file():
@@ -572,7 +706,8 @@ def save_project(
     root.mkdir(parents=True, exist_ok=True)
     token = uuid4().hex
     staged: list[tuple[Path, Path]] = []
-    backups: list[tuple[Path, Path | None]] = []
+    records: list[tuple[Path, Path | None]] = []
+    preserved: set[str] = set()
     payload = json.dumps(project.to_manifest_dict(), ensure_ascii=False, indent=2)
 
     try:
@@ -591,26 +726,47 @@ def save_project(
             if target.exists():
                 backup = target.with_name(f".{target.name}.{token}.bak")
                 os.replace(target, backup)
+            # Recorded *before* the replace so a failed replace still restores the backup.
+            records.append((target, backup))
+            os.replace(tmp_path, target)
+    except BaseException as exc:
+        failures: list[str] = []
+        for target, backup in reversed(records):
             try:
-                os.replace(tmp_path, target)
-            except Exception:
-                if backup is not None:
+                if backup is None:
+                    target.unlink(missing_ok=True)
+                elif backup.exists():
                     os.replace(backup, target)
-                raise
-            backups.append((target, backup))
-    except Exception:
-        for target, backup in reversed(backups):
-            if backup is None:
-                target.unlink(missing_ok=True)
-            elif backup.exists():
-                os.replace(backup, target)
+            except Exception as restore_exc:  # noqa: BLE001 - every restore failure matters
+                if backup is not None:
+                    # Never delete evidence: the only copy of the previous bytes lives here.
+                    preserved.add(str(backup))
+                failures.append(
+                    f"恢复 {target.name} 失败（备份 {backup if backup is not None else '<无>'}）: "
+                    f"{type(restore_exc).__name__}: {restore_exc}"
+                )
+        if failures:
+            kept = ", ".join(sorted(preserved)) if preserved else "（无备份可保留）"
+            raise RuntimeError(
+                f"保存工程失败且回滚不完整：{'；'.join(failures)}。已保留备份文件: {kept}"
+            ) from exc
         raise
     finally:
         for tmp_path, _target in staged:
             tmp_path.unlink(missing_ok=True)
-        for _target, backup in backups:
-            if backup is not None:
+        for _target, backup in records:
+            if backup is not None and str(backup) not in preserved:
                 backup.unlink(missing_ok=True)
+
+    for removal in removals:
+        try:
+            removal.unlink()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise OSError(
+                f"工程已提交，但删除脚本文件失败（已成为无主文件）: {removal}: {exc}"
+            ) from exc
 
     return manifest_path
 

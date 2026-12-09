@@ -15,12 +15,18 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import dataclass, field
 from enum import Enum
+import ast
 import threading
 import time
 from typing import Any
 from uuid import uuid4
 
-from ir_test_designer.core.conditions import ConditionGroup, eval_condition_expr, eval_condition_group
+from ir_test_designer.core.conditions import (
+    ConditionGroup,
+    eval_condition_expr,
+    eval_condition_group,
+    validate_condition_expr,
+)
 from ir_test_designer.core.modules import ModuleRegistry, create_default_registry
 from ir_test_designer.core.project import FlowNodeSpec, FlowSpec, ProjectSpec
 from ir_test_designer.core.validation import validate_project
@@ -46,6 +52,79 @@ PARALLEL_MAX_WORKERS_CAP = 8
 
 #: Branch aliases understood by ``flow.gateway`` / ``flow.branch`` children.
 BRANCH_SLOT_MODULES = ("flow.branch.then", "flow.branch.else")
+
+#: Python literal names that never denote a user variable inside a condition expression.
+_CONDITION_LITERAL_NAMES: frozenset[str] = frozenset({"True", "False", "None"})
+
+#: Comparison operators accepted inside a structured ``ConditionGroup``.
+_CONDITION_GROUP_OPS: tuple[str, ...] = ("==", "!=", "<", "<=", ">", ">=", "in", "contains")
+
+
+def _var_ref_name(value: Any) -> str:
+    """Resolve one condition operand into a variable name (``""`` for literals)."""
+    text = str(value if value is not None else "").strip()
+    if text.startswith("${") and text.endswith("}"):
+        text = text[2:-1].strip()
+    return text if text.isidentifier() and text not in _CONDITION_LITERAL_NAMES else ""
+
+
+def gate_condition_var_names(raw: Any) -> list[str]:
+    """Variable names read by a ``flow.manual_gate`` ``only_when`` condition.
+
+    Accepts the two shipped condition shapes: an AST-whitelisted string expression (names
+    from ``ast.Name``, Python ``True``/``False``/``None`` excluded) and a structured
+    ``ConditionGroup`` mapping (``left`` / ``field`` / ``var`` operands plus ``${var}``
+    right-hand references). ``None`` / empty text carries no condition and yields ``[]``.
+
+    Raises:
+        ValueError: empty structured group, invalid syntax, or unsupported type. An empty
+            group would evaluate to ``True``, so it is always rejected here.
+    """
+    if raw is None:
+        return []
+    names: list[str] = []
+
+    def _add(name: str) -> None:
+        if name and name not in names:
+            names.append(name)
+
+    if isinstance(raw, dict):
+        group = ConditionGroup.from_dict(raw)
+        if not group.items:
+            raise ValueError("人工判定 only_when 结构化条件不能为空（空条件组会恒为真）")
+        for item in group.items:
+            if item.op not in _CONDITION_GROUP_OPS:
+                raise ValueError(f"不支持的比较运算符: {item.op}")
+        for item in raw.get("items") or []:
+            if not isinstance(item, dict):
+                continue
+            for key in ("left", "field", "var"):
+                _add(_var_ref_name(item.get(key)))
+            right = item.get("right")
+            if isinstance(right, str) and right.strip().startswith("${"):
+                _add(_var_ref_name(right))
+        return names
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return []
+        err = validate_condition_expr(text)
+        if err is not None:
+            raise ValueError(err)
+        for node in ast.walk(ast.parse(text, mode="eval")):
+            if isinstance(node, ast.Name) and node.id not in _CONDITION_LITERAL_NAMES:
+                _add(node.id)
+        return names
+    raise ValueError(f"人工判定 only_when 类型必须为字符串或结构化条件组，实际为 {type(raw).__name__}")
+
+
+def gate_condition_is_empty(raw: Any) -> bool:
+    """``True`` when ``only_when`` means "wait on every attempt" (no condition)."""
+    if raw is None:
+        return True
+    if isinstance(raw, str):
+        return not raw.strip()
+    return False
 
 
 def format_start_time() -> str:
@@ -256,6 +335,16 @@ class RunnerEngine:
     ) -> tuple[bool, str, dict[str, Any], str]:
         """Run the judgment children, then wait for the operator decision.
 
+        Per-attempt order is strict and non-negotiable:
+
+        1. snapshot ``ctx.vars`` / ``ctx.trace`` and run ``node.children``;
+        2. a stop request wins over everything else (``CANCELLED``, ``triggered=False``);
+        3. a failed child always fails the node (never bypassed by ``only_when``);
+        4. a non-empty ``only_when`` must reference variables that exist **and** were
+           produced by this very attempt (a ``retry`` may not reuse a stale KPI);
+        5. ``only_when`` false ⇒ ``auto_bypass`` without waiting;
+        6. otherwise wait for ``pass`` / ``retry`` / ``skip`` / ``fail`` / ``cancel``.
+
         Returns ``(raw_ok, error, outputs, status_override)``. Only "skip" and "cancel"
         need a status override; pass/fail flow through the normal success mapping so the
         node's ``result`` mode keeps working like any other node.
@@ -264,22 +353,43 @@ class RunnerEngine:
         timeout_s = max(0.0, float(params.get("timeout_s", 10.0)))
         max_retries = max(0, int(params.get("max_retries", 5)))
         allow_auto_pass = bool(params.get("allow_auto_pass", True))
-        cancelled_outputs = {"decision": "cancel", "attempts": 0, "passed": False}
+        raw_only_when = params.get("only_when")
+        # Config errors (bad syntax / empty group / wrong type) fail the node up front,
+        # before any measurement child runs.
+        condition_names = gate_condition_var_names(raw_only_when)
+        only_when_active = not gate_condition_is_empty(raw_only_when)
+        cancelled_outputs = {"decision": "cancel", "attempts": 0, "passed": False, "triggered": False}
         attempt = 0
         while True:
             attempt += 1
             if ctx.is_stopped():
                 return True, "", dict(cancelled_outputs, attempts=attempt), "CANCELLED"
+            vars_before = ctx.snapshot_vars()
+            trace_len_before = self._trace_len(ctx)
             child_fail, child_err = self._exec_node_list(node.children, project, ctx, subflow_stack)
             if ctx.is_stopped():
                 return True, "", dict(cancelled_outputs, attempts=attempt), "CANCELLED"
             if child_fail:
                 return (
                     False,
-                    child_err or "人工判定前的子步骤失败",
-                    {"decision": "fail", "attempts": attempt, "passed": False},
+                    child_err or "人工判定子节点执行失败",
+                    {"decision": "child_failed", "attempts": attempt, "passed": False, "triggered": False},
                     "",
                 )
+            if only_when_active:
+                if condition_names:
+                    produced = self._attempt_produced_vars(ctx, trace_len_before, vars_before)
+                    self._assert_fresh_condition_vars(
+                        ctx, condition_names, produced, has_children=bool(node.children)
+                    )
+                if not self._eval_condition(raw_only_when, ctx):
+                    ctx.log(f"人工判定 {node.name} 条件未触发，自动放行")
+                    return (
+                        True,
+                        "",
+                        {"decision": "auto_bypass", "attempts": attempt, "passed": True, "triggered": False},
+                        "",
+                    )
             decision = ctx.manual_gate.wait_for_decision(
                 node.id,
                 prompt,
@@ -293,6 +403,7 @@ class RunnerEngine:
                 "decision": decision,
                 "attempts": attempt,
                 "passed": decision in ("pass", "skip"),
+                "triggered": True,
             }
             if decision == "retry":
                 if attempt > max_retries:
@@ -306,6 +417,62 @@ class RunnerEngine:
                 return False, "人工判定失败", outputs, ""
             ctx.request_cancel()
             return True, "", outputs, "CANCELLED"
+
+    @staticmethod
+    def _trace_len(ctx: RunContext) -> int:
+        """Thread-safe ``len(ctx.trace)`` marker used to bound one attempt."""
+        with ctx.lock:
+            return len(ctx.trace)
+
+    @staticmethod
+    def _attempt_produced_vars(
+        ctx: RunContext,
+        trace_len_before: int,
+        vars_before: dict[str, Any],
+    ) -> set[str]:
+        """Variable keys produced/updated by the children of *this* attempt only.
+
+        Two independent signals are merged so a re-published identical value still counts:
+        the ``outputs`` of every trace entry appended since ``trace_len_before``, and every
+        key newly added to / changed in ``ctx.vars`` since ``vars_before``.
+        """
+        with ctx.lock:
+            new_items = list(ctx.trace[max(0, trace_len_before) :])
+            vars_after = dict(ctx.vars)
+        produced: set[str] = set()
+        for item in new_items:
+            produced.update(str(key) for key in item.outputs)
+        for key, value in vars_after.items():
+            name = str(key)
+            if name in produced:
+                continue
+            if name not in vars_before:
+                produced.add(name)
+                continue
+            try:
+                changed = bool(vars_before[name] != value)
+            except Exception:  # noqa: BLE001 - 不可比较的值（如 ndarray）保守视为已更新
+                changed = True
+            if changed:
+                produced.add(name)
+        return produced
+
+    @staticmethod
+    def _assert_fresh_condition_vars(
+        ctx: RunContext,
+        names: list[str],
+        produced: set[str],
+        *,
+        has_children: bool,
+    ) -> None:
+        """Fail loudly instead of letting a missing/stale variable evaluate to ``False``."""
+        with ctx.lock:
+            present = {str(key) for key in ctx.vars}
+        for name in names:
+            if name not in present:
+                raise RuntimeError(f"人工判定条件变量 {name} 不存在，禁止静默放行")
+            if has_children and name not in produced:
+                raise RuntimeError(f"人工判定条件变量 {name} 未在本轮测量中产出")
 
     def _run_children_ok(
         self,

@@ -21,6 +21,10 @@
   - 无 Qt 状态机 `RunnerEngine`（支持顺序、循环、`flow.exit_loop`、结构化条件分支、`flow.gateway` 多路网关、`flow.parallel` 受约束并发分支、子流程、人工判定门 `flow.manual_gate`、同进程脚本、系统职能变量 `$start_time/$elapsed_s/$step_name/$step_ok`、按源序执行可达的 `always` 取消清理、取消后输出回滚、迟到回调拦截及终结上下文拒绝复用）与 `--headless` CLI；
   - 零 Qt `DebugController`（节点断点与逐分支单步门控）+ Runner `ProcessDebugDlg`（`F9` / 顶栏菜单入口）、零 Qt `TagBus` 与声明式控件联动（`props.linkage`）、事件驱动后台多通道遥测（`props.telemetry_action`）、原生 `QPainter` 高帧率曲线控件（`LiveCurveCanvas`）与输入提交触发（`props.on_commit`）；
   - 零 Qt 通用探测器 Profile 与 CC 协议指令层（`detector_profile.py`，统一适配 `default 0x50/0x51` 与 S10 等 `fields` 跨段位域 `0x52` 配置，提供 `detector.set_integration_time` / `set_gpol` / `set_timing` / `set_config_field` / `send_raw_cmd` 与强制供电联锁，以及只读 MCP `inspect_detector_profile`）。
+- **P3 增量（JIT 脚本交付 / 条件人工门 / FPA 产测 2.0 样板）**：
+  - **MCP 原子脚本交付**：`edit_ws_project` 补齐 `upsert_script` / `delete_script` / `add_flow` / `update_flow`，与增量原子保存（只替换本次变更脚本 + `project.json`、脚本路径越界/大小写碰撞/无主文件覆盖拒绝、失败回滚保留备份）在同一把 `project_write_lock` 内完成；`test_ws_script` 支持「未落盘候选源码 / 已落盘工程脚本」两种模式的子进程契约验通（`-I -B -X utf8`、UTF-8 stdin、`QT_QPA_PLATFORM=offscreen`、独立临时 cwd、超时强杀），**它是受信候选代码的功能回归工具，不是 OS 级安全沙箱**。
+  - **严格条件人工门**：`flow.manual_gate` 新增 `only_when` 与 `triggered` 输出；每轮先跑判定子节点，停请求 → 子节点失败 → 条件变量必须由本轮新产出 → 严格求值，条件不成立时 `auto_bypass` 不阻塞，成立才弹窗（`allow_auto_pass=false` 时只接受人工决策）。
+  - **`examples/ws1000-fpa-production-v2` 样板工程**（3 页签、1008 px 栅格、`validate_ws_project` 零错误零告警）：5 个自包含零 Qt 脚本——`append_scan_point.py`（循环累加扫描点）、`cmax_knee.py`（1:1 对齐 `ProductionPointSelection.cpp::findProductionCmaxTurningPoint` 的二阶差分最小值选点 + 半阱/推荐帧频投影）、`gpol3_select.py`（1:1 对齐 `findProductionGpol3` 的平滑主下降段 10% 前缘回溯）、`save_tiff.py`（纯 `struct`+NumPy 未压缩单页小端 TIFF，uint16 均值 / float32 RMS，原子落盘且拒绝 `..` 逃逸）、`export_html_report.py`（单文件离线 HTML + 内嵌 SVG 折线 + JSONC 测试信息，零外链零脚本）。**边界**：仿真采集不建模探测器对积分时间/GPOL 的响应，故仿真下 GPOL3 会如实返回「缺少明显的主下降段」；本样板尚未在实机验收，实机选点/半阱/报告必须走人工门禁（室温条件门 → 扫描判定 → 报告复核），不得把仿真结果当作实机测量。
 
 ## 3. 当前阶段限制（未实现范围）
 
