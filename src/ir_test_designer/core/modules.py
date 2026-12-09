@@ -277,8 +277,8 @@ def create_default_registry() -> ModuleRegistry:
             module_id="flow.subflow",
             name="子流程",
             category="控制流",
-            description="调用工程内另一个子流程（递归调用被静态校验拦截）",
-            is_container=True,
+            description="调用工程内另一个子流程（直接自递归由静态校验拦截，间接递归在运行期拦截）",
+            is_container=False,
             allow_manual=False,
             params=(
                 ParamDef("subflow_id", "str", "", description="子流程 ID"),

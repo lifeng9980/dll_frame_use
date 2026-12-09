@@ -34,6 +34,8 @@ Guarantees
 """
 from __future__ import annotations
 
+from collections import deque
+
 import threading
 from typing import Any, Callable
 
@@ -125,9 +127,11 @@ class DebugController:
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
-        #: Permit for exactly one blocked step (cleared at every pause entry).
-        self._step_event = threading.Event()
-        #: Set while the worker is parked on a pause (lets tests await the pause).
+        #: Per-branch FIFO pause waiters: (wait_event, flow_id, node_id, node_name, reason).
+        #: Using one Event per parked thread guarantees ``step_next()`` releases *exactly one*
+        #: branch even under ``flow.parallel``.
+        self._waiters: deque[tuple[threading.Event, str, str, str, str]] = deque()
+        #: Set while at least one worker is parked on a pause (lets tests await the pause).
         self._paused_event = threading.Event()
         self._breakpoints: set[str] = set()
         self._single_step = False
@@ -345,14 +349,14 @@ class DebugController:
         if not should_pause:
             return True
 
+        wait_ev = threading.Event()
+        waiter = (wait_ev, flow_key, node_key, node_label, reason)
         with self._lock:
             if self._cancelled:
                 return False
+            self._waiters.append(waiter)
             self._paused = True
-            self._pause_reason = reason
-            # Clear before announcing the pause: a stale permit must never skip the next
-            # pause, while a click arriving after this point is guaranteed to be kept.
-            self._step_event.clear()
+            self._pause_reason = self._waiters[0][4]
             self._paused_event.set()
 
         self._emit(
@@ -367,13 +371,22 @@ class DebugController:
             },
         )
 
-        # Park the worker until the operator steps, continues or cancels.
-        self._step_event.wait()
+        # Park only this branch until step_next(), continue_run(), cancel(), or reset().
+        wait_ev.wait()
 
         with self._lock:
-            self._paused = False
-            self._pause_reason = ""
-            self._paused_event.clear()
+            try:
+                self._waiters.remove(waiter)
+            except ValueError:
+                pass
+            if self._waiters:
+                self._paused = True
+                self._pause_reason = self._waiters[0][4]
+                self._paused_event.set()
+            else:
+                self._paused = False
+                self._pause_reason = ""
+                self._paused_event.clear()
             cancelled = self._cancelled
 
         self._emit(
@@ -438,42 +451,48 @@ class DebugController:
     def step_next(self) -> bool:
         """Release exactly one blocked step (single-step mode stays as it is)."""
         with self._lock:
-            released = self._paused
-            if released:
-                # The pause is consumed right away, so ``wait_until_paused`` waits for the
-                # *next* pause instead of returning the one being released.
+            if not self._waiters:
+                return False
+            wait_ev, _fid, _nid, _nname, _reason = self._waiters.popleft()
+            if self._waiters:
+                self._paused = True
+                self._pause_reason = self._waiters[0][4]
+                self._paused_event.set()
+            else:
                 self._paused = False
                 self._pause_reason = ""
                 self._paused_event.clear()
-            self._step_event.set()
-            return released
+            wait_ev.set()
+            return True
 
     def continue_run(self) -> bool:
-        """Disable single-step mode and release the worker (breakpoints stay armed)."""
+        """Disable single-step mode and release all parked workers (breakpoints stay armed)."""
         with self._lock:
-            released = self._paused
             self._single_step = False
-            if released:
-                self._paused = False
-                self._pause_reason = ""
-                self._paused_event.clear()
-            self._step_event.set()
-            return released
-
-    def cancel(self) -> None:
-        """Abort the run and always release a blocked worker (never deadlocks)."""
-        with self._lock:
-            self._cancelled = True
+            released = bool(self._waiters)
+            while self._waiters:
+                self._waiters.popleft()[0].set()
             self._paused = False
             self._pause_reason = ""
             self._paused_event.clear()
-            self._step_event.set()
+            return released
+
+    def cancel(self) -> None:
+        """Abort the run and always release every blocked worker (never deadlocks)."""
+        with self._lock:
+            self._cancelled = True
+            while self._waiters:
+                self._waiters.popleft()[0].set()
+            self._paused = False
+            self._pause_reason = ""
+            self._paused_event.clear()
 
     def reset(self) -> None:
         """Prepare a fresh run: clear cancelled/paused state, keep breakpoints + stepping."""
         with self._lock:
-            was_paused = self._paused
             self._cancelled = False
+            while self._waiters:
+                self._waiters.popleft()[0].set()
             self._paused = False
             self._pause_reason = ""
             self._paused_event.clear()
@@ -481,10 +500,6 @@ class DebugController:
             self._current_node_id = ""
             self._current_node_name = ""
             self._current_vars = {}
-            if was_paused:  # release any worker that is still parked on the old pause
-                self._step_event.set()
-            else:
-                self._step_event.clear()
 
     # ------------------------------------------------------------------ waiting helpers
     def wait_until_paused(self, timeout_s: float | None = None) -> bool:

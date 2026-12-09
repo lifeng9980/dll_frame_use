@@ -16,18 +16,19 @@
 - **P2 原生 PySide6 Designer**：
   - 四区工作台（工程导航/可拖拽控件框、多页 Tab 画布、8 方向手柄覆盖层与 6px 对齐引导线、`group_box` 容器嵌套、三段式流程编排、Python 脚本编辑器、工程配置、分组树形属性表 `<混合>` 多选编辑、底部问题双击跳转、`Ctrl+R` 弹出式预览）；
   - 全链路 `QUndoStack` 撤销/重做（`CMD_ID` 1001–1006，按 `(page_id, widget_id)` 跨页解析）。
-- **P3 `ir_test_runner` 无 Qt 模拟串行引擎（已落地）**：
+- **P3 `ir_test_runner` 无 Qt 模拟/实机执行引擎（已落地）**：
   - 不可变 `RunSnapshot`（冻结内存字节 + SHA-256 摘要校验）；
-  - 无 Qt 状态机 `RunnerEngine`（支持顺序、循环、结构化条件分支、子流程、同进程脚本、按源序执行可达的 `always` 取消清理、取消后输出回滚、迟到回调拦截及终结上下文拒绝复用）与 `--headless` CLI。
+  - 无 Qt 状态机 `RunnerEngine`（支持顺序、循环、`flow.exit_loop`、结构化条件分支、`flow.gateway` 多路网关、`flow.parallel` 受约束并发分支、子流程、人工判定门 `flow.manual_gate`、同进程脚本、系统职能变量 `$start_time/$elapsed_s/$step_name/$step_ok`、按源序执行可达的 `always` 取消清理、取消后输出回滚、迟到回调拦截及终结上下文拒绝复用）与 `--headless` CLI；
+  - 零 Qt `DebugController`（节点断点与逐分支单步门控）+ Runner `ProcessDebugDlg`（`F9` / 顶栏菜单入口）、零 Qt `TagBus` 与声明式控件联动（`props.linkage`）。
 
 ## 3. 当前阶段限制（未实现范围）
 
 1. **尚未接入 Python 脚本常驻隔离进程（P3 进阶待实施）**：
    - 当前 `script.python` 在主进程受控执行；独立隔离进程、超时强杀与崩溃隔离待接入。
-2. **尚未接入硬件、TCP 模拟器与实机联锁（P5 待实施）**：
-   - 当前 `ir_test_runner` 使用内置 6 类模拟节点处理器，尚未连接冻结 SDK（`IR_station` / `IR_analysis`）、TCP 协议模拟器、虚拟串口或设备 owner / 保电联锁。
-3. **尚未实现不可变发布包裁剪与并发/背压语义（P4 / P6 待实施）**：
-   - 尚未实现受约束并行组、写盘背压、不可变发布包导出及纯 Runner 物理裁剪。
+2. **并发分支硬件访问约束**：
+   - `flow.parallel` 为每条分支隔离 `prev_ok` / `$step_*` / 局部循环变量，但**不对底层硬件会话加独占序列化锁**；禁止在并发分支内同时操作同一串口/VISA/电源资源，必须遵守同一设备 owner 约束；`flow.exit_loop` 在并行子线程内为安全 no-op。
+3. **尚未实现不可变发布包裁剪与写盘背压（P6 待实施）**：
+   - 尚未实现写盘背压、不可变发布包导出及纯 Runner 物理裁剪。
 4. **不计划建设的范围**：
    - 不修改底层 SDK C ABI；不建设通用串口/网口协议帧编辑器、`.h` 结构体解析器或 MES 系统。
 

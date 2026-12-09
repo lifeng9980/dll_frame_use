@@ -22,7 +22,7 @@ except Exception:
     pass
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QSize, QThread, QTimer, Qt, Signal
-from PySide6.QtGui import QFontMetrics, QIcon
+from PySide6.QtGui import QFontMetrics, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -92,6 +92,7 @@ LINKAGE_KINDS: tuple[str, ...] = ("checkbox", "radio", "combo", "slider", "numbe
 #: Title-bar ``moreBtn`` menu texts, in WS-1000 order (§5.4).
 MORE_MENU_SELECT_PROJ = "工程选择…"
 MORE_MENU_DEBUG = "调试指令…"
+MORE_MENU_PROCESS_DEBUG = "流程调试…"
 MORE_MENU_THEME = "切换深色/浅色主题"
 MORE_MENU_VERSION = "版本信息"
 MORE_MENU_ABOUT = "关于…"
@@ -635,6 +636,8 @@ class WsRunnerWindow(QWidget):
         # Eagerly materialise the ``moreBtn`` actions so ``debug_action`` / ``theme_action`` /
         # ``about_action`` exist from construction (public API kept stable).
         self.more_menu = self._build_more_menu()
+        self.process_debug_shortcut = QShortcut(QKeySequence("F9"), self)
+        self.process_debug_shortcut.activated.connect(self.open_process_debug_dialog)
         self._apply_values(self._initial_values())
         self._apply_all_linkages()
         # Separate 12 ms PreciseTimer for live FX3 frames (50+ FPS) and 40 ms timer for scalar/DMM UI.
@@ -781,6 +784,9 @@ class WsRunnerWindow(QWidget):
         self.select_proj_action.triggered.connect(self.open_select_project_dialog)
         self.debug_action = menu.addAction(MORE_MENU_DEBUG)
         self.debug_action.triggered.connect(self.open_debug_dialog)
+        self.process_debug_action = menu.addAction(MORE_MENU_PROCESS_DEBUG)
+        self.process_debug_action.setToolTip("打开流程单步/断点调试器（快捷键 F9）")
+        self.process_debug_action.triggered.connect(self.open_process_debug_dialog)
         self.theme_action = menu.addAction(MORE_MENU_THEME)
         self.theme_action.setToolTip("当前：深色主题" if self._dark_theme else "当前：浅色主题")
         self.theme_action.triggered.connect(self.toggle_theme)
@@ -1119,6 +1125,9 @@ class WsRunnerWindow(QWidget):
             return
         by_id = {bound.spec.id: bound for bound in self.bound_widgets}
         for target_id, enabled in targets.items():
+            # Never allow a source widget to permanently lock itself out.
+            if str(target_id) == record.spec.id:
+                continue
             target = by_id.get(str(target_id))
             if target is not None:
                 target.widget.setEnabled(bool(enabled))

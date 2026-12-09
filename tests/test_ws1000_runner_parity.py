@@ -45,6 +45,7 @@ from ir_test_runner.ws_runner_dialogs import LoginDlg, SelectProjDlg
 from ir_test_runner.ws_runner_window import (
     MORE_MENU_ABOUT,
     MORE_MENU_DEBUG,
+    MORE_MENU_PROCESS_DEBUG,
     MORE_MENU_SELECT_PROJ,
     MORE_MENU_THEME,
     MORE_MENU_VERSION,
@@ -496,6 +497,7 @@ def test_more_menu_follows_ws1000_order(window: WsRunnerWindow) -> None:
     assert [action.text() for action in menu.actions()] == [
         MORE_MENU_SELECT_PROJ,
         MORE_MENU_DEBUG,
+    MORE_MENU_PROCESS_DEBUG,
         MORE_MENU_THEME,
         MORE_MENU_VERSION,
         MORE_MENU_ABOUT,

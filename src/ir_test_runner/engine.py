@@ -406,13 +406,29 @@ class RunnerEngine:
             requested = PARALLEL_DEFAULT_WORKERS
         max_workers = min(PARALLEL_MAX_WORKERS_CAP, max(1, requested), max(1, len(children)))
         prev_ok_before = ctx.prev_ok
+        base_vars = ctx.snapshot_vars()
+        branch_contexts: list[RunContext] = []
         results: list[tuple[bool, str]] = []
         pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="ws-parallel")
         try:
-            futures = [
-                pool.submit(self._exec_parallel_child, child, project, ctx, set(subflow_stack))
-                for child in children
-            ]
+            futures = []
+            for child in children:
+                # Per-branch isolated RunContext: shares stop_event, lock, trace & logs
+                # with parent, while isolating prev_ok, $step_*, and branch-local loop vars.
+                branch_ctx = RunContext(
+                    initial_vars=deepcopy(base_vars),
+                    run_id=ctx.run_id,
+                )
+                branch_ctx._lock = ctx._lock
+                branch_ctx._cancel_event = ctx._cancel_event
+                branch_ctx.manual_gate = ctx.manual_gate
+                branch_ctx.trace = ctx.trace
+                branch_ctx.logs = ctx.logs
+                branch_ctx.prev_ok = prev_ok_before
+                branch_contexts.append(branch_ctx)
+                futures.append(
+                    pool.submit(self._exec_parallel_child, child, project, branch_ctx, set(subflow_stack))
+                )
             for future in futures:
                 try:
                     failed, err = future.result()
@@ -423,6 +439,19 @@ class RunnerEngine:
                     results.append((False, str(exc) or exc.__class__.__name__))
         finally:
             pool.shutdown(wait=True)
+
+        # Deterministic fan-in merge in document order: only merge user vars written/changed
+        # by each branch (system vars like $step_name/$step_ok remain owned by the parent).
+        merged_delta: dict[str, Any] = {}
+        for branch_ctx in branch_contexts:
+            branch_vars = branch_ctx.snapshot_vars()
+            for key, value in branch_vars.items():
+                if key.startswith("$"):
+                    continue
+                if key not in base_vars or base_vars[key] != value:
+                    merged_delta[key] = value
+        if merged_delta:
+            ctx.update_vars(merged_delta)
 
         failures = [(index, err) for index, (ok, err) in enumerate(results) if not ok]
         outputs.update(
