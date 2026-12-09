@@ -2137,6 +2137,11 @@ class DirectHardwareSession:
                 )
         if self._hardware_dll() is None:
             config.setdefault("sdk_prefix", self._sdk_prefix())
+        # Runtime CC writes target an already-booted detector; cold-boot delays
+        # (e.g. station ``boot_wait_ms=4000`` + default ``serial_settle_ms=1000``)
+        # belong to ``detector.init`` only, not live ``set_integration_time`` clicks.
+        config["boot_wait_ms"] = 0
+        config["serial_settle_ms"] = _as_int(config.get("cc_settle_ms"), 0)
         return config
 
     def _detector_cc_send(
