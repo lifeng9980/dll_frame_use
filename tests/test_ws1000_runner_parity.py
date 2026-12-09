@@ -14,8 +14,10 @@ Covers ``tmp/ws1000-ui-blueprint.md`` §5.1–§5.4 for the operator runner:
 """
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
+import re
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -24,8 +26,18 @@ from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
 from PySide6.QtGui import QEnterEvent, QFontMetrics, QMouseEvent
 from PySide6.QtWidgets import QApplication, QPushButton
 
-from ir_test_designer.core.project import load_project
+from ir_test_designer.core.project import (
+    PageSpec,
+    ParamSpec,
+    ProjectSpec,
+    ResourceSpec,
+    WidgetSpec,
+    load_project,
+)
 from ir_test_designer.gui.ws_theme import ws_icon
+from ir_test_runner import ws_runner_dialogs as ws_runner_dialogs_module
+from ir_test_runner.context import RunContext
+from ir_test_runner.engine import RunReport, RunnerState
 from ir_test_runner.ws_runner_dialogs import LoginDlg, SelectProjDlg
 from ir_test_runner.ws_runner_window import (
     MORE_MENU_ABOUT,
@@ -55,6 +67,125 @@ LONG_VISA_ERROR = (
     "请检查通讯链路、波特率、终端电阻、供电与联锁状态后重试，"
     "或切换到离线仿真模式确认工程逻辑。"
 )
+
+#: Project resource shared by the A/B switch tests (same id, different station role).
+PARITY_RESOURCE_ID = "res_detector_power"
+
+
+def _write_parity_station(tmp_path: Path) -> Path:
+    """Station profile where only the ``power`` section pins the cooler channel."""
+    path = tmp_path / "station.local.json"
+    path.write_text(
+        json.dumps(
+            {
+                "station_id": "runner-parity",
+                "devices": {"dp100_main": {"kind": "dp100", "connection": {}}},
+                "roles": {
+                    "detector_power": {
+                        "device_id": "dp100_main",
+                        "params": {"channel": 1},
+                    },
+                    # Deliberately no channel here: the channel comes from power.cooler.
+                    "cooler_power": {"device_id": "dp100_main", "params": {}},
+                },
+                "power": {
+                    "detector": {"channel": 1},
+                    "cooler": {"channel": 2},
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+def _mean_dn_page(page_id: str, title: str) -> PageSpec:
+    return PageSpec(
+        id=page_id,
+        title=title,
+        widgets=[
+            WidgetSpec(
+                id="w_mean_dn",
+                kind="kpi",
+                title="mean_dn",
+                x=24,
+                y=24,
+                w=200,
+                h=80,
+                bind={"source": "mean_dn"},
+            )
+        ],
+    )
+
+
+def _parity_project(
+    name: str,
+    *,
+    role: str,
+    mean_dn_default: float,
+    page: PageSpec | None = None,
+) -> ProjectSpec:
+    return ProjectSpec(
+        project_id=f"proj_{name}",
+        name=name,
+        resources=[
+            ResourceSpec(
+                id=PARITY_RESOURCE_ID,
+                name="探测器电源",
+                kind="power_supply",
+                role=role,
+            )
+        ],
+        parameters=[ParamSpec(id="prm_mean_dn", name="mean_dn", default=mean_dn_default)],
+        pages=[page or _mean_dn_page(f"page_{name}", f"{name}页面")],
+    )
+
+
+def _malformed_project() -> ProjectSpec:
+    """A project whose page cannot be built (``int("abc")`` in ``number_input``)."""
+    return ProjectSpec(
+        project_id="proj_broken",
+        name="损坏工程",
+        pages=[
+            PageSpec(
+                id="page_broken",
+                title="损坏页面",
+                widgets=[
+                    WidgetSpec(
+                        id="w_broken",
+                        kind="number_input",
+                        title="非法数值",
+                        x=24,
+                        y=24,
+                        w=160,
+                        h=44,
+                        props={"min_val": "abc", "max_val": 10},
+                    )
+                ],
+            )
+        ],
+    )
+
+
+def _resolved_power_channel(session) -> int:
+    """Resolve the physical power channel the session uses for the shared resource."""
+    outputs = session.power_set_output(
+        RunContext(), {"resource_id": PARITY_RESOURCE_ID, "enabled": False}
+    )
+    return int(outputs["channel"])
+
+
+def _kpi_value(window: WsRunnerWindow) -> str:
+    record = next(record for record in window.bound_widgets if record.spec.kind == "kpi")
+    assert record.value_label is not None
+    return record.value_label.text()
+
+
+def _last_rule(qss: str, selector: str) -> str:
+    matches = re.findall(rf"(?m)^{re.escape(selector)}\s*\{{([^}}]*)\}}", qss)
+    assert matches, f"missing rule: {selector}"
+    return matches[-1]
 
 
 def _longer_than_status_budget(window: WsRunnerWindow) -> str:
@@ -301,6 +432,29 @@ def test_light_and_dark_themes_sync_every_runner_region(window: WsRunnerWindow) 
     assert window.theme_action.toolTip() == "当前：浅色主题"
 
 
+def test_runner_theme_has_a_single_source_and_dark_content_frame(window: WsRunnerWindow) -> None:
+    from ir_test_designer.gui.ws_theme import load_runner_qss
+
+    light = load_runner_theme(dark=False)
+    dark = load_runner_theme(dark=True)
+
+    # ``load_runner_theme`` is a thin alias: no second conflicting override layer.
+    assert light == load_runner_qss(dark=False)
+    assert dark == load_runner_qss(dark=True)
+
+    dark_frame = _last_rule(dark, "#contentFrame")
+    assert "#212228" in dark_frame
+    assert "#FFFFFF" not in dark_frame.upper(), "dark runner kept a white content frame"
+
+    light_frame = _last_rule(light, "#contentFrame")
+    assert "#FFFFFF" in light_frame
+
+    assert window.styleSheet() == light
+    assert window.toggle_theme() is True
+    assert window.styleSheet() == dark
+    window.toggle_theme()
+
+
 # --------------------------------------------------------------------------- §5.4 menu + dialogs
 
 
@@ -372,11 +526,163 @@ def test_login_dialog_validates_password(window: WsRunnerWindow) -> None:
     assert dialog.result() == 0
     assert dialog.hint_label.text() == "密码错误。"
 
+    # The password is compared verbatim: surrounding spaces are not silently trimmed.
+    dialog.password_edit.setText(" 1234 ")
+    dialog.accept()
+    assert dialog.result() == 0
+    assert dialog.hint_label.text() == "密码错误。"
+
     dialog.password_edit.setText("1234")
     dialog.accept()
     assert dialog.authenticated is True
     assert dialog.result() == 1
     dialog.close()
+
+
+# --------------------------------------------------------------------------- project switching
+
+
+def test_project_switch_isolates_channels_defaults_and_measurements(tmp_path: Path) -> None:
+    """A -> B must resolve B exactly like a standalone B and leak no A measurement."""
+    _app()
+    station = _write_parity_station(tmp_path)
+    project_a = _parity_project(
+        "工程A", role="detector_power", mean_dn_default=111.0, page=_mean_dn_page("a", "A页")
+    )
+    project_b = _parity_project(
+        "工程B", role="cooler_power", mean_dn_default=7.0, page=_mean_dn_page("b", "B页")
+    )
+
+    switched = WsRunnerWindow(project_a, station_path=station, simulation=True)
+    switched.show()
+    QApplication.processEvents()
+    try:
+        assert _resolved_power_channel(switched.session) == 1
+
+        # Project A measurement bait that must never survive the switch.
+        switched.session.runtime_vars["mean_dn"] = 99999.0
+        switched.last_report = RunReport(
+            run_id="run_a",
+            flow_id="flow_a",
+            state=RunnerState.COMPLETED,
+            trace=[],
+            vars={"mean_dn": 99999.0},
+        )
+        switched.last_reports.append(switched.last_report)
+        switched._apply_values(switched._initial_values())
+        assert _kpi_value(switched) == "99999"
+
+        assert switched.set_project(project_b) is True
+        QApplication.processEvents()
+        switched_channel = _resolved_power_channel(switched.session)
+
+        standalone = WsRunnerWindow(project_b, station_path=station, simulation=True)
+        standalone.show()
+        QApplication.processEvents()
+        try:
+            standalone_channel = _resolved_power_channel(standalone.session)
+            assert switched_channel == standalone_channel == 2
+            assert switched.session.resource_channels == standalone.session.resource_channels
+            assert switched.session.resource_roles == standalone.session.resource_roles
+
+            assert switched.project is project_b
+            assert switched.title_label.text() == project_b.name
+            assert _kpi_value(switched) == "7", "Project B default must win"
+            assert "99999" not in _kpi_value(switched), "Project A mean_dn leaked into B"
+            assert "mean_dn" not in switched.session.runtime_vars
+            assert switched.last_report is None
+            assert switched.last_reports == []
+        finally:
+            standalone.close()
+            QApplication.processEvents()
+    finally:
+        switched.close()
+        QApplication.processEvents()
+
+
+def test_failed_project_build_keeps_previous_project_and_widgets(tmp_path: Path) -> None:
+    """A malformed Project B must fail atomically: A's whole UI and state stay intact."""
+    _app()
+    station = _write_parity_station(tmp_path)
+    project_a = _parity_project("工程A", role="detector_power", mean_dn_default=111.0)
+    window = WsRunnerWindow(project_a, station_path=station, simulation=True)
+    window.show()
+    QApplication.processEvents()
+    try:
+        old_content = window._content
+        old_tabs = window.tab_widget
+        old_records = window.bound_widgets
+        old_mappings = dict(window.session.resource_channels)
+        old_title = window.windowTitle()
+        window.session.runtime_vars["mean_dn"] = 123.0
+
+        assert window.set_project(_malformed_project()) is False
+        QApplication.processEvents()
+
+        assert window.project is project_a
+        assert window.title_label.text() == project_a.name
+        assert window.windowTitle() == old_title
+        assert window._content is old_content
+        assert window._content.parent() is window.central_widget
+        assert window.tab_widget is old_tabs
+        assert window.bound_widgets is old_records
+        assert window.session.resource_channels == old_mappings
+        assert window.session.runtime_vars["mean_dn"] == 123.0
+        assert "工程加载失败" in window.status_label.toolTip()
+    finally:
+        window.close()
+        QApplication.processEvents()
+
+
+# --------------------------------------------------------------------------- project dialog paths
+
+
+def test_select_project_dialog_typed_path_wins_over_highlighted_row(window: WsRunnerWindow) -> None:
+    dialog = window.open_select_project_dialog()
+    assert isinstance(dialog, SelectProjDlg)
+    dialog.set_project_paths([FPA_PROJECT, BENCH_PROJECT])
+    assert dialog.project_list.currentRow() == 0
+
+    # Operator types another directory instead of using the highlighted row.
+    dialog.path_edit.setText(str(BENCH_PROJECT))
+    dialog.path_edit.textEdited.emit(str(BENCH_PROJECT))
+    assert dialog.project_list.currentRow() == -1
+    assert dialog.selected_project() == BENCH_PROJECT
+
+    dialog.accept()
+    QApplication.processEvents()
+    assert window.project_dir == BENCH_PROJECT
+    assert window.project.name == load_project(BENCH_PROJECT).name
+    dialog.close()
+
+
+def test_select_project_dialog_browse_selects_already_listed_row(
+    monkeypatch: pytest.MonkeyPatch, window: WsRunnerWindow
+) -> None:
+    dialog = SelectProjDlg(parent=window)
+    dialog.set_project_paths([BENCH_PROJECT, FPA_PROJECT])
+    monkeypatch.setattr(
+        ws_runner_dialogs_module.QFileDialog,
+        "getExistingDirectory",
+        staticmethod(lambda *args, **kwargs: str(BENCH_PROJECT)),
+    )
+
+    dialog._on_browse_clicked()
+
+    assert dialog.project_list.count() == 2, "an already listed directory must not be duplicated"
+    assert dialog.project_list.currentRow() == 0, "select the real row, not the last one"
+    assert dialog.selected_project() == BENCH_PROJECT
+    dialog.close()
+
+
+def test_max_button_icon_tracks_window_state(window: WsRunnerWindow) -> None:
+    window.showMaximized()
+    QApplication.processEvents()
+    assert window.max_btn.toolTip() == "还原"
+
+    window.showNormal()
+    QApplication.processEvents()
+    assert window.max_btn.toolTip() == "最大化"
 
 
 # --------------------------------------------------------------------------- API stability

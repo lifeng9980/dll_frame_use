@@ -31,9 +31,10 @@ from __future__ import annotations
 from contextlib import contextmanager
 from copy import deepcopy
 import hashlib
+import json
 import os
 from pathlib import Path
-from tempfile import TemporaryDirectory
+import tempfile
 import time
 import uuid
 from typing import Any, Iterable, Iterator
@@ -246,10 +247,41 @@ def _rect_overlaps(a: WidgetSpec, b: WidgetSpec) -> bool:
 
 
 # --------------------------------------------------------------------------- inspect
+def _read_project_snapshot(root: Path) -> tuple[str, ProjectSpec]:
+    """Return ``(revision, project)`` read from exactly one ``project.json`` snapshot.
+
+    Reading the bytes once means the reported revision hash and the returned model can
+    never describe two different manifest states, even if a writer replaces the file
+    between the hash and the parse.
+    """
+    manifest = root / "project.json"
+    if not manifest.is_file():
+        raise FileNotFoundError(f"未找到工程清单: {manifest}")
+    raw = manifest.read_bytes()
+    revision = hashlib.sha256(raw).hexdigest()
+    data = json.loads(raw.decode("utf-8-sig"))
+    return revision, ProjectSpec.from_dict(data, base_dir=root)
+
+
+def _locked_project_snapshot(root: Path) -> tuple[str, ProjectSpec]:
+    """Read the manifest snapshot under the shared project write lock.
+
+    Taking the same cross-process lock used by :func:`edit_ws_project` guarantees no
+    writer is mid-``os.replace`` while the snapshot is read.  Read-only project locations
+    (or a lock timeout) degrade to a plain snapshot read, which is still internally
+    consistent because it hashes and parses the same bytes.
+    """
+    try:
+        with _project_write_lock(root):
+            return _read_project_snapshot(root)
+    except OSError:
+        return _read_project_snapshot(root)
+
+
 def inspect_ws_project(project_dir: Path | str) -> dict[str, Any]:
     """Return a structured description of a project directory (never imports Qt)."""
     root = Path(project_dir).resolve()
-    project = load_project(root)
+    revision, project = _locked_project_snapshot(root)
     registry = create_runner_registry()
     dmm_variables = _dmm_variables(project)
     parameter_names = _parameter_names(project)
@@ -286,7 +318,7 @@ def inspect_ws_project(project_dir: Path | str) -> dict[str, Any]:
 
     return {
         "project_dir": str(root),
-        "revision": project_revision(root),
+        "revision": revision,
         "project_id": project.project_id,
         "name": project.name,
         "schema_version": project.schema_version,
@@ -344,7 +376,17 @@ def validate_ws_project(project_dir: Path | str) -> dict[str, Any]:
             "warnings": [],
             "summary": {"project_dir": str(root)},
         }
+    return _validate_project_model(project, root)
 
+
+def _validate_project_model(project: ProjectSpec, root: Path) -> dict[str, Any]:
+    """Validate an in-memory project model, resolving script paths against ``root``.
+
+    Splitting the model checks out of :func:`validate_ws_project` lets callers validate a
+    candidate project that is **not** on disk yet (``edit_ws_project``) while still
+    checking its scripts against the real project root, so editing a project that owns
+    external ``scripts/*.py`` files no longer requires copying those files to a temp dir.
+    """
     registry = create_runner_registry()
     issues = validate_project(project, registry)
     errors = [_format_issue(issue) for issue in issues if issue.severity == "error"]
@@ -352,6 +394,15 @@ def validate_ws_project(project_dir: Path | str) -> dict[str, Any]:
 
     flow_ids = {flow.id for flow in project.flows}
     declared_vars = _declared_variables(project)
+
+    resolved_root = Path(root).resolve()
+    for script in project.scripts:
+        rel = Path(script.path)
+        if rel.is_absolute() or ".." in rel.parts:
+            errors.append(f"[script] {script.id}: 脚本路径必须为工程内相对路径: {script.path}")
+            continue
+        if not (resolved_root / rel).is_file():
+            errors.append(f"[script] {script.id}: 工程内缺少脚本文件: {script.path}")
 
     for page in project.pages:
         siblings: dict[str, list[WidgetSpec]] = {}
@@ -515,12 +566,26 @@ def _paint_frame(window: Any, record: Any, frame: Any) -> bool:
     return False
 
 
-def _paint_sample_frames(window: Any, sample_frames: dict[str, Any] | None) -> list[str]:
-    """Paint ``sample_frames`` into matching ``plot2d`` widgets; return rendered widget ids."""
+def _paint_sample_frames(
+    window: Any,
+    sample_frames: dict[str, Any] | None,
+    page_index: int = 0,
+) -> list[str]:
+    """Paint ``sample_frames`` into the active page's ``plot2d`` widgets.
+
+    Matching is scoped to ``page_index`` so two pages that bind a ``plot2d`` to the same
+    source (e.g. ``live``) never steal each other's frame: widget ids are tried first,
+    then the page-scoped source candidates.  Returns the rendered widget ids.
+    """
     frames = {str(key): value for key, value in (sample_frames or {}).items()}
     if not frames:
         return []
-    records = [record for record in window.bound_widgets if record.spec.kind == "plot2d"]
+    records = [
+        record
+        for record in window.bound_widgets
+        if record.spec.kind == "plot2d"
+        and int(getattr(record, "page_index", page_index)) == int(page_index)
+    ]
     rendered: list[str] = []
     used: set[str] = set()
     for record in records:
@@ -674,7 +739,7 @@ def render_project_preview(
         window.session.runtime_vars.update(values)
         window._apply_values(window._initial_values())
 
-        rendered_plot2d = _paint_sample_frames(window, sample_frames)
+        rendered_plot2d = _paint_sample_frames(window, sample_frames, int(page_index))
         rendered_plot1d = _render_sample_curves(window)
 
         window.show()
@@ -766,11 +831,25 @@ def _declared_variables(project: ProjectSpec) -> set[str]:
     return declared
 
 
+def _project_lock_path(project_root: Path) -> Path:
+    """Return the machine-local lock file guarding one project directory.
+
+    The lock handle lives in the OS temp directory instead of inside the project folder
+    so that inspecting a project stays strictly read-only (it never creates
+    ``.project.lock`` next to ``project.json``) while every reader/writer of the same
+    resolved project path still serialises on the identical handle.
+    """
+    key = os.path.normcase(str(project_root.resolve())).encode("utf-8", "surrogatepass")
+    digest = hashlib.sha256(key).hexdigest()[:32]
+    lock_dir = Path(tempfile.gettempdir()) / "ws1000-project-locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    return lock_dir / f"{digest}.lock"
+
+
 @contextmanager
 def _project_write_lock(project_root: Path, timeout_s: float = 5.0) -> Iterator[None]:
     """Cross-process exclusive lock guarding project read-modify-write."""
-    lock_path = project_root / ".project.lock"
-    project_root.mkdir(parents=True, exist_ok=True)
+    lock_path = _project_lock_path(project_root)
     handle = open(lock_path, "a+b")
     locked = False
     deadline = time.monotonic() + max(0.2, float(timeout_s))
@@ -834,7 +913,7 @@ def edit_ws_project(
 
     root = Path(project_dir).resolve()
     with _project_write_lock(root):
-        current_rev = project_revision(root)
+        current_rev, project = _read_project_snapshot(root)
         if expected_revision is not None and str(expected_revision).strip():
             expected = str(expected_revision).strip()
             if current_rev != expected:
@@ -847,7 +926,6 @@ def edit_ws_project(
                     "reason": "工程在读取后已被其他写入方修改，请重新 inspect 后基于最新修订号重试",
                 }
 
-        project = load_project(root)
         candidate = deepcopy(project)
         applied: list[str] = []
 
@@ -922,10 +1000,9 @@ def edit_ws_project(
             else:
                 raise ValueError(f"不支持的操作类型: {kind}")
 
-        with TemporaryDirectory(prefix="ws_edit_val_") as tmp_dir:
-            tmp_path = Path(tmp_dir)
-            save_project(candidate, tmp_path, write_scripts=False)
-            validation = validate_ws_project(tmp_path)
+        # Validate the in-memory candidate against the real root so external scripts
+        # referenced by the manifest resolve there; nothing is copied or written yet.
+        validation = _validate_project_model(candidate, root)
 
         if not validation["ok"]:
             return {

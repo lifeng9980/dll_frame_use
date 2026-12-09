@@ -246,7 +246,91 @@ def test_validate_reports_unreadable_project(tmp_path: Path) -> None:
     assert "无法读取工程" in result["errors"][0]
 
 
+def test_validate_resolves_script_paths_against_project_root(tmp_path: Path) -> None:
+    """Model validation checks declared scripts under the real root (used by atomic edits)."""
+    from ir_test_designer.core.project import ScriptSpec
+    from ir_test_runner.project_tools import _validate_project_model
+
+    project_dir = tmp_path / "missing_script"
+    project = ProjectSpec(
+        project_id="proj_missing_script",
+        name="缺脚本工程",
+        pages=[PageSpec(id="page_main", title="主页", widgets=[])],
+        flows=[FlowSpec(id="flow_main", name="主流程", nodes=[])],
+        scripts=[
+            ScriptSpec(
+                id="scr_step",
+                name="步骤脚本",
+                path="scripts/step.py",
+                content="def run(ctx, inputs, params):\n    return {}\n",
+            )
+        ],
+    )
+    save_project(project, project_dir, write_scripts=False)
+
+    missing = _validate_project_model(project, project_dir)
+    assert missing["ok"] is False
+    assert any(
+        "[script] scr_step" in message and "缺少脚本文件" in message for message in missing["errors"]
+    )
+
+    (project_dir / "scripts").mkdir(parents=True, exist_ok=True)
+    (project_dir / "scripts" / "step.py").write_text(project.scripts[0].content, encoding="utf-8")
+    assert _validate_project_model(project, project_dir)["ok"] is True
+    # The public entry point now agrees: the declared script exists on disk.
+    assert validate_ws_project(project_dir)["ok"] is True
+
+
 # --------------------------------------------------------------------------- preview
+def _two_page_same_source_project(project_dir: Path) -> Path:
+    """Two pages whose ``plot2d`` widgets both bind the same runtime source (``live``)."""
+    save_project(
+        ProjectSpec(
+            project_id="proj_two_page_live",
+            name="双页同源工程",
+            pages=[
+                PageSpec(
+                    id="page_0",
+                    title="页 0",
+                    widgets=[
+                        WidgetSpec(id="w_p0_frame", kind="plot2d", title="页0图像", x=20, y=20, w=360, h=260, bind={"source": "live"}),
+                    ],
+                ),
+                PageSpec(
+                    id="page_1",
+                    title="页 1",
+                    widgets=[
+                        WidgetSpec(id="w_p1_frame", kind="plot2d", title="页1图像", x=20, y=20, w=360, h=260, bind={"source": "live"}),
+                    ],
+                ),
+            ],
+        ),
+        project_dir,
+    )
+    return project_dir
+
+
+def test_render_project_preview_scopes_same_source_frames_to_page(tmp_path: Path) -> None:
+    """A ``live``-keyed frame must land on the requested page, not on page 0's widget."""
+    project_dir = _two_page_same_source_project(tmp_path / "same_source")
+
+    page1 = render_project_preview(
+        project_dir,
+        tmp_path / "page1.png",
+        sample_frames={"live": _synthetic_frame(51, mean=9000.0, sigma=60.0)},
+        page_index=1,
+    )
+    assert page1["rendered_plot2d"] == ["w_p1_frame"]
+
+    page0 = render_project_preview(
+        project_dir,
+        tmp_path / "page0.png",
+        sample_frames={"live": _synthetic_frame(52, mean=9000.0, sigma=60.0)},
+        page_index=0,
+    )
+    assert page0["rendered_plot2d"] == ["w_p0_frame"]
+
+
 def test_render_project_preview_produces_real_png(tmp_path: Path) -> None:
     output = tmp_path / "preview" / "fpa_production.png"
     mean_image = _synthetic_frame(11, mean=3200.0, sigma=40.0)
@@ -277,3 +361,68 @@ def test_render_project_preview_produces_real_png(tmp_path: Path) -> None:
     assert result["height"] > 300
     assert result["rendered_plot2d"] == ["w_plot_mean_image", "w_plot_rms_image"]
     assert "w_plot_dmm_curve" in result["rendered_plot1d"]
+
+
+def test_preview_cli_streams_large_sample_vars_over_stdin(tmp_path: Path) -> None:
+    """``--sample-vars-stdin`` avoids the ~32KB Windows argv limit (``WinError 206``)."""
+    curve = [round(3.30000123456789 + index * 1.0e-9, 14) for index in range(5000)]
+    payload = json.dumps({"dmm_voltage": curve, "dmm_unit": "V"}, ensure_ascii=False)
+    assert len(payload) > 65000, len(payload)
+
+    output = tmp_path / "stdin_preview.png"
+    env = dict(os.environ)
+    env["QT_QPA_PLATFORM"] = "offscreen"
+    env.pop("PYTHONPATH", None)
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-X",
+            "utf8",
+            "-m",
+            "ir_test_runner.project_tools_cli",
+            "preview",
+            str(FPA_EXAMPLE),
+            "--out",
+            str(output),
+            "--sample-vars-stdin",
+        ],
+        input=payload,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=180,
+        cwd=str(ROOT),
+        env=env,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+    report = json.loads(proc.stdout)
+    assert report["rendered_plot1d"] == ["w_plot_dmm_curve"]
+    assert output.is_file()
+
+    # Small inline payloads keep working through the backward-compatible flag.
+    small_output = tmp_path / "json_flag_preview.png"
+    small = subprocess.run(
+        [
+            sys.executable,
+            "-X",
+            "utf8",
+            "-m",
+            "ir_test_runner.project_tools_cli",
+            "preview",
+            str(FPA_EXAMPLE),
+            "--out",
+            str(small_output),
+            "--sample-vars-json",
+            json.dumps({"dmm_voltage": [3.30, 3.31, 3.32], "dmm_unit": "V"}),
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=180,
+        cwd=str(ROOT),
+        env=env,
+        check=False,
+    )
+    assert small.returncode == 0, small.stderr or small.stdout
+    assert json.loads(small.stdout)["rendered_plot1d"] == ["w_plot_dmm_curve"]

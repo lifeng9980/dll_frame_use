@@ -922,7 +922,17 @@ class DirectHardwareSession:
         return self._sdk
 
     def map_project_resources(self, project: Any) -> None:
-        """Bind project resource roles/addresses to station channels (for ``resource_id`` params)."""
+        """Bind project resource roles/addresses to station channels (for ``resource_id`` params).
+
+        The mapping is rebuilt from scratch on every call so a project switch (A -> B)
+        can never leave Project A's channels behind: opening B standalone and switching
+        A -> B then resolve exactly the same power channel (e.g. CH1 vs CH2).
+        """
+        with self._lock:
+            # Drop every prior project's mapping before binding the new project.
+            self.resource_roles.clear()
+            self.resource_meta.clear()
+            self.resource_channels.clear()
         roles = _as_dict(self.station.get("roles"))
         for res in getattr(project, "resources", None) or []:
             res_id = str(getattr(res, "id", "") or "")
@@ -960,6 +970,22 @@ class DirectHardwareSession:
     @property
     def is_simulation(self) -> bool:
         return self.mode != "hardware"
+
+    def reset_runtime_state(self) -> None:
+        """Forget project-scoped runtime measurements and live-capture caches.
+
+        Called when the runner switches to another project: Project A's outputs
+        (``mean_dn`` / thresholds / curves), batch cache and last DMM reading must
+        never show up as Project B's values. Station bindings and driver handles stay
+        open so the live session is preserved.
+        """
+        with self._lock:
+            self.runtime_vars.clear()
+            self._batches.clear()
+            self._batch_order.clear()
+            self._last_batch_ref = ""
+            self._dmm_last = None
+            self._capture_info = {}
 
     def close(self) -> None:
         """Release every driver (FX3 streaming, DMM, detector, power); safe to call twice."""

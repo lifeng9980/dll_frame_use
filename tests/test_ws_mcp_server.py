@@ -182,6 +182,122 @@ def test_concurrent_render_ws_preview_in_isolated_offscreen_subprocesses(monkeyp
     assert project_revision(FPA_EXAMPLE) == before_rev
 
 
+def test_edit_ws_project_with_external_script_file_keeps_script_untouched(tmp_path: Path) -> None:
+    """Editing a project that owns ``scripts/*.py`` validates in place and never rewrites them."""
+    proj_copy = tmp_path / "proj"
+    shutil.copytree(FPA_EXAMPLE, proj_copy)
+    scripts_dir = proj_copy / "scripts"
+    scripts_dir.mkdir(exist_ok=True)
+    step_script = scripts_dir / "step.py"
+    step_script.write_text(
+        '"""外部脚本: 由工程清单引用，编辑工程不得覆盖它。"""\n\n\ndef run(ctx, inputs, params):\n    return {"step": "ok"}\n',
+        encoding="utf-8",
+    )
+    before_script = step_script.read_bytes()
+
+    manifest_path = proj_copy / "project.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["scripts"] = [
+        {"id": "scr_step", "name": "步骤脚本", "path": "scripts/step.py", "entry": "run"}
+    ]
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    rev0 = ws_mcp_server.inspect_ws_project(str(proj_copy))["revision"]
+    assert ws_mcp_server.validate_ws_project(str(proj_copy))["ok"] is True
+
+    result = ws_mcp_server.apply_ws_project_edits(
+        str(proj_copy),
+        json.dumps([{"op": "update_widget", "widget_id": "w_btn_room_check", "patch": {"title": "带外部脚本"}}]),
+        expected_revision=rev0,
+    )
+
+    assert result["saved"] is True, result
+    assert result["conflict"] is False
+    assert result["validation"]["ok"] is True, result["validation"]
+    assert result["validation"]["errors"] == []
+    assert step_script.read_bytes() == before_script
+    inspected = ws_mcp_server.inspect_ws_project(str(proj_copy))
+    assert [s["path"] for s in inspected["scripts"]] == ["scripts/step.py"]
+    widgets = {w["id"]: w for p in inspected["pages"] for w in p["widgets"]}
+    assert widgets["w_btn_room_check"]["title"] == "带外部脚本"
+
+
+def _two_page_same_source_project(tmp_path: Path) -> Path:
+    """Two pages whose ``plot2d`` widgets both bind the same runtime source (``live``)."""
+    from ir_test_designer.core.project import PageSpec, ProjectSpec, WidgetSpec, save_project
+
+    project_dir = tmp_path / "same_source"
+    save_project(
+        ProjectSpec(
+            project_id="proj_two_page_live",
+            name="双页同源工程",
+            pages=[
+                PageSpec(
+                    id="page_0",
+                    title="页 0",
+                    widgets=[
+                        WidgetSpec(id="w_p0_frame", kind="plot2d", title="页0图像", x=20, y=20, w=360, h=260, bind={"source": "live"}),
+                        WidgetSpec(id="w_p0_kpi", kind="kpi", title="页0数值", x=400, y=20, w=160, h=80, bind={"source": "live"}),
+                    ],
+                ),
+                PageSpec(
+                    id="page_1",
+                    title="页 1",
+                    widgets=[
+                        WidgetSpec(id="w_p1_frame", kind="plot2d", title="页1图像", x=20, y=20, w=360, h=260, bind={"source": "live"}),
+                        WidgetSpec(id="w_p1_kpi", kind="kpi", title="页1数值", x=400, y=20, w=160, h=80, bind={"source": "live"}),
+                    ],
+                ),
+            ],
+        ),
+        project_dir,
+    )
+    return project_dir
+
+
+def test_render_ws_preview_synthetic_frames_target_requested_page(tmp_path: Path) -> None:
+    """Page 1 must get its own frame when page 0 binds the same ``live`` source."""
+    project_dir = _two_page_same_source_project(tmp_path)
+
+    page1 = ws_mcp_server.render_ws_preview(
+        str(project_dir), page_index=1, include_synthetic_frames=True
+    )
+    try:
+        assert page1["rendered_plot2d"] == ["w_p1_frame"]
+        assert Path(page1["png_path"]).is_file()
+    finally:
+        Path(page1["png_path"]).unlink(missing_ok=True)
+
+    page0 = ws_mcp_server.render_ws_preview(
+        str(project_dir), page_index=0, include_synthetic_frames=True
+    )
+    try:
+        assert page0["rendered_plot2d"] == ["w_p0_frame"]
+    finally:
+        Path(page0["png_path"]).unlink(missing_ok=True)
+
+
+def test_render_ws_preview_streams_large_sample_vars_without_argv_limit(tmp_path: Path) -> None:
+    """A ~65k-character curve payload must travel over stdin (no Windows ``WinError 206``)."""
+    curve = [round(3.30000123456789 + index * 1.0e-9, 14) for index in range(5000)]
+    sample_vars_json = json.dumps(
+        {"dmm_voltage": curve, "dmm_unit": "V", "mean_dn": 5120.4, "rms_mean_dn": 38.2},
+        ensure_ascii=False,
+    )
+    assert len(sample_vars_json) > 65000, len(sample_vars_json)
+
+    result = ws_mcp_server.render_ws_preview(
+        str(FPA_EXAMPLE), page_index=0, sample_vars_json=sample_vars_json
+    )
+    try:
+        png = Path(result["png_path"])
+        assert png.is_file()
+        assert png.stat().st_size > 5000
+        assert result["rendered_plot1d"] == ["w_plot_dmm_curve"]
+    finally:
+        Path(result["png_path"]).unlink(missing_ok=True)
+
+
 def test_mcp_stdio_handshake_lists_and_calls_tools() -> None:
     """Real stdio JSON-RPC handshake against ``python -m ir_test_runner.ws_mcp_server``."""
     proc = subprocess.Popen(

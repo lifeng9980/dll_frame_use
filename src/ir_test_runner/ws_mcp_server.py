@@ -11,7 +11,9 @@ Safety & concurrency guarantees:
 1. ``render_ws_preview`` writes ONLY into a dedicated temp preview folder (never touches
    project files) and runs in a short-lived child process with ``QT_QPA_PLATFORM=offscreen``
    forced, so concurrent MCP worker-thread calls never violate Qt's main-thread affinity or
-   pop a window on the desktop.
+   pop a window on the desktop. Sample variables are streamed to that child over stdin
+   (``--sample-vars-stdin``), so a 60KB+ curve payload never hits Windows' ~32KB
+   command-line limit (``WinError 206``).
 2. ``apply_ws_project_edits`` accepts ``expected_revision`` (from ``inspect_ws_project``)
    and executes inside a cross-process lock without rewriting untouched ``scripts/*.py``.
 
@@ -105,6 +107,8 @@ def render_ws_preview(
 
     Callers never supply an arbitrary disk target path, preventing accidental overwrites of
     ``project.json`` or scripts, and each call runs Qt on its own child process main thread.
+    ``sample_vars_json`` is validated here and forwarded through the child's stdin, which
+    keeps large sample payloads clear of the Windows command-line length limit.
     """
     root = Path(project_dir).resolve()
     safe_stem = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in root.name) or "project"
@@ -112,6 +116,8 @@ def render_ws_preview(
 
     cmd = [
         sys.executable,
+        "-X",
+        "utf8",
         "-m",
         "ir_test_runner.project_tools_cli",
         "preview",
@@ -123,18 +129,33 @@ def render_ws_preview(
     ]
     if dark:
         cmd.append("--dark")
+    payload = ""
     if sample_vars_json.strip():
         # Validate JSON upfront before spawning child process.
         parsed = json.loads(sample_vars_json)
         if not isinstance(parsed, dict):
             raise ValueError("sample_vars_json 必须是 JSON 对象")
-        cmd.extend(["--sample-vars-json", sample_vars_json])
+        # Stream the payload over stdin: Windows caps a command line at ~32KB, so a
+        # 60KB+ curve list passed as argv fails with WinError 206.
+        cmd.append("--sample-vars-stdin")
+        payload = json.dumps(parsed, ensure_ascii=False)
     if include_synthetic_frames:
         cmd.append("--synthetic-frames")
 
     env = dict(os.environ)
     env["QT_QPA_PLATFORM"] = "offscreen"
-    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, encoding="utf-8", timeout=60, check=False)
+    # Always feed stdin (empty string when unused) so the child never inherits and
+    # drains the MCP stdio protocol pipe.
+    proc = subprocess.run(
+        cmd,
+        env=env,
+        input=payload,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=60,
+        check=False,
+    )
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
         raise RuntimeError(f"离屏预览子进程渲染失败: {detail}")

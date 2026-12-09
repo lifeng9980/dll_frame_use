@@ -557,12 +557,140 @@ NaviBar {
 # --------------------------------------------------------------------------- #
 # Runner shell polish (light & dark)
 # --------------------------------------------------------------------------- #
+#: Theme-independent runner base metrics: a padded button content box (WS-1000
+#: controls never collapse to their bare glyph width) while the 30×30 title-bar
+#: buttons keep a zero padding so their 16 px icons stay centred.
+_RUNNER_BUTTON_BASE_QSS = """
+QPushButton {
+    padding: 4px 10px;
+}
+
+#minBtn, #maxBtn, #closeBtn, #moreBtn {
+    padding: 0px;
+}
+"""
+
 #: Crisp ``#titleBar`` / ``#tabBar`` / ``#contentFrame`` rules appended after the
 #: extracted runner sheets so the shell renders deterministically (Qt's own
 #: defaults leak through otherwise).  Again no ``url(:/...)`` references.
 _RUNNER_SHELL_LIGHT_QSS = """
-/* WS-1000 Runner shell (light request): dark chrome + white content frame */
+/* WS-1000 Runner shell (light request): crisp light chrome + #FFFFFF content frame */
 #UcsRunnerClass, #centralWidget, #contentWidget {
+    background-color: #F3F4F6;
+}
+
+#titleBar {
+    background-color: #FFFFFF;
+    border: none;
+    border-bottom: 1px solid #E1E2E8;
+}
+
+#titleBar QLabel {
+    color: #333333;
+}
+
+#titleLabel {
+    font-weight: 600;
+}
+
+#statusLabel, #stationLabel {
+    color: #6B6C74;
+}
+
+#icoLabel {
+    color: #6877D4;
+    font-weight: 700;
+}
+
+#tabWidget, #tabBar {
+    background-color: #F3F4F6;
+    border: none;
+}
+
+#tabBar > QPushButton {
+    color: #6B6C74;
+    border: none;
+    border-radius: 0px;
+    background: transparent;
+    padding: 6px 18px;
+    border-bottom: 2px solid transparent;
+}
+
+#tabBar > QPushButton:hover {
+    color: #3F404B;
+    background-color: qlineargradient(x1:0, y1:1, x2:0, y2:0, stop:0 rgba(104, 119, 212, 0.12), stop:1 rgba(104, 119, 212, 0));
+    border-bottom: 2px solid #6877D4;
+}
+
+#tabBar > QPushButton:checked {
+    color: #3F404B;
+    background: #FFFFFF;
+    border-bottom: 2px solid #6877D4;
+}
+
+#tabBar > QPushButton:unchecked {
+    border-bottom: 1px solid #D9DAE1;
+}
+
+#contentFrame {
+    background-color: #FFFFFF;
+    border: 1px solid #D9DAE1;
+}
+
+#pageScroll {
+    background-color: #F3F4F6;
+    border: none;
+}
+
+#stopBtn {
+    color: #3F404B;
+    background: #FFFFFF;
+    border: 1px solid #6877D4;
+    border-radius: 3px;
+    padding: 4px 16px;
+}
+
+#stopBtn:hover {
+    background: #EDEEF6;
+}
+
+#stopBtn:disabled {
+    color: #B4B5BD;
+    border-color: #D9DAE1;
+    background: #F7F7F9;
+}
+
+#switchStationBtn {
+    color: #3F404B;
+    background: transparent;
+    border: 1px solid #C7C8D0;
+    border-radius: 3px;
+    padding: 4px 10px;
+}
+
+#switchStationBtn:hover {
+    border-color: #6877D4;
+    color: #6877D4;
+}
+
+#minBtn, #maxBtn, #closeBtn, #moreBtn {
+    color: #6B6C74;
+}
+
+#minBtn:hover, #maxBtn:hover, #moreBtn:hover {
+    color: #3F404B;
+    background: #EDEEF6;
+}
+
+#closeBtn:hover {
+    color: #FFFFFF;
+    background: #E81123;
+}
+"""
+
+_RUNNER_SHELL_DARK_QSS = """
+/* WS-1000 Runner shell (dark request): fully dark chrome + #212228 content frame */
+#UcsRunnerClass, #centralWidget, #contentWidget, #tabWidget, #tabBar, #pageScroll {
     background-color: #252630;
 }
 
@@ -590,77 +718,6 @@ _RUNNER_SHELL_LIGHT_QSS = """
 }
 
 #tabWidget, #tabBar {
-    background-color: #252630;
-    border: none;
-}
-
-#tabBar > QPushButton {
-    color: #ABACAE;
-    border: none;
-    border-radius: 0px;
-    background: transparent;
-    padding: 6px 18px;
-    border-bottom: 2px solid transparent;
-}
-
-#tabBar > QPushButton:hover {
-    color: #D0D0D1;
-    background-color: qlineargradient(x1:0, y1:1, x2:0, y2:0, stop:0 rgba(104, 119, 212, 0.1), stop:1 rgba(104, 119, 212, 0));
-    border-bottom: 2px solid #6877D4;
-}
-
-#tabBar > QPushButton:checked {
-    color: #D0D0D1;
-    background-color: #3F404B;
-    border-bottom: 2px solid #6877D4;
-}
-
-#tabBar > QPushButton:unchecked {
-    border-bottom: 1px solid #15161C;
-}
-
-#contentFrame {
-    background-color: #FFFFFF;
-    border: 1px solid #15161C;
-}
-
-#pageScroll {
-    background-color: #252630;
-    border: none;
-}
-"""
-
-_RUNNER_SHELL_DARK_QSS = """
-/* WS-1000 Runner shell (dark request): fully dark chrome + content frame */
-#UcsRunnerClass, #centralWidget, #contentWidget {
-    background-color: #1E1F25;
-}
-
-#titleBar {
-    background-color: #15161C;
-    border: none;
-    border-bottom: 1px solid #101116;
-}
-
-#titleBar QLabel {
-    color: #D0D0D1;
-}
-
-#titleLabel {
-    font-weight: 600;
-}
-
-#statusLabel, #stationLabel {
-    color: #ABACAE;
-}
-
-#icoLabel {
-    color: #6877D4;
-    font-weight: 700;
-}
-
-#tabWidget, #tabBar {
-    background-color: #1E1F25;
     border: none;
 }
 
@@ -681,7 +738,7 @@ _RUNNER_SHELL_DARK_QSS = """
 
 #tabBar > QPushButton:checked {
     color: #FFFFFF;
-    background-color: #2D3046;
+    background: #3F404B;
     border-bottom: 2px solid #6877D4;
 }
 
@@ -695,8 +752,52 @@ _RUNNER_SHELL_DARK_QSS = """
 }
 
 #pageScroll {
-    background-color: #1E1F25;
     border: none;
+}
+
+#stopBtn {
+    color: #D0D0D1;
+    background: #3F404B;
+    border: 1px solid #6877D4;
+    border-radius: 3px;
+    padding: 4px 16px;
+}
+
+#stopBtn:hover {
+    background: #4A4B58;
+}
+
+#stopBtn:disabled {
+    color: #6E6F76;
+    border-color: #3F404B;
+    background: #2B2C35;
+}
+
+#switchStationBtn {
+    color: #D0D0D1;
+    background: transparent;
+    border: 1px solid #55565F;
+    border-radius: 3px;
+    padding: 4px 10px;
+}
+
+#switchStationBtn:hover {
+    border-color: #6877D4;
+    color: #FFFFFF;
+}
+
+#minBtn, #maxBtn, #closeBtn, #moreBtn {
+    color: #ABACAE;
+}
+
+#minBtn:hover, #maxBtn:hover, #moreBtn:hover {
+    color: #D0D0D1;
+    background: #3F404B;
+}
+
+#closeBtn:hover {
+    color: #FFFFFF;
+    background: #C4123B;
 }
 """
 
@@ -724,7 +825,9 @@ def load_runner_qss(dark: bool = False) -> str:
     if dark:
         names = names + ("UcsRunnerDark.qss",)
     shell = _RUNNER_SHELL_DARK_QSS if dark else _RUNNER_SHELL_LIGHT_QSS
-    return "\n".join(part for part in (_read_qss(*names), shell) if part.strip())
+    return "\n".join(
+        part for part in (_read_qss(*names), _RUNNER_BUTTON_BASE_QSS, shell) if part.strip()
+    )
 
 
 def ws_icon(name: str) -> QIcon:

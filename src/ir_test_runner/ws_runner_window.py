@@ -168,7 +168,7 @@ RUNNER_DARK_QSS = """
     background: #3F404B;
     border-bottom: 2px solid #6877D4;
 }
-#contentFrame { background-color: #FFFFFF; border: 1px solid #15161C; }
+#contentFrame { background-color: #212228; border: 1px solid #15161C; }
 #pageScroll { border: none; }
 #stopBtn {
     color: #D0D0D1;
@@ -240,25 +240,20 @@ _MISSING = object()
 
 
 def load_runner_theme(dark: bool = False) -> str:
-    """Return the WS-1000 runner stylesheet for ``dark`` or light parity.
+    """Return the canonical WS-1000 runner stylesheet for ``dark`` or light parity.
 
-    The original extracted ``UcsRunner.qss`` / ``UcsRunnerDark.qss`` come first (so the
-    real WS-1000 rules and hover icons still apply), then the theme overlay layers the
-    exact palette of §5.2–§5.3 on top: ``#3F404B`` dark / ``#F3F4F6`` + ``#FFFFFF`` light
-    checked tabs and the ``#6877D4`` 2 px bottom bar in both themes.
+    :mod:`ir_test_designer.gui.ws_theme` is the single source of truth: its
+    ``load_runner_qss(dark)`` already layers the extracted ``UcsRunner`` sheets and the
+    light/dark shell palette.  :data:`RUNNER_FALLBACK_QSS` is only used when that module
+    cannot be imported, so no second conflicting override is stacked on top.
     """
-    parts: list[str] = []
     try:
         from ir_test_designer.gui.ws_theme import load_runner_qss
 
         qss = load_runner_qss(dark)
-        if isinstance(qss, str) and qss.strip():
-            parts.append(qss)
     except Exception:
-        pass
-    parts.append(RUNNER_SHELL_QSS)
-    parts.append(RUNNER_DARK_QSS if dark else RUNNER_LIGHT_QSS)
-    return "\n".join(part for part in parts if part.strip())
+        return RUNNER_FALLBACK_QSS
+    return qss if isinstance(qss, str) and qss.strip() else RUNNER_FALLBACK_QSS
 
 
 def load_runner_icon(name: str) -> QIcon | None:
@@ -643,24 +638,41 @@ class WsRunnerWindow(QWidget):
         central_layout.addWidget(self._content, 1)
         root.addWidget(central)
 
-    def _build_content(self) -> QWidget:
-        """Build the ``#contentWidget`` holding ``#tabBar`` pages for ``self.project``."""
+    def _build_content(self, project: ProjectSpec | None = None) -> QWidget:
+        """Build the ``#contentWidget`` holding ``#tabBar`` pages for ``project``.
+
+        The page widgets, the :class:`CustomTabWidget` and the fresh
+        :class:`BoundWidget` list are all built locally and only published on ``self``
+        once the whole build succeeded.  A failing widget (e.g. an invalid ``min_val``)
+        therefore never leaves the window half-switched.
+        """
+        target = self.project if project is None else project
         content = QWidget(self.central_widget)
         content.setObjectName("contentWidget")
         content_layout = QVBoxLayout(content)
         content_layout.setContentsMargins(12, 9, 12, 9)
         content_layout.setSpacing(3)
 
-        self.tab_widget = CustomTabWidget(content)
-        content_layout.addWidget(self.tab_widget, 1)
+        tab_widget = CustomTabWidget(content)
+        content_layout.addWidget(tab_widget, 1)
 
-        for index, page in enumerate(self.project.pages):
-            surface = self._build_page_surface(page, index)
-            self.tab_widget.add_page(page.title, surface)
-        if self.tab_widget.pages.count() == 0:
-            hint = QLabel("工程没有页面，请在 Designer 中组态页面后重新发布。", content)
-            hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.tab_widget.add_page("工程页面", hint)
+        records: list[BoundWidget] = []
+        try:
+            for index, page in enumerate(target.pages):
+                surface = self._build_page_surface(page, index, tab_widget, records)
+                tab_widget.add_page(page.title, surface)
+            if tab_widget.pages.count() == 0:
+                hint = QLabel("工程没有页面，请在 Designer 中组态页面后重新发布。", content)
+                hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                tab_widget.add_page("工程页面", hint)
+        except Exception:
+            content.setParent(None)
+            content.deleteLater()
+            raise
+
+        # Commit only after every page widget built successfully.
+        self.tab_widget = tab_widget
+        self.bound_widgets = records
         return content
 
     def _build_title_bar(self) -> QWidget:
@@ -826,11 +838,26 @@ class WsRunnerWindow(QWidget):
         return self.set_project(project, project_dir=Path(project_dir))
 
     def set_project(self, project: ProjectSpec, *, project_dir: Path | None = None) -> bool:
-        """Swap the loaded project and rebuild the tab pages, keeping the live session."""
+        """Swap the loaded project and rebuild the tab pages, keeping the live session.
+
+        The candidate content is built *before* anything is committed.  A malformed
+        project (e.g. an invalid ``min_val``) therefore leaves the previous project,
+        title, resource mappings, runtime values and widgets completely untouched and
+        reports an error instead of showing a half-built window.
+        """
         if self._running:
             self._set_status("正在执行，停止后再切换工程", error=True)
             return False
         self._stop_telemetry()
+        try:
+            candidate = self._build_content(project)
+        except Exception as exc:
+            # Roll back nothing: the build published no state and the old UI is intact.
+            self._sync_initial_hardware_state()
+            self._set_status(f"工程加载失败：{exc}", error=True)
+            return False
+
+        # Commit the new project only after the whole content built successfully.
         self.project = project
         self.project_dir = project_dir
         self._param_names = {param.id: param.name for param in project.parameters}
@@ -839,21 +866,44 @@ class WsRunnerWindow(QWidget):
             for flow in (*project.flows, *project.subflows)
             for node in _iter_nodes(flow.nodes)
         }
-        self.presenter.clear_queue()
         self.session.map_project_resources(project)
+        self._reset_project_runtime_state()
         self.title_label.setText(project.name)
         self.setWindowTitle(f"{project.name} - IR 测试运行器")
-        self._rebuild_content()
+        self._replace_content(candidate)
         self._apply_values(self._initial_values())
         self._sync_initial_hardware_state()
         self._set_status(f"工程已加载，正在初始化数据（{project.name}）", hold_s=2.5)
         return True
 
-    def _rebuild_content(self) -> None:
-        """Replace ``#contentWidget`` with a fresh one built from ``self.project``."""
-        self.bound_widgets.clear()
+    def _reset_project_runtime_state(self) -> None:
+        """Forget all measurements cached for the previous project (no A -> B leakage).
+
+        Project A's ``mean_dn``, thresholds, curves, queued flows and last report must
+        never appear as Project B's values: the live session stays open, but every
+        project-scoped runtime cache is dropped before the new pages render.
+        """
+        reset_session = getattr(self.session, "reset_runtime_state", None)
+        if callable(reset_session):
+            try:
+                reset_session()
+            except Exception:  # pragma: no cover - defensive only
+                self.session.runtime_vars.clear()
+        self.presenter = RunnerPresenter()
+        self._ctx = None
+        self.last_report = None
+        self.last_reports = []
+        self._running_flow_name = ""
+        self._live_frame_count = 0
+        for record in self.bound_widgets:
+            record.history.clear()
+            record.last_render = ""
+            record.image_ready = False
+            record.log_count = 0
+
+    def _replace_content(self, new: QWidget) -> None:
+        """Swap ``#contentWidget`` for ``new`` and dispose of the previous one."""
         old = self._content
-        new = self._build_content()
         layout = self.central_widget.layout()
         if layout is not None:
             layout.replaceWidget(old, new)
@@ -889,6 +939,12 @@ class WsRunnerWindow(QWidget):
                 return True
         return super().eventFilter(watched, event)
 
+    def changeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        """Keep ``maxBtn`` on the maximize / restore icon while the window state changes."""
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange:
+            self._sync_max_button_icon()
+
     def resizeEvent(self, event) -> None:  # noqa: N802 - Qt API
         super().resizeEvent(event)
         self._refresh_status_label()
@@ -907,7 +963,13 @@ class WsRunnerWindow(QWidget):
         button.set_icons(def_name, sel_name)
         button.setToolTip("还原" if restore else "最大化")
 
-    def _build_page_surface(self, page, page_index: int) -> QWidget:
+    def _build_page_surface(
+        self,
+        page,
+        page_index: int,
+        tab_widget: CustomTabWidget,
+        records: list[BoundWidget],
+    ) -> QWidget:
         surface = QWidget()
         surface.setObjectName("contentFrame")
         width = max(TAB_MIN_WIDTH, max((w.x + w.w for w in page.widgets), default=0) + 24)
@@ -934,9 +996,9 @@ class WsRunnerWindow(QWidget):
                 widget.clicked.connect(lambda _checked=False, s=spec: self._on_canvas_button(s))
             if spec.kind in INPUT_KINDS:
                 self._connect_input_signals(record)
-            self.bound_widgets.append(record)
+            records.append(record)
 
-        scroll = QScrollArea(self.tab_widget.pages)
+        scroll = QScrollArea(tab_widget.pages)
         scroll.setObjectName("pageScroll")
         scroll.setWidgetResizable(True)
         scroll.setWidget(surface)

@@ -5,12 +5,17 @@ Usage::
     python -m ir_test_runner.project_tools_cli inspect  <project_dir>
     python -m ir_test_runner.project_tools_cli validate <project_dir>
     python -m ir_test_runner.project_tools_cli preview  <project_dir> --out out.png [--page 0] [--dark]
+        [--sample-vars-json '{...}' | --sample-vars-stdin] [--synthetic-frames]
 
 Every command prints one formatted UTF-8 JSON document on stdout so an agent or a CI
 job can consume it without parsing logs. ``validate`` exits 1 when the project is not
 ``ok``; ``inspect`` and ``preview`` exit 0 on success. Importing this module never loads
 Qt: the offscreen preview pulls in ``PySide6``/``silx`` lazily inside
 ``render_project_preview`` only.
+
+``--sample-vars-stdin`` exists because Windows caps a single command line at ~32KB
+(``WinError 206``): large curve payloads are streamed through stdin as UTF-8 JSON,
+while ``--sample-vars-json`` stays available for small inline values.
 """
 from __future__ import annotations
 
@@ -58,6 +63,11 @@ def build_parser() -> argparse.ArgumentParser:
     preview_cmd.add_argument("--dark", action="store_true", help="render with the dark runner theme")
     preview_cmd.add_argument("--sample-vars-json", type=str, default="", help="JSON object of sample vars")
     preview_cmd.add_argument(
+        "--sample-vars-stdin",
+        action="store_true",
+        help="read the sample vars JSON object from stdin (avoids the Windows 32KB argv limit)",
+    )
+    preview_cmd.add_argument(
         "--synthetic-frames",
         action="store_true",
         help="populate every plot2d on the page with synthetic uint16 frames",
@@ -66,6 +76,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _build_synthetic_frames(project_dir: Path, page_index: int) -> dict[str, Any] | None:
+    """Return synthetic frames keyed by ``plot2d`` widget id, scoped to ``page_index``.
+
+    Keying by widget id (not by ``bind.source``) keeps two pages that bind the same
+    source (e.g. ``live``) from sharing one frame dict entry, so the preview always
+    paints the requested page's own widget.
+    """
     import numpy as np
 
     report = inspect_ws_project(project_dir)
@@ -76,11 +92,45 @@ def _build_synthetic_frames(project_dir: Path, page_index: int) -> dict[str, Any
     yy, xx = np.mgrid[0:64, 0:80]
     base = (12000 + yy * 25 + xx * 15).astype(np.uint16)
     for idx, widget in enumerate(pages[page_index].get("widgets") or []):
-        if widget.get("kind") == "plot2d":
-            source = str((widget.get("bind") or {}).get("source") or "").strip()
-            key = source or str(widget.get("id"))
-            frames[key] = (base + idx * 1500).astype(np.uint16)
+        if widget.get("kind") != "plot2d":
+            continue
+        widget_id = str(widget.get("id") or "").strip()
+        if not widget_id:
+            continue
+        frames[widget_id] = (base + idx * 1500).astype(np.uint16)
     return frames or None
+
+
+def _read_stdin_json_object() -> dict[str, Any] | None:
+    """Read one UTF-8 JSON object from stdin (used by ``--sample-vars-stdin``)."""
+    stream = getattr(sys.stdin, "buffer", None)
+    if stream is not None:
+        raw = stream.read()
+        text = raw.decode("utf-8-sig") if isinstance(raw, bytes) else str(raw)
+    else:  # redirected to a text stream (tests, embedded callers)
+        text = sys.stdin.read()
+    if not text.strip():
+        return None
+    parsed = json.loads(text)
+    if not isinstance(parsed, dict):
+        raise ValueError("--sample-vars-stdin 必须是 JSON 对象")
+    return parsed
+
+
+def _parse_sample_vars(args: argparse.Namespace) -> dict[str, Any] | None:
+    """Resolve sample vars from stdin (preferred) or the inline ``--sample-vars-json``."""
+    inline = str(getattr(args, "sample_vars_json", "") or "").strip()
+    from_stdin = bool(getattr(args, "sample_vars_stdin", False))
+    if inline and from_stdin:
+        raise ValueError("请只使用 --sample-vars-json 或 --sample-vars-stdin 之一")
+    if from_stdin:
+        return _read_stdin_json_object()
+    if not inline:
+        return None
+    parsed = json.loads(inline)
+    if not isinstance(parsed, dict):
+        raise ValueError("--sample-vars-json 必须是 JSON 对象")
+    return parsed
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -92,12 +142,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         report = validate_ws_project(args.project_dir)
         _emit(report)
         return 0 if report.get("ok") else 1
-    sample_vars: dict[str, Any] | None = None
-    if getattr(args, "sample_vars_json", "").strip():
-        parsed = json.loads(args.sample_vars_json)
-        if not isinstance(parsed, dict):
-            raise ValueError("--sample-vars-json 必须是 JSON 对象")
-        sample_vars = parsed
+    sample_vars = _parse_sample_vars(args)
     sample_frames = _build_synthetic_frames(args.project_dir, args.page) if args.synthetic_frames else None
     _emit(
         render_project_preview(

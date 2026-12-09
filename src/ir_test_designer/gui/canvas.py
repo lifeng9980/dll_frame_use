@@ -40,6 +40,11 @@ DRAG_THRESHOLD = 4
 MIN_W, MIN_H = 40, 24
 WIDGET_MIME = "application/x-ir-widget"
 
+#: 画布默认最小可视区（1024×680 FPA 页面之外仍保留一块可放置区域）。
+CANVAS_MIN_SIZE = (960, 640)
+#: 控件包围盒之外为拖拽手柄/吸附留出的可滚动余量（px）。
+CANVAS_BOUNDS_MARGIN = 32
+
 
 def _snap(val: int) -> int:
     return max(0, round(val / GRID_SIZE) * GRID_SIZE)
@@ -186,7 +191,7 @@ class PageCanvas(QWidget):
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(self._show_context_menu)
         self.setAcceptDrops(True)
-        self.setMinimumSize(960, 640)
+        self.setMinimumSize(*CANVAS_MIN_SIZE)
         self.setStyleSheet("PageCanvas { background: #ffffff; border: 1px solid #cbd5e1; }")
 
     @property
@@ -238,9 +243,43 @@ class PageCanvas(QWidget):
             for spec in page.widgets:
                 if spec.kind != "group_box" and spec.id in self._items:
                     self._items[spec.id].raise_()
+        self._update_canvas_bounds()
         self._sync_overlays()
         self.selection_changed.emit(None)
         self.selection_list_changed.emit([])
+
+    # ------------------------------------------------------------------ 画布尺寸
+    def _absolute_rect(self, spec: WidgetSpec, _seen: frozenset[str] = frozenset()) -> QRect:
+        """Absolute canvas rect of ``spec``, walking nested container parents."""
+        if not spec.parent_id or spec.parent_id in _seen or spec.parent_id not in self._items:
+            return QRect(spec.x, spec.y, spec.w, spec.h)
+        parent = self._items[spec.parent_id]
+        pr = self._absolute_rect(parent.spec, _seen | {spec.id})
+        return QRect(pr.x() + spec.x, pr.y() + spec.y, spec.w, spec.h)
+
+    def canvas_content_bounds(self) -> tuple[int, int]:
+        """Right/bottom extent of every widget on the page (absolute, incl. nesting)."""
+        max_right = max_bottom = 0
+        if self._page is not None:
+            for spec in self._page.widgets:
+                rect = self._absolute_rect(spec)
+                max_right = max(max_right, rect.x() + rect.width())
+                max_bottom = max(max_bottom, rect.y() + rect.height())
+        return max_right, max_bottom
+
+    def _update_canvas_bounds(self) -> tuple[int, int]:
+        """Grow ``minimumSize`` so every widget stays scrollable inside the ``QScrollArea``.
+
+        Keeps the WS-1000 default ``960×640`` floor, and expands to
+        ``max(960, max_right + 32) × max(640, max_bottom + 32)`` so that widgets on a
+        full ``1024×680`` FPA page are 100% reachable (no clipped right/bottom edge).
+        """
+        max_right, max_bottom = self.canvas_content_bounds()
+        width = max(CANVAS_MIN_SIZE[0], max_right + CANVAS_BOUNDS_MARGIN)
+        height = max(CANVAS_MIN_SIZE[1], max_bottom + CANVAS_BOUNDS_MARGIN)
+        if self.minimumWidth() != width or self.minimumHeight() != height:
+            self.setMinimumSize(width, height)
+        return width, height
 
     def set_design_mode(self, enabled: bool) -> None:
         self._design_mode = enabled
@@ -744,6 +783,7 @@ class PageCanvas(QWidget):
         if item is not None:
             item.setGeometry(self._canvas_rect(item.spec))
             item.rebuild_inner()
+            self._update_canvas_bounds()
             self._sync_overlays()
             self.page_modified.emit()
 
@@ -756,6 +796,7 @@ class PageCanvas(QWidget):
             self._page.widgets.insert(index, spec)
         self._spawn_item(spec)
         self.select_widget(spec.id)
+        self._update_canvas_bounds()
         self.page_modified.emit()
 
     def _local_remove(self, _page_id: str, widget_id: str) -> None:
@@ -769,6 +810,7 @@ class PageCanvas(QWidget):
             ids = set(self.selected_ids)
             ids.discard(widget_id)
             self.select_widgets(ids)
+        self._update_canvas_bounds()
         self.page_modified.emit()
 
     def _local_apply_rect(self, _page_id: str, widget_id: str, rect: QRect) -> None:
@@ -778,6 +820,7 @@ class PageCanvas(QWidget):
         lx, ly = self._to_local_pos(item.spec.parent_id, rect.x(), rect.y())
         item.spec.x, item.spec.y, item.spec.w, item.spec.h = lx, ly, rect.width(), rect.height()
         item.setGeometry(rect)
+        self._update_canvas_bounds()
         self._sync_overlays()
         if self.selected_id == widget_id:
             self.selection_changed.emit(item.spec)

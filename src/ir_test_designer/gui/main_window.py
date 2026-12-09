@@ -16,6 +16,7 @@ Blueprint evidence (``tmp/ws1000-ui-blueprint.md`` §1、§2、§6.1、§6.2):
 from __future__ import annotations
 
 from copy import deepcopy
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -127,6 +128,21 @@ WIDGET_BOX_MIN_SIZE = (200, 200)
 
 #: 属性编辑器面板度量（§2.6 ``QPropertyView::minimumSize(300, 200)``）。
 PROPERTY_VIEW_MIN_SIZE = (300, 200)
+
+
+def project_revision(project_dir: Path | str | None) -> str:
+    """SHA-256 of ``project_dir/project.json`` (``""`` when the file is absent).
+
+    Kept local to the GUI layer so ``ir_test_designer.core`` stays zero-Qt and this module
+    does not import ``ir_test_runner``: the digest is byte-identical to
+    ``ir_test_runner.project_tools.project_revision``.
+    """
+    if project_dir is None:
+        return ""
+    manifest = Path(project_dir).resolve() / "project.json"
+    if not manifest.is_file():
+        return ""
+    return hashlib.sha256(manifest.read_bytes()).hexdigest()
 
 
 def _ws_theme_icon(name: str, *, fallback: str = "", size: int = 24) -> QIcon:
@@ -499,6 +515,8 @@ class IrTestDesignerWindow(QMainWindow):
         self._log_lines: list[str] = []
         self._runner_window: Any = None
         self._last_preview_dialog: PreviewDialog | None = None
+        #: 磁盘上 ``project.json`` 的 SHA-256 基线：保存前对比以检测外部（如 MCP）改动。
+        self._loaded_revision: str | None = None
 
         self.setObjectName("UcsDesignerClass")
         self.resize(1280, 720)
@@ -743,16 +761,19 @@ class IrTestDesignerWindow(QMainWindow):
         splitter.addWidget(canvas_pane)
 
         # [2] 属性编辑器（designer.dll ``QPropertyView``，§2.6）
+        # 先建 QPropertyView（直接以 splitter 为父对象），再把属性树作为其子控件，
+        # 避免属性树先被 splitter 临时接管、再由 set_content 重新挂载。
+        property_view = QPropertyView(parent=splitter)
+        self.property_view = property_view
         self.inspector = PropertyTreeView(
             self.registry,
             self.widget_registry,
             self.undo_stack,
-            splitter,
+            property_view,
             apply_props_fn=self._cmd_apply_props,
         )
+        property_view.set_content(self.inspector)
         self.inspector.widget_changed.connect(lambda wid: self.canvas.refresh_widget(wid))
-        property_view = QPropertyView(self.inspector, splitter)
-        self.property_view = property_view
         splitter.addWidget(property_view)
 
         splitter.setStretchFactor(0, 0)
@@ -1184,6 +1205,29 @@ class IrTestDesignerWindow(QMainWindow):
             self.canvas.delete_selected()
 
     # ------------------------------------------------------------------ 工程生命周期
+    def _iter_canvases(self) -> list[PageCanvas]:
+        """Every live page canvas (all page tabs + the hidden fallback canvas)."""
+        canvases: list[PageCanvas] = []
+        for index in range(self.page_tabs.count()):
+            widget = self.page_tabs.widget(index)
+            canvas = widget.widget() if isinstance(widget, QScrollArea) else None
+            if isinstance(canvas, PageCanvas) and canvas not in canvases:
+                canvases.append(canvas)
+        fallback = getattr(self, "_fallback_canvas", None)
+        if isinstance(fallback, PageCanvas) and fallback not in canvases:
+            canvases.append(fallback)
+        return canvases
+
+    def _commit_pending_inline_edits(self) -> None:
+        """Flush in-progress in-place text edits before save / run / close.
+
+        ``Ctrl+S`` / Run / Close do not blur the canvas inline ``QLineEdit`` (the shortcuts
+        are window-scoped), so without this the freshly typed title would be lost. The
+        commit goes through the undo stack like a ``returnPressed`` commit.
+        """
+        for canvas in self._iter_canvases():
+            canvas.commit_inline_edit()
+
     def _load_project_into_ui(self, *, select_page_id: str | None = None) -> None:
         # 加载期间屏蔽 undo 栈的 clean 信号，否则会误清刚切回的工程未保存标记。
         self._loading_project = True
@@ -1199,6 +1243,7 @@ class IrTestDesignerWindow(QMainWindow):
             self.undo_stack.setClean()
         finally:
             self._loading_project = False
+        self._loaded_revision = project_revision(self.project_dir)
         self._refresh_title()
         self.run_validation()
 
@@ -1235,6 +1280,7 @@ class IrTestDesignerWindow(QMainWindow):
                 self.config_page.scripts_page.set_script(script)
 
     def _confirm_discard_dirty(self) -> bool:
+        self._commit_pending_inline_edits()
         if not self.dirty:
             return True
         answer = QMessageBox.question(
@@ -1252,6 +1298,8 @@ class IrTestDesignerWindow(QMainWindow):
         return True
 
     def closeEvent(self, event) -> None:
+        # 关闭前先把就地编辑中的文本入栈，否则未失焦的标题会被遗弃。
+        self._commit_pending_inline_edits()
         if not self._confirm_discard_dirty():
             event.ignore()
             return
@@ -1304,26 +1352,58 @@ class IrTestDesignerWindow(QMainWindow):
         self.append_log(f"[PROJECT] 已打开工程: {root}")
         return project
 
+    def _confirm_overwrite_on_conflict(self, disk_revision: str) -> bool:
+        """Ask before overwriting a ``project.json`` that changed on disk behind our back.
+
+        Defaults to an interactive ``QMessageBox``; tests (and other headless hosts)
+        override this hook to answer without a dialog. Returning ``False`` aborts the save
+        so an external edit (e.g. via the MCP ``edit_ws_project`` tool) is never silently
+        clobbered.
+        """
+        answer = QMessageBox.question(
+            self,
+            "工程已被外部修改",
+            "磁盘上的工程清单（project.json）已被外部修改，可能由 MCP 工具或其他进程写入。\n"
+            f"目录：{self.project_dir}\n"
+            f"磁盘 revision：{(disk_revision or '-')[:12]}\n\n"
+            "继续保存将覆盖磁盘上的这些更改。是否仍然保存？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return answer == QMessageBox.StandardButton.Yes
+
     def save_current_project(self) -> None:
+        # 输入框未失焦时 Ctrl+S 也要先提交就地编辑，否则新标题写不进去。
+        self._commit_pending_inline_edits()
         if self.project_dir is None:
             self.save_project_as_dialog()
             return
+        disk_revision = project_revision(self.project_dir)
+        loaded_revision = self._loaded_revision or ""
+        if disk_revision and disk_revision != loaded_revision:
+            if not self._confirm_overwrite_on_conflict(disk_revision):
+                self.append_log(f"[PROJECT] 磁盘上的工程已被外部修改，已取消保存: {self.project_dir}")
+                return
         try:
             save_project(self.project, self.project_dir)
         except Exception as exc:
             self.append_log(f"[ERROR] 保存工程失败: {exc}")
             QMessageBox.warning(self, "保存工程失败", f"无法保存工程:\n{self.project_dir}\n\n原因: {exc}")
             return
+        self._loaded_revision = project_revision(self.project_dir)
         self.undo_stack.setClean()
         self.dirty = False
         self._refresh_title()
         self.append_log(f"[PROJECT] 已保存: {self.project_dir}")
 
     def save_project_as_dialog(self) -> None:
+        self._commit_pending_inline_edits()
         folder = QFileDialog.getExistingDirectory(self, "选择工程保存目录")
         if not folder:
             return
         self.project_dir = Path(folder).resolve()
+        # 另一个目录里的旧基线不再适用：只有目标目录已有 project.json 时才需要冲突确认。
+        self._loaded_revision = ""
         self.config_page.set_project_dir(self.project_dir)
         self.save_current_project()
 
@@ -1354,6 +1434,8 @@ class IrTestDesignerWindow(QMainWindow):
     # ------------------------------------------------------------------ 运行
     def open_runner_window(self) -> Any:
         """直接打开 Runner 窗口：零发布/预检阻塞。"""
+        # 运行前同样先提交就地编辑，保证 Runner 拿到的是界面上看到的文本。
+        self._commit_pending_inline_edits()
         try:
             from ir_test_runner.ws_runner_window import WsRunnerWindow
         except Exception as exc:

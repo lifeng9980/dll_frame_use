@@ -431,6 +431,8 @@ class SelectProjDlg(QDialog):
         self.path_edit = QLineEdit(self)
         self.path_edit.setObjectName("projPathEdit")
         self.path_edit.setPlaceholderText("工程目录（含 project.json）")
+        #: A typed path wins over the highlighted row, so editing clears that row.
+        self.path_edit.textEdited.connect(lambda _text: self._on_path_edited())
         self.browse_btn = QPushButton("浏览…", self)
         self.browse_btn.setObjectName("projBrowseBtn")
         self.browse_btn.setToolTip("选择包含 project.json 的工程目录")
@@ -494,26 +496,53 @@ class SelectProjDlg(QDialog):
             self.project_list.setCurrentRow(0)
 
     def _sync_selection(self) -> None:
-        selected = self.selected_project()
-        self.path_edit.setText(str(selected) if selected is not None else "")
+        """Mirror the highlighted row into ``path_edit`` (a typed path stays untouched)."""
+        item = self.project_list.currentItem()
+        stored = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
+        if stored:
+            selected: Path | None = Path(str(stored))
+        else:
+            text = self.path_edit.text().strip()
+            selected = Path(text) if text else None
+        target = str(selected) if selected is not None else ""
+        if self.path_edit.text() != target:
+            self.path_edit.setText(target)
         if selected is not None and not (selected / "project.json").is_file():
             self._set_hint(f"工程不存在。{selected}")
         else:
             self._set_hint("")
+
+    def _on_path_edited(self) -> None:
+        """Typing a custom directory drops the row highlight so the text is authoritative."""
+        if self.project_list.currentRow() >= 0:
+            self.project_list.setCurrentRow(-1)
+        else:
+            self._sync_selection()
 
     def _set_hint(self, text: str) -> None:
         self.hint_label.setText(text)
         self.hint_label.setToolTip(text)
 
     def selected_project(self) -> Path | None:
-        """Return the selected project directory, else the typed-in path, else ``None``."""
+        """Return the selected project directory, else the typed-in path, else ``None``.
+
+        A non-empty ``path_edit`` wins whenever the list has no row selected or the
+        typed path differs from that row, so a hand-entered directory is never
+        silently replaced by the highlighted candidate.
+        """
         item = self.project_list.currentItem()
+        stored: Path | None = None
         if item is not None:
-            stored = item.data(Qt.ItemDataRole.UserRole)
-            if stored:
-                return Path(str(stored))
+            raw = item.data(Qt.ItemDataRole.UserRole)
+            if raw:
+                stored = Path(str(raw))
         text = self.path_edit.text().strip()
-        return Path(text) if text else None
+        typed = Path(text) if text else None
+        if typed is not None and (stored is None or typed != stored):
+            return typed
+        if stored is not None:
+            return stored
+        return typed
 
     def _on_browse_clicked(self) -> None:
         start = self.selected_project()
@@ -521,8 +550,20 @@ class SelectProjDlg(QDialog):
         chosen = QFileDialog.getExistingDirectory(self, "选择工程目录", start_dir)
         if not chosen:
             return
-        self.add_project(chosen)
-        self.project_list.setCurrentRow(self.project_list.count() - 1)
+        chosen_path = _resolved_dir(Path(chosen))
+        row = next(
+            (
+                index
+                for index, existing in enumerate(self.project_paths)
+                if _resolved_dir(existing) == chosen_path
+            ),
+            None,
+        )
+        if row is None:
+            self.add_project(chosen)
+            row = self.project_list.count() - 1
+        # Select the real row of the chosen directory, never blindly the last row.
+        self.project_list.setCurrentRow(row)
         self._sync_selection()
 
     def accept(self) -> None:  # noqa: D102 - Qt API
@@ -599,11 +640,11 @@ class LoginDlg(QDialog):
         self.expected_password = password or ""
 
     def accept(self) -> None:  # noqa: D102 - Qt API
-        password = self.password().strip()
-        if not password:
+        raw = self.password()
+        if not raw.strip():
             self._set_hint("密码不能为空。")
             return
-        if self.expected_password and password != self.expected_password:
+        if self.expected_password and raw != self.expected_password:
             self._set_hint("密码错误。")
             return
         self.authenticated = True
@@ -613,6 +654,14 @@ class LoginDlg(QDialog):
     def _set_hint(self, text: str) -> None:
         self.hint_label.setText(text)
         self.hint_label.setToolTip(text)
+
+
+def _resolved_dir(path: Path) -> Path:
+    """Absolute, symlink-free comparison key for candidate directories."""
+    try:
+        return path.resolve()
+    except OSError:  # pragma: no cover - defensive only
+        return path.absolute()
 
 
 def _module_version(module_name: str) -> str:

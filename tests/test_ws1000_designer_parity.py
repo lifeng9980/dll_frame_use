@@ -25,7 +25,7 @@ from PySide6.QtGui import QMouseEvent
 from PySide6.QtWidgets import QApplication, QFrame, QLineEdit, QToolButton, QWidget
 
 from ir_test_designer.core.modules import create_default_registry
-from ir_test_designer.core.project import WidgetSpec, load_project
+from ir_test_designer.core.project import WidgetSpec, load_project, save_project
 from ir_test_designer.gui import ws_theme
 from ir_test_designer.gui.canvas_view import (
     INLINE_EDITOR_QSS,
@@ -43,6 +43,7 @@ from ir_test_designer.gui.main_window import (
     QPropertyView,
     QWidgetBoxView,
     _widget_box_icon,
+    project_revision,
     ws_toolbar_icon,
 )
 from ir_test_designer.gui.property_view import (
@@ -551,3 +552,171 @@ def test_applying_both_sheets_emits_no_resource_warnings() -> None:
         if "url(" in message or "Could not parse stylesheet" in message or "No such file" in message
     ]
     assert offenders == []
+
+
+# ------------------------------------------------------- 回归：保存/冲突/可达性/快捷键
+
+
+def test_inline_edit_is_committed_by_ctrl_s_without_unfocusing(tmp_path: Path) -> None:
+    """双击就地编辑后不失焦直接 ``Ctrl+S``：新标题必须落盘（不再丢失最后一笔）。"""
+    _app()
+    win = IrTestDesignerWindow()
+    win.show()
+    _app().processEvents()
+    try:
+        win.project_dir = tmp_path
+        win.save_current_project()
+        assert win.dirty is False
+
+        widget = win.project.pages[0].widgets[0]
+        canvas = win.canvas
+        assert canvas.supports_inline_edit(widget.id) is True
+
+        _double_click(canvas._items[widget.id])
+        assert canvas.inline_target == widget.id
+        canvas.inline_editor.setText("Ctrl+S 提交的标题")
+        # 关键点：不失焦、不回车，直接保存（等同于按下 Ctrl+S）
+        win.save_current_project()
+
+        assert canvas.inline_target == ""
+        assert canvas.inline_editor.isHidden() is True
+        assert widget.title == "Ctrl+S 提交的标题"
+        assert win.dirty is False
+        assert win.undo_stack.count() == 1
+
+        reopened = load_project(tmp_path)
+        assert reopened.pages[0].widgets[0].title == "Ctrl+S 提交的标题"
+    finally:
+        win.dirty = False
+        win.close()
+
+
+def test_external_mcp_edit_is_not_silently_overwritten(tmp_path: Path) -> None:
+    """外部（MCP）改写 project.json 后，设计器默认拒绝静默覆盖。"""
+    _app()
+    win = IrTestDesignerWindow()
+    try:
+        win.project_dir = tmp_path
+        win.save_current_project()
+        assert win._loaded_revision == project_revision(tmp_path)
+
+        # 模拟 MCP edit_ws_project：直接改磁盘上的工程清单
+        external = load_project(tmp_path)
+        external.pages[0].widgets[0].title = "MCP 外部标题"
+        save_project(external, tmp_path)
+        external_revision = project_revision(tmp_path)
+        assert external_revision != win._loaded_revision
+
+        # 设计器内另有一笔未保存修改
+        widget = win.project.pages[0].widgets[0]
+        widget.title = "设计器内标题"
+        win._mark_dirty()
+
+        asked: list[str] = []
+
+        def _refuse(disk_revision: str) -> bool:
+            asked.append(disk_revision)
+            return False
+
+        win._confirm_overwrite_on_conflict = _refuse  # type: ignore[method-assign]
+        win.save_current_project()
+
+        assert asked == [external_revision]
+        assert project_revision(tmp_path) == external_revision
+        assert load_project(tmp_path).pages[0].widgets[0].title == "MCP 外部标题"
+        assert win.dirty is True
+
+        # 明确确认后才覆盖，并刷新磁盘基线
+        win._confirm_overwrite_on_conflict = lambda _rev: True  # type: ignore[method-assign]
+        win.save_current_project()
+        assert load_project(tmp_path).pages[0].widgets[0].title == "设计器内标题"
+        assert win.dirty is False
+        assert win._loaded_revision == project_revision(tmp_path)
+    finally:
+        win.dirty = False
+        win.close()
+
+
+def test_fpa_page_canvas_minimum_size_reaches_1024x680_widgets() -> None:
+    """``1024×680`` FPA 页面的控件全部可滚动到达（min size >= 1056×712）。"""
+    from PySide6.QtGui import QUndoStack
+
+    from ir_test_designer.core.project import PageSpec
+
+    _app()
+    win = IrTestDesignerWindow()
+    try:
+        win.open_project(FPA_PROJECT)
+        assert win.page_tabs.count() >= 1
+
+        canvases: list[PageCanvasView] = []
+        for index in range(win.page_tabs.count()):
+            scroll = win.page_tabs.widget(index)
+            canvas = scroll.widget()
+            assert isinstance(canvas, PageCanvasView)
+            canvases.append(canvas)
+            page_id = scroll.property("page_id")
+            max_right, max_bottom = canvas.canvas_content_bounds()
+            # 最小尺寸 = max(960/640, 最右/最下控件 + 32)，控件永不落在滚动区之外
+            assert canvas.minimumWidth() >= max(960, max_right + 32), page_id
+            assert canvas.minimumHeight() >= max(640, max_bottom + 32), page_id
+            assert canvas.minimumWidth() >= max_right, page_id
+            assert canvas.minimumHeight() >= max_bottom, page_id
+
+        # 生产页：最右/最下控件正好落在 1024×680 画布边缘
+        production = next(c for c in canvases if c.page_id == "page_fpa_production")
+        assert production.canvas_content_bounds() == (1024, 680)
+        assert production.minimumSize().width() >= 1056
+        assert production.minimumSize().height() >= 712
+
+        # 空页面/小页面保持 WS-1000 默认下限 960×640
+        empty = PageCanvasView(QUndoStack())
+        try:
+            assert (empty.minimumWidth(), empty.minimumHeight()) == (960, 640)
+            empty.set_page(PageSpec(id="page_empty", title="空"))
+            assert (empty.minimumWidth(), empty.minimumHeight()) == (960, 640)
+            empty.set_page(
+                PageSpec(
+                    id="page_wide",
+                    title="大页面",
+                    widgets=[WidgetSpec(id="w_big", kind="label", title="B", x=1200, y=900, w=200, h=60)],
+                )
+            )
+            assert empty.canvas_content_bounds() == (1400, 960)
+            assert (empty.minimumWidth(), empty.minimumHeight()) == (1432, 992)
+        finally:
+            empty.deleteLater()
+    finally:
+        win.dirty = False
+        win.close()
+
+
+def test_design_mode_false_disables_shortcuts_and_blocks_edits() -> None:
+    """``design_mode=False``（预览/发布）：编辑快捷键失效，变更槽位全部拒绝。"""
+    canvas, widgets = _canvas([WidgetSpec(id="w_a", kind="button", title="A", x=40, y=32, w=120, h=40)])
+    canvas.select_widget("w_a")
+
+    canvas.set_design_mode(False)
+    assert canvas._design_mode is False
+    assert canvas._shortcut_actions
+    assert all(action.isEnabled() is False for action in canvas._shortcut_actions)
+
+    assert canvas.delete_selected() is False
+    assert canvas.nudge_selected(1, 0) is False
+    assert canvas.nudge_selected(0, 1) is False
+    assert canvas.cut_selected() == []
+    assert canvas.paste_clipboard() == []
+    assert canvas.begin_inline_edit("w_a") is False
+    assert canvas.inline_target == ""
+
+    assert len(widgets) == 1
+    rect = canvas._items["w_a"].geometry()
+    assert (rect.x(), rect.y()) == (40, 32)
+    assert canvas.undo_stack.count() == 0
+    # 只读操作仍然可用
+    assert canvas.copy_selected()
+
+    canvas.set_design_mode(True)
+    assert all(action.isEnabled() is True for action in canvas._shortcut_actions)
+    assert canvas.nudge_selected(1, 0) is True
+    assert canvas.undo_stack.count() == 1

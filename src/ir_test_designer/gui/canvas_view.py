@@ -211,6 +211,8 @@ class PageCanvasView(_BasePageCanvas):
         return data
 
     def cut_selected(self) -> list[dict[str, Any]]:
+        if not self._design_mode:
+            return []
         data = self.copy_selected()
         if data:
             self.delete_selected()
@@ -218,7 +220,7 @@ class PageCanvasView(_BasePageCanvas):
 
     def paste_clipboard(self, *, offset: int = 16) -> list[WidgetSpec]:
         """Paste the remembered clipboard at ``+offset`` (default 16px)."""
-        if not self._clipboard:
+        if not self._design_mode or not self._clipboard:
             return []
         return super().paste_widgets(deepcopy(self._clipboard), offset=offset)
 
@@ -234,6 +236,26 @@ class PageCanvasView(_BasePageCanvas):
     def set_page(self, page) -> None:
         self._cancel_inline_edit()
         super().set_page(page)
+
+    # ------------------------------------------------------------------ 设计/预览模式
+    def set_design_mode(self, enabled: bool) -> None:
+        """Toggle design mode: leaving it cancels in-place edits and locks edit shortcuts."""
+        if not enabled:
+            self._cancel_inline_edit()
+        super().set_design_mode(enabled)
+        # 预览模式下全部画布快捷键（剪贴板/删除/微调）停用，避免误改已发布界面。
+        for act in self._shortcut_actions:
+            act.setEnabled(enabled)
+
+    def delete_selected(self, *, confirm_bound=None) -> bool:
+        if not self._design_mode:
+            return False
+        return super().delete_selected(confirm_bound=confirm_bound)
+
+    def nudge_selected(self, dx: int, dy: int) -> bool:
+        if not self._design_mode:
+            return False
+        return super().nudge_selected(dx, dy)
 
     # ------------------------------------------------------------------ 就地文本编辑
     def _props_cb(self):
@@ -329,6 +351,7 @@ class PageCanvasView(_BasePageCanvas):
 
     def _set_shortcuts_enabled(self, enabled: bool) -> None:
         """Toggle the canvas subtree shortcuts (kept quiet while typing in place)."""
+        enabled = enabled and self._design_mode
         for act in self._shortcut_actions:
             if act.shortcutContext() == Qt.ShortcutContext.WidgetWithChildrenShortcut:
                 act.setEnabled(enabled)
