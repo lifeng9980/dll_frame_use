@@ -22,7 +22,7 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import Any
 
-from PySide6.QtCore import QEvent, QPoint, QRect, Qt
+from PySide6.QtCore import QEvent, QPoint, QRect, Qt, Signal
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import QLineEdit, QMenu, QWidget
 
@@ -237,6 +237,8 @@ class PageCanvasView(_BasePageCanvas):
         self._cancel_inline_edit()
         super().set_page(page)
 
+    design_mode_changed = Signal(bool)
+
     # ------------------------------------------------------------------ 设计/预览模式
     @property
     def design_mode(self) -> bool:
@@ -251,6 +253,7 @@ class PageCanvasView(_BasePageCanvas):
         # 预览模式下全部画布快捷键（剪贴板/删除/微调）停用，避免误改已发布界面。
         for act in self._shortcut_actions:
             act.setEnabled(enabled)
+        self.design_mode_changed.emit(bool(enabled))
 
     def delete_selected(self, *, confirm_bound=None) -> bool:
         if not self._design_mode:

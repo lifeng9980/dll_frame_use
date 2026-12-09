@@ -620,7 +620,7 @@ class IrTestDesignerWindow(QMainWindow):
 
     def _sync_undo_actions(self) -> None:
         """Mirror ``QUndoStack`` state onto the undo/redo actions (gated by design mode)."""
-        editable = self._canvas_editable()
+        editable = self._all_canvases_editable()
         undo_text = self.undo_stack.undoText()
         redo_text = self.undo_stack.redoText()
         self.act_undo.setText(f"撤销 {undo_text}" if undo_text else "撤销")
@@ -636,16 +636,25 @@ class IrTestDesignerWindow(QMainWindow):
             return True if fallback is None else fallback.design_mode
         return self.canvas.design_mode
 
+    def _all_canvases_editable(self) -> bool:
+        """``True`` only when no page in the active project is locked in preview mode."""
+        if getattr(self, "page_tabs", None) is None:
+            return self._canvas_editable()
+        canvases = self._iter_canvases()
+        if not canvases:
+            return self._canvas_editable()
+        return all(c.design_mode for c in canvases)
+
     def undo(self) -> bool:
-        """Window-level undo slot: blocked while the canvas is in preview (read-only) mode."""
-        if not self._canvas_editable() or not self.undo_stack.canUndo():
+        """Window-level undo slot: blocked if any page is locked in preview mode."""
+        if not self._all_canvases_editable() or not self.undo_stack.canUndo():
             return False
         self.undo_stack.undo()
         return True
 
     def redo(self) -> bool:
-        """Window-level redo slot: blocked while the canvas is in preview (read-only) mode."""
-        if not self._canvas_editable() or not self.undo_stack.canRedo():
+        """Window-level redo slot: blocked if any page is locked in preview mode."""
+        if not self._all_canvases_editable() or not self.undo_stack.canRedo():
             return False
         self.undo_stack.redo()
         return True
@@ -959,6 +968,7 @@ class IrTestDesignerWindow(QMainWindow):
                 lambda sels, pid=page.id: self.inspector.inspect_widgets(sels, page_id=pid)
             )
             canvas.page_modified.connect(self._mark_dirty)
+            canvas.design_mode_changed.connect(self._on_undo_stack_state_changed)
             scroll = QScrollArea(self.page_tabs)
             scroll.setWidgetResizable(True)
             scroll.setWidget(canvas)
@@ -1454,13 +1464,19 @@ class IrTestDesignerWindow(QMainWindow):
         self._refresh_title()
         self.append_log(f"[PROJECT] 已保存: {target_dir}")
 
-    def save_current_project(self) -> bool:
+    def save_current_project(
+        self,
+        *,
+        require_new_target: bool = False,
+        confirmed_revision: str = "",
+    ) -> bool:
         """Save the active project; ``True`` only when the file was actually written.
 
         ``[check revision -> write]`` happens inside ``project_write_lock`` so a concurrent
         MCP/CLI writer cannot slip between the check and the write (TOCTOU). The conflict
         dialog is shown *outside* the lock; after user confirmation the lock is re-acquired
-        and the write is forced.
+        and the revision is re-checked so a newer ``v2`` commit during the dialog is never
+        silently overwritten.
         """
         # 输入框未失焦时 Ctrl+S 也要先提交就地编辑，否则新标题写不进去。
         self._commit_pending_inline_edits()
@@ -1469,23 +1485,32 @@ class IrTestDesignerWindow(QMainWindow):
 
         target_dir = Path(self.project_dir).resolve()
         expected_revision = self._loaded_revision or ""
-        conflict_revision = ""
+        confirmed = confirmed_revision
         revision = ""
         error: Exception | None = None
-        with project_write_lock(target_dir):
-            disk_revision = project_revision(target_dir)
-            if expected_revision and disk_revision and disk_revision != expected_revision:
-                conflict_revision = disk_revision
-            else:
-                revision, error = self._save_project_locked(target_dir)
 
-        if conflict_revision:
+        while True:
+            conflict_revision = ""
+            with project_write_lock(target_dir):
+                disk_revision = project_revision(target_dir)
+                needs_confirm = False
+                if disk_revision and disk_revision != confirmed:
+                    if require_new_target and not expected_revision:
+                        needs_confirm = True
+                    elif expected_revision and disk_revision != expected_revision:
+                        needs_confirm = True
+                if needs_confirm:
+                    conflict_revision = disk_revision
+                else:
+                    revision, error = self._save_project_locked(target_dir)
+
+            if not conflict_revision:
+                break
             # 锁已释放（不要在持有文件锁时弹模态框）。
             if not self._confirm_overwrite_on_conflict(conflict_revision):
                 self.append_log(f"[PROJECT] 磁盘上的工程已被外部修改，已取消保存: {target_dir}")
                 return False
-            with project_write_lock(target_dir):
-                revision, error = self._save_project_locked(target_dir)
+            confirmed = conflict_revision
 
         if error is not None:
             self.append_log(f"[ERROR] 保存工程失败: {error}")
@@ -1511,21 +1536,16 @@ class IrTestDesignerWindow(QMainWindow):
         old_revision = self._loaded_revision
         old_project_revision = self._project_revisions.get(self.project.project_id)
         same_dir = old_dir is not None and Path(old_dir).resolve() == target_dir
-        if not same_dir and (target_dir / "project.json").is_file():
-            # 目标目录已存在工程：必须显式确认覆盖，否则完全不碰它。
-            if not self._confirm_overwrite_on_conflict(project_revision(target_dir)):
-                self.append_log(f"[PROJECT] 已取消另存为（目标目录已存在工程）: {target_dir}")
-                return False
 
         if not same_dir:
             self.project_dir = target_dir
-            # 目标目录作为新基线：上面已为此目录的旧工程做过覆盖确认。
+            # 目标目录作为新目标：若锁内发现已存在 project.json，必须弹窗确认覆盖。
             self._loaded_revision = ""
             self.config_page.set_project_dir(target_dir)
-        if self.save_current_project():
+        if self.save_current_project(require_new_target=not same_dir):
             return True
 
-        # 失败/再次取消 → 回滚目录绑定与基线，避免“另存为”把工程指向被拒绝的目录。
+        # 失败/取消 → 回滚目录绑定与基线，避免“另存为”把工程指向被拒绝的目录。
         self.project_dir = old_dir
         self._loaded_revision = old_revision
         if old_project_revision is None:

@@ -518,7 +518,20 @@ def project_write_lock(project_dir: Path | str, timeout_s: float = 10.0) -> Iter
             fh.close()
 
 
-def project_revision(project_dir: Path | str, *, manifest_bytes: bytes | None = None) -> str:
+def _manifest_script_rel_path(entry: dict[str, Any]) -> str:
+    raw_path = str(entry.get("path") or "").strip()
+    if not raw_path:
+        scr_id = str(entry.get("id") or "script").strip() or "script"
+        raw_path = f"scripts/{scr_id}.py"
+    return raw_path.replace("\\", "/")
+
+
+def project_revision(
+    project_dir: Path | str,
+    *,
+    manifest_bytes: bytes | None = None,
+    script_contents: dict[str, bytes | None] | None = None,
+) -> str:
     """Compute a deterministic SHA-256 revision covering project.json and external scripts."""
     root = Path(project_dir).resolve()
     manifest_path = root / "project.json"
@@ -540,12 +553,20 @@ def project_revision(project_dir: Path | str, *, manifest_bytes: bytes | None = 
     if isinstance(raw_scripts, list):
         rel_paths: list[str] = []
         for entry in raw_scripts:
-            if isinstance(entry, dict) and entry.get("path"):
-                rel_paths.append(str(entry["path"]).replace("\\", "/").strip())
+            if isinstance(entry, dict):
+                rel_paths.append(_manifest_script_rel_path(entry))
         for rel in sorted(set(rel_paths)):
             h.update(b"\0script\0")
             h.update(rel.encode("utf-8"))
             h.update(b"\0")
+            if script_contents is not None and rel in script_contents:
+                cached = script_contents[rel]
+                if cached is None:
+                    h.update(b"missing\0")
+                else:
+                    h.update(b"file\0")
+                    h.update(cached)
+                continue
             try:
                 target = _resolve_script_path(root, rel)
                 if target.is_file():
@@ -568,12 +589,26 @@ def load_project_snapshot(project_dir: Path | str) -> tuple[ProjectSpec, str]:
             raise FileNotFoundError(f"未找到工程清单: {manifest_path}")
         raw = manifest_path.read_bytes()
         data = json.loads(raw.decode("utf-8-sig"))
+        script_bytes: dict[str, bytes | None] = {}
         if isinstance(data, dict) and isinstance(data.get("scripts"), list):
             for entry in data["scripts"]:
-                if isinstance(entry, dict) and "content" in entry and entry.get("path"):
+                if not isinstance(entry, dict):
+                    continue
+                rel = _manifest_script_rel_path(entry)
+                if "content" in entry:
                     raise ValueError(
-                        f"工程清单脚本项不应包含内联 content（请写入外部文件）: {entry.get('path')}"
+                        f"工程清单脚本项不应包含内联 content（请写入外部文件）: {rel}"
                     )
-        project = ProjectSpec.from_dict(data, base_dir=root)
-        rev = project_revision(root, manifest_bytes=raw)
+                if rel not in script_bytes:
+                    target = _resolve_script_path(root, rel)
+                    script_bytes[rel] = target.read_bytes() if target.is_file() else None
+        # Build ProjectSpec from manifest without re-reading scripts from disk so the
+        # in-memory script bodies and the computed revision are guaranteed identical.
+        project = ProjectSpec.from_dict(data, base_dir=None)
+        for scr in project.scripts:
+            rel = scr.path.replace("\\", "/").strip()
+            cached = script_bytes.get(rel)
+            if cached is not None:
+                scr.content = cached.decode("utf-8-sig")
+        rev = project_revision(root, manifest_bytes=raw, script_contents=script_bytes)
         return project, rev

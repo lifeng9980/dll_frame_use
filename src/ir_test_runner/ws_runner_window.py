@@ -554,6 +554,9 @@ class WsRunnerWindow(QWidget):
     flow_finished = Signal(object)
     #: Carries the project generation captured when the frame callback was bound.
     _live_frame_ready = Signal(int)
+    #: Carries (project_generation, session, payload) onto the Qt main thread so a
+    #: background telemetry thread can never interleave with ``set_project()``.
+    _telemetry_snapshot_ready = Signal(int, object, object)
 
     def __init__(
         self,
@@ -611,6 +614,9 @@ class WsRunnerWindow(QWidget):
         self._frame_timer.timeout.connect(self._poll_live_frame)
         self._live_frame_ready.connect(
             self._on_live_frame_ready, Qt.ConnectionType.QueuedConnection
+        )
+        self._telemetry_snapshot_ready.connect(
+            self._on_telemetry_snapshot_ready, Qt.ConnectionType.QueuedConnection
         )
         self._bind_session_frame_callback()
 
@@ -1157,17 +1163,30 @@ class WsRunnerWindow(QWidget):
         )
 
         def _on_power_update(snap: dict[str, Any]) -> None:
-            # A blocked power_read may wake after set_project(B) already committed:
-            # its late snapshot belongs to Project A and must be dropped entirely.
+            # Never write to ``session.runtime_vars`` from the background polling thread:
+            # marshal through Qt's queued signal so generation check + write execute
+            # atomically on the GUI main thread where ``set_project()`` runs.
             if generation != self._project_generation or session is not self.session:
                 return
+            payload: dict[str, Any] = {}
             if snap.get("detector_on") is not None:
-                session.runtime_vars["detector_on"] = bool(snap["detector_on"])
+                payload["detector_on"] = bool(snap["detector_on"])
             if snap.get("detector_voltage") is not None:
-                session.runtime_vars["detector_voltage"] = snap["detector_voltage"]
+                payload["detector_voltage"] = snap["detector_voltage"]
+            if payload:
+                self._telemetry_snapshot_ready.emit(generation, session, payload)
 
         monitor.start_power_poll(interval_s=1.0, on_update=_on_power_update)
         self.telemetry = monitor
+
+    def _on_telemetry_snapshot_ready(
+        self, generation: int, session: object, payload: object
+    ) -> None:
+        """Apply a power-telemetry snapshot on the Qt main thread if generation matches."""
+        if generation != self._project_generation or session is not self.session:
+            return
+        if isinstance(payload, dict):
+            self.session.runtime_vars.update(payload)
 
     # -- flow dispatch -----------------------------------------------------
     def _on_canvas_button(self, spec: WidgetSpec) -> None:
