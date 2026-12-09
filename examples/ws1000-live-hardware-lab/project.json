@@ -1,0 +1,716 @@
+{
+  "schema_version": 1,
+  "project_id": "proj_ws1000_live_hw_lab",
+  "name": "WS-1000 实机实验台（DMM6500 + FX3 并发/联动/调试）",
+  "description": "面向手动上电台架的综合实机实验工程：不含自动开/关电，集中演示 DMM6500 二极管曲线、FX3 实时/批采双图、flow.parallel 并发分支、flow.gateway 三路判定、flow.exit_loop 越限早停、TagBus 控件联动、flow.manual_gate 人工判定与 F9 流程单步调试器。",
+  "dut_profile": {
+    "name": "live_hw_lab_manual_power",
+    "detector": "TC002A",
+    "notes": "手动控制探测器上电；工程内仅包含只读 power.read 回读，不含任何自动电源开关或设定值下发。"
+  },
+  "resources": [
+    {
+      "id": "res_dmm",
+      "name": "Keithley DMM6500 万用表",
+      "kind": "dmm",
+      "role": "dmm_diode",
+      "config": {}
+    },
+    {
+      "id": "res_cam",
+      "name": "FX3 图像采集卡",
+      "kind": "camera",
+      "role": "capture_source",
+      "config": {}
+    },
+    {
+      "id": "res_pwr",
+      "name": "探测器电源（只读回读）",
+      "kind": "power_supply",
+      "role": "detector_power",
+      "config": {}
+    }
+  ],
+  "parameters": [
+    {
+      "id": "prm_batch_frames",
+      "name": "batch_frames",
+      "type": "int",
+      "default": 8,
+      "unit": "帧",
+      "description": "FX3 单批统计帧数"
+    },
+    {
+      "id": "prm_dmm_samples",
+      "name": "dmm_samples",
+      "type": "int",
+      "default": 10,
+      "unit": "点",
+      "description": "DMM6500 连续采样点数"
+    },
+    {
+      "id": "prm_diode_max_v",
+      "name": "diode_max_v",
+      "type": "float",
+      "default": 1.2,
+      "unit": "V",
+      "description": "二极管正向压降越限早停阈值（触发 flow.exit_loop）"
+    },
+    {
+      "id": "prm_bench_grade",
+      "name": "bench_grade",
+      "type": "str",
+      "default": "待测",
+      "unit": "",
+      "description": "flow.gateway 多路网关判定结果"
+    },
+    {
+      "id": "prm_unlock_acq",
+      "name": "unlock_acq",
+      "type": "bool",
+      "default": true,
+      "unit": "",
+      "description": "TagBus 声明式控件联动总开关"
+    }
+  ],
+  "scripts": [],
+  "pages": [
+    {
+      "id": "page_live_lab",
+      "title": "实机并发实验（DMM6500 + FX3）",
+      "layout_mode": "free",
+      "widgets": [
+        {
+          "id": "w_btn_parallel",
+          "kind": "button",
+          "title": "并发采图 + 读表 (Parallel)",
+          "x": 16,
+          "y": 12,
+          "w": 243,
+          "h": 40,
+          "props": { "variant": "primary" },
+          "bind": { "flow_id": "flow_parallel_bench" }
+        },
+        {
+          "id": "w_btn_dmm",
+          "kind": "button",
+          "title": "DMM6500 二极管曲线",
+          "x": 271,
+          "y": 12,
+          "w": 243,
+          "h": 40,
+          "props": { "variant": "success" },
+          "bind": { "flow_id": "flow_dmm_curve" }
+        },
+        {
+          "id": "w_btn_fx3_open",
+          "kind": "button",
+          "title": "开启 FX3 实时画面",
+          "x": 526,
+          "y": 12,
+          "w": 243,
+          "h": 40,
+          "props": { "variant": "primary" },
+          "bind": { "flow_id": "flow_fx3_live" }
+        },
+        {
+          "id": "w_btn_fx3_stop",
+          "kind": "button",
+          "title": "停止 FX3 采集",
+          "x": 781,
+          "y": 12,
+          "w": 243,
+          "h": 40,
+          "props": { "variant": "danger" },
+          "bind": { "flow_id": "flow_fx3_stop" }
+        },
+        {
+          "id": "w_chk_unlock",
+          "kind": "checkbox",
+          "title": "解锁采集按钮 (联动)",
+          "x": 16,
+          "y": 60,
+          "w": 192,
+          "h": 36,
+          "props": {
+            "checked": true,
+            "linkage": {
+              "when_true_enable": ["w_btn_parallel", "w_btn_dmm", "w_btn_fx3_open"],
+              "when_true_disable": []
+            }
+          },
+          "bind": { "param": "unlock_acq" }
+        },
+        {
+          "id": "w_spin_frames",
+          "kind": "number_input",
+          "title": "采集帧数",
+          "x": 220,
+          "y": 60,
+          "w": 192,
+          "h": 36,
+          "props": {
+            "prefix": "采集帧数: ",
+            "unit": "帧",
+            "min": 2,
+            "max": 64,
+            "step": 2,
+            "value": 8,
+            "decimals": 0
+          },
+          "bind": { "param": "batch_frames" }
+        },
+        {
+          "id": "w_spin_dmm_n",
+          "kind": "number_input",
+          "title": "DMM 采样点数",
+          "x": 424,
+          "y": 60,
+          "w": 192,
+          "h": 36,
+          "props": {
+            "prefix": "DMM 点数: ",
+            "unit": "点",
+            "min": 1,
+            "max": 100,
+            "step": 5,
+            "value": 10,
+            "decimals": 0
+          },
+          "bind": { "param": "dmm_samples" }
+        },
+        {
+          "id": "w_spin_diode_max",
+          "kind": "number_input",
+          "title": "压降早停阈值",
+          "x": 628,
+          "y": 60,
+          "w": 192,
+          "h": 36,
+          "props": {
+            "prefix": "压降上限: ",
+            "unit": "V",
+            "min": 0.1,
+            "max": 5.0,
+            "step": 0.1,
+            "value": 1.2,
+            "decimals": 2
+          },
+          "bind": { "param": "diode_max_v" }
+        },
+        {
+          "id": "w_btn_pwr_read",
+          "kind": "button",
+          "title": "只读回读电源状态",
+          "x": 832,
+          "y": 60,
+          "w": 192,
+          "h": 36,
+          "props": { "variant": "secondary" },
+          "bind": { "flow_id": "flow_power_read" }
+        },
+        {
+          "id": "w_kpi_dmm",
+          "kind": "kpi",
+          "title": "DMM6500 二极管电压",
+          "x": 16,
+          "y": 104,
+          "w": 192,
+          "h": 72,
+          "props": { "unit": "V" },
+          "bind": { "source": "dmm_voltage" }
+        },
+        {
+          "id": "w_kpi_mean",
+          "kind": "kpi",
+          "title": "均值图 Mean DN",
+          "x": 220,
+          "y": 104,
+          "w": 192,
+          "h": 72,
+          "props": { "unit": "DN" },
+          "bind": { "source": "mean_dn" }
+        },
+        {
+          "id": "w_kpi_rms",
+          "kind": "kpi",
+          "title": "RMS 噪声均值",
+          "x": 424,
+          "y": 104,
+          "w": 192,
+          "h": 72,
+          "props": { "unit": "DN" },
+          "bind": { "source": "rms_mean_dn" }
+        },
+        {
+          "id": "w_kpi_pwr_v",
+          "kind": "kpi",
+          "title": "电源实测电压 (只读)",
+          "x": 628,
+          "y": 104,
+          "w": 192,
+          "h": 72,
+          "props": { "unit": "V" },
+          "bind": { "source": "voltage_v" }
+        },
+        {
+          "id": "w_kpi_grade",
+          "kind": "kpi",
+          "title": "网关判定 (Gateway)",
+          "x": 832,
+          "y": 104,
+          "w": 192,
+          "h": 72,
+          "props": { "unit": "" },
+          "bind": { "source": "bench_grade" }
+        },
+        {
+          "id": "w_plot_mean",
+          "kind": "plot2d",
+          "title": "均值图 Mean / FX3 实时画面",
+          "x": 16,
+          "y": 184,
+          "w": 498,
+          "h": 264,
+          "props": { "colormap": "gray" },
+          "bind": { "source": "mean_image" }
+        },
+        {
+          "id": "w_plot_rms",
+          "kind": "plot2d",
+          "title": "RMS 噪声图",
+          "x": 526,
+          "y": 184,
+          "w": 498,
+          "h": 264,
+          "props": { "colormap": "gray" },
+          "bind": { "source": "rms_image" }
+        },
+        {
+          "id": "w_plot_dmm",
+          "kind": "plot1d",
+          "title": "DMM6500 二极管电压曲线 (V)",
+          "x": 16,
+          "y": 456,
+          "w": 498,
+          "h": 224,
+          "props": { "unit": "V" },
+          "bind": { "source": "dmm_voltage" }
+        },
+        {
+          "id": "w_log_main",
+          "kind": "log",
+          "title": "实验日志",
+          "x": 526,
+          "y": 456,
+          "w": 498,
+          "h": 224,
+          "props": {},
+          "bind": {}
+        }
+      ]
+    },
+    {
+      "id": "page_gate_and_report",
+      "title": "人工判定门与汇总导出",
+      "layout_mode": "free",
+      "widgets": [
+        {
+          "id": "w_btn_gate_flow",
+          "kind": "button",
+          "title": "启动人工判定闭环 (5s 倒计时)",
+          "x": 16,
+          "y": 12,
+          "w": 498,
+          "h": 40,
+          "props": { "variant": "primary" },
+          "bind": { "flow_id": "flow_gate_demo" }
+        },
+        {
+          "id": "w_btn_export",
+          "kind": "button",
+          "title": "导出本次实验汇总 CSV/JSON",
+          "x": 526,
+          "y": 12,
+          "w": 498,
+          "h": 40,
+          "props": { "variant": "success" },
+          "bind": { "flow_id": "flow_export_summary" }
+        },
+        {
+          "id": "w_btn_gate_pass",
+          "kind": "button",
+          "title": "通过并继续",
+          "x": 16,
+          "y": 60,
+          "w": 192,
+          "h": 36,
+          "props": { "variant": "success", "gate_action": "pass" },
+          "bind": {}
+        },
+        {
+          "id": "w_btn_gate_retry",
+          "kind": "button",
+          "title": "重新采集",
+          "x": 220,
+          "y": 60,
+          "w": 192,
+          "h": 36,
+          "props": { "variant": "primary", "gate_action": "retry" },
+          "bind": {}
+        },
+        {
+          "id": "w_btn_gate_skip",
+          "kind": "button",
+          "title": "跳过步骤",
+          "x": 424,
+          "y": 60,
+          "w": 192,
+          "h": 36,
+          "props": { "variant": "secondary", "gate_action": "skip" },
+          "bind": {}
+        },
+        {
+          "id": "w_btn_gate_fail",
+          "kind": "button",
+          "title": "判定失败",
+          "x": 628,
+          "y": 60,
+          "w": 192,
+          "h": 36,
+          "props": { "variant": "danger", "gate_action": "fail" },
+          "bind": {}
+        },
+        {
+          "id": "w_btn_gate_pause",
+          "kind": "button",
+          "title": "暂停倒计时",
+          "x": 832,
+          "y": 60,
+          "w": 192,
+          "h": 36,
+          "props": { "variant": "secondary", "gate_action": "toggle_pause" },
+          "bind": {}
+        },
+        {
+          "id": "w_kpi_pwr_on",
+          "kind": "kpi",
+          "title": "电源输出状态 (只读)",
+          "x": 16,
+          "y": 104,
+          "w": 243,
+          "h": 72,
+          "props": { "unit": "" },
+          "bind": { "source": "output_enabled" }
+        },
+        {
+          "id": "w_kpi_pwr_i",
+          "kind": "kpi",
+          "title": "电源实测电流 (只读)",
+          "x": 271,
+          "y": 104,
+          "w": 243,
+          "h": 72,
+          "props": { "unit": "A" },
+          "bind": { "source": "current_a" }
+        },
+        {
+          "id": "w_kpi_img_over",
+          "kind": "kpi",
+          "title": "IMG 超标像元",
+          "x": 526,
+          "y": 104,
+          "w": 243,
+          "h": 72,
+          "props": { "unit": "px" },
+          "bind": { "source": "img_over_count" }
+        },
+        {
+          "id": "w_kpi_rms_over",
+          "kind": "kpi",
+          "title": "RMS 超标像元",
+          "x": 781,
+          "y": 104,
+          "w": 243,
+          "h": 72,
+          "props": { "unit": "px" },
+          "bind": { "source": "rms_over_count" }
+        },
+        {
+          "id": "w_tbl_summary",
+          "kind": "table",
+          "title": "实验汇总表",
+          "x": 16,
+          "y": 184,
+          "w": 498,
+          "h": 496,
+          "props": {},
+          "bind": { "source": "fpa_summary_table" }
+        },
+        {
+          "id": "w_hist_mean",
+          "kind": "histogram",
+          "title": "均值图灰度直方图",
+          "x": 526,
+          "y": 184,
+          "w": 498,
+          "h": 496,
+          "props": {},
+          "bind": { "source": "mean_image" }
+        }
+      ]
+    }
+  ],
+  "flows": [
+    {
+      "id": "flow_parallel_bench",
+      "name": "并发采图 + 读表 (Parallel + Gateway)",
+      "nodes": [
+        {
+          "id": "n_par_open",
+          "module_id": "capture.open",
+          "name": "确保 FX3 已打开",
+          "params": { "resource_id": "res_cam" }
+        },
+        {
+          "id": "n_par_group",
+          "module_id": "flow.parallel",
+          "name": "并发执行：DMM6500 采样 + FX3 批采",
+          "params": { "max_workers": 2 },
+          "children": [
+            {
+              "id": "n_par_dmm_loop",
+              "module_id": "flow.loop",
+              "name": "DMM6500 连续采样",
+              "params": { "mode": "count", "count": "${dmm_samples}", "var_name": "k" },
+              "children": [
+                {
+                  "id": "n_par_dmm_read",
+                  "module_id": "dmm.read",
+                  "name": "读取二极管电压",
+                  "params": {
+                    "resource_id": "res_dmm",
+                    "mode": "diode",
+                    "into_var": "dmm_voltage",
+                    "_output_to_vars": { "value": "dmm_voltage" }
+                  }
+                },
+                {
+                  "id": "n_par_dmm_exit",
+                  "module_id": "flow.exit_loop",
+                  "name": "压降越限早停",
+                  "params": { "condition": "dmm_voltage > diode_max_v" }
+                }
+              ]
+            },
+            {
+              "id": "n_par_fx3_batch",
+              "module_id": "capture.acquire_batch",
+              "name": "FX3 批量采帧",
+              "params": {
+                "resource_id": "res_cam",
+                "count": "${batch_frames}",
+                "batch_var": "hw_batch"
+              }
+            }
+          ]
+        },
+        {
+          "id": "n_par_stats",
+          "module_id": "analysis.frame_stats",
+          "name": "计算均值图与 RMS 噪声图",
+          "params": {
+            "batch_var": "hw_batch",
+            "img_limit": 50000,
+            "rms_limit": 300,
+            "_output_to_vars": {
+              "mean_image": "mean_image",
+              "rms_image": "rms_image",
+              "mean_dn": "mean_dn",
+              "rms_mean_dn": "rms_mean_dn",
+              "img_over_count": "img_over_count",
+              "rms_over_count": "rms_over_count"
+            }
+          }
+        },
+        {
+          "id": "n_par_gateway",
+          "module_id": "flow.gateway",
+          "name": "多路网关质量分级",
+          "params": {},
+          "children": [
+            {
+              "id": "n_gw_pass",
+              "module_id": "flow.branch",
+              "name": "合格分支",
+              "params": { "condition": "rms_mean_dn <= 300 and dmm_voltage <= diode_max_v" },
+              "children": [
+                {
+                  "id": "n_gw_pass_cd",
+                  "module_id": "flow.countdown",
+                  "name": "标记合格",
+                  "params": { "duration_ms": 10 }
+                }
+              ]
+            },
+            {
+              "id": "n_gw_warn",
+              "module_id": "flow.branch",
+              "name": "噪声偏高分支",
+              "params": { "condition": "rms_mean_dn > 300" },
+              "children": [
+                {
+                  "id": "n_gw_warn_cd",
+                  "module_id": "flow.countdown",
+                  "name": "标记噪声偏高",
+                  "params": { "duration_ms": 10 }
+                }
+              ]
+            },
+            {
+              "id": "n_gw_default",
+              "module_id": "flow.branch",
+              "name": "默认兜底分支",
+              "params": { "condition": "True", "default": true },
+              "children": [
+                {
+                  "id": "n_gw_def_cd",
+                  "module_id": "flow.countdown",
+                  "name": "标记复检",
+                  "params": { "duration_ms": 10 }
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "flow_dmm_curve",
+      "name": "DMM6500 二极管曲线采样（带越限早停）",
+      "nodes": [
+        {
+          "id": "n_dmm_loop_only",
+          "module_id": "flow.loop",
+          "name": "连续读取 DMM6500",
+          "params": { "mode": "count", "count": "${dmm_samples}", "var_name": "k" },
+          "children": [
+            {
+              "id": "n_dmm_step",
+              "module_id": "dmm.read",
+              "name": "读取二极管电压",
+              "params": {
+                "resource_id": "res_dmm",
+                "mode": "diode",
+                "into_var": "dmm_voltage",
+                "_output_to_vars": { "value": "dmm_voltage" }
+              }
+            },
+            {
+              "id": "n_dmm_early_exit",
+              "module_id": "flow.exit_loop",
+              "name": "压降超限早停",
+              "params": { "condition": "dmm_voltage > diode_max_v" }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "flow_fx3_live",
+      "name": "开启 FX3 实时画面",
+      "nodes": [
+        {
+          "id": "n_fx3_open",
+          "module_id": "capture.open",
+          "name": "打开 FX3 采集流",
+          "params": { "resource_id": "res_cam" }
+        }
+      ]
+    },
+    {
+      "id": "flow_fx3_stop",
+      "name": "停止 FX3 采集",
+      "nodes": [
+        {
+          "id": "n_fx3_stop",
+          "module_id": "capture.stop",
+          "name": "停止 FX3 采集流",
+          "params": { "resource_id": "res_cam" }
+        }
+      ]
+    },
+    {
+      "id": "flow_power_read",
+      "name": "只读回读电源状态",
+      "nodes": [
+        {
+          "id": "n_pwr_read_only",
+          "module_id": "power.read",
+          "name": "读取当前电压电流与输出状态",
+          "params": {
+            "resource_id": "res_pwr",
+            "_output_to_vars": {
+              "output_enabled": "output_enabled",
+              "voltage_v": "voltage_v",
+              "current_a": "current_a"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "flow_gate_demo",
+      "name": "人工判定闭环（DMM + 5s 人工门 + 导出）",
+      "nodes": [
+        {
+          "id": "n_gate_dmm",
+          "module_id": "dmm.read",
+          "name": "采集二极管基线",
+          "params": {
+            "resource_id": "res_dmm",
+            "mode": "diode",
+            "into_var": "dmm_voltage",
+            "_output_to_vars": { "value": "dmm_voltage" }
+          }
+        },
+        {
+          "id": "n_gate_review",
+          "module_id": "flow.manual_gate",
+          "name": "5 秒人工判定门",
+          "params": {
+            "timeout_s": 5.0,
+            "prompt": "请观察二极管电压与双图质量：无介入 5s 自动通过"
+          }
+        },
+        {
+          "id": "n_gate_export",
+          "module_id": "file.export_fpa_report",
+          "name": "导出本次实验报表",
+          "params": {
+            "output_dir": "output",
+            "prefix": "live_hw_lab",
+            "_output_to_vars": { "summary_table": "fpa_summary_table" }
+          }
+        }
+      ]
+    },
+    {
+      "id": "flow_export_summary",
+      "name": "导出实验汇总 CSV/JSON",
+      "nodes": [
+        {
+          "id": "n_exp_report",
+          "module_id": "file.export_fpa_report",
+          "name": "生成汇总报表",
+          "params": {
+            "output_dir": "output",
+            "prefix": "live_hw_lab",
+            "_output_to_vars": { "summary_table": "fpa_summary_table" }
+          }
+        }
+      ]
+    }
+  ],
+  "subflows": []
+}
