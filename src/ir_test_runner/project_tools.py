@@ -691,7 +691,9 @@ def _group_profile_fields(raw_fields: Any, *, byte_length: int | None = None) ->
                 "segments": [[int(start), int(length)] for start, length in segments],
                 "current_bits": bits,
                 "current_int": (
-                    entry["explicit_int"] if entry.get("explicit_int") is not None else _field_int(bits)
+                    _field_int(bits)
+                    if entry["parts"] or bits
+                    else (entry["explicit_int"] if entry.get("explicit_int") is not None else 0)
                 ),
             }
         )
@@ -762,13 +764,8 @@ def _finish_profile_summary(
     """Shared tail: integration-mode inference, blank fields, byte length and command."""
     if schema_version != 1:
         raise ValueError(f"不支持的探测器配置 schema_version: {schema_version!r}")
-    if not integration_ids:
-        for field in fields:
-            upper = field["id"].upper()
-            if upper.startswith("TINT") or upper in ("INT_TIME", "INTEGRATION"):
-                integration_ids.append(field["id"])
     if mode not in ("default", "fields"):
-        mode = "fields" if integration_ids else "default"
+        mode = "default"
     if not blank_ids:
         blank_ids = [
             field["id"]

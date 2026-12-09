@@ -705,3 +705,100 @@ def test_full_bench_project_validates_cleanly() -> None:
     loaded = load_project(EXAMPLE_DIR)
     assert any(flow.id == "flow_set_integration_time" for flow in loaded.flows)
     assert any(flow.id == "flow_set_itr_field" for flow in loaded.flows)
+
+
+def test_on_commit_survives_station_switch_and_failed_project_switch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1: station switch and rolled-back set_project() must keep live widgets committable."""
+    qapp = _app()
+    project_a = _commit_project(True)
+    bad_b = ProjectSpec(
+        project_id="proj_bad_b",
+        name="损坏工程 B",
+        pages=[
+            PageSpec(
+                id="page_bad",
+                title="坏页",
+                widgets=[
+                    WidgetSpec(
+                        id="w_bad_spin",
+                        kind="number_input",
+                        title="非法控件",
+                        x=16,
+                        y=16,
+                        w=160,
+                        h=36,
+                        props={"min_val": "not_a_number"},
+                    )
+                ],
+            )
+        ],
+    )
+    window = WsRunnerWindow(project_a, station_path=None)
+    dispatched: list[tuple[str, int]] = []
+    monkeypatch.setattr(
+        window,
+        "_dispatch_flow",
+        lambda flow_id, label="": dispatched.append(
+            (flow_id, int(window.session.runtime_vars.get("integration_us", -1)))
+        ),
+    )
+    try:
+        window.show()
+        qapp.processEvents()
+        spin = next(item.widget for item in window.bound_widgets if item.spec.id == "w_in")
+        assert isinstance(spin, QSpinBox)
+
+        # Baseline commit works.
+        spin.setFocus()
+        qapp.processEvents()
+        spin.setValue(4100)
+        spin.editingFinished.emit()
+        assert dispatched == [("flow_apply", 4100)]
+
+        # Station switch bumps _project_generation, NOT _ui_generation.
+        window.set_station_path(None)
+        qapp.processEvents()
+        spin.setValue(4200)
+        spin.editingFinished.emit()
+        assert dispatched == [("flow_apply", 4100), ("flow_apply", 4200)]
+
+        # Failed set_project rolls back _ui_generation so A's live widget stays functional.
+        assert window.set_project(bad_b) is False
+        qapp.processEvents()
+        spin.setValue(4300)
+        spin.editingFinished.emit()
+        assert dispatched == [("flow_apply", 4100), ("flow_apply", 4200), ("flow_apply", 4300)]
+    finally:
+        window.close()
+
+
+def test_inspect_detector_profile_fallback_ignores_conflicting_current_int(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2: fallback parser must compute current_int from sorted segment bits, not stale JSON int."""
+    conflicting = """
+    {
+      "schema_version": 1,
+      "detector": { "id": "CONF", "name": "CONF", "revision": "1.0" },
+      "config_data": {
+        "command": "0x52",
+        "byte_length": "0x01",
+        "undefined_bit_value": 0,
+        "fields": [
+          { "id": "TINT", "name": "积分", "start_bit": 6, "bit_length": 2, "value": "10", "current_int": 3 },
+          { "id": "TINT", "name": "积分", "start_bit": 0, "bit_length": 2, "value": "01", "current_int": 3 }
+        ]
+      }
+    }
+    """
+    path = _write_profile(tmp_path, "conflicting.jsonc", conflicting)
+    strict = inspect_detector_profile(path)
+    monkeypatch.setattr(project_tools, "_detector_profile_model", lambda: None)
+    fallback = project_tools.inspect_detector_profile(path)
+    assert fallback == strict
+    field = next(item for item in fallback["fields"] if item["id"] == "TINT")
+    assert field["segments"] == [[0, 2], [6, 2]]
+    assert field["current_bits"] == "0110"
+    assert field["current_int"] == 6

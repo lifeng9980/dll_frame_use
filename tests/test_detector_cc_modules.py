@@ -1537,3 +1537,57 @@ def test_cc_calls_forward_require_power_interlock_when_the_driver_supports_it(
     assert seen[0]["power"]["channel"] == 1
     assert seen[0]["voltage_v"] == 3.3
     assert seen[0]["profile"] is session.get_detector_profile()
+
+
+def test_raw_0x52_ack_refreshes_field_view_and_deduplicates_case_aliases(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """P2: even when driver already synced profile bytes, list_detector_fields() refreshes & deduplicates."""
+    class _SyncingDriver:
+        @staticmethod
+        def set_config_field(
+            detector_cfg: dict[str, Any],
+            station_dir: str,
+            *,
+            field_id: str,
+            value: str,
+            profile: Any = None,
+            require_power_interlock: bool = False,
+        ) -> dict[str, Any]:
+            if profile is not None:
+                profile.set_field(field_id, value)
+            return {"ack_ok": True, "writes": 1}
+
+        @staticmethod
+        def send_raw_cmd(
+            detector_cfg: dict[str, Any],
+            station_dir: str,
+            *,
+            cmd_hex: str,
+            payload_hex: str,
+            profile: Any = None,
+            require_power_interlock: bool = False,
+        ) -> dict[str, Any]:
+            # Simulate DetectorDriver already calling adopt_bytes before returning ACK.
+            if profile is not None:
+                profile.adopt_bytes(bytes.fromhex(payload_hex))
+            return {"ack_ok": True, "writes": 1}
+
+    monkeypatch.setattr(
+        direct_hardware,
+        "_driver_module",
+        lambda: SimpleNamespace(DetectorDriver=_SyncingDriver),
+    )
+    session = DirectHardwareSession(_write_real_profile_station(tmp_path))
+    handlers = session.handlers()
+
+    # Write both case variants ("itr" and "ITR") as 0, then flip bit 0 via raw 0x52.
+    handlers["detector.set_config_field"](RunContext(), {"field_id": "itr", "value": "0"})
+    handlers["detector.set_config_field"](RunContext(), {"field_id": "ITR", "value": "0"})
+    handlers["detector.send_raw_cmd"](RunContext(), {"cmd_hex": "0x52", "payload_hex": "53 00"})
+
+    fields = session.list_detector_fields()
+    itr_entries = [item for item in fields if item["field_id"].casefold() == "itr"]
+    assert len(itr_entries) == 1
+    assert itr_entries[0]["field_id"] == "ITR"
+    assert itr_entries[0]["value"] == "1"

@@ -634,6 +634,9 @@ class WsRunnerWindow(QWidget):
         #: Bumped on every project/station switch so late telemetry callbacks and queued
         #: live-frame signals from the previous project are dropped instead of leaking.
         self._project_generation = 0
+        # Canvas widget epoch — advances only when ``_build_content`` replaces widgets,
+        # so ``set_station_path()`` or a rolled-back ``set_project()`` never disables live inputs.
+        self._ui_generation = 0
         #: True while old project widgets are torn down (project swap / window close):
         #: a focus-loss ``editingFinished`` during teardown must never dispatch a flow.
         self._tearing_down_ui = False
@@ -943,10 +946,13 @@ class WsRunnerWindow(QWidget):
             # Re-tag the session callback with the new generation immediately, so even a
             # failed build keeps receiving frames tagged for the *current* project.
             self._bind_session_frame_callback()
+            previous_ui_generation = self._ui_generation
+            self._ui_generation += 1
             try:
                 candidate = self._build_content(project)
             except Exception as exc:
-                # Roll back nothing: the build published no state and the old UI is intact.
+                # Roll back UI generation too so existing visible widgets keep their on_commit.
+                self._ui_generation = previous_ui_generation
                 self._sync_initial_hardware_state()
                 self._set_status(f"工程加载失败：{exc}", error=True)
                 return False
@@ -1160,9 +1166,9 @@ class WsRunnerWindow(QWidget):
 
         if not self._commit_flow_id(record.spec):
             return
-        # Capture the build epoch: a late focus-loss of a disposed project can never
-        # dispatch into the project that replaced it.
-        generation = self._project_generation
+        # Capture the canvas UI epoch: a late focus-loss of a disposed project can never
+        # dispatch into the project that replaced it, while station switches keep live widgets active.
+        generation = self._ui_generation
         commit = lambda *_args, g=generation, w=widget, s=record.spec: self._dispatch_input_commit(  # noqa: E731
             g, w, s
         )
@@ -1202,7 +1208,7 @@ class WsRunnerWindow(QWidget):
         (``_commit_dirty`` unset).  The dirty flag is cleared *before* dispatch so the
         focus loss that follows Enter never fires the flow a second time.
         """
-        if self._tearing_down_ui or generation != self._project_generation:
+        if self._tearing_down_ui or generation != self._ui_generation:
             return
         record = next((item for item in self.bound_widgets if item.widget is widget), None)
         if record is None or record.spec is not spec:

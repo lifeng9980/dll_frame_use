@@ -2243,10 +2243,15 @@ class DirectHardwareSession:
                     break
         if not values:
             return
+        # Canonical profile keys replace any stale case-variant aliases (e.g. ``ITR`` vs ``itr``).
+        canonical_ci = {key.casefold(): key for key in values}
         with self._lock:
-            merged = dict(self._detector_state.get("config_fields") or {})
-            merged.update(values)
-            self._detector_state["config_fields"] = merged
+            existing = dict(self._detector_state.get("config_fields") or {})
+            cleaned = {
+                k: v for k, v in existing.items() if k.casefold() not in canonical_ci
+            }
+            cleaned.update(values)
+            self._detector_state["config_fields"] = cleaned
 
     def _adopt_detector_config_bytes(self, profile: Any, payload: bytes) -> None:
         """Make the shadow profile match a raw ``0x52`` blob that was just accepted.
@@ -2263,7 +2268,10 @@ class DirectHardwareSession:
         except Exception:
             already = None
         if already == bytes(payload):
-            return  # the driver already synced the shadow blob
+            # Even when the driver already synced the shadow blob, refresh the session
+            # field cache so ``list_detector_fields()`` reflects the new raw ``0x52`` bits.
+            self._refresh_detector_fields_from_profile(profile)
+            return
         adopter = getattr(profile, "adopt_bytes", None)
         if callable(adopter):
             adopter(payload)
@@ -2403,9 +2411,20 @@ class DirectHardwareSession:
             on_sim=lambda profile: _sim_set_config_field(profile, field_id, value),
         )
         self._require_ack("set_config_field", mode, detail)
+        # Canonicalize the field id against the loaded profile so case aliases (``ITR``/``itr``)
+        # never create duplicate entries in ``_detector_state["config_fields"]``.
+        canonical_id = field_id
+        profile = self.get_detector_profile()
+        if profile is not None:
+            resolver = getattr(profile, "_resolve_field_id", None)
+            if callable(resolver):
+                try:
+                    canonical_id = str(resolver(field_id))
+                except Exception:
+                    pass
         self._remember_detector(
-            {"last_config_field": field_id},
-            fields={field_id: value},
+            {"last_config_field": canonical_id},
+            fields={canonical_id: value},
             apply_profile=False,
         )
         return {
