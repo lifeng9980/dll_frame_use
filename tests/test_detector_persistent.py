@@ -834,3 +834,102 @@ def test_power_off_fence_propagates_close_failure_and_preserves_open_handle(
     assert entered is False, "power-off body must never execute when close failed"
     assert driver.cached_session_count() == 1, "still-open handle must not be silently dropped"
     driver.close()
+
+
+def test_power_off_fence_also_blocks_init_detector(
+    bench, tmp_path: Path
+) -> None:
+    """P1: init_detector() on a fenced driver must refuse before touching SDK/serial."""
+    driver = DetectorDriver(persistent=True)
+    with driver.power_off_fence():
+        with pytest.raises(hd.HardwareReadbackError, match="power-off in progress"):
+            driver.init_detector(
+                _cfg(
+                    profile="profile.jsonc",
+                    features="features.jsonc",
+                    boot_wait_ms=0,
+                    serial_settle_ms=0,
+                ),
+                tmp_path,
+                sdk_dll_path=tmp_path / "sdk",
+            )
+    assert bench.sessions == []
+
+
+def test_session_power_off_blocks_first_cc_write_and_init_even_before_driver_created(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """P1: session-level power-off fence blocks lazy first driver creation and detector.init."""
+    from ir_test_runner.context import RunContext
+
+    entered = threading.Event()
+    release = threading.Event()
+    created: list[str] = []
+
+    class _BlockingPowerDriver:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        @staticmethod
+        def device_kind(_cfg: Any) -> str:
+            return "it6332a"
+
+        def set_output(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            entered.set()
+            assert release.wait(5.0)
+            return {"output_enabled": False, "voltage_v": 0.0, "current_a": 0.0}
+
+    class _SpyDetectorDriver:
+        def __init__(self, *, persistent: bool = False) -> None:
+            created.append("created")
+
+    (tmp_path / "sdk" / "bin").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "sdk" / "bin" / "IR_station.dll").write_bytes(b"\x00")
+    station_path = tmp_path / "station.local.json"
+    station_path.write_text(
+        json.dumps(
+            {
+                "station_id": "fence-test",
+                "sdk_prefix": "sdk",
+                "sdk_dll": "sdk/bin/IR_station.dll",
+                "power": {"detector": {"kind": "it6332a", "channel": 1}},
+                "detector": {"kind": "tc002a", "connection": {"port": "COM_TEST"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        direct_hardware,
+        "_driver_module",
+        lambda: SimpleNamespace(
+            PowerDriver=_BlockingPowerDriver,
+            DetectorDriver=_SpyDetectorDriver,
+        ),
+    )
+    session = direct_hardware.DirectHardwareSession(station_path)
+    session.mode = "hardware"
+    session._power_driver = _BlockingPowerDriver()
+    session._power_driver_checked = True
+    assert session._detector_driver is None
+
+    errors: list[BaseException] = []
+
+    def _power_off() -> None:
+        try:
+            session.power_set_output(RunContext(), {"role": "detector", "enabled": False})
+        except BaseException as exc:  # pragma: no cover - defensive
+            errors.append(exc)
+
+    worker = threading.Thread(target=_power_off, daemon=True)
+    worker.start()
+    try:
+        assert entered.wait(5.0)
+        with pytest.raises(RuntimeError, match="正在断电"):
+            session.detector_set_gpol(RunContext(), {"voltage_v": 3.3})
+        with pytest.raises(RuntimeError, match="正在断电"):
+            session.detector_init(RunContext(), {"integration_us": 5000, "frame_hz": 50})
+        assert created == [], "no detector driver should be created while powering off"
+    finally:
+        release.set()
+        worker.join(timeout=5.0)
+    assert errors == []

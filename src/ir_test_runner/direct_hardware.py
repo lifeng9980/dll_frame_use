@@ -1245,6 +1245,8 @@ class DirectHardwareSession:
         self._power_io_lock = threading.Lock()
         self._detector_driver: Any | None = None
         self._detector_checked = False
+        #: Session-level detector power-off fence (covers lazy first driver creation & init).
+        self._detector_power_off_fences = 0
         # Project-scoped detector shadow state (CC protocol writes + 0x52 fields).
         self._detector_profile: Any | None = None
         self._detector_profile_checked = False
@@ -1875,12 +1877,14 @@ class DirectHardwareSession:
             state = self._power_state(channel, params)
             voltage = state["setpoint_v"] if voltage_raw is None else _as_float(voltage_raw, state["setpoint_v"])
             limit = state["current_limit_a"] if limit_raw is None else _as_float(limit_raw, state["current_limit_a"])
+        fenced_detector_off = not enabled and self._is_detector_power_role(params)
         fence_cm: Any = nullcontext()
-        if not enabled and self._is_detector_power_role(params):
-            # Q2 Option A: fence out concurrent CC writes and strictly release the
-            # detector's USB-CDC serial handle BEFORE cutting power; abort power-off
-            # if closing the handle fails so we never power off under an open COM port.
+        if fenced_detector_off:
+            # Q2 Option A: fence out *all* detector serial entry points (including lazy first
+            # driver creation and detector.init) BEFORE closing handles and cutting power;
+            # abort power-off if closing a handle fails so we never power off under a live COM.
             with self._lock:
+                self._detector_power_off_fences += 1
                 det_driver = self._detector_driver
             fence_factory = getattr(det_driver, "power_off_fence", None) if det_driver is not None else None
             if callable(fence_factory):
@@ -1930,6 +1934,10 @@ class DirectHardwareSession:
             raise
         except Exception as exc:
             raise RuntimeError(f"关闭探测器串口句柄失败，已中止断电: {exc}") from exc
+        finally:
+            if fenced_detector_off:
+                with self._lock:
+                    self._detector_power_off_fences = max(0, self._detector_power_off_fences - 1)
         with self._lock:
             state = self._power_state(channel, params)
             state.update(
@@ -2134,6 +2142,9 @@ class DirectHardwareSession:
             "mode": self.mode,
         }
         if self.mode == "hardware":
+            with self._lock:
+                if self._detector_power_off_fences > 0:
+                    raise RuntimeError("探测器正在断电，拒绝执行探测器初始化")
             driver = self._ensure_detector_driver()
             if driver is not None:
                 base = self._station_dir()
@@ -2219,6 +2230,9 @@ class DirectHardwareSession:
         the resolved parameter list is reported as the write plan.
         """
         report = dict(fallback if fallback is not None else kwargs)
+        with self._lock:
+            if self._detector_power_off_fences > 0:
+                raise RuntimeError("探测器正在断电，拒绝下发探测器寄存器指令")
         driver = self._detector_cc_target()
         if driver is None:
             if on_sim is not None:

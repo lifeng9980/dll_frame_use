@@ -1438,6 +1438,10 @@ class DetectorDriver:
         # The eviction (and its close) must happen on the serial-owner thread.
         driver = owner if isinstance(owner, DetectorDriver) else None
         if driver is not None:
+            with driver._session_lock:
+                if driver._power_off_fences > 0:
+                    raise HardwareReadbackError(
+                        "detector power-off in progress; refusing detector initialization")
             driver._evict_session_on_owner(driver._session_key(location, connection))
 
         sdk = _station_sdk(location)
