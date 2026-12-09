@@ -52,8 +52,8 @@ ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "ws1000-fpa-production-v2"
 SCRIPTS = EXAMPLE / "scripts"
 
-#: 3 个页签的标题与 1008 px 内容栅格（x=16..1024，y=12..680）。
-TAB_TITLES = ("自动扫描与选点", "室温条件门与图像", "TIFF 与 HTML 报告")
+#: 4 个页签的标题与 1008 px 内容栅格（x=16..1024，y=12..680）。
+TAB_TITLES = ("双路电源与初始化", "自动扫描与选点", "室温条件门与图像", "TIFF 与 HTML 报告")
 GRID_LEFT = 16
 GRID_RIGHT = 1024
 GRID_BOTTOM = 680
@@ -923,7 +923,7 @@ def test_project_validates_with_zero_errors_and_zero_warnings() -> None:
     assert validated["errors"] == []
     assert validated["warnings"] == []
     summary = validated["summary"]
-    assert (summary["pages"], summary["flows"], summary["scripts"]) == (3, 5, 5)
+    assert (summary["pages"], summary["flows"], summary["scripts"]) == (4, 12, 5)
     assert summary["widgets"] >= 40
     assert summary["subflows"] == 0
 
@@ -951,7 +951,7 @@ def test_three_tab_titles_and_the_1008px_grid() -> None:
 
 def test_tab_one_is_the_automated_scan_and_selection_page() -> None:
     report = inspect_ws_project(EXAMPLE)
-    page = report["pages"][0]
+    page = report["pages"][1]
     assert page["id"] == "page_v2_scan"
     widgets = {widget["id"]: widget for widget in page["widgets"]}
 
@@ -1030,7 +1030,7 @@ def test_tab_one_flows_reset_loop_and_select_in_that_order() -> None:
 
 def test_tab_two_declares_the_strict_conditional_gate() -> None:
     report = inspect_ws_project(EXAMPLE)
-    page = report["pages"][1]
+    page = report["pages"][2]
     assert page["id"] == "page_v2_room"
     widgets = {widget["id"]: widget for widget in page["widgets"]}
 
@@ -1075,7 +1075,7 @@ def test_tab_two_declares_the_strict_conditional_gate() -> None:
 
 def test_tab_three_exports_tiff_and_offline_html() -> None:
     report = inspect_ws_project(EXAMPLE)
-    page = report["pages"][2]
+    page = report["pages"][3]
     assert page["id"] == "page_v2_report"
     widgets = {widget["id"]: widget for widget in page["widgets"]}
 
@@ -1125,6 +1125,20 @@ def test_every_script_is_declared_on_disk_and_zero_qt() -> None:
 PREVIEW_CASES = {
     0: {
         "sample_vars": {
+            "cooler_power_w": [7.1, 7.2, 7.3],
+            "det_power_w": [1.8, 1.9, 1.85],
+            "dmm_voltage": [0.91, 0.92, 0.918],
+            "cooler_current_a": 0.61,
+            "det_current_a": 0.15,
+        },
+        "sample_frames": {
+            "live": _frame(55, mean=32000.0, sigma=200.0),
+        },
+        "plot2d": ["w_v2_plot_live_fx3"],
+        "plot1d": ["w_v2_plot_cooler_w", "w_v2_plot_det_w", "w_v2_plot_dmm_v"],
+    },
+    1: {
+        "sample_vars": {
             "cmax_mean_dn": [1150.0, 3200.0, 5100.0, 6800.0, 8300.0, 9300.0],
             "gpol_mean_dn": [29800.0, 29750.0, 29600.0, 29000.0, 26000.0, 19000.0, 9000.0],
             "cmax_turning_integration_us": 5000.0,
@@ -1153,7 +1167,7 @@ PREVIEW_CASES = {
         "plot2d": [],
         "plot1d": ["w_v2_plot_cmax", "w_v2_plot_gpol3"],
     },
-    1: {
+    2: {
         "sample_vars": {
             "mean_dn": 5120.4,
             "rms_mean_dn": 38.2,
@@ -1167,7 +1181,7 @@ PREVIEW_CASES = {
         "plot2d": ["w_v2_plot_mean_image", "w_v2_plot_rms_image"],
         "plot1d": [],
     },
-    2: {
+    3: {
         "sample_vars": {
             "half_well_dn": 5225.0,
             "recommended_hz": 50,

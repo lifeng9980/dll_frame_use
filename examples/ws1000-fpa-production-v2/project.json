@@ -5,6 +5,285 @@
   "description": "WS-1000 FPA 产测 2.0 样板工程（3 页签，统一 1008 px 内容栅格：x=16..1024，12 px 栏距，8 px 行距）：① 自动扫描与选点——flow_scan_cmax 清空 scan_points 后按 items 模式循环 6 个积分时间（1000/3000/5000/7000/9000/11000 us），每点下发积分时间 → 采集 → 同批均值/RMS → append_scan_point.py 累加，循环结束后由 cmax_knee.py 用二阶差分最小值选 Cmax 并投影半阱积分时间与推荐帧频；flow_scan_gpol3 清空 gpol_points 后循环 14 个 GPOL 电压（1.00→2.95 V，0.15 V 等间隔）并由 gpol3_select.py 按「平滑主下降段 10% 斜率前缘」选 Gpol3；② 室温条件门与图像——flow.manual_gate 显式设置 only_when=rms_over_count > 0、allow_auto_pass=false、result=self，RMS 未超标时自动放行、超标才弹窗等待人工判定（5 个 gate_action 按钮），配套均值/RMS 双图与 4 个 KPI；③ TIFF 与 HTML 报告——导出脚本复用前面按钮留下的会话变量（mean_image/rms_image/scan_points/gpol_points/cmax_result/gpol3_result），原子写出 <prefix>_mean.tiff（默认 float32 全精度，可显式改 uint16 量化存档）与 <prefix>_rms.tiff（float32），并生成单文件离线 HTML 报告（纯内嵌 SVG 折线，无任何外部链接）与 JSONC 测试信息；相对 output_dir 解析到工程目录（<project>/scripts 的上一级）而不是启动目录。全部脚本零 Qt、零新增依赖，工程内不含任何本机路径、串口号或仪器地址；工位连接请在运行器的「切换工位」中加载本机 station.local.json。仿真模式的采集不建模探测器对积分时间/GPOL 的响应，因此仿真扫描曲线为恒定值：Cmax 仍可选出转折点，GPOL3 会如实返回「缺少明显的主下降段」并因 fail_on_invalid=true 让流程以 FAILED 结束（原因写入状态栏与日志，绝不显示「完成」）；实机验收必须按 docs/current-phase.md 的人工门禁流程执行。",
   "pages": [
     {
+      "id": "page_v2_power",
+      "title": "双路电源与初始化",
+      "widgets": [
+        {
+          "id": "w_v2_btn_cooler_on",
+          "kind": "button",
+          "title": "开启制冷机电源",
+          "x": 16,
+          "y": 12,
+          "w": 243,
+          "h": 40,
+          "props": {
+            "variant": "primary"
+          },
+          "bind": {
+            "flow_id": "flow_cooler_on"
+          }
+        },
+        {
+          "id": "w_v2_btn_cooler_off",
+          "kind": "button",
+          "title": "关闭制冷机电源",
+          "x": 271,
+          "y": 12,
+          "w": 243,
+          "h": 40,
+          "props": {
+            "variant": "danger"
+          },
+          "bind": {
+            "flow_id": "flow_cooler_off"
+          }
+        },
+        {
+          "id": "w_v2_btn_det_on",
+          "kind": "button",
+          "title": "开启探测器电源",
+          "x": 526,
+          "y": 12,
+          "w": 243,
+          "h": 40,
+          "props": {
+            "variant": "primary"
+          },
+          "bind": {
+            "flow_id": "flow_det_on"
+          }
+        },
+        {
+          "id": "w_v2_btn_det_off",
+          "kind": "button",
+          "title": "关闭探测器电源",
+          "x": 781,
+          "y": 12,
+          "w": 243,
+          "h": 40,
+          "props": {
+            "variant": "danger"
+          },
+          "bind": {
+            "flow_id": "flow_det_off"
+          }
+        },
+        {
+          "id": "w_v2_btn_det_init",
+          "kind": "button",
+          "title": "探测器初始化",
+          "x": 16,
+          "y": 60,
+          "w": 192,
+          "h": 36,
+          "props": {
+            "variant": "primary"
+          },
+          "bind": {
+            "flow_id": "flow_detector_init"
+          }
+        },
+        {
+          "id": "w_v2_btn_fx3_live",
+          "kind": "button",
+          "title": "开启 FX3 实时画面",
+          "x": 220,
+          "y": 60,
+          "w": 192,
+          "h": 36,
+          "props": {
+            "variant": "success"
+          },
+          "bind": {
+            "flow_id": "flow_fx3_live"
+          }
+        },
+        {
+          "id": "w_v2_btn_fx3_stop",
+          "kind": "button",
+          "title": "停止 FX3 采集",
+          "x": 424,
+          "y": 60,
+          "w": 192,
+          "h": 36,
+          "props": {
+            "variant": "danger"
+          },
+          "bind": {
+            "flow_id": "flow_fx3_stop"
+          }
+        },
+        {
+          "id": "w_v2_btn_mon_all",
+          "kind": "button",
+          "title": "连续监测：双路功耗+DMM",
+          "x": 628,
+          "y": 60,
+          "w": 192,
+          "h": 36,
+          "props": {
+            "variant": "success",
+            "telemetry_action": "toggle_all"
+          },
+          "bind": {}
+        },
+        {
+          "id": "w_v2_chk_unlock_pwr",
+          "kind": "checkbox",
+          "title": "解锁开电按钮 (联动)",
+          "x": 832,
+          "y": 60,
+          "w": 192,
+          "h": 36,
+          "props": {
+            "checked": true,
+            "linkage": {
+              "when_true_enable": [
+                "w_v2_btn_cooler_on",
+                "w_v2_btn_det_on"
+              ]
+            }
+          },
+          "bind": {
+            "param_id": "prm_v2_unlock_power"
+          }
+        },
+        {
+          "id": "w_v2_kpi_cooler_w",
+          "kind": "kpi",
+          "title": "制冷机功耗 (UDP6730)",
+          "x": 16,
+          "y": 104,
+          "w": 192,
+          "h": 72,
+          "props": {
+            "unit": "W"
+          },
+          "bind": {
+            "source": "cooler_power_w"
+          }
+        },
+        {
+          "id": "w_v2_kpi_cooler_a",
+          "kind": "kpi",
+          "title": "制冷机电流",
+          "x": 220,
+          "y": 104,
+          "w": 192,
+          "h": 72,
+          "props": {
+            "unit": "A"
+          },
+          "bind": {
+            "source": "cooler_current_a"
+          }
+        },
+        {
+          "id": "w_v2_kpi_det_w",
+          "kind": "kpi",
+          "title": "探测器功耗 (DP100)",
+          "x": 424,
+          "y": 104,
+          "w": 192,
+          "h": 72,
+          "props": {
+            "unit": "W"
+          },
+          "bind": {
+            "source": "det_power_w"
+          }
+        },
+        {
+          "id": "w_v2_kpi_det_a",
+          "kind": "kpi",
+          "title": "探测器电流",
+          "x": 628,
+          "y": 104,
+          "w": 192,
+          "h": 72,
+          "props": {
+            "unit": "A"
+          },
+          "bind": {
+            "source": "det_current_a"
+          }
+        },
+        {
+          "id": "w_v2_kpi_dmm_v",
+          "kind": "kpi",
+          "title": "DMM6500 二极管电压",
+          "x": 832,
+          "y": 104,
+          "w": 192,
+          "h": 72,
+          "props": {
+            "unit": "V"
+          },
+          "bind": {
+            "source": "dmm_voltage"
+          }
+        },
+        {
+          "id": "w_v2_plot_cooler_w",
+          "kind": "plot1d",
+          "title": "制冷机供电功耗曲线 (W)",
+          "x": 16,
+          "y": 184,
+          "w": 498,
+          "h": 244,
+          "props": {
+            "unit": "W"
+          },
+          "bind": {
+            "source": "cooler_power_w"
+          }
+        },
+        {
+          "id": "w_v2_plot_det_w",
+          "kind": "plot1d",
+          "title": "探测器供电功耗曲线 (W)",
+          "x": 526,
+          "y": 184,
+          "w": 498,
+          "h": 244,
+          "props": {
+            "unit": "W"
+          },
+          "bind": {
+            "source": "det_power_w"
+          }
+        },
+        {
+          "id": "w_v2_plot_dmm_v",
+          "kind": "plot1d",
+          "title": "DMM6500 二极管电压曲线 (V)",
+          "x": 16,
+          "y": 436,
+          "w": 498,
+          "h": 244,
+          "props": {
+            "unit": "V"
+          },
+          "bind": {
+            "source": "dmm_voltage"
+          }
+        },
+        {
+          "id": "w_v2_plot_live_fx3",
+          "kind": "plot2d",
+          "title": "FX3 实时画面 (Live)",
+          "x": 526,
+          "y": 436,
+          "w": 498,
+          "h": 244,
+          "props": {},
+          "bind": {
+            "source": "live"
+          }
+        }
+      ]
+    },
+    {
       "id": "page_v2_scan",
       "title": "自动扫描与选点",
       "widgets": [
@@ -675,6 +954,141 @@
   ],
   "flows": [
     {
+      "id": "flow_cooler_on",
+      "name": "开启制冷机电源 (UDP6730)",
+      "group": "电源与初始化",
+      "nodes": [
+        {
+          "id": "n_v2_cooler_on",
+          "module_id": "power.set_output",
+          "name": "开启制冷机电源输出",
+          "params": {
+            "resource_id": "res_cooler_power",
+            "channel": 1,
+            "enabled": true,
+            "_output_to_vars": {
+              "voltage_v": "cooler_voltage_v",
+              "current_a": "cooler_current_a",
+              "power_w": "cooler_power_w"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "flow_cooler_off",
+      "name": "关闭制冷机电源 (UDP6730)",
+      "group": "电源与初始化",
+      "nodes": [
+        {
+          "id": "n_v2_cooler_off",
+          "module_id": "power.set_output",
+          "name": "关闭制冷机电源输出",
+          "params": {
+            "resource_id": "res_cooler_power",
+            "channel": 1,
+            "enabled": false,
+            "_output_to_vars": {
+              "voltage_v": "cooler_voltage_v",
+              "current_a": "cooler_current_a",
+              "power_w": "cooler_power_w"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "flow_det_on",
+      "name": "开启探测器电源 (DP100)",
+      "group": "电源与初始化",
+      "nodes": [
+        {
+          "id": "n_v2_det_on",
+          "module_id": "power.set_output",
+          "name": "开启探测器电源输出",
+          "params": {
+            "resource_id": "res_detector_power",
+            "channel": 1,
+            "enabled": true,
+            "_output_to_vars": {
+              "voltage_v": "det_voltage_v",
+              "current_a": "det_current_a",
+              "power_w": "det_power_w"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "flow_det_off",
+      "name": "关闭探测器电源 (DP100)",
+      "group": "电源与初始化",
+      "nodes": [
+        {
+          "id": "n_v2_det_off",
+          "module_id": "power.set_output",
+          "name": "关闭探测器电源输出（自动释放串口）",
+          "params": {
+            "resource_id": "res_detector_power",
+            "channel": 1,
+            "enabled": false,
+            "_output_to_vars": {
+              "voltage_v": "det_voltage_v",
+              "current_a": "det_current_a",
+              "power_w": "det_power_w"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "flow_detector_init",
+      "name": "探测器初始化 (TC002A)",
+      "group": "电源与初始化",
+      "nodes": [
+        {
+          "id": "n_v2_det_init",
+          "module_id": "detector.init",
+          "name": "探测器串口顺序初始化",
+          "params": {
+            "resource_id": "res_detector",
+            "integration_us": "${gpol_integration_us}",
+            "frame_hz": "${frame_rate_hz}"
+          }
+        }
+      ]
+    },
+    {
+      "id": "flow_fx3_live",
+      "name": "开启 FX3 实时画面",
+      "group": "电源与初始化",
+      "nodes": [
+        {
+          "id": "n_v2_fx3_open",
+          "module_id": "capture.open",
+          "name": "打开 FX3 采集流",
+          "params": {
+            "resource_id": "res_fx3"
+          }
+        }
+      ]
+    },
+    {
+      "id": "flow_fx3_stop",
+      "name": "停止 FX3 采集",
+      "group": "电源与初始化",
+      "nodes": [
+        {
+          "id": "n_v2_fx3_stop",
+          "module_id": "capture.stop",
+          "name": "停止 FX3 采集流",
+          "params": {
+            "resource_id": "res_fx3"
+          }
+        }
+      ]
+    },
+    {
       "id": "flow_scan_cmax",
       "name": "① 积分时间扫描 → 二阶差分选 Cmax",
       "group": "FPA 产测 2.0 扫描",
@@ -1012,7 +1426,7 @@
     },
     {
       "id": "flow_export_tiff",
-      "name": "④ 导出无损 TIFF（uint16 均值 + float32 RMS）",
+      "name": "④ 导出无损 TIFF（float32 均值 + float32 RMS）",
       "group": "FPA 产测 2.0 导出",
       "nodes": [
         {
@@ -1211,6 +1625,21 @@
       "default": "ws1000_fpa",
       "unit": "",
       "description": "输出文件名前缀：<prefix>_mean.tiff / _rms.tiff / _report.html / _test_information.jsonc"
+    },
+    {
+      "id": "prm_v2_unlock_power",
+      "name": "unlock_power",
+      "type": "bool",
+      "default": true,
+      "description": "勾选后解锁制冷机与探测器开电按钮（联动防误触）"
+    },
+    {
+      "id": "prm_v2_monitor_interval_ms",
+      "name": "monitor_interval_ms",
+      "type": "int",
+      "default": 500,
+      "unit": "ms",
+      "description": "后台双路功耗与 DMM 轮询间隔"
     }
   ],
   "dut_profile": {
