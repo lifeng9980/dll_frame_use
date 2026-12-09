@@ -87,7 +87,11 @@ def _project_dir() -> Path:
 
 
 def _base_dir(params: Mapping[str, Any], inputs: Mapping[str, Any]) -> Path:
-    raw = _text(params.get("base_dir")) or _text(inputs.get("base_dir"))
+    raw = (
+        _text(params.get("base_dir"))
+        or _text(inputs.get("base_dir"))
+        or _text(inputs.get("$project_dir"))
+    )
     if raw:
         return Path(raw).expanduser().resolve()
     return _project_dir().resolve()

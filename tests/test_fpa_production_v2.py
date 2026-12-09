@@ -797,8 +797,14 @@ def test_runner_window_shows_the_gpol3_rejection_in_status_bar_and_log(
 
 
 def test_engine_cross_button_handoff_feeds_tiff_and_html_exports(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.chdir(tmp_path)  # 导出目录相对运行目录，绝不写进仓库
-    project = load_project(EXAMPLE)
+    import shutil
+
+    proj_copy = tmp_path / "proj"
+    shutil.copytree(EXAMPLE, proj_copy)
+    launch_cwd = tmp_path / "launch_cwd"
+    launch_cwd.mkdir()
+    monkeypatch.chdir(launch_cwd)  # 从另一启动目录运行，产物必须仍落在工程目录内，绝不随 cwd 漂移
+    project = load_project(proj_copy)
     session = _session()
 
     scan_report, _ctx = _run_flow(project, session, "flow_scan_cmax", _initial_vars(project, session))
@@ -814,6 +820,9 @@ def test_engine_cross_button_handoff_feeds_tiff_and_html_exports(tmp_path: Path,
     mean_path = Path(tiff_ctx.vars["mean_tiff_path"])
     rms_path = Path(tiff_ctx.vars["rms_tiff_path"])
     assert mean_path.is_file() and rms_path.is_file()
+    assert mean_path.resolve().is_relative_to((proj_copy / "output").resolve())
+    assert rms_path.resolve().is_relative_to((proj_copy / "output").resolve())
+    assert not (launch_cwd / "output").exists(), "Runner 导出目录不得随启动 cwd 漂移"
     assert mean_path.name == "ws1000_fpa_mean.tiff"
     mean_data, mean_tags = _read_tiff(mean_path)
     # P1-7: 流程默认导出 float32 均值图，且像素级与运行时会话图像完全一致（0.0 DN 误差）
@@ -833,7 +842,12 @@ def test_engine_cross_button_handoff_feeds_tiff_and_html_exports(tmp_path: Path,
     html_report, html_ctx = _run_flow(project, session, "flow_export_html", _initial_vars(project, session))
     assert html_report.state == RunnerState.COMPLETED, html_report.error
     assert html_ctx.vars["report_ok"] is True
-    text = Path(html_ctx.vars["html_report_path"]).read_text(encoding="utf-8")
+    html_path = Path(html_ctx.vars["html_report_path"])
+    info_path = Path(html_ctx.vars["info_json_path"])
+    assert html_path.resolve().is_relative_to((proj_copy / "output").resolve())
+    assert info_path.resolve().is_relative_to((proj_copy / "output").resolve())
+    assert not (launch_cwd / "output").exists(), "HTML 报告导出不得随启动 cwd 漂移"
+    text = html_path.read_text(encoding="utf-8")
     assert "http://" not in text and "https://" not in text
     assert "Cmax 积分时间" in text
     # 报告读到的正是前两个按钮留下的扫描结果

@@ -1925,6 +1925,7 @@ class WsRunnerWindow(QWidget):
             registry=self.registry,
             handlers=self.session.handlers(),
             debug_controller=self.debug_controller,
+            project_dir=self.project_dir,
         )
         self._running = True
         self._running_flow_name = flow.name

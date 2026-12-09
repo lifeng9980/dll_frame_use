@@ -791,7 +791,9 @@ def load_project(project_dir: Path | str) -> ProjectSpec:
     if not manifest_path.is_file():
         raise FileNotFoundError(f"未找到工程清单: {manifest_path}")
     data = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
-    return ProjectSpec.from_dict(data, base_dir=root)
+    project = ProjectSpec.from_dict(data, base_dir=root)
+    setattr(project, "_source_dir", str(root))
+    return project
 
 
 _INPROC_LOCKS_GUARD = threading.Lock()
@@ -980,4 +982,5 @@ def load_project_snapshot(project_dir: Path | str) -> tuple[ProjectSpec, str]:
         if cached is not None:
             scr.content = cached.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
     rev = project_revision(root, manifest_bytes=raw, script_contents=script_bytes)
+    setattr(project, "_source_dir", str(root))
     return project, rev

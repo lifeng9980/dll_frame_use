@@ -17,6 +17,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from enum import Enum
 import ast
+from pathlib import Path
 import threading
 import time
 from typing import Any
@@ -219,12 +220,14 @@ class RunnerEngine:
         registry: ModuleRegistry | None = None,
         handlers: dict[str, NodeHandler] | None = None,
         debug_controller: Any | None = None,
+        project_dir: Path | str | None = None,
     ) -> None:
         self.registry = registry or create_default_registry()
         self.handlers = dict(default_simulated_handlers())
         if handlers:
             self.handlers.update(handlers)
         self.debug_controller = debug_controller
+        self.project_dir: Path | None = Path(project_dir).resolve() if project_dir else None
         self._active_flow_id: str = ""
         self.state = RunnerState.IDLE
         #: ``time.monotonic()`` at flow start (``$elapsed_s`` source); ``None`` before a run.
@@ -716,12 +719,26 @@ class RunnerEngine:
         scr = next((s for s in project.scripts if s.id == script_id), None)
         if scr is None:
             raise KeyError(f"未找到脚本: {script_id}")
+        raw_base = (
+            self.project_dir
+            or getattr(project, "_source_dir", None)
+            or ctx.get_var("$project_dir")
+        )
+        base_dir = Path(raw_base).resolve() if raw_base else None
         ns: dict[str, Any] = {}
-        exec(compile(scr.content.removeprefix("\ufeff"), scr.path, "exec"), ns)
+        filename = scr.path
+        if base_dir is not None:
+            script_file = (base_dir / scr.path).resolve()
+            ns["__file__"] = str(script_file)
+            filename = str(script_file)
+        exec(compile(scr.content.removeprefix("\ufeff"), filename, "exec"), ns)
         fn = ns.get(scr.entry)
         if not callable(fn):
             raise RuntimeError(f"脚本 {scr.path} 缺少可调用入口 {scr.entry}()")
-        res = fn(ctx, ctx.snapshot_vars(), params)
+        inputs = ctx.snapshot_vars()
+        if base_dir is not None and not inputs.get("$project_dir"):
+            inputs["$project_dir"] = str(base_dir)
+        res = fn(ctx, inputs, params)
         return dict(res) if isinstance(res, dict) else {"result": res}
 
     def _exec_node_list(
@@ -958,6 +975,14 @@ class RunnerEngine:
             return RunReport(run_id="", flow_id=flow_id or "", state=RunnerState.FAILED, trace=[], vars={}, error="快照摘要校验失败")
 
         project = snapshot.project
+        source_dir = (
+            self.project_dir
+            or getattr(source, "_source_dir", None)
+            or getattr(source, "source_dir", None)
+            or (getattr(source.project, "_source_dir", None) if isinstance(source, RunSnapshot) else None)
+        )
+        if source_dir:
+            setattr(project, "_source_dir", str(Path(source_dir).resolve()))
         errors = [i for i in validate_project(project, self.registry) if i.severity == "error"]
         if errors:
             self.state = RunnerState.FAILED
