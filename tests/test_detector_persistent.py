@@ -779,3 +779,58 @@ def test_first_frame_failure_still_gets_the_single_reconnect_retry(
     assert driver.cached_session_count() == 1
     driver.close()
     assert bench.sessions[1].close_calls == 1
+
+
+def test_power_off_fence_blocks_concurrent_reopen_until_power_off_ends(
+    bench, tmp_path: Path
+) -> None:
+    """P1: while power_off_fence() is active, concurrent writes cannot reopen a handle."""
+    driver = DetectorDriver(persistent=True)
+    driver.execute_frames(
+        _cfg(), tmp_path, ((0x50, b"\x01\x02\x03"),),
+        sdk_dll_path=tmp_path / "sdk", power_ready=lambda: True)
+    assert len(bench.sessions) == 1
+    assert bench.sessions[0].close_calls == 0
+
+    with driver.power_off_fence():
+        assert bench.sessions[0].close_calls == 1
+        assert driver.cached_session_count() == 0
+        # A concurrent CC write from another thread must be refused instead of reopening.
+        with pytest.raises(hd.HardwareReadbackError, match="power-off in progress"):
+            driver.execute_frames(
+                _cfg(), tmp_path, ((0x50, b"\x04\x05\x06"),),
+                sdk_dll_path=tmp_path / "sdk", power_ready=lambda: True)
+        assert len(bench.sessions) == 1
+        assert driver.cached_session_count() == 0
+
+    # Once power-off finishes, normal writes cleanly open a fresh handle.
+    driver.execute_frames(
+        _cfg(), tmp_path, ((0x50, b"\x04\x05\x06"),),
+        sdk_dll_path=tmp_path / "sdk", power_ready=lambda: True)
+    assert len(bench.sessions) == 2
+    driver.close()
+
+
+def test_power_off_fence_propagates_close_failure_and_preserves_open_handle(
+    bench, tmp_path: Path
+) -> None:
+    """P1: if closing a handle fails while it remains open, power-off must abort."""
+    class _StickyCloseSession(_FakeDetectorSession):
+        def close(self) -> None:
+            self.close_calls += 1
+            raise hd.HardwareDriverError("IR_CloseDevice", hd._IR_BUSY, "handle still busy")
+
+    bench.session_factory = lambda pr: _StickyCloseSession(pr)
+    driver = DetectorDriver(persistent=True)
+    driver.execute_frames(
+        _cfg(), tmp_path, ((0x50, b"\x01\x02\x03"),),
+        sdk_dll_path=tmp_path / "sdk", power_ready=lambda: True)
+    assert driver.cached_session_count() == 1
+
+    entered = False
+    with pytest.raises(hd.HardwareDriverError, match="handle still busy"):
+        with driver.power_off_fence():
+            entered = True
+    assert entered is False, "power-off body must never execute when close failed"
+    assert driver.cached_session_count() == 1, "still-open handle must not be silently dropped"
+    driver.close()

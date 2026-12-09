@@ -38,6 +38,7 @@ Safety rules kept from the hardware-verified adapter:
 from __future__ import annotations
 
 from concurrent.futures import Future, TimeoutError as FutureTimeout
+from contextlib import contextmanager
 import ctypes
 from dataclasses import dataclass
 import json
@@ -540,6 +541,8 @@ class DetectorDriver:
         self._owner_thread: threading.Thread | None = None
         self._owner_queue: Queue[Any] | None = None
         self._owner_ident: int | None = None
+        #: Active detector power-off fences; > 0 blocks new writes/opens until power-off ends.
+        self._power_off_fences: int = 0
 
     # -- persistent serial handles -----------------------------------------
     def close(self) -> None:
@@ -558,7 +561,7 @@ class DetectorDriver:
             self._close_cached_sessions()
             return
         try:
-            self._run_on_owner_thread(self._close_cached_sessions)
+            self._run_on_owner_thread(self._close_cached_sessions, allow_during_fence=True)
         finally:
             self._stop_owner_thread()
 
@@ -577,13 +580,68 @@ class DetectorDriver:
         with self._session_lock:
             return len(self._sessions)
 
-    def _close_cached_sessions(self) -> None:
-        """Owner-thread body of :meth:`close`: drop and release every cached handle."""
+    def _close_cached_sessions(self, *, strict: bool = False) -> None:
+        """Owner-thread body of :meth:`close`: drop and release every cached handle.
+
+        When ``strict=True`` (used by :meth:`power_off_fence`), a close error is **not**
+        swallowed and any handle that remains open is placed back in ``_sessions`` so the
+        caller aborts power-off instead of cutting power under a live COM handle.
+        """
         with self._session_lock:
-            sessions = list(self._sessions.values())
+            entries = list(self._sessions.items())
             self._sessions.clear()
-        for session in sessions:
-            self._close_quietly(session)
+        still_open: dict[tuple[str, str], Any] = {}
+        first_error: BaseException | None = None
+        for key, session in entries:
+            if not strict:
+                self._close_quietly(session)
+                continue
+            closer = getattr(session, "close", None)
+            if not callable(closer):
+                continue
+            try:
+                closer()
+            except Exception as error:
+                if first_error is None:
+                    first_error = error
+                if self._session_usable(session):
+                    still_open[key] = session
+        if still_open:
+            with self._session_lock:
+                for key, session in still_open.items():
+                    self._sessions.setdefault(key, session)
+        if first_error is not None:
+            raise first_error
+
+    @contextmanager
+    def power_off_fence(self) -> Any:
+        """Block new detector serial writes and strictly close all handles across power-off.
+
+        While inside the ``with`` block, concurrent CC writes immediately fail instead of
+        opening a fresh COM handle behind the caller's back. If closing an existing handle
+        fails, the exception propagates so the caller aborts power-off cleanly.
+        """
+        with self._session_lock:
+            self._power_off_fences += 1
+        try:
+            if not self._persistent:
+                self._close_cached_sessions(strict=True)
+            else:
+                with self._session_lock:
+                    thread = self._owner_thread
+                    busy = bool(self._sessions) or (thread is not None and thread.is_alive())
+                if not busy:
+                    self._close_cached_sessions(strict=True)
+                else:
+                    self._run_on_owner_thread(
+                        lambda: self._close_cached_sessions(strict=True),
+                        allow_during_fence=True,
+                    )
+                    self._stop_owner_thread()
+            yield
+        finally:
+            with self._session_lock:
+                self._power_off_fences = max(0, self._power_off_fences - 1)
 
     # -- single owner thread (``Detector`` is thread affine) ----------------
     def _owner_loop(self, queue_ref: "Queue[Any]") -> None:
@@ -626,13 +684,31 @@ class DetectorDriver:
                 and thread is not None
                 and thread.is_alive())
 
-    def _run_on_owner_thread(self, function: Callable[[], Any]) -> Any:
+    def _run_on_owner_thread(
+        self,
+        function: Callable[[], Any],
+        *,
+        allow_during_fence: bool = False,
+    ) -> Any:
         """Run ``function`` on the session-owner thread and return/re-raise its outcome."""
         if not self._persistent:
+            if not allow_during_fence:
+                with self._session_lock:
+                    if self._power_off_fences > 0:
+                        raise HardwareReadbackError(
+                            "detector power-off in progress; refusing detector serial operation")
             return function()
         if self._on_owner_thread():
+            if not allow_during_fence:
+                with self._session_lock:
+                    if self._power_off_fences > 0:
+                        raise HardwareReadbackError(
+                            "detector power-off in progress; refusing detector serial operation")
             return function()  # already serialised: never re-submit (deadlock)
         with self._session_lock:
+            if not allow_during_fence and self._power_off_fences > 0:
+                raise HardwareReadbackError(
+                    "detector power-off in progress; refusing detector serial operation")
             queue_ref = self._ensure_owner_thread_locked()
             if self._on_owner_thread():
                 return function()
@@ -743,6 +819,10 @@ class DetectorDriver:
         serial_settle_ms: int,
     ) -> None:
         """Open a fresh session and publish it as the cached handle for ``key``."""
+        with self._session_lock:
+            if self._power_off_fences > 0:
+                raise HardwareReadbackError(
+                    "detector power-off in progress; refusing to open detector serial")
         self._open_detector_serial(
             session, boot_wait_ms=boot_wait_ms, serial_settle_ms=serial_settle_ms)
         with self._session_lock:

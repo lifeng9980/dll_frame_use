@@ -9,6 +9,7 @@ execute. Station paths are always resolved relative to the station profile folde
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 import ctypes
 import importlib
 import inspect
@@ -1874,47 +1875,61 @@ class DirectHardwareSession:
             state = self._power_state(channel, params)
             voltage = state["setpoint_v"] if voltage_raw is None else _as_float(voltage_raw, state["setpoint_v"])
             limit = state["current_limit_a"] if limit_raw is None else _as_float(limit_raw, state["current_limit_a"])
+        fence_cm: Any = nullcontext()
         if not enabled and self._is_detector_power_role(params):
-            # Q2 Option A: release the detector's USB-CDC serial handle BEFORE the supply
-            # drops, so COM5 is closed cleanly instead of vanishing with the MCU.
-            self._release_detector_session()
-        driver = self._ensure_power_driver() if self.mode == "hardware" else None
-        if driver is not None and not self._power_legacy:
-            config = self._power_device_cfg(params, channel)
-            kind = self._power_kind(driver, config)
-            command: dict[str, Any] = {"enabled": enabled}
-            if enabled and kind not in _OUTPUT_ONLY_POWER_KINDS:
-                command["voltage_v"] = voltage
-                command["current_limit_a"] = limit
-            try:
-                with self._power_io_lock:
-                    result = driver.set_output(config, channel, **command)
-            except Exception as exc:
-                raise RuntimeError(f"电源输出控制失败 (通道 {channel}): {exc}") from exc
-            fallback_a = min(limit, self._load_current(params)) if enabled else 0.0
-            outputs = _power_outputs(
-                result,
-                enabled=enabled,
-                voltage=voltage,
-                limit=limit,
-                channel=channel,
-                fallback_current=fallback_a,
-            )
-        elif driver is not None:
-            try:
-                outputs = driver.power_set_output(channel, enabled, voltage, limit)
-            except Exception as exc:
-                raise RuntimeError(f"电源输出控制失败 (通道 {channel}): {exc}") from exc
-        else:
-            measured_a = min(limit, self._load_current(params)) if enabled else 0.0
-            outputs = {
-                "output_enabled": enabled,
-                "voltage_v": voltage if enabled else 0.0,
-                "current_a": measured_a,
-                "setpoint_v": voltage,
-                "current_limit_a": limit,
-                "channel": channel,
-            }
+            # Q2 Option A: fence out concurrent CC writes and strictly release the
+            # detector's USB-CDC serial handle BEFORE cutting power; abort power-off
+            # if closing the handle fails so we never power off under an open COM port.
+            with self._lock:
+                det_driver = self._detector_driver
+            fence_factory = getattr(det_driver, "power_off_fence", None) if det_driver is not None else None
+            if callable(fence_factory):
+                fence_cm = fence_factory()
+            else:
+                self._release_detector_session()
+        try:
+            with fence_cm:
+                driver = self._ensure_power_driver() if self.mode == "hardware" else None
+                if driver is not None and not self._power_legacy:
+                    config = self._power_device_cfg(params, channel)
+                    kind = self._power_kind(driver, config)
+                    command: dict[str, Any] = {"enabled": enabled}
+                    if enabled and kind not in _OUTPUT_ONLY_POWER_KINDS:
+                        command["voltage_v"] = voltage
+                        command["current_limit_a"] = limit
+                    try:
+                        with self._power_io_lock:
+                            result = driver.set_output(config, channel, **command)
+                    except Exception as exc:
+                        raise RuntimeError(f"电源输出控制失败 (通道 {channel}): {exc}") from exc
+                    fallback_a = min(limit, self._load_current(params)) if enabled else 0.0
+                    outputs = _power_outputs(
+                        result,
+                        enabled=enabled,
+                        voltage=voltage,
+                        limit=limit,
+                        channel=channel,
+                        fallback_current=fallback_a,
+                    )
+                elif driver is not None:
+                    try:
+                        outputs = driver.power_set_output(channel, enabled, voltage, limit)
+                    except Exception as exc:
+                        raise RuntimeError(f"电源输出控制失败 (通道 {channel}): {exc}") from exc
+                else:
+                    measured_a = min(limit, self._load_current(params)) if enabled else 0.0
+                    outputs = {
+                        "output_enabled": enabled,
+                        "voltage_v": voltage if enabled else 0.0,
+                        "current_a": measured_a,
+                        "setpoint_v": voltage,
+                        "current_limit_a": limit,
+                        "channel": channel,
+                    }
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            raise RuntimeError(f"关闭探测器串口句柄失败，已中止断电: {exc}") from exc
         with self._lock:
             state = self._power_state(channel, params)
             state.update(
