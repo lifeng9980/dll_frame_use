@@ -1137,7 +1137,10 @@ class DirectHardwareSession:
         factory = _driver_class(self._drivers(), "PowerDriver")
         if factory is not None and dll is not None:
             try:
-                self._power_driver = factory(str(dll))
+                try:
+                    self._power_driver = factory(str(dll), persistent=True)
+                except TypeError:
+                    self._power_driver = factory(str(dll))
             except Exception as exc:
                 self._power_driver = None
                 self.load_error = f"载入电源驱动 {dll.name} 失败: {exc}"
@@ -1746,7 +1749,8 @@ class DirectHardwareSession:
     def capture_acquire_batch(self, ctx: RunContext, params: dict[str, Any]) -> dict[str, Any]:
         """Acquire a RAW batch (FX3 live capture when in hardware mode) and compute NumPy stats."""
         section = self._section("capture")
-        frames = max(1, int(_as_float(params.get("frames"), 100)))
+        frames_raw = params.get("frames", params.get("count", 100))
+        frames = max(1, int(_as_float(frames_raw, 100)))
         discard = max(0, int(_as_float(params.get("discard"), 12)))
         height = _as_channel(params.get("height", section.get("height")), 48)
         width = _as_channel(params.get("width", section.get("width")), 64)

@@ -187,14 +187,34 @@ class PowerDriver:
     DP100 and UDP6730 are output-only; setpoints for them are never written.
     """
 
-    def __init__(self, sdk_dll_path: Path | str | None, *, abi: Any = None) -> None:
+    def __init__(
+        self,
+        sdk_dll_path: Path | str | None,
+        *,
+        abi: Any = None,
+        persistent: bool = False,
+    ) -> None:
         if abi is None:
             if sdk_dll_path is None:
                 raise ValueError("either sdk_dll_path or an injected abi is required")
             abi = ctypes.CDLL(str(sdk_dll_path))
         self._abi = abi
         self.sdk_dll_path = Path(sdk_dll_path).resolve() if sdk_dll_path is not None else None
+        self._persistent = bool(persistent)
+        self._handles: dict[tuple[str, bytes], int] = {}
+        self._handle_lock = threading.RLock()
         _configure_power_abi(self._abi)
+
+    def close(self) -> None:
+        """Close every cached persistent power handle; safe to call repeatedly."""
+        with self._handle_lock:
+            handles = list(self._handles.values())
+            self._handles.clear()
+        for handle in handles:
+            try:
+                self._close(handle)
+            except Exception:
+                pass
 
     @staticmethod
     def device_kind(device_cfg: Mapping[str, Any]) -> str:
@@ -251,10 +271,7 @@ class PowerDriver:
             raise ValueError(f"{kind} channel must be one of {list(allowed)}")
         return channel
 
-    def _open(self, device_cfg: Mapping[str, Any], kind: str) -> int:
-        connection = self._connection(device_cfg, kind)
-        payload = json.dumps(connection, ensure_ascii=False, allow_nan=False,
-                             separators=(",", ":")).encode("utf-8")
+    def _open_payload(self, kind: str, payload: bytes) -> int:
         handle = ctypes.c_uint64()
         err = ctypes.create_string_buffer(_ERROR_BYTES)
         status = self._abi.IR_OpenDevice(
@@ -263,6 +280,12 @@ class PowerDriver:
         if handle.value == 0:
             raise HardwareReadbackError("IR_OpenDevice reported success with a null handle")
         return handle.value
+
+    def _open(self, device_cfg: Mapping[str, Any], kind: str) -> int:
+        connection = self._connection(device_cfg, kind)
+        payload = json.dumps(connection, ensure_ascii=False, allow_nan=False,
+                             separators=(",", ":")).encode("utf-8")
+        return self._open_payload(kind, payload)
 
     @staticmethod
     def _check(operation: str, status: int, err: Any) -> None:
@@ -287,20 +310,52 @@ class PowerDriver:
 
     def _run_opened(self, device_cfg: Mapping[str, Any], action: Callable[[int, str], dict[str, Any]]) -> dict[str, Any]:
         kind = self.device_kind(device_cfg)
-        handle = self._open(device_cfg, kind)
-        primary_error: BaseException | None = None
-        try:
-            return action(handle, kind)
-        except BaseException as error:
-            primary_error = error
-            raise
-        finally:
+        if not self._persistent:
+            handle = self._open(device_cfg, kind)
+            primary_error: BaseException | None = None
             try:
-                self._close(handle)
-            except BaseException as close_error:
-                if primary_error is None:
+                return action(handle, kind)
+            except BaseException as error:
+                primary_error = error
+                raise
+            finally:
+                try:
+                    self._close(handle)
+                except BaseException as close_error:
+                    if primary_error is None:
+                        raise
+                    primary_error.add_note(f"IR_CloseDevice also failed: {close_error}")
+
+        connection = self._connection(device_cfg, kind)
+        payload = json.dumps(connection, ensure_ascii=False, allow_nan=False,
+                             separators=(",", ":")).encode("utf-8")
+        key = (kind, payload)
+        with self._handle_lock:
+            for attempt in range(2):
+                handle = self._handles.get(key)
+                if handle is None:
+                    try:
+                        handle = self._open_payload(kind, payload)
+                    except HardwareDriverError as exc:
+                        if attempt == 0 and exc.status in (6, 7, _IR_BUSY):
+                            _sleep(0.08)
+                            continue
+                        raise
+                    self._handles[key] = handle
+                try:
+                    return action(handle, kind)
+                except HardwareDriverError as exc:
+                    stale = self._handles.pop(key, None)
+                    if stale is not None:
+                        try:
+                            self._close(stale)
+                        except Exception:
+                            pass
+                    if attempt == 0 and exc.status in (3, 6, 7, _IR_BUSY):
+                        _sleep(0.08)
+                        continue
                     raise
-                primary_error.add_note(f"IR_CloseDevice also failed: {close_error}")
+            raise HardwareReadbackError("persistent power driver exhausted retries")
 
     @staticmethod
     def _readback(reading: _IRPowerReading, operation: str) -> dict[str, Any]:

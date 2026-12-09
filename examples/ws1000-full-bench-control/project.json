@@ -510,15 +510,15 @@
           "bind": { "source": "rms_over_count" }
         },
         {
-          "id": "w_plot_mean",
+          "id": "w_plot_live",
           "kind": "plot2d",
-          "title": "FX3 实时画面 / 均值图 Mean",
+          "title": "FX3 实时画面 (Live)",
           "x": 16,
           "y": 184,
           "w": 498,
-          "h": 280,
+          "h": 240,
           "props": { "colormap": "gray" },
-          "bind": { "source": "mean_image" }
+          "bind": { "source": "live" }
         },
         {
           "id": "w_plot_rms",
@@ -527,31 +527,31 @@
           "x": 526,
           "y": 184,
           "w": 498,
-          "h": 280,
+          "h": 240,
           "props": { "colormap": "gray" },
           "bind": { "source": "rms_image" }
+        },
+        {
+          "id": "w_plot_mean",
+          "kind": "plot2d",
+          "title": "均值图 Mean",
+          "x": 16,
+          "y": 432,
+          "w": 498,
+          "h": 248,
+          "props": { "colormap": "gray" },
+          "bind": { "source": "mean_image" }
         },
         {
           "id": "w_hist_mean",
           "kind": "histogram",
           "title": "均值图灰度直方图",
-          "x": 16,
-          "y": 472,
+          "x": 526,
+          "y": 432,
           "w": 498,
-          "h": 208,
+          "h": 248,
           "props": {},
           "bind": { "source": "mean_image" }
-        },
-        {
-          "id": "w_tbl_summary_p2",
-          "kind": "table",
-          "title": "最新测试指标汇总",
-          "x": 526,
-          "y": 472,
-          "w": 498,
-          "h": 208,
-          "props": {},
-          "bind": { "source": "fpa_summary_table" }
         }
       ]
     },
@@ -908,8 +908,9 @@
           "name": "FX3 批量采帧",
           "params": {
             "resource_id": "res_cam",
-            "count": "${batch_frames}",
-            "batch_var": "fx3_batch"
+            "frames": "${batch_frames}",
+            "discard": 4,
+            "_output_to_vars": { "batch_ref": "fx3_batch" }
           }
         },
         {
@@ -917,7 +918,7 @@
           "module_id": "analysis.frame_stats",
           "name": "均值图与 RMS 噪声统计",
           "params": {
-            "batch_var": "fx3_batch",
+            "batch_ref": "${fx3_batch}",
             "img_limit": "${img_limit}",
             "rms_limit": "${rms_limit}",
             "_output_to_vars": {
@@ -977,8 +978,9 @@
               "name": "FX3 批量采帧",
               "params": {
                 "resource_id": "res_cam",
-                "count": "${batch_frames}",
-                "batch_var": "fx3_batch"
+                "frames": "${batch_frames}",
+                "discard": 4,
+                "_output_to_vars": { "batch_ref": "fx3_batch" }
               }
             }
           ]
@@ -988,7 +990,7 @@
           "module_id": "analysis.frame_stats",
           "name": "计算均值与 RMS 双图",
           "params": {
-            "batch_var": "fx3_batch",
+            "batch_ref": "${fx3_batch}",
             "img_limit": "${img_limit}",
             "rms_limit": "${rms_limit}",
             "_output_to_vars": {
