@@ -9,7 +9,7 @@ execute. Station paths are always resolved relative to the station profile folde
 """
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import ctypes
 import importlib
 import inspect
@@ -1245,8 +1245,12 @@ class DirectHardwareSession:
         self._power_io_lock = threading.Lock()
         self._detector_driver: Any | None = None
         self._detector_checked = False
-        #: Session-level detector power-off fence (covers lazy first driver creation & init).
+        #: Session-level reader-writer gate for detector power-off: new ops are rejected
+        #: once ``_detector_power_off_fences > 0``, and power-off drains ``_detector_active_ops``
+        #: to 0 before closing handles and cutting power.
+        self._detector_fence_cond = threading.Condition(self._lock)
         self._detector_power_off_fences = 0
+        self._detector_active_ops = 0
         # Project-scoped detector shadow state (CC protocol writes + 0x52 fields).
         self._detector_profile: Any | None = None
         self._detector_profile_checked = False
@@ -1880,11 +1884,13 @@ class DirectHardwareSession:
         fenced_detector_off = not enabled and self._is_detector_power_role(params)
         fence_cm: Any = nullcontext()
         if fenced_detector_off:
-            # Q2 Option A: fence out *all* detector serial entry points (including lazy first
-            # driver creation and detector.init) BEFORE closing handles and cutting power;
-            # abort power-off if closing a handle fails so we never power off under a live COM.
-            with self._lock:
+            # Q2 Option A: atomically block new detector serial ops AND drain any already-
+            # admitted op (including lazy first driver creation / detector.init) to 0
+            # BEFORE reading _detector_driver, closing handles, and cutting power.
+            with self._detector_fence_cond:
                 self._detector_power_off_fences += 1
+                while self._detector_active_ops > 0:
+                    self._detector_fence_cond.wait()
                 det_driver = self._detector_driver
             fence_factory = getattr(det_driver, "power_off_fence", None) if det_driver is not None else None
             if callable(fence_factory):
@@ -1936,8 +1942,9 @@ class DirectHardwareSession:
             raise RuntimeError(f"关闭探测器串口句柄失败，已中止断电: {exc}") from exc
         finally:
             if fenced_detector_off:
-                with self._lock:
+                with self._detector_fence_cond:
                     self._detector_power_off_fences = max(0, self._detector_power_off_fences - 1)
+                    self._detector_fence_cond.notify_all()
         with self._lock:
             state = self._power_state(channel, params)
             state.update(
@@ -2128,6 +2135,21 @@ class DirectHardwareSession:
             raise RuntimeError(f"万用表读数失败 ({visa}): {exc}") from exc
 
     # -- detector / capture ------------------------------------------------
+    @contextmanager
+    def _admit_detector_op(self, message: str) -> Any:
+        """Atomically admit one detector serial op unless power-off is active."""
+        with self._detector_fence_cond:
+            if self._detector_power_off_fences > 0:
+                raise RuntimeError(message)
+            self._detector_active_ops += 1
+        try:
+            yield
+        finally:
+            with self._detector_fence_cond:
+                self._detector_active_ops = max(0, self._detector_active_ops - 1)
+                if self._detector_active_ops == 0:
+                    self._detector_fence_cond.notify_all()
+
     def detector_init(self, ctx: RunContext, params: dict[str, Any]) -> dict[str, Any]:
         """Initialise the detector through ``DetectorDriver`` (no inline power gate)."""
         section = self._section("detector")
@@ -2142,39 +2164,37 @@ class DirectHardwareSession:
             "mode": self.mode,
         }
         if self.mode == "hardware":
-            with self._lock:
-                if self._detector_power_off_fences > 0:
-                    raise RuntimeError("探测器正在断电，拒绝执行探测器初始化")
-            driver = self._ensure_detector_driver()
-            if driver is not None:
-                base = self._station_dir()
-                config = _resolved_section(section, base, _DETECTOR_PATH_KEYS)
-                sdk_dll = self._hardware_dll()
-                if sdk_dll is None:
-                    config.setdefault("sdk_prefix", self._sdk_prefix())
-                kwargs: dict[str, Any] = {
-                    "integration_us": integration_us,
-                    "frame_hz": frame_hz,
-                }
-                if sdk_dll is not None:
-                    kwargs["sdk_dll_path"] = str(sdk_dll)
-                try:
-                    result = driver.init_detector(config, str(base) if base else "", **kwargs)
-                except Exception as exc:
-                    raise RuntimeError(f"探测器初始化失败: {exc}") from exc
-                for key, value in _reading_dict(result).items():
-                    if isinstance(key, str) and key != "mode":
-                        outputs[key] = value
-                outputs["mode"] = self.mode
-            else:
-                sdk = self._ensure_sdk()
-                if sdk is not None and section:
-                    kind = str(section.get("sdk_kind") or section.get("kind") or "").strip().lower()
-                    if kind in _SDK_DEVICE_KINDS:
-                        try:
-                            sdk.ping("detector", kind)
-                        except Exception as exc:
-                            raise RuntimeError(f"探测器初始化失败: {exc}") from exc
+            with self._admit_detector_op("探测器正在断电，拒绝执行探测器初始化"):
+                driver = self._ensure_detector_driver()
+                if driver is not None:
+                    base = self._station_dir()
+                    config = _resolved_section(section, base, _DETECTOR_PATH_KEYS)
+                    sdk_dll = self._hardware_dll()
+                    if sdk_dll is None:
+                        config.setdefault("sdk_prefix", self._sdk_prefix())
+                    kwargs: dict[str, Any] = {
+                        "integration_us": integration_us,
+                        "frame_hz": frame_hz,
+                    }
+                    if sdk_dll is not None:
+                        kwargs["sdk_dll_path"] = str(sdk_dll)
+                    try:
+                        result = driver.init_detector(config, str(base) if base else "", **kwargs)
+                    except Exception as exc:
+                        raise RuntimeError(f"探测器初始化失败: {exc}") from exc
+                    for key, value in _reading_dict(result).items():
+                        if isinstance(key, str) and key != "mode":
+                            outputs[key] = value
+                    outputs["mode"] = self.mode
+                else:
+                    sdk = self._ensure_sdk()
+                    if sdk is not None and section:
+                        kind = str(section.get("sdk_kind") or section.get("kind") or "").strip().lower()
+                        if kind in _SDK_DEVICE_KINDS:
+                            try:
+                                sdk.ping("detector", kind)
+                            except Exception as exc:
+                                raise RuntimeError(f"探测器初始化失败: {exc}") from exc
         return outputs
 
     # -- detector CC protocol (0x52) ---------------------------------------
@@ -2230,59 +2250,57 @@ class DirectHardwareSession:
         the resolved parameter list is reported as the write plan.
         """
         report = dict(fallback if fallback is not None else kwargs)
-        with self._lock:
-            if self._detector_power_off_fences > 0:
-                raise RuntimeError("探测器正在断电，拒绝下发探测器寄存器指令")
-        driver = self._detector_cc_target()
-        if driver is None:
-            if on_sim is not None:
-                on_sim(self.get_detector_profile())
-            return "sim", [{"field": name, "value": value} for name, value in report.items()], {}
-        method = getattr(driver, action, None)
-        if not callable(method):
-            raise RuntimeError(f"探测器驱动不支持 {action}，请升级硬件驱动包")
-        detector_cfg = self._resolved_detector_cfg()
-        if not _as_dict(detector_cfg.get("power")):
-            # No detector supply binding: the driver would ACK without any readback gate.
-            raise RuntimeError("未配置探测器供电联锁，拒绝下发探测器寄存器指令")
-        base = self._station_dir()
-        sdk_dll = self._hardware_dll()
-        candidates: dict[str, Any] = {
-            "detector_cfg": detector_cfg,
-            "station_dir": str(base) if base else "",
-            **kwargs,
-            # The session profile is reused so the driver's shadow ``0x52`` blob persists.
-            "profile": self.get_detector_profile(),
-            # Forward-compatible hardening: a driver that understands it must never fall
-            # back to the "no supply bound" ACK-only gate.
-            "require_power_interlock": True,
-        }
-        if sdk_dll is not None:
-            candidates["sdk_dll_path"] = str(sdk_dll)
-        # Reuse an already-open persistent PowerDriver handle so the interlock never opens
-        # a competing second handle to DP100/UDP6730 during telemetry polling (without
-        # forcing a power-driver load that could degrade detector-only sessions).
-        with self._lock:
-            power_driver = self._power_driver
-        power_cfg = _as_dict(detector_cfg.get("power"))
-        if power_driver is not None and power_cfg.get("connection"):
-            power_channel = _as_channel(power_cfg.get("channel"), 1)
+        with self._admit_detector_op("探测器正在断电，拒绝下发探测器寄存器指令"):
+            driver = self._detector_cc_target()
+            if driver is None:
+                if on_sim is not None:
+                    on_sim(self.get_detector_profile())
+                return "sim", [{"field": name, "value": value} for name, value in report.items()], {}
+            method = getattr(driver, action, None)
+            if not callable(method):
+                raise RuntimeError(f"探测器驱动不支持 {action}，请升级硬件驱动包")
+            detector_cfg = self._resolved_detector_cfg()
+            if not _as_dict(detector_cfg.get("power")):
+                # No detector supply binding: the driver would ACK without any readback gate.
+                raise RuntimeError("未配置探测器供电联锁，拒绝下发探测器寄存器指令")
+            base = self._station_dir()
+            sdk_dll = self._hardware_dll()
+            candidates: dict[str, Any] = {
+                "detector_cfg": detector_cfg,
+                "station_dir": str(base) if base else "",
+                **kwargs,
+                # The session profile is reused so the driver's shadow ``0x52`` blob persists.
+                "profile": self.get_detector_profile(),
+                # Forward-compatible hardening: a driver that understands it must never fall
+                # back to the "no supply bound" ACK-only gate.
+                "require_power_interlock": True,
+            }
+            if sdk_dll is not None:
+                candidates["sdk_dll_path"] = str(sdk_dll)
+            # Reuse an already-open persistent PowerDriver handle so the interlock never opens
+            # a competing second handle to DP100/UDP6730 during telemetry polling (without
+            # forcing a power-driver load that could degrade detector-only sessions).
+            with self._lock:
+                power_driver = self._power_driver
+            power_cfg = _as_dict(detector_cfg.get("power"))
+            if power_driver is not None and power_cfg.get("connection"):
+                power_channel = _as_channel(power_cfg.get("channel"), 1)
 
-            def _session_power_ready() -> bool:
-                reading = _reading_dict(power_driver.read(power_cfg, power_channel))
-                if not bool(reading.get("output_enabled", False)):
-                    raise RuntimeError(
-                        "detector supply output is not enabled; refusing to write detector registers"
-                    )
-                return True
+                def _session_power_ready() -> bool:
+                    reading = _reading_dict(power_driver.read(power_cfg, power_channel))
+                    if not bool(reading.get("output_enabled", False)):
+                        raise RuntimeError(
+                            "detector supply output is not enabled; refusing to write detector registers"
+                        )
+                    return True
 
-            candidates["power_ready"] = _session_power_ready
-        call_kwargs = _adapt_kwargs(method, candidates)
-        try:
-            detail = _reading_dict(method(**call_kwargs))
-        except Exception as exc:
-            raise RuntimeError(f"探测器 CC 指令 {action} 失败: {exc}") from exc
-        return "hardware", _writes_from_detail(detail, report), detail
+                candidates["power_ready"] = _session_power_ready
+            call_kwargs = _adapt_kwargs(method, candidates)
+            try:
+                detail = _reading_dict(method(**call_kwargs))
+            except Exception as exc:
+                raise RuntimeError(f"探测器 CC 指令 {action} 失败: {exc}") from exc
+            return "hardware", _writes_from_detail(detail, report), detail
 
     def _remember_detector(
         self,

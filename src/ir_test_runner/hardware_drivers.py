@@ -38,7 +38,7 @@ Safety rules kept from the hardware-verified adapter:
 from __future__ import annotations
 
 from concurrent.futures import Future, TimeoutError as FutureTimeout
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import ctypes
 from dataclasses import dataclass
 import json
@@ -541,8 +541,11 @@ class DetectorDriver:
         self._owner_thread: threading.Thread | None = None
         self._owner_queue: Queue[Any] | None = None
         self._owner_ident: int | None = None
-        #: Active detector power-off fences; > 0 blocks new writes/opens until power-off ends.
+        #: Reader-writer gate for detector power-off: ``_power_off_fences > 0`` rejects
+        #: new ops, and ``power_off_fence()`` drains ``_active_ops`` to 0 before closing.
+        self._fence_cond = threading.Condition(self._session_lock)
         self._power_off_fences: int = 0
+        self._active_ops: int = 0
 
     # -- persistent serial handles -----------------------------------------
     def close(self) -> None:
@@ -614,15 +617,35 @@ class DetectorDriver:
             raise first_error
 
     @contextmanager
-    def power_off_fence(self) -> Any:
-        """Block new detector serial writes and strictly close all handles across power-off.
+    def _admit_op(self, reason: str = "detector serial operation") -> Any:
+        """Atomically admit one detector serial op unless a power-off fence is active."""
+        with self._fence_cond:
+            if self._power_off_fences > 0:
+                raise HardwareReadbackError(
+                    f"detector power-off in progress; refusing {reason}")
+            self._active_ops += 1
+        try:
+            yield
+        finally:
+            with self._fence_cond:
+                self._active_ops = max(0, self._active_ops - 1)
+                if self._active_ops == 0:
+                    self._fence_cond.notify_all()
 
-        While inside the ``with`` block, concurrent CC writes immediately fail instead of
-        opening a fresh COM handle behind the caller's back. If closing an existing handle
-        fails, the exception propagates so the caller aborts power-off cleanly.
+    @contextmanager
+    def power_off_fence(self) -> Any:
+        """Block new detector serial ops, drain active ops, and strictly close all handles.
+
+        While inside the ``with`` block, concurrent CC writes and ``init_detector`` calls
+        immediately fail instead of opening a fresh COM handle behind the caller's back.
+        Any op admitted before the fence started finishes before handles are closed.
+        If closing an existing handle fails, the exception propagates so the caller aborts
+        power-off cleanly.
         """
-        with self._session_lock:
+        with self._fence_cond:
             self._power_off_fences += 1
+            while self._active_ops > 0:
+                self._fence_cond.wait()
         try:
             if not self._persistent:
                 self._close_cached_sessions(strict=True)
@@ -640,8 +663,9 @@ class DetectorDriver:
                     self._stop_owner_thread()
             yield
         finally:
-            with self._session_lock:
+            with self._fence_cond:
                 self._power_off_fences = max(0, self._power_off_fences - 1)
+                self._fence_cond.notify_all()
 
     # -- single owner thread (``Detector`` is thread affine) ----------------
     def _owner_loop(self, queue_ref: "Queue[Any]") -> None:
@@ -691,30 +715,19 @@ class DetectorDriver:
         allow_during_fence: bool = False,
     ) -> Any:
         """Run ``function`` on the session-owner thread and return/re-raise its outcome."""
-        if not self._persistent:
-            if not allow_during_fence:
-                with self._session_lock:
-                    if self._power_off_fences > 0:
-                        raise HardwareReadbackError(
-                            "detector power-off in progress; refusing detector serial operation")
-            return function()
-        if self._on_owner_thread():
-            if not allow_during_fence:
-                with self._session_lock:
-                    if self._power_off_fences > 0:
-                        raise HardwareReadbackError(
-                            "detector power-off in progress; refusing detector serial operation")
-            return function()  # already serialised: never re-submit (deadlock)
-        with self._session_lock:
-            if not allow_during_fence and self._power_off_fences > 0:
-                raise HardwareReadbackError(
-                    "detector power-off in progress; refusing detector serial operation")
-            queue_ref = self._ensure_owner_thread_locked()
-            if self._on_owner_thread():
+        op_cm: Any = nullcontext() if allow_during_fence else self._admit_op()
+        with op_cm:
+            if not self._persistent:
                 return function()
-            future: Future = Future()
-            queue_ref.put((function, future))
-        return future.result()
+            if self._on_owner_thread():
+                return function()  # already serialised: never re-submit (deadlock)
+            with self._session_lock:
+                queue_ref = self._ensure_owner_thread_locked()
+                if self._on_owner_thread():
+                    return function()
+                future: Future = Future()
+                queue_ref.put((function, future))
+            return future.result()
 
     def _stop_owner_thread(self) -> None:
         """Drain, stop and join the owner thread (safe to call repeatedly)."""
@@ -790,7 +803,10 @@ class DetectorDriver:
             thread = self._owner_thread
             alive = thread is not None and thread.is_alive()
         if self._persistent and (pending or alive):
-            return self._run_on_owner_thread(lambda: self._evict_session(key))
+            return self._run_on_owner_thread(
+                lambda: self._evict_session(key),
+                allow_during_fence=True,
+            )
         return self._evict_session(key)
 
     def _evict_session(self, key: tuple[str, str], session: Any | None = None) -> Any | None:
@@ -1437,39 +1453,37 @@ class DetectorDriver:
         # the same port would make IR_OpenDevice fail with IR_BUSY against the stale handle.
         # The eviction (and its close) must happen on the serial-owner thread.
         driver = owner if isinstance(owner, DetectorDriver) else None
-        if driver is not None:
-            with driver._session_lock:
-                if driver._power_off_fences > 0:
-                    raise HardwareReadbackError(
-                        "detector power-off in progress; refusing detector initialization")
-            driver._evict_session_on_owner(driver._session_key(location, connection))
+        op_cm: Any = driver._admit_op("detector initialization") if driver is not None else nullcontext()
+        with op_cm:
+            if driver is not None:
+                driver._evict_session_on_owner(driver._session_key(location, connection))
 
-        sdk = _station_sdk(location)
+            sdk = _station_sdk(location)
 
-        # Validate the complete write plan before opening any device or serial port.
-        profile = _detector_profile(profile_path, features_path)
-        try:
-            planned = tuple(frame for step in steps for frame in profile.commands(step, settings))
-        except KeyError as error:
-            raise ValueError(f"detector settings are missing {error} for the selected steps") from error
-        if not planned:
-            raise ValueError("detector init plan contains no register writes")
+            # Validate the complete write plan before opening any device or serial port.
+            profile = _detector_profile(profile_path, features_path)
+            try:
+                planned = tuple(frame for step in steps for frame in profile.commands(step, settings))
+            except KeyError as error:
+                raise ValueError(f"detector settings are missing {error} for the selected steps") from error
+            if not planned:
+                raise ValueError("detector init plan contains no register writes")
 
-        power_cfg = config.get("power")
-        if power_cfg is None:
-            def power_ready() -> bool:
-                # No supply binding: ACK evidence only, never a claim of physical readiness.
-                return True
-        else:
-            power_ready = owner._supply_interlock(power_cfg, sdk)
+            power_cfg = config.get("power")
+            if power_cfg is None:
+                def power_ready() -> bool:
+                    # No supply binding: ACK evidence only, never a claim of physical readiness.
+                    return True
+            else:
+                power_ready = owner._supply_interlock(power_cfg, sdk)
 
-        session = _detector_session(sdk, connection, profile, power_ready)
-        acks = owner._with_session(
-            session,
-            boot_wait_ms=boot_wait_ms,
-            serial_settle_ms=serial_settle_ms,
-            body=lambda: session.initialize(steps, settings),
-        )
+            session = _detector_session(sdk, connection, profile, power_ready)
+            acks = owner._with_session(
+                session,
+                boot_wait_ms=boot_wait_ms,
+                serial_settle_ms=serial_settle_ms,
+                body=lambda: session.initialize(steps, settings),
+            )
 
         return {
             "ack_ok": True,
