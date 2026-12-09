@@ -1052,8 +1052,8 @@
           "name": "探测器串口顺序初始化",
           "params": {
             "resource_id": "res_detector",
-            "integration_us": "${gpol_integration_us}",
-            "frame_hz": "${frame_rate_hz}"
+            "integration_us": "${gpol_tint_us}",
+            "frame_hz": "${cmax_frame_hz}"
           }
         }
       ]

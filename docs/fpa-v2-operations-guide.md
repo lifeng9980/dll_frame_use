@@ -72,14 +72,8 @@ $env:IR_RAW_REPLAY_DIR = ""
 # 3) 桌面实机运行不要设 offscreen（offscreen 只用于 CI / 离屏预览）
 Remove-Item Env:QT_QPA_PLATFORM -ErrorAction SilentlyContinue
 
-# 4) 启动运行器（推荐：先启动再用顶栏「工程选择…」载入工程，见 1.7 的产物根目录说明）
+# 4) 启动运行器（推荐：直接带上工程目录，产物即固定在 <project-dir>/output/）
 Set-Location <repo-root>
-<venv-python> -m ir_test_runner --gui
-```
-
-也可以直接带上工程目录：
-
-```powershell
 <venv-python> -m ir_test_runner --gui <project-dir>
 ```
 
@@ -274,23 +268,31 @@ TIFF 是标准 **未压缩、单页、小端（`II`+42）** 灰度图：均值�
 
 **产物落盘目录（重要）**
 
-脚本的根目录解析顺序（`save_tiff._base_dir` / `export_html_report._base_dir`）：
+运行期工程根目录的来源（引擎层 `RunnerEngine.run` 的解析顺序）：
+
+1. `RunnerEngine(project_dir=…)` 显式传入（`--gui` / `--headless` 都走这条，优先级最高）；
+2. 调用方传入的 `ProjectSpec._source_dir`（`load_project(dir)` 时记录）；
+3. `RunSnapshot.root_dir`（`load_snapshot(dir)` 时记录；快照没有 `_source_dir`，所以这就是"先快照再建引擎"调用方的锚点）。
+
+脚本侧（`save_tiff._base_dir` / `export_html_report._base_dir`）再按以下顺序取根目录：
 
 1. 节点参数或输入变量里的显式 `base_dir`；
 2. 脚本 `__file__` 推导的工程目录（`<project-dir>/scripts/<script>.py` 的上一级）；
-3. 当前工作目录（**仅当** `__file__` 不是真实文件时）。
+3. 当前工作目录（**仅当**没有可锚定的工程目录时，例如纯内存工程）。
 
 | 启动/使用方式 | 运行期是否知道工程目录 | 相对 `output_dir` 落到 |
 |---|---|---|
-| Runner 顶栏 `… → 工程选择…` 载入工程（**实机推荐**） | ✅ 是 | `<project-dir>/output/` |
-| `ir_test_runner --gui <project-dir>` 直接启动 | ❌ 构造函数未设置工程目录 | 启动目录（`cwd`） |
-| `ir_test_runner --headless <project-dir>` | ❌ 快照执行未把根目录传给脚本 | 启动目录（`cwd`） |
-| Designer `Ctrl+R` 预览 / MCP `render_ws_preview` | ✅ 是 | 仅写临时预览目录，绝不写工程 |
+| Runner 顶栏 `… → 工程选择…` 载入工程 | ✅ 是 | `<project-dir>/output/` |
+| `ir_test_runner --gui <project-dir>` 直接启动 | ✅ 是（构造期把目录传给窗口 → `RunnerEngine(project_dir=…)`） | `<project-dir>/output/` |
+| `ir_test_runner --headless <project-dir>` | ✅ 是（`RunnerEngine(project_dir=…)`） | `<project-dir>/output/` |
+| 任意 `load_snapshot(dir)` + `RunnerEngine().run(snap)` 调用方 | ✅ 是（自动回退到 `RunSnapshot.root_dir`） | `<project-dir>/output/` |
+| `pytest` / 自定义脚本 | ✅ 显式 `base_dir`（未传时同样回退工程目录） | 由调用方指定 |
+| 纯内存工程（无 `project_dir`，如离屏预览） | ❌ 否 | 仅写临时预览目录，绝不写工程 |
 | MCP `test_ws_script`（已落盘脚本或候选源码） | ✅ 临时 `cwd`，`check_files` 只核对临时目录 | 临时目录，绝不污染工程 |
-| `ir_test_python` 单测/`pytest` | ✅ 显式 `base_dir` | 由测试指定 |
+| Designer `Ctrl+R` 预览 | ✅ 是 | 不写盘 |
 
-> **实机作业规程**：启动 Runner 后，先用顶栏 `… → 工程选择…` 打开目标工程，再执行导出。这样 TIFF/HTML 永远落在 `<project-dir>/output/`，不会因为从桌面、U 盘或别的目录启动而"散落"。
-> 该差异的根因已记录在第 1.7 节「已知待对齐项 2」，维护者修复后本表即可全部收敛为 `<project-dir>/output/`。
+> **实机作业规程（已放宽）**：从哪个目录启动都可以——只要工程是“磁盘工程”（带真实目录），TIFF/HTML 一律落在 `<project-dir>/output/`，从桌面、U 盘或任意临时目录启动都不会散落。
+> 唯一例外是“纯内存工程”（直接用 `new_default_project()` 构造、没有工程目录可锚定），它只用于离屏预览与单测。
 
 **跨按钮交接**：导出脚本读取的是**会话变量**（`mean_image` / `rms_image` / `scan_points` / `gpol_points` / `cmax_result` / `gpol3_result` 等），所以顺序必须是「先扫描/采集，后导出」。若先点导出，脚本会明确报错「缺少图像数据: mean_image（请先完成一次采集/统计）」或生成"暂无扫描数据"的空报告（HTML 不会崩）。
 
@@ -310,27 +312,28 @@ TIFF 是标准 **未压缩、单页、小端（`II`+42）** 灰度图：均值�
 | 10 | Tab4「生成离线 HTML 报告」 | `完成：⑤ 生成单文件离线 HTML 报告` | `_report.html` 双击可离线打开，含两条 SVG 曲线与 KPI |
 | 11 | 停止 FX3 → 关探测器 → 关制冷机 | 三条 `完成：关闭…` | 无串口悬挂报错 |
 
-### 1.7 已知待对齐项（运维须知，非"已支持"）
+### 1.7 已修复项与回归证据（原“已知待对齐项”清零）
 
-**1）Tab 1「探测器初始化」的参数引用悬空**
+手册首次发布时记录过 2 条运维风险，现已在同一分支修复并加了回归测试，**当前无待对齐项**：
 
-`flow_detector_init` 节点参数实际写的是：
+**1）Tab 1「探测器初始化」参数引用悬空（已修复）**
 
-```json
-{"resource_id": "res_detector", "integration_us": "${gpol_integration_us}", "frame_hz": "${frame_rate_hz}"}
-```
+`flow_detector_init` 曾写成 `${gpol_integration_us}` / `${frame_rate_hz}`，而工程参数表里是 `gpol_tint_us` / `cmax_frame_hz`。变量不存在时运行器会把字面量字符串下发给 `detector.init`，最终静默回落到 5000 μs / 50 Hz，页面参数完全失效。
 
-而本工程的参数名是 `gpol_tint_us` 与 `cmax_frame_hz`。这两个 `${…}` 在运行期解析不到同名变量，会把**字面量字符串**原样传给 `detector.init`，最终回落到模块默认值 **5000 μs / 50 Hz**（在运行轨迹的 `trace.params` 中可见 `'${gpol_integration_us}'` 原文）。影响：初始化不受页面参数控制，但不会失败。
+- 现状：节点参数已改为 `integration_us=${gpol_tint_us}`、`frame_hz=${cmax_frame_hz}`，初始化真正跟随页面参数。
+- 防复发：`tests/test_fpa_production_v2.py::test_tab_one_detector_init_placeholders_resolve_to_declared_parameters` 会校验该流程的每个 `${...}` 都存在于 `parameters`，并实跑一次确认 `trace.params` 是数值（5000 / 50）而非字面量。
+- 现场操作：改「GPOL 积分(us)」或「帧频(Hz)」后，点「探测器初始化」即以新值下发（无需再先跑扫描流程）。
 
-- 临时措施：需要自定义初始化积分时间时，先跑 Tab2「① 积分时间扫描」（该流程显式下发 `${cmax_tint}`），或让 TE 用 MCP/Designer 把这两处改成 `${gpol_tint_us}` / `${cmax_frame_hz}`（一条 `update_flow` 即可，见 2.4 节）。
-- 修复归属：`examples/ws1000-fpa-production-v2/project.json` 的 Tab 1 流程（维护者）。
+**2）直启 / 快照执行的产物根目录退化（已修复）**
 
-**2）直启模式的产物根目录退化**
+曾出现：`--gui <project-dir>` 直启与 `--headless` 执行时，脚本拿不到工程根目录，相对 `output_dir` 落到启动目录。
 
-如 1.5 节表格所述：`--gui <project-dir>` 直启与 `--headless` 执行时，运行期脚本拿不到工程目录（`RunSnapshot` 不携带 `_source_dir`，`engine.run` 也未读取 `snapshot.root_dir`），相对 `output_dir` 会退化到启动目录。
-
-- 现场规程（本手册要求）：**始终用顶栏 `工程选择…` 载入工程后再导出**。
-- 修复建议（维护者）：在 `RunnerEngine.run` 的 `source_dir` 解析里补 `getattr(source, "root_dir", None)`，或在 `snapshot_from_project` 中保留 `root_dir`；修复后 1.5 节表格三行都会收敛为 `<project-dir>/output/`。
+- 现状：三条路径全部锚定到 `<project-dir>/output/`
+  - `__main__._launch_gui` → `WsRunnerWindow(project, project_dir=<dir>)` → `RunnerEngine(project_dir=<dir>)`；
+  - `--headless <dir>` → `RunnerEngine(project_dir=<dir>)`；
+  - 任意 `load_snapshot(dir)` 调用方 → `RunnerEngine.run` 自动回退到 `RunSnapshot.root_dir`（脚本 `__file__` 与 `$project_dir` 都由此派生）。
+- 防复发：`test_load_snapshot_run_anchors_exports_to_the_project_dir`（快照路径）与 `test_runner_window_project_dir_argument_anchors_exports`（窗口 `project_dir=` 路径）都会在**外部 `cwd`** 下执行导出，并断言 `cwd/output` 不存在。
+- 现场操作：不需要再“先工程选择…后导出”这一额外步骤；只有“纯内存工程”（`new_default_project()`）没有目录可锚定。
 
 ---
 
@@ -1014,10 +1017,10 @@ def run(ctx, inputs, params):
 | 2 | 未开电点「探测器初始化」或 0x52 写入，报 `未配置探测器供电联锁…` 或 `supply output is not enabled` | `detector.power` 缺失 / 电源未开 | 补 `detector.power`；先开探测器电源再下发 |
 | 3 | FX3 画面不出图，标题显示「FX3 实时图像（未取流）」「（已停止）」「（探测器已断电 / 无信号）」 | 采集流未开 / 已停 / 探测器断电 | 开电 → 初始化 → 「开启 FX3 实时画面」 |
 | 4 | 下发积分时间报 `积分时间 X us 超过帧周期 Y us（帧频 Z Hz）` | 50 Hz 帧周期 = 20000 μs；20 Hz = 50000 μs | 降积分时间或降帧频（`cmax_frame_hz`） |
-| 5 | 改大积分时间后界面 FPS 从 50 降到 33 一类数字 | 探测器输出周期 + FX3 取流链的实测节拍（界面显示的是实测帧率，不是固定目标值） | 见 6.2 #5：这是物理周期与取流节拍，不是"界面卡顿"；以帧周期约束与采集批次数为判据 |
+| 5 | 50 Hz、15000 μs 积分下实测约 33.4 FPS（不是 50） | TC002A 的 **ITR 物理时序**：`T_int + T_readout + T_blank ≈ 30 ms`；应用层只把剩余帧周期作为 blank 下发，SDK 原样透传 | 见 6.2 #5：**不是**卡顿/掉帧，也不能用软件补帧；要提节拍只能降积分时间 |
 | 6 | Tab2「② GPOL3 自动选点」报红 `GPOL曲线缺少明显的主下降段或两端平台` | 仿真不建模响应；或实机扫描范围/温度不对 | 仿真下属预期；实机按 6.2 #6 排查范围与温度 |
 | 7 | Tab3 点了按钮却没弹人工判定 | `only_when="rms_over_count > 0"` 未命中 → `auto_bypass` | 属正常；日志有「条件未触发，自动放行」。要演练阻塞就把 `RMS 上限` 调到 1 |
-| 8 | 导出后找不到 TIFF/HTML | 直启（`--gui <dir>` / `--headless`）时脚本拿不到工程目录，产物落到启动目录 | 用顶栏 `… → 工程选择…` 载入工程后重新导出，产物固定在 `<project-dir>/output/` |
+| 8 | 导出后找不到 TIFF/HTML | 产物固定在 `<project-dir>/output/`（`--gui` / `--headless` / 快照执行均已锚定）；只有“纯内存工程”无目录可锚定 | 打开工程目录下的 `output/`；若把 `output_dir` 填成 `../xxx` 会被安全拒绝 |
 
 ### 6.2 逐条详解
 
@@ -1036,10 +1039,25 @@ def run(ctx, inputs, params):
 **#4 帧周期硬约束（代码校验）**
 `detector.set_integration_time` 会计算 `period_us = 1_000_000 // frame_hz` 并拒绝 `integration_us > period_us`。50 Hz → 20000 μs、20 Hz → 50000 μs。本工程的 Cmax 扫描上限 11000 μs、GPOL 扫描积分默认 5000 μs 都在安全区。
 
-**#5 关于"FPS 掉到 33"**
-平台**不实现**帧率换算或"ITR 物理周期"建模：界面/状态里出现的是采集链**实测**节拍，`LiveImageCanvas` 的标题栏 FPS 是统计值。工程侧可依赖的只有两条硬事实：
-① 帧周期硬约束（#4）；② `capture.acquire_batch` 按 `frames + discard` 计数取帧，超时报 `FX3 live capture did not return N frames within X ms`。
-因此"改大积分时间后 FPS 下降"在现场可以理解为探测器输出周期/取流带宽的物理结果，但**这不是本平台的判据**，验收请用帧周期约束与批次采集是否超时来判断，而不是肉眼 FPS。若出现 `did not return N frames`，先降 `frames`/`scan_frames`，再查 USB 带宽与是否有第二个程序占用采集卡。
+**#5 50 Hz + 15000 μs 积分实测约 33.4 FPS：ITR 物理时序，不是卡顿**
+
+已核实的三层结论（可直接用于答疑与验收）：
+
+1. **应用层只下发"积分 + 剩余 blank"，不是固定 15 ms**
+   `detector_profile.set_integration_timing` 计算 `frame_budget_us = 1_000_000 // frame_hz`（50 Hz → 20000 μs），然后
+   `blank_us = frame_budget_us - integration_us`，再编码成两条小端命令：
+   `0x50 = integration_us`、`0x51 = blank_us`。
+   例：50 Hz + 15000 μs → 下发 `0x50 = 15000 μs`、`0x51 = 5000 μs`（**不是**把 blank 固定成 15 ms）。
+   这与 `optmeas-usb` 产测程序的 0x50/0x51 编码口径一致（同一套"积分 + 剩余空周期"语义）。
+2. **SDK 层原样透传**：这两帧字节交给冻结 `IR_station.dll` 的 CC 发送接口，本仓库不做二次换算、不做帧率补偿、也不会把 15000 μs 改写成别的值。
+3. **33.4 FPS 来自探测器硬件/ROIC 的 ITR 模式**：TC002A 在 ITR（先积分后读出）下，一帧的物理周期是
+   `T_int + T_readout + T_blank ≈ 30 ms`（15000 μs 积分时约 33.4 FPS）。这是**器件时序特性**，
+   不是 UI 卡顿、不是 USB 带宽不足、也不是平台丢帧；软件无法"补帧"，只能降低积分时间（或接受该节拍）。
+
+工程侧可依赖的两条硬判据：
+① 帧周期硬约束（#4，`integration_us > 1_000_000 // frame_hz` 直接报错）；
+② `capture.acquire_batch` 按 `frames + discard` 计数取帧，超时报 `FX3 live capture did not return N frames within X ms`。
+若出现该超时，先降 `frames`/`scan_frames`，再查 USB 带宽与是否有第二个程序占用采集卡——**不要**因为 FPS 数字低于帧频设定就去改积分时间编码。
 
 **#6 GPOL3 报红的排查顺序**
 ① 确认温度：120 ℃ 档的 GPOL 响应才有明显主下降段；室温下曲线本就平坦。
@@ -1051,8 +1069,8 @@ def run(ctx, inputs, params):
 **#7 条件门"没弹窗"**
 `only_when` 求值为假即 `auto_bypass`，这是为了防止"每次都弹窗导致操作员条件反射点通过"。要看真实弹窗：把 `RMS 上限` 设为 1（所有像元超标）再点按钮，标题栏会出现「人工判定（第 1 次 · 剩余 x.x 秒）」，且 `allow_auto_pass=false` 时**永不自动通过**。判定键的 6 个动作与语义见 1.4。
 
-**#8 产物散落的根因与规矩**
-见 1.5 与 1.7-2：只有"运行期知道工程目录"时才会写 `<project-dir>/output/`。实机规矩：**启动 → 工程选择… → 再导出**。另外两个易踩点：
+**#8 产物落在哪里、以及两个易踩点**
+见 1.5 与 1.7-2：`--gui <dir>` / `--headless <dir>` / `load_snapshot(dir)` 三条路径都已锚定工程目录，导出固定写 `<project-dir>/output/`；只有"纯内存工程"无目录可锚定。两个易踩点：
 - `output_dir` 里带 `..`（如 `../out`）会被**明确拒绝**（`输出目录禁止包含 .. 路径逃逸`）；
 - 绝对 `output_dir` 必须落在解析出的根目录**之内**，否则报 `输出目录必须位于工程输出根目录内`。
 

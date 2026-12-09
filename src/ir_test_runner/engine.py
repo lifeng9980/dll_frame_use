@@ -975,10 +975,15 @@ class RunnerEngine:
             return RunReport(run_id="", flow_id=flow_id or "", state=RunnerState.FAILED, trace=[], vars={}, error="快照摘要校验失败")
 
         project = snapshot.project
+        # Script ``__file__`` / ``$project_dir`` anchor: explicit engine dir wins, then the
+        # caller-supplied ProjectSpec source dir, then the snapshot root (``load_snapshot(dir)``
+        # and the runner's ``FlowWorker`` both hand us snapshots), so exports never drift with
+        # the launch ``cwd``.
         source_dir = (
             self.project_dir
             or getattr(source, "_source_dir", None)
             or getattr(source, "source_dir", None)
+            or getattr(source, "root_dir", None)
             or (getattr(source.project, "_source_dir", None) if isinstance(source, RunSnapshot) else None)
         )
         if source_dir:

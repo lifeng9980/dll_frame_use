@@ -25,7 +25,9 @@ def _launch_gui(project_dir: Path | None) -> int:
 
     app = QApplication.instance() or QApplication([])
     project = load_project(project_dir) if project_dir is not None else new_default_project()
-    window = WsRunnerWindow(project)
+    # Forward the on-disk directory so project scripts get a real ``__file__`` and exports
+    # land in ``<project_dir>/output/`` instead of the launch cwd.
+    window = WsRunnerWindow(project, project_dir=project_dir)
     _GUI_WINDOWS.append(window)
     window.show()
     return int(app.exec())
@@ -59,7 +61,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.headless is not None:
         snap = load_snapshot(args.headless)
-        report = RunnerEngine().run(snap, flow_id=args.flow)
+        # Anchor the engine to the project directory so scripts get ``__file__`` /
+        # ``$project_dir`` and relative exports never resolve against the launch cwd.
+        report = RunnerEngine(project_dir=args.headless).run(snap, flow_id=args.flow)
         payload = {
             "run_id": report.run_id,
             "flow_id": report.flow_id,

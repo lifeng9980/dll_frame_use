@@ -599,7 +599,16 @@ class WsRunnerWindow(QWidget):
         parent: QWidget | None = None,
         *,
         simulation: bool | None = None,
+        project_dir: Path | str | None = None,
     ) -> None:
+        """Build the runner window for ``project``.
+
+        ``project_dir`` is the on-disk project directory for an already-loaded
+        ``project`` (e.g. ``python -m ir_test_runner --gui <dir>``). It is forwarded to every
+        ``RunnerEngine`` this window creates so project scripts receive a real ``__file__``
+        (exports land in ``<project_dir>/output/`` instead of the launch ``cwd``). Passing
+        ``None`` keeps the in-memory behaviour (no anchor) for tests and previews.
+        """
         super().__init__(parent)
         self.setObjectName("UcsRunnerClass")
         self.resize(WINDOW_WIDTH, WINDOW_HEIGHT)
@@ -650,7 +659,7 @@ class WsRunnerWindow(QWidget):
         self._drag_offset: QPoint | None = None
         self._status_text = "就绪"
         #: Directory the current project was loaded from (``None`` for in-memory projects).
-        self.project_dir: Path | None = None
+        self.project_dir: Path | None = Path(project_dir).resolve() if project_dir else None
 
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(POLL_INTERVAL_MS)

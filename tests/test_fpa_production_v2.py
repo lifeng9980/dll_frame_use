@@ -22,6 +22,7 @@ import json
 import math
 import os
 from pathlib import Path
+import shutil
 import struct
 import threading
 import time
@@ -46,6 +47,7 @@ from ir_test_runner.project_tools import (
     render_project_preview,
     validate_ws_project,
 )
+from ir_test_runner.snapshot import load_snapshot
 from ir_test_runner.ws_runner_window import WsRunnerWindow
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -130,6 +132,12 @@ def _session() -> DirectHardwareSession:
     session = DirectHardwareSession(None)
     assert session.mode == "simulation" and session.has_hardware is False
     return session
+
+
+def _copy_example_project(dest: Path) -> Path:
+    """Copy the shipped example to ``dest`` so a test can export without touching the repo."""
+    shutil.copytree(EXAMPLE, dest)
+    return dest
 
 
 def _initial_vars(project, session: DirectHardwareSession, *overrides: dict) -> dict:
@@ -858,6 +866,80 @@ def test_engine_cross_button_handoff_feeds_tiff_and_html_exports(tmp_path: Path,
     assert information["kpi"]["cmax_turning_integration_us"] == 5000.0
 
 
+def test_load_snapshot_run_anchors_exports_to_the_project_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``load_snapshot(dir)`` + ``RunnerEngine()``（不传 ``project_dir``）也必须锚定工程目录。
+
+    覆盖任何“先快照、再随手建引擎”的调用方（CI、自定义脚本、旧的 headless 包装器）：
+    ``RunSnapshot.root_dir`` 会作为脚本 ``__file__`` / ``$project_dir`` 的回退根目录，
+    因此相对 ``output_dir`` 永远不会解析到外部启动目录。
+    """
+    proj_copy = _copy_example_project(tmp_path / "proj")
+    launch_cwd = tmp_path / "launch_cwd"
+    launch_cwd.mkdir()
+    monkeypatch.chdir(launch_cwd)
+
+    project = load_project(proj_copy)
+    parameters = {parameter.name: parameter.default for parameter in project.parameters}
+    image = np.full((4, 6), 2.25, dtype="float32")
+    session = _session()
+    ctx = RunContext(initial_vars={**parameters, "mean_image": image, "rms_image": image})
+    engine = RunnerEngine(registry=create_runner_registry(), handlers=session.handlers())
+    assert engine.project_dir is None, "本用例必须验证 root_dir 回退，而不是显式 project_dir"
+
+    report = engine.run(load_snapshot(proj_copy), flow_id="flow_export_tiff", ctx=ctx)
+
+    assert report.state == RunnerState.COMPLETED, report.error
+    mean_path = Path(ctx.vars["mean_tiff_path"]).resolve()
+    rms_path = Path(ctx.vars["rms_tiff_path"]).resolve()
+    assert mean_path.is_relative_to((proj_copy / "output").resolve())
+    assert rms_path.is_relative_to((proj_copy / "output").resolve())
+    assert mean_path.is_file() and rms_path.is_file()
+    assert not (launch_cwd / "output").exists(), "快照执行不得把产物写到启动目录"
+    # float32 默认位深不因锚定修复而变化
+    assert _read_tiff(mean_path)[1][339] == (3, 1, 3)
+
+
+def test_runner_window_project_dir_argument_anchors_exports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``WsRunnerWindow(project, project_dir=...)`` 记录工程目录，并让导出落盘到工程内。
+
+    对应用户路径 ``python -m ir_test_runner --gui <project-dir>``：构造期就要把工程目录
+    传给窗口（进而传给 ``RunnerEngine(project_dir=...)``），不能等到“工程选择…”才生效。
+    """
+    proj_copy = _copy_example_project(tmp_path / "proj")
+    launch_cwd = tmp_path / "launch_cwd"
+    launch_cwd.mkdir()
+    monkeypatch.chdir(launch_cwd)
+
+    app = _app()
+    project = load_project(proj_copy)
+    window = WsRunnerWindow(project, simulation=True, project_dir=proj_copy)
+    try:
+        assert window.project_dir is not None
+        assert Path(window.project_dir) == proj_copy.resolve()
+        window.show()
+        app.processEvents()
+
+        image = np.full((4, 6), 3.5, dtype="float32")
+        window.session.runtime_vars["mean_image"] = image
+        window.session.runtime_vars["rms_image"] = image
+        window.run_flow("flow_export_tiff")
+        assert window.wait_for_idle(120000), "导出流程未在超时内结束"
+        report = window.last_report
+        assert report is not None and report.state == RunnerState.COMPLETED, report.error
+
+        mean_path = Path(report.vars["mean_tiff_path"]).resolve()
+        assert mean_path.is_relative_to((proj_copy / "output").resolve())
+        assert mean_path.is_file()
+        assert not (launch_cwd / "output").exists(), "直启 Runner 的导出不得落在启动目录"
+    finally:
+        window.close()
+        app.processEvents()
+
+
 def test_engine_conditional_gate_auto_bypasses_when_rms_is_clean() -> None:
     project = load_project(EXAMPLE)
     session = _session()
@@ -1026,6 +1108,43 @@ def test_tab_one_flows_reset_loop_and_select_in_that_order() -> None:
     assert gpol_nodes[-1]["params"]["script_id"] == "scr_gpol3_select"
     # P1-6: 无效 GPOL3 选点必须让按钮流程 FAILED，而不是静默「完成」
     assert gpol_nodes[-1]["params"]["fail_on_invalid"] is True
+
+
+def test_tab_one_detector_init_placeholders_resolve_to_declared_parameters() -> None:
+    """Tab 1「探测器初始化」的 ``${...}`` 必须能解析到已声明参数。
+
+    历史缺陷：节点写的是 `${gpol_integration_us}` / `${frame_rate_hz}`，而工程参数表里是
+    `gpol_tint_us` / `cmax_frame_hz`——变量不存在时运行器会把字面量当成参数值下发，
+    `detector.init` 最终静默回落到 5000 μs / 50 Hz，页面参数完全失效。
+    """
+    manifest = json.loads((EXAMPLE / "project.json").read_text(encoding="utf-8"))
+    declared = {parameter["name"] for parameter in manifest["parameters"]}
+    flow = next(flow for flow in manifest["flows"] if flow["id"] == "flow_detector_init")
+
+    placeholders: set[str] = set()
+    for node in flow["nodes"]:
+        for value in (node.get("params") or {}).values():
+            if isinstance(value, str) and value.startswith("${") and value.endswith("}"):
+                placeholders.add(value[2:-1])
+    assert placeholders, "flow_detector_init 应当引用参数化占位符"
+    assert placeholders <= declared, f"存在未声明的占位符: {sorted(placeholders - declared)}"
+
+    node = flow["nodes"][0]
+    assert node["module_id"] == "detector.init"
+    assert node["params"]["integration_us"] == "${gpol_tint_us}"
+    assert node["params"]["frame_hz"] == "${cmax_frame_hz}"
+
+    # 运行期确认：占位符已解析成真实数值（而不是字面量字符串）
+    project = load_project(EXAMPLE)
+    session = _session()
+    report, _ctx = _run_flow(
+        project, session, "flow_detector_init", _initial_vars(project, session)
+    )
+    assert report.state == RunnerState.COMPLETED, report.error
+    resolved = report.trace[0].params
+    assert resolved["integration_us"] == 5000
+    assert resolved["frame_hz"] == 50
+    assert not any(isinstance(value, str) and value.startswith("${") for value in resolved.values())
 
 
 def test_tab_two_declares_the_strict_conditional_gate() -> None:
