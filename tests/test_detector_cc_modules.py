@@ -1149,7 +1149,9 @@ def test_stage5_root_power_detector_interlock_allows_writes_when_supply_is_on(
         for module_id, params in CC_NODE_PARAMS
     }
     assert all(output["ack_ok"] is True for output in outputs.values())
-    assert real_driver_wiring.session.opens == len(CC_NODE_PARAMS)
+    # The driver may open one session per write (stateless) or reuse a single persistent
+    # session (``DetectorDriver(persistent=True)``); either way the writes must reach it.
+    assert 1 <= real_driver_wiring.session.opens <= len(CC_NODE_PARAMS)
     assert real_driver_wiring.power.reads
     # The raw ``0x52`` payload became the shadow blob of the persistent profile.
     assert profile.config_bytes() == bytes(2)

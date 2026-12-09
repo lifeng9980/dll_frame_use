@@ -10,11 +10,164 @@ from pathlib import Path
 import tempfile
 import threading
 import time
-from typing import Any, Iterator
+from typing import Any, Iterator, Mapping
 from uuid import uuid4
 
 
 SCHEMA_VERSION = 1
+
+#: Every ``bind`` key a widget may legitimately carry across the shipped repository.
+#:
+#: Audited from ``examples/**/project.json``, ``examples/production-studio/layout.json``,
+#: ``tests/`` widget literals and every ``bind`` read in ``src/`` (designer + runner):
+#:
+#: * canonical / legacy reference aliases: ``flow`` / ``flow_id``, ``param`` / ``param_id``,
+#:   ``command`` (module id), ``source`` (runtime variable);
+#: * resource / measurement metadata: ``resource_id``, ``channel``, ``role``, ``unit``,
+#:   ``format``, ``field_id``, ``feature``;
+#: * chart hints: ``series``, ``columns``, ``x_source``, ``y_source``, ``x``, ``y``;
+#: * command arguments: ``args``.
+#:
+#: A key outside this set is a typo (``paramm``, ``flow_idd``, ``paramID`` …) that would
+#: otherwise bind nothing while the project still "validates": it must fail loudly.
+KNOWN_WIDGET_BIND_KEYS: frozenset[str] = frozenset(
+    {
+        "flow",
+        "flow_id",
+        "param",
+        "param_id",
+        "command",
+        "source",
+        "resource_id",
+        "channel",
+        "role",
+        "unit",
+        "format",
+        "field_id",
+        "feature",
+        "series",
+        "columns",
+        "x_source",
+        "y_source",
+        "x",
+        "y",
+        "args",
+    }
+)
+
+
+def _bind_mapping(bind: Any) -> Mapping[str, Any]:
+    """``bind`` as a read-only mapping (junk from an agent patch never raises)."""
+    return bind if isinstance(bind, Mapping) else {}
+
+
+def _bind_text(value: Any) -> str:
+    """Trimmed text of one ``bind`` value (``None``/containers yield ``""``)."""
+    if value is None or isinstance(value, (dict, list, tuple, set, frozenset)):
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value).strip()
+
+
+def canonical_bind_param(bind: Mapping[str, Any] | None) -> str:
+    """Parameter a widget binds to, resolving both accepted aliases.
+
+    Precedence mirrors the live runtime (``ws_runner_window._binding_var``): the legacy
+    ``param_id`` wins over ``param`` so design-time validation can never disagree with the
+    value the runner actually writes into ``runtime_vars``.
+    """
+    source = _bind_mapping(bind)
+    return _bind_text(source.get("param_id")) or _bind_text(source.get("param"))
+
+
+def canonical_bind_flow(bind: Mapping[str, Any] | None) -> str:
+    """Flow a widget dispatches, resolving both accepted aliases.
+
+    Precedence mirrors the live runtime (``ws_runner_window``): ``flow`` wins over the
+    legacy ``flow_id``.
+    """
+    source = _bind_mapping(bind)
+    return _bind_text(source.get("flow")) or _bind_text(source.get("flow_id"))
+
+
+def normalize_widget_bind(bind: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Canonical, JSON-safe copy of a widget ``bind`` map.
+
+    Aliases collapse onto the canonical names (``flow`` / ``param``) using the runtime
+    precedence, blank values are dropped, and unknown keys are preserved verbatim —
+    normalization never hides a typo, it only gives callers one shape to compare against.
+    This helper is **not** applied by :meth:`WidgetSpec.to_dict` / ``from_dict``: the stored
+    document keeps its original keys so ``project_revision`` digests stay stable.
+    """
+    source = _bind_mapping(bind)
+    normalized: dict[str, Any] = {}
+    for key, value in source.items():
+        name = str(key)
+        if name in ("flow", "flow_id", "param", "param_id"):
+            continue
+        if value is None:
+            continue
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                continue
+            normalized[name] = text
+            continue
+        normalized[name] = value
+    flow = canonical_bind_flow(source)
+    if flow:
+        normalized["flow"] = flow
+    param = canonical_bind_param(source)
+    if param:
+        normalized["param"] = param
+    return normalized
+
+
+def widget_bind_problems(project: ProjectSpec) -> list[tuple[str, str]]:
+    """Strict ``bind`` contract violations as ``(widget_id, message)`` pairs.
+
+    Covers the three silent-typo classes the schema contract must reject:
+    an unknown ``bind`` key, an alias pair that resolves to two different targets, and a
+    dangling ``flow`` / ``flow_id`` / ``param`` / ``param_id`` reference. A parameter may be
+    referenced by ``ParamSpec.id`` **or** its display ``name`` (shipped projects use both).
+    """
+    flow_targets = {flow.id for flow in (*project.flows, *project.subflows)}
+    param_targets = {param.id for param in project.parameters}
+    param_targets.update(param.name for param in project.parameters if param.name)
+    problems: list[tuple[str, str]] = []
+    for page in project.pages:
+        for widget in page.widgets:
+            bind = widget.bind or {}
+            for key in sorted(str(key) for key in bind):
+                if key not in KNOWN_WIDGET_BIND_KEYS:
+                    problems.append((widget.id, f"控件 {widget.id} 包含未知绑定键: {key}"))
+            flows = {_bind_text(bind.get("flow")), _bind_text(bind.get("flow_id"))} - {""}
+            if len(flows) > 1:
+                problems.append(
+                    (
+                        widget.id,
+                        f"控件 {widget.id} 的 bind.flow 与 bind.flow_id 指向不同流程: "
+                        f"{' / '.join(sorted(flows))}",
+                    )
+                )
+            params = {_bind_text(bind.get("param")), _bind_text(bind.get("param_id"))} - {""}
+            if len(params) > 1:
+                problems.append(
+                    (
+                        widget.id,
+                        f"控件 {widget.id} 的 bind.param 与 bind.param_id 指向不同参数: "
+                        f"{' / '.join(sorted(params))}",
+                    )
+                )
+            flow = canonical_bind_flow(bind)
+            if flow and flow not in flow_targets:
+                problems.append((widget.id, f"控件绑定了不存在的流程: {flow}"))
+            param = canonical_bind_param(bind)
+            if param and param not in param_targets:
+                problems.append((widget.id, f"控件绑定了不存在的工程参数: {param}"))
+    return problems
+
 
 DEFAULT_SCRIPT_TEMPLATE = '''"""Custom Python extension node for WS-Designer."""
 

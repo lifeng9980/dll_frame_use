@@ -1430,6 +1430,16 @@ class DirectHardwareSession:
                 return role
         return ""
 
+    def _is_detector_power_role(self, params: dict[str, Any]) -> bool:
+        """``True`` when powering this channel off also powers the detector serial port.
+
+        An explicit ``detector`` role matches; a channel with **no** declared role is
+        treated as the detector channel too, because that is the only role whose MCU
+        owns the USB-CDC control port. ``cooler`` (TE cooler) never matches.
+        """
+        role = self._power_role(params)
+        return role == "detector" or not role
+
     def _power_device_cfg(self, params: dict[str, Any], channel: int) -> dict[str, Any]:
         """Build the ``device_cfg`` handed to ``PowerDriver`` from the station profile."""
         power = self._power_section()
@@ -1537,11 +1547,40 @@ class DirectHardwareSession:
         if factory is None:
             return None
         try:
-            self._detector_driver = factory()
+            try:
+                # Persistent driver: one SDK serial session reused by every CC write.
+                self._detector_driver = factory(persistent=True)
+            except TypeError:
+                # Older/foreign driver without the keyword keeps the stateless behaviour.
+                self._detector_driver = factory()
         except Exception as exc:
             self._detector_driver = None
             self.load_error = f"探测器驱动初始化失败: {exc}"
         return self._detector_driver
+
+    def _release_detector_session(self) -> None:
+        """Release the cached detector serial handle without dropping the driver object.
+
+        ``DetectorDriver(persistent=True)`` keeps the ``IR_OpenDevice(IR_DETECTOR_SERIAL)``
+        handle open so live CC writes are one-shot. Cutting detector power makes that
+        USB-CDC port disappear, so the handle must be closed *while the supply is still on*
+        (``Q2 Option A``). The driver object itself stays cached, so the next CC call
+        transparently reopens a fresh session.
+        """
+        with self._lock:
+            driver = self._detector_driver
+        if driver is None:
+            return
+        for name in ("close", "invalidate"):
+            closer = getattr(driver, name, None)
+            if not callable(closer):
+                continue
+            try:
+                closer()
+                return
+            except Exception:
+                # Never let handle release mask the power transition itself.
+                continue
 
     def _sdk_prefix(self) -> str:
         section = self._section("capture")
@@ -1835,6 +1874,10 @@ class DirectHardwareSession:
             state = self._power_state(channel, params)
             voltage = state["setpoint_v"] if voltage_raw is None else _as_float(voltage_raw, state["setpoint_v"])
             limit = state["current_limit_a"] if limit_raw is None else _as_float(limit_raw, state["current_limit_a"])
+        if not enabled and self._is_detector_power_role(params):
+            # Q2 Option A: release the detector's USB-CDC serial handle BEFORE the supply
+            # drops, so COM5 is closed cleanly instead of vanishing with the MCU.
+            self._release_detector_session()
         driver = self._ensure_power_driver() if self.mode == "hardware" else None
         if driver is not None and not self._power_legacy:
             config = self._power_device_cfg(params, channel)

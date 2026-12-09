@@ -58,6 +58,8 @@ _IR_OK = 0
 _IR_INVALID_HANDLE = 5
 _IR_IO_ERROR = 6
 _IR_BUSY = 9
+#: Serial statuses that mean "the handle went away" and are worth one reconnect retry.
+_TRANSIENT_DETECTOR_STATUSES = (3, 6, 7, _IR_BUSY)
 _CLOSE_BUSY_MAX_ATTEMPTS = 3
 _CLOSE_BUSY_RETRY_SECONDS = 0.01
 _DETECTOR_SERIAL_OPEN_TIMEOUT_SECONDS = 30.0
@@ -471,6 +473,32 @@ def _detector_session(sdk: Any, connection: Mapping[str, Any], profile: Any,
     return Detector(sdk, dict(connection), profile, power_ready=power_ready)
 
 
+class _hybrid_driver_method:
+    """Bind a ``DetectorDriver`` method to the class *or* to a live driver instance.
+
+    Existing callers and tests use the class as a namespace
+    (``DetectorDriver.execute_frames(...)`` and friends) and must keep the stateless
+    open -> write -> close behaviour.  ``DirectHardwareSession`` holds a
+    ``DetectorDriver(persistent=True)`` instance and needs those same calls to reach its
+    cached serial session.  Both get one implementation; the first parameter is the
+    instance when the attribute was read off an object and the class otherwise.
+    """
+
+    __slots__ = ("_function", "__name__")
+
+    def __init__(self, function: Callable[..., Any]) -> None:
+        self._function = function
+        self.__name__ = getattr(function, "__name__", "")
+
+    @property
+    def __doc__(self) -> str | None:  # keep the wrapped function's docstring discoverable
+        return getattr(self._function, "__doc__", None)
+
+    def __get__(self, instance: Any, owner: Any = None) -> Any:
+        target = owner if instance is None else instance
+        return self._function.__get__(target, owner if owner is not None else type(target))
+
+
 class DetectorDriver:
     """Detector serial I/O from explicit profiles, without a flow power node.
 
@@ -485,7 +513,187 @@ class DetectorDriver:
     :class:`ir_test_runner.detector_profile.DetectorConfigProfile`, which covers detector
     families whose integration time lives in ``0x50``/``0x51`` commands as well as the
     ones that pack it into the ``0x52`` shadow configuration blob.
+
+    ``DetectorDriver(persistent=True)`` additionally caches the SDK detector session
+    (``IR_OpenDevice(IR_DETECTOR_SERIAL)`` handle) per ``(sdk, connection)`` pair and
+    reuses it across CC writes, serialising every use with a re-entrant lock. The handle
+    is still opened/closed exclusively through the frozen SDK — no C ABI change — and is
+    released on ``close()``, on a cold-boot ``init_detector`` and whenever detector power
+    is switched off (see ``DirectHardwareSession.power_set_output``).
     """
+
+    def __init__(self, *, persistent: bool = False) -> None:
+        self._persistent = bool(persistent)
+        self._session_lock = threading.RLock()
+        #: ``(str(sdk location), canonical connection json) -> open detector session``
+        self._sessions: dict[tuple[str, str], Any] = {}
+
+    # -- persistent serial handles -----------------------------------------
+    def close(self) -> None:
+        """Close every cached detector serial session (idempotent, never raises)."""
+        with self._session_lock:
+            sessions = list(self._sessions.values())
+            self._sessions.clear()
+        for session in sessions:
+            self._close_quietly(session)
+
+    def invalidate(self) -> None:
+        """Alias of :meth:`close` for callers that talk about invalidation."""
+        self.close()
+
+    def cached_session_count(self) -> int:
+        """Number of serial handles currently held open (tests / diagnostics)."""
+        with self._session_lock:
+            return len(self._sessions)
+
+    @staticmethod
+    def _session_key(location: Any, connection: Mapping[str, Any]) -> tuple[str, str]:
+        """Stable cache key: one handle per SDK location and canonical connection."""
+        try:
+            canonical = json.dumps(dict(connection), ensure_ascii=False, allow_nan=False,
+                                   sort_keys=True, separators=(",", ":"), default=str)
+        except (TypeError, ValueError):  # pragma: no cover - exotic station values
+            canonical = repr(sorted(dict(connection).items(), key=lambda item: str(item[0])))
+        return str(location), canonical
+
+    @staticmethod
+    def _close_quietly(session: Any) -> None:
+        """Release a session without masking the caller's own outcome."""
+        closer = getattr(session, "close", None)
+        if not callable(closer):
+            return
+        try:
+            closer()
+        except Exception:
+            # An already-closed / vanished USB-CDC handle must not break release paths.
+            pass
+
+    @staticmethod
+    def _session_usable(session: Any) -> bool:
+        """``False`` when a cached session is closed or owned by another thread."""
+        try:
+            state = getattr(session, "is_open", True)
+            if callable(state):
+                state = state()
+            return state is not False
+        except Exception:
+            # ``Detector.is_open`` raises when called off its construction thread.
+            return False
+
+    @staticmethod
+    def _is_transient_detector_error(error: BaseException) -> bool:
+        """Only lost serial handles are worth one reconnect; interlocks never are."""
+        if isinstance(error, HardwareReadbackError):
+            return False
+        if isinstance(error, OSError):
+            return True
+        status = getattr(error, "status", None)
+        return isinstance(status, int) and status in _TRANSIENT_DETECTOR_STATUSES
+
+    def _cached_session(self, key: tuple[str, str]) -> Any | None:
+        """Return the cached, still-open session for ``key`` (evicting a stale one)."""
+        with self._session_lock:
+            session = self._sessions.get(key)
+        if session is None:
+            return None
+        if not self._session_usable(session):
+            self._evict_session(key, session)
+            return None
+        return session
+
+    def _evict_session(self, key: tuple[str, str], session: Any | None = None) -> Any | None:
+        """Drop (and close) the cached session for ``key``; returns what was dropped."""
+        with self._session_lock:
+            current = self._sessions.pop(key, None)
+        target = current if current is not None else session
+        if target is not None:
+            self._close_quietly(target)
+        return target
+
+    @staticmethod
+    def _refresh_session_gate(session: Any, gate: Callable[[], bool]) -> None:
+        """Point a reused session's own per-frame check at the current interlock."""
+        try:
+            session._power_ready = gate
+        except Exception:  # pragma: no cover - slotted / foreign sessions
+            pass
+
+    def _open_cached(
+        self,
+        key: tuple[str, str],
+        session: Any,
+        *,
+        boot_wait_ms: int,
+        serial_settle_ms: int,
+    ) -> None:
+        """Open a fresh session and publish it as the cached handle for ``key``."""
+        self._open_detector_serial(
+            session, boot_wait_ms=boot_wait_ms, serial_settle_ms=serial_settle_ms)
+        with self._session_lock:
+            previous = self._sessions.get(key)
+            self._sessions[key] = session
+        if previous is not None and previous is not session:
+            self._close_quietly(previous)
+
+    def _persistent_write(
+        self,
+        key: tuple[str, str],
+        *,
+        sdk: Any,
+        connection: Mapping[str, Any],
+        profile: Any,
+        gate: Callable[[], bool],
+        boot_wait_ms: int,
+        serial_settle_ms: int,
+        body_for: Callable[[Any], list[Any]],
+    ) -> list[Any]:
+        """Reuse the cached handle, with one reconnect retry on a lost serial port."""
+        with self._session_lock:
+            attempt = 0
+            while True:
+                session = self._cached_session(key)
+                if session is not None:
+                    self._refresh_session_gate(session, gate)
+                    try:
+                        return body_for(session)
+                    except BaseException as error:
+                        # A failed write may have left the handle half-dead: never keep it.
+                        self._evict_session(key, session)
+                        if attempt > 0 or not self._is_transient_detector_error(error):
+                            raise
+                        self._require_gate(gate)
+                        attempt += 1
+                        continue
+
+                session = _detector_session(sdk, connection, profile, gate)
+                try:
+                    self._open_cached(
+                        key, session,
+                        boot_wait_ms=boot_wait_ms, serial_settle_ms=serial_settle_ms)
+                except BaseException as error:
+                    # A half-open handle must be released exactly once before any retry.
+                    self._evict_session(key, session)
+                    if attempt > 0 or not self._is_transient_detector_error(error):
+                        raise
+                    self._require_gate(gate)
+                    attempt += 1
+                    continue
+                try:
+                    return body_for(session)
+                except BaseException as error:
+                    self._evict_session(key, session)
+                    if attempt > 0 or not self._is_transient_detector_error(error):
+                        raise
+                    self._require_gate(gate)
+                    attempt += 1
+                    continue
+
+    @staticmethod
+    def _require_gate(gate: Callable[[], bool]) -> None:
+        """Fresh interlock evidence before a reconnect retry."""
+        if gate() is not True:
+            raise HardwareReadbackError(
+                "detector power interlock is not satisfied; refusing to reopen the detector")
 
     @staticmethod
     def _cfg_path(config: Mapping[str, Any], station_dir: Path, label: str, *keys: str) -> Path:
@@ -515,14 +723,13 @@ class DetectorDriver:
         return power_ready
 
     @staticmethod
-    def _with_session(
+    def _open_detector_serial(
         session: Any,
         *,
         boot_wait_ms: int,
         serial_settle_ms: int,
-        body: Callable[[], Any],
-    ) -> Any:
-        """Boot wait, bounded serial open, settle delay and a guaranteed close."""
+    ) -> None:
+        """Boot wait + bounded serial open + settle delay (no close, no body)."""
         if boot_wait_ms:
             _sleep(boot_wait_ms / 1000.0)
 
@@ -542,11 +749,24 @@ class DetectorDriver:
                         "detector control serial port did not open before the retry deadline",
                     ) from error
                 _sleep(min(_DETECTOR_SERIAL_RETRY_SECONDS, remaining))
+        if serial_settle_ms:
+            _sleep(serial_settle_ms / 1000.0)
+
+    @classmethod
+    def _with_session(
+        cls,
+        session: Any,
+        *,
+        boot_wait_ms: int,
+        serial_settle_ms: int,
+        body: Callable[[], Any],
+    ) -> Any:
+        """Boot wait, bounded serial open, settle delay and a guaranteed close."""
+        cls._open_detector_serial(
+            session, boot_wait_ms=boot_wait_ms, serial_settle_ms=serial_settle_ms)
 
         primary_error: BaseException | None = None
         try:
-            if serial_settle_ms:
-                _sleep(serial_settle_ms / 1000.0)
             return body()
         except BaseException as error:
             primary_error = error
@@ -667,9 +887,9 @@ class DetectorDriver:
                     f"detector.{key} descriptor is not valid JSONC ({path}): {error}") from error
         return None
 
-    @classmethod
+    @_hybrid_driver_method
     def execute_frames(
-        cls,
+        owner,
         detector_cfg: Mapping[str, Any],
         station_dir: Path | str,
         frames: Any,
@@ -688,10 +908,15 @@ class DetectorDriver:
         ``require_power_interlock=True`` a detector block that names no supply and passes
         no ``power_ready`` callable is refused before the port is touched.  No ACK is ever
         reported as register readback or physical readiness.
+
+        Called on ``DetectorDriver(persistent=True)`` the call reuses the cached serial
+        handle for ``(sdk, connection)`` under a re-entrant lock; a lost handle is retried
+        exactly once.  Called on the class it opens -> writes -> closes as it always has.
         """
+        driver = owner if isinstance(owner, DetectorDriver) else None
         config = _mapping(detector_cfg, "detector_cfg")
         station_dir = Path(station_dir)
-        planned = cls._validate_frames(frames)
+        planned = owner._validate_frames(frames)
         if (require_power_interlock and power_ready is None
                 and config.get("power") is None):
             # Refuse before the SDK is loaded or the serial port is opened.
@@ -719,32 +944,43 @@ class DetectorDriver:
             location = resolve_station_relative(station_dir, str(location))
         sdk = _station_sdk(location)
 
-        gate = cls._interlock_gate(config, sdk, power_ready, bool(require_power_interlock))
+        gate = owner._interlock_gate(config, sdk, power_ready, bool(require_power_interlock))
 
         # Pre-flight: never touch the serial port when the interlock already refuses.
         if not injected and gate() is not True:
             raise HardwareReadbackError(
                 "detector power interlock is not satisfied; refusing to open the detector")
 
-        session = _detector_session(sdk, connection, profile, gate)
-
-        def body() -> list[Any]:
+        def body_for(session: Any) -> list[Any]:
             acks: list[Any] = []
             for command, payload in planned:
                 # Fresh interlock evidence before EVERY frame, never a cached boolean.
                 if gate() is not True:
                     raise HardwareReadbackError(
                         "detector power interlock is not satisfied; refusing to write frames")
-                acks.extend(cls._write_one_frame(
+                acks.extend(owner._write_one_frame(
                     session, f"execute:0x{command:02X}", command, payload))
             return acks
 
-        acks = cls._with_session(
-            session,
-            boot_wait_ms=boot_wait_ms,
-            serial_settle_ms=serial_settle_ms,
-            body=body,
-        )
+        if driver is not None and driver._persistent:
+            acks = driver._persistent_write(
+                driver._session_key(location, connection),
+                sdk=sdk,
+                connection=connection,
+                profile=profile,
+                gate=gate,
+                boot_wait_ms=boot_wait_ms,
+                serial_settle_ms=serial_settle_ms,
+                body_for=body_for,
+            )
+        else:
+            session = _detector_session(sdk, connection, profile, gate)
+            acks = owner._with_session(
+                session,
+                boot_wait_ms=boot_wait_ms,
+                serial_settle_ms=serial_settle_ms,
+                body=lambda: body_for(session),
+            )
 
         result: dict[str, Any] = {
             "ack_ok": True,
@@ -759,9 +995,9 @@ class DetectorDriver:
         return result
 
     # -- CC command helpers (optional persistent ``DetectorConfigProfile``) -----
-    @classmethod
+    @_hybrid_driver_method
     def set_integration_time(
-        cls,
+        owner,
         detector_cfg: Mapping[str, Any],
         station_dir: Path | str,
         *,
@@ -784,23 +1020,23 @@ class DetectorDriver:
         defaults.
         """
         base = Path(station_dir)
-        packed = descriptor if descriptor is not None else cls._features_descriptor(
+        packed = descriptor if descriptor is not None else owner._features_descriptor(
             _mapping(detector_cfg, "detector_cfg"), base)
-        resolved = cls._profile_from_config(detector_cfg, base, profile)
+        resolved = owner._profile_from_config(detector_cfg, base, profile)
         # Build on a clone and only adopt it once the detector acknowledged every frame.
         candidate = resolved.clone()
         mode, frames = candidate.set_integration_timing(
             integration_us, frame_hz, clock_mhz=clock_mhz, descriptor=packed)
-        result = cls.execute_frames(
+        result = owner.execute_frames(
             detector_cfg, station_dir, frames,
             sdk_dll_path=sdk_dll_path, power_ready=power_ready,
             require_power_interlock=require_power_interlock, profile=candidate, mode=mode)
         resolved.adopt(candidate)
         return result
 
-    @classmethod
+    @_hybrid_driver_method
     def set_gpol(
-        cls,
+        owner,
         detector_cfg: Mapping[str, Any],
         station_dir: Path | str,
         *,
@@ -816,17 +1052,17 @@ class DetectorDriver:
         The ``detector.features`` descriptor (``GpolVoltageV`` ``cmd``/``scale``) is used
         when ``descriptor`` is not supplied.
         """
-        packed = descriptor if descriptor is not None else cls._features_descriptor(
+        packed = descriptor if descriptor is not None else owner._features_descriptor(
             _mapping(detector_cfg, "detector_cfg"), Path(station_dir))
         frames = DetectorConfigProfile.build_gpol_frame(voltage_v, descriptor=packed)
-        return cls.execute_frames(
+        return owner.execute_frames(
             detector_cfg, station_dir, frames,
             sdk_dll_path=sdk_dll_path, power_ready=power_ready,
             require_power_interlock=require_power_interlock, profile=profile, mode="gpol")
 
-    @classmethod
+    @_hybrid_driver_method
     def set_timing(
-        cls,
+        owner,
         detector_cfg: Mapping[str, Any],
         station_dir: Path | str,
         *,
@@ -843,18 +1079,18 @@ class DetectorDriver:
 
         The ``detector.features`` descriptor is used when ``descriptor`` is not supplied.
         """
-        packed = descriptor if descriptor is not None else cls._features_descriptor(
+        packed = descriptor if descriptor is not None else owner._features_descriptor(
             _mapping(detector_cfg, "detector_cfg"), Path(station_dir))
         frames = DetectorConfigProfile.build_timing_frames(
             clock_mhz, phase_ns, sample_code, descriptor=packed)
-        return cls.execute_frames(
+        return owner.execute_frames(
             detector_cfg, station_dir, frames,
             sdk_dll_path=sdk_dll_path, power_ready=power_ready,
             require_power_interlock=require_power_interlock, profile=profile, mode="timing")
 
-    @classmethod
+    @_hybrid_driver_method
     def set_config_field(
-        cls,
+        owner,
         detector_cfg: Mapping[str, Any],
         station_dir: Path | str,
         field_id: str,
@@ -870,11 +1106,11 @@ class DetectorDriver:
         The caller's ``profile`` advances only when the write was acknowledged.  ``field_id``
         resolves case-insensitively when it is unambiguous (``"upcol"`` -> ``"UPCOL"``).
         """
-        resolved = cls._profile_from_config(detector_cfg, Path(station_dir), profile)
+        resolved = owner._profile_from_config(detector_cfg, Path(station_dir), profile)
         # Build on a clone and only adopt it once the detector acknowledged the blob.
         candidate = resolved.clone()
         command, payload = candidate.set_field(field_id, value)
-        result = cls.execute_frames(
+        result = owner.execute_frames(
             detector_cfg, station_dir, ((command, payload),),
             sdk_dll_path=sdk_dll_path, power_ready=power_ready,
             require_power_interlock=require_power_interlock, profile=candidate,
@@ -882,9 +1118,9 @@ class DetectorDriver:
         resolved.adopt(candidate)
         return result
 
-    @classmethod
+    @_hybrid_driver_method
     def send_raw_cmd(
-        cls,
+        owner,
         detector_cfg: Mapping[str, Any],
         station_dir: Path | str,
         cmd_hex: str | int,
@@ -914,7 +1150,7 @@ class DetectorDriver:
                 raise ValueError(
                     f"raw 0x{command:02X} payload must be exactly {expected} bytes to keep the "
                     f"shadow profile in sync, got {len(payload)}")
-        result = cls.execute_frames(
+        result = owner.execute_frames(
             detector_cfg, station_dir, frames,
             sdk_dll_path=sdk_dll_path, power_ready=power_ready,
             require_power_interlock=require_power_interlock, profile=profile, mode="raw")
@@ -924,9 +1160,9 @@ class DetectorDriver:
                 adopter(payload)
         return result
 
-    @classmethod
+    @_hybrid_driver_method
     def init_detector(
-        cls,
+        owner,
         detector_cfg: Mapping[str, Any],
         station_dir: Path | str,
         *,
@@ -938,8 +1174,8 @@ class DetectorDriver:
         config = _mapping(detector_cfg, "detector_cfg")
         station_dir = Path(station_dir)
         connection = dict(_mapping(config.get("connection"), "detector.connection"))
-        profile_path = cls._cfg_path(config, station_dir, "profile", "profile", "profile_path")
-        features_path = cls._cfg_path(config, station_dir, "features", "features", "features_path")
+        profile_path = owner._cfg_path(config, station_dir, "profile", "profile", "profile_path")
+        features_path = owner._cfg_path(config, station_dir, "features", "features", "features_path")
 
         steps = config.get("steps", _DETECTOR_STEPS)
         if (not isinstance(steps, (list, tuple)) or not steps
@@ -967,6 +1203,14 @@ class DetectorDriver:
             raise ValueError("sdk dll path/prefix must be a string or Path")
         if sdk_dll_path is None:
             location = resolve_station_relative(station_dir, str(location))
+
+        # A cold-boot init must start from a clean handle: a cached persistent session for
+        # the same port would make IR_OpenDevice fail with IR_BUSY against the stale handle.
+        driver = owner if isinstance(owner, DetectorDriver) else None
+        if driver is not None:
+            with driver._session_lock:
+                driver._evict_session(driver._session_key(location, connection))
+
         sdk = _station_sdk(location)
 
         # Validate the complete write plan before opening any device or serial port.
@@ -984,10 +1228,10 @@ class DetectorDriver:
                 # No supply binding: ACK evidence only, never a claim of physical readiness.
                 return True
         else:
-            power_ready = cls._supply_interlock(power_cfg, sdk)
+            power_ready = owner._supply_interlock(power_cfg, sdk)
 
         session = _detector_session(sdk, connection, profile, power_ready)
-        acks = cls._with_session(
+        acks = owner._with_session(
             session,
             boot_wait_ms=boot_wait_ms,
             serial_settle_ms=serial_settle_ms,

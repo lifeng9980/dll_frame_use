@@ -53,6 +53,7 @@ from ir_test_runner.direct_hardware import (
     node_output_to_vars,
 )
 from ir_test_runner.engine import RunReport, RunnerEngine, RunnerState
+from ir_test_runner.input_commit_guard import InputCommitGuard
 from ir_test_runner.runner_presenter import ACTION_PREEMPT, ACTION_START, RunnerPresenter
 from ir_test_runner.snapshot import snapshot_from_project
 from ir_test_runner.tag_bus import TagBus, evaluate_linkage
@@ -634,15 +635,9 @@ class WsRunnerWindow(QWidget):
         #: Bumped on every project/station switch so late telemetry callbacks and queued
         #: live-frame signals from the previous project are dropped instead of leaking.
         self._project_generation = 0
-        # Canvas widget epoch — advances only when ``_build_content`` replaces widgets,
-        # so ``set_station_path()`` or a rolled-back ``set_project()`` never disables live inputs.
-        self._ui_generation = 0
-        #: True while old project widgets are torn down (project swap / window close):
-        #: a focus-loss ``editingFinished`` during teardown must never dispatch a flow.
-        self._tearing_down_ui = False
-        #: True while ``_apply_values`` mirrors a snapshot into widgets; programmatic
-        #: re-renders are never operator commits and must not mark a widget dirty.
-        self._applying_values = False
+        #: Zero-Qt state machine owning the canvas epoch, teardown/apply nesting and the
+        #: per-widget commit dirty keys (see :mod:`ir_test_runner.input_commit_guard`).
+        self._commit_guard = InputCommitGuard()
         self._dark_theme = False
         #: WS-1000 title-bar drag bookkeeping (press/move/release + double-click maximize).
         self._drag_offset: QPoint | None = None
@@ -931,8 +926,7 @@ class WsRunnerWindow(QWidget):
             return False
         # Tear-down guard: the old canvas loses focus while the new one is built/committed,
         # and that focus loss must never dispatch the *previous* project's commit flow.
-        self._tearing_down_ui = True
-        try:
+        with self._commit_guard.tearing_down_scope():
             # Keep the outgoing records: ``_build_content`` publishes the new list, but the
             # old widgets are the ones that must be silenced before deletion.
             previous_records = list(self.bound_widgets)
@@ -946,13 +940,13 @@ class WsRunnerWindow(QWidget):
             # Re-tag the session callback with the new generation immediately, so even a
             # failed build keeps receiving frames tagged for the *current* project.
             self._bind_session_frame_callback()
-            previous_ui_generation = self._ui_generation
-            self._ui_generation += 1
+            # New canvas epoch: widgets built below capture this generation when wired.
+            previous_ui_generation = self._commit_guard.begin_canvas_rebuild()
             try:
                 candidate = self._build_content(project)
             except Exception as exc:
-                # Roll back UI generation too so existing visible widgets keep their on_commit.
-                self._ui_generation = previous_ui_generation
+                # Roll the epoch back so the still-live widgets keep their on_commit.
+                self._commit_guard.rollback_canvas_rebuild(previous_ui_generation)
                 self._sync_initial_hardware_state()
                 self._set_status(f"工程加载失败：{exc}", error=True)
                 return False
@@ -979,8 +973,6 @@ class WsRunnerWindow(QWidget):
             self._sync_initial_hardware_state()
             self._set_status(f"工程已加载，正在初始化数据（{project.name}）", hold_s=2.5)
             return True
-        finally:
-            self._tearing_down_ui = False
 
     def _reset_project_runtime_state(self) -> None:
         """Forget all measurements cached for the previous project (no A -> B leakage).
@@ -1024,19 +1016,16 @@ class WsRunnerWindow(QWidget):
         """Clear dirty state / focus and block signals on the widgets being torn down.
 
         ``editingFinished`` fires on *focus loss*, so destroying a focused spin box would
-        otherwise look like an operator commit.  ``_tearing_down_ui`` already rejects such
-        a dispatch; this makes the old widgets inert as well.  ``records`` defaults to the
-        live canvas; ``set_project`` passes the outgoing list because the incoming one is
-        already published by ``_build_content``.
+        otherwise look like an operator commit.  The commit guard already rejects such a
+        dispatch (teardown scope); this makes the old widgets inert as well.  ``records``
+        defaults to the live canvas; ``set_project`` passes the outgoing list because the
+        incoming one is already published by ``_build_content``.
         """
         for record in self.bound_widgets if records is None else records:
             if record.spec.kind not in INPUT_KINDS:
                 continue
             widget = record.widget
-            try:
-                widget._commit_dirty = False  # type: ignore[attr-defined]
-            except Exception:
-                pass
+            self._mark_widget_clean(widget)
             try:
                 widget.blockSignals(True)
             except Exception:
@@ -1168,7 +1157,7 @@ class WsRunnerWindow(QWidget):
             return
         # Capture the canvas UI epoch: a late focus-loss of a disposed project can never
         # dispatch into the project that replaced it, while station switches keep live widgets active.
-        generation = self._ui_generation
+        generation = self._commit_guard.ui_generation
         commit = lambda *_args, g=generation, w=widget, s=record.spec: self._dispatch_input_commit(  # noqa: E731
             g, w, s
         )
@@ -1202,33 +1191,34 @@ class WsRunnerWindow(QWidget):
     def _dispatch_input_commit(self, generation: int, widget: QWidget, spec: WidgetSpec) -> None:
         """Dispatch ``bind.flow`` once for a *real* operator commit (never on teardown).
 
-        Guards, in order: teardown in progress, stale project generation, widget no longer
-        part of the live canvas (project/tab switch), an invisible page (tab switch /
-        window close), and a spin box that was only re-rendered programmatically
-        (``_commit_dirty`` unset).  The dirty flag is cleared *before* dispatch so the
-        focus loss that follows Enter never fires the flow a second time.
+        All commit policy lives in :meth:`InputCommitGuard.consume_commit`: teardown in
+        progress, stale canvas epoch, widget no longer bound to the live canvas, an
+        invisible page (tab switch / window close), and a spin box that was only
+        re-rendered programmatically (no pending edit).  The pending edit is consumed
+        *before* the dispatch, so the focus loss that follows Enter never fires again.
         """
-        if self._tearing_down_ui or generation != self._ui_generation:
-            return
-        record = next((item for item in self.bound_widgets if item.widget is widget), None)
-        if record is None or record.spec is not spec:
-            return
         flow_id = self._commit_flow_id(spec)
         if not flow_id:
             return
-        if spec.kind == "number_input" and not bool(getattr(widget, "_commit_dirty", False)):
-            return
+        record = next((item for item in self.bound_widgets if item.widget is widget), None)
+        is_bound = record is not None and record.spec is spec
         try:
-            if not widget.isVisible():
-                return
+            is_visible = bool(widget.isVisible())
         except Exception:  # pragma: no cover - deleted widget
+            is_visible = False
+        if not self._commit_guard.consume_commit(
+            generation=generation,
+            key=id(widget),
+            requires_dirty=spec.kind == "number_input",
+            is_visible=is_visible,
+            is_bound=is_bound,
+        ):
             return
+        if record is None:  # pragma: no cover - ``is_bound`` already guaranteed a record
+            return
+        self._mark_widget_clean(widget)  # keep the legacy widget mirror in sync
         # Runtime vars / tag bus first so the dispatch sees the exact committed value.
-        self._on_input_edited(record)
-        try:
-            widget._commit_dirty = False  # type: ignore[attr-defined]
-        except Exception:
-            pass
+        self._publish_input_value(record)
         self._dispatch_flow(flow_id, spec.title or spec.id)
 
     def _binding_var(self, spec: WidgetSpec) -> str:
@@ -1257,25 +1247,27 @@ class WsRunnerWindow(QWidget):
             return int(widget.value())
         return _MISSING
 
-    def _on_input_edited(self, record: BoundWidget) -> None:
-        """Publish a live operator edit and refresh its declarative linkage targets."""
+    def _publish_input_value(self, record: BoundWidget) -> Any:
+        """Mirror one widget value into runtime vars / tag bus + linkage (no commit policy)."""
         value = self._widget_value(record.widget, record.spec.kind)
         if value is _MISSING:
-            return
+            return _MISSING
         var_name = self._binding_var(record.spec)
         if var_name:
             self.session.runtime_vars[var_name] = value
             self.tag_bus.set(var_name, value)
             record.last_render = repr(value)
-        # Only a genuine operator edit (never ``_apply_values``) marks the widget dirty;
-        # a spin box commit (focus loss) is ignored while it is clean.
-        if not self._applying_values:
-            try:
-                record.widget._commit_dirty = True  # type: ignore[attr-defined]
-            except Exception:
-                pass
         # Linkage is pure UI enable/disable: never dispatch a flow from here.
         self._apply_linkage(record, value)
+        return value
+
+    def _on_input_edited(self, record: BoundWidget) -> None:
+        """Publish a live operator edit and mark the widget dirty (never during apply/teardown)."""
+        if self._publish_input_value(record) is _MISSING:
+            return
+        # Only a genuine operator edit (never ``_apply_values``) marks the widget dirty;
+        # a spin box commit (focus loss) is ignored while it is clean.
+        self._mark_widget_edited(record.widget)
 
     def _linkage_config(self, record: BoundWidget) -> dict[str, Any]:
         """Return the widget's non-empty ``props.linkage`` mapping (or ``{}``)."""
@@ -2038,6 +2030,36 @@ class WsRunnerWindow(QWidget):
     def is_running(self) -> bool:
         return self._running
 
+    #: Read-only compatibility shims for the pre-guard attributes.  The authoritative state
+    #: now lives in :attr:`_commit_guard`; these keep older probes/inspections working.
+    @property
+    def _ui_generation(self) -> int:
+        """Canvas widget epoch (read-only shim backed by :attr:`_commit_guard`)."""
+        return self._commit_guard.ui_generation
+
+    @property
+    def _tearing_down_ui(self) -> bool:
+        """True while old canvas widgets are torn down (read-only shim, see guard)."""
+        return self._commit_guard.tearing_down
+
+    def _mark_widget_edited(self, widget: QWidget) -> None:
+        """Record an operator edit in the guard (and mirror it for legacy widget probes)."""
+        key = id(widget)
+        self._commit_guard.mark_user_edited(key)
+        dirty = self._commit_guard.is_dirty(key)
+        try:
+            widget._commit_dirty = dirty  # type: ignore[attr-defined]
+        except Exception:
+            pass
+
+    def _mark_widget_clean(self, widget: QWidget) -> None:
+        """Forget a pending edit in the guard (snapshot re-render / teardown)."""
+        self._commit_guard.mark_clean(id(widget))
+        try:
+            widget._commit_dirty = False  # type: ignore[attr-defined]
+        except Exception:
+            pass
+
     # -- live values -------------------------------------------------------
     def _initial_values(self) -> dict[str, Any]:
         values: dict[str, Any] = {param.name: param.default for param in self.project.parameters}
@@ -2318,11 +2340,11 @@ class WsRunnerWindow(QWidget):
         record.image_ready = True
 
     def _apply_values(self, values: dict[str, Any], *, skip_live_plot1d: bool = False) -> None:
-        # Publish the runtime snapshot first so tag subscribers see the same values the
-        # canvas is about to render (ShareParam / RefreshTag parity).
-        previous_applying = self._applying_values
-        self._applying_values = True
-        try:
+        # A snapshot is never an operator commit: the guard's apply scope suppresses dirty
+        # marking for the whole (possibly nested) mirror pass.
+        with self._commit_guard.applying_values_scope():
+            # Publish the runtime snapshot first so tag subscribers see the same values the
+            # canvas is about to render (ShareParam / RefreshTag parity).
             self.tag_bus.update(values)
             for record in self.bound_widgets:
                 value = self._value_for(record.spec, values)
@@ -2340,16 +2362,11 @@ class WsRunnerWindow(QWidget):
                 record.last_render = rendered
                 self._render_value(record, value)
                 if record.spec.kind in INPUT_KINDS:
-                    # A snapshot re-render is never an operator commit: mark it clean so a
-                    # later focus loss cannot dispatch a stale value.
-                    try:
-                        record.widget._commit_dirty = False  # type: ignore[attr-defined]
-                    except Exception:
-                        pass
+                    # A re-render marks the widget clean so a later focus loss cannot
+                    # dispatch a stale value.
+                    self._mark_widget_clean(record.widget)
                 if record.spec.kind in LINKAGE_KINDS and self._linkage_config(record):
                     self._apply_linkage(record, value)
-        finally:
-            self._applying_values = previous_applying
 
     def _value_for(self, spec: WidgetSpec, values: dict[str, Any]) -> Any:
         bind = spec.bind or {}
@@ -2858,8 +2875,8 @@ class WsRunnerWindow(QWidget):
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
         # Window close tears the canvas down: a focused spin box losing focus here must not
-        # look like an operator commit.
-        self._tearing_down_ui = True
+        # look like an operator commit.  ``set_closing()`` keeps teardown active forever.
+        self._commit_guard.set_closing()
         self._detach_input_widgets()
         # Invalidate any already-queued telemetry or live-frame signals before closing.
         self._project_generation += 1

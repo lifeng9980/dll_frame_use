@@ -47,13 +47,18 @@ from typing import Any, Iterable, Iterator
 from ir_test_designer.core.modules import ModuleSpec
 from ir_test_designer.core.project import (
     FlowNodeSpec,
+    KNOWN_WIDGET_BIND_KEYS,
     ProjectSpec,
     WidgetSpec,
+    canonical_bind_flow,
+    canonical_bind_param,
     load_project,
     load_project_snapshot,
+    normalize_widget_bind,
     project_revision as _core_project_revision,
     project_write_lock as _core_project_write_lock,
     save_project,
+    widget_bind_problems,
 )
 from ir_test_designer.core.validation import ValidationIssue, validate_project
 from ir_test_runner.direct_hardware import create_runner_registry
@@ -227,7 +232,7 @@ def _widget_dict(
         "bind": dict(widget.bind or {}),
     }
     candidates = _source_candidates(widget)
-    param_id = _text((widget.bind or {}).get("param_id"))
+    param_id = canonical_bind_param(widget.bind)
     if param_id:
         for name in (parameter_names.get(param_id), param_id):
             if name and name not in candidates:
@@ -235,6 +240,15 @@ def _widget_dict(
     source = candidates[0] if candidates else ""
     if source:
         data["source"] = source
+    # Schema-contract view of the binding: canonical aliases + any typo'd key.
+    data["bind_normalized"] = normalize_widget_bind(widget.bind)
+    data["bind_flow"] = canonical_bind_flow(widget.bind)
+    data["bind_param"] = param_id
+    unknown = sorted(
+        str(key) for key in (widget.bind or {}) if str(key) not in KNOWN_WIDGET_BIND_KEYS
+    )
+    if unknown:
+        data["bind_unknown_keys"] = unknown
     for candidate in candidates:
         contract = dmm_variables.get(candidate)
         if contract is not None:
@@ -664,7 +678,10 @@ def _group_profile_fields(raw_fields: Any, *, byte_length: int | None = None) ->
             entry["parts"].extend(segment_bits)
         elif explicit_total:
             entry["segments"].append((0, int(explicit_total)))
-            entry["parts"].append((0, current_bits.rjust(int(explicit_total), "0")))
+            if current_bits:
+                entry["parts"].append((0, current_bits.rjust(int(explicit_total), "0")))
+            # No bit evidence at all (only ``total_bits`` + ``current_int``): keep the
+            # explicit integer instead of padding zeros that would overwrite it.
         elif current_bits:
             entry["segments"].append((0, len(current_bits)))
             entry["parts"].append((0, current_bits))
@@ -683,6 +700,20 @@ def _group_profile_fields(raw_fields: Any, *, byte_length: int | None = None) ->
         parts = sorted(entry["parts"], key=lambda part: part[0])
         bits = "".join(part[1] for part in parts) or entry["declared_bits"]
         total_bits = sum(length for _start, length in segments) or len(bits)
+        explicit_int = entry.get("explicit_int")
+        if entry["parts"] or bits:
+            # Bit evidence (segments / explicit bit-string) always wins: it is exact.
+            current_int = _field_int(bits)
+        elif explicit_int is not None:
+            # Summary-only entry: the explicit integer is the truth, and its LSB-first
+            # bits are derived from it (never the other way round).
+            current_int = int(explicit_int)
+            if total_bits:
+                bits = "".join(
+                    "1" if (current_int >> k) & 1 else "0" for k in range(int(total_bits))
+                )
+        else:
+            current_int = 0
         fields.append(
             {
                 "id": field_id,
@@ -690,11 +721,7 @@ def _group_profile_fields(raw_fields: Any, *, byte_length: int | None = None) ->
                 "total_bits": int(total_bits),
                 "segments": [[int(start), int(length)] for start, length in segments],
                 "current_bits": bits,
-                "current_int": (
-                    _field_int(bits)
-                    if entry["parts"] or bits
-                    else (entry["explicit_int"] if entry.get("explicit_int") is not None else 0)
-                ),
+                "current_int": current_int,
             }
         )
     return fields
@@ -915,6 +942,9 @@ def _validate_project_model(project: ProjectSpec, root: Path) -> dict[str, Any]:
 
     flow_ids = {flow.id for flow in project.flows}
     declared_vars = _declared_variables(project)
+    # Strict ``bind`` schema contract (unknown keys / ambiguous aliases / dangling refs).
+    for widget_id, message in widget_bind_problems(project):
+        errors.append(f"[binding] {widget_id}: {message}")
 
     resolved_root = Path(root).resolve()
     for script in project.scripts:
