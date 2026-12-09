@@ -467,6 +467,7 @@ def test_mcp_stdio_handshake_lists_and_calls_tools() -> None:
         assert tool_names == {
             "list_ws_modules",
             "inspect_ws_project",
+            "inspect_detector_profile",
             "validate_ws_project",
             "render_ws_preview",
             "apply_ws_project_edits",

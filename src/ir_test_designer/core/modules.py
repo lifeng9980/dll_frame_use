@@ -131,6 +131,87 @@ def create_default_registry() -> ModuleRegistry:
             outputs=(OutputPortDef("ack_ok", "bool"),),
         ),
         ModuleSpec(
+            module_id="detector.set_integration_time",
+            name="设置积分时间",
+            category="探测器",
+            description="下发积分时间 / 帧频 / 主时钟（CC 协议，等待 ACK）",
+            params=(
+                ParamDef("integration_us", "int", 5000, "us", description="积分时间"),
+                ParamDef("frame_hz", "int", 50, "Hz", description="帧频"),
+                ParamDef("clock_mhz", "int", 10, "MHz", description="主时钟"),
+            ),
+            outputs=(
+                OutputPortDef("ack_ok", "bool"),
+                OutputPortDef("mode", "str"),
+                OutputPortDef("integration_us", "int", unit="us"),
+                OutputPortDef("frame_hz", "int", unit="Hz"),
+                OutputPortDef("writes", "array"),
+            ),
+        ),
+        ModuleSpec(
+            module_id="detector.set_gpol",
+            name="设置 Gpol 偏压",
+            category="探测器",
+            description="设置 Gpol 偏压并等待 ACK",
+            params=(
+                ParamDef("voltage_v", "float", 3.3, "V", description="Gpol 偏压"),
+            ),
+            outputs=(
+                OutputPortDef("ack_ok", "bool"),
+                OutputPortDef("voltage_v", "float", unit="V"),
+                OutputPortDef("writes", "array"),
+            ),
+        ),
+        ModuleSpec(
+            module_id="detector.set_timing",
+            name="设置时钟与相位",
+            category="探测器",
+            description="设置主时钟 / 采样相位 / 采样码并等待 ACK",
+            params=(
+                ParamDef("clock_mhz", "int", 10, "MHz", description="主时钟"),
+                ParamDef("phase_ns", "int", 0, "ns", description="采样相位"),
+                ParamDef("sample_code", "int", 0, description="采样码"),
+            ),
+            outputs=(
+                OutputPortDef("ack_ok", "bool"),
+                OutputPortDef("clock_mhz", "int", unit="MHz"),
+                OutputPortDef("phase_ns", "int", unit="ns"),
+                OutputPortDef("sample_code", "int"),
+                OutputPortDef("writes", "array"),
+            ),
+        ),
+        ModuleSpec(
+            module_id="detector.set_config_field",
+            name="设置配置位字段 (0x52)",
+            category="探测器",
+            description="按字段名修改 0x52 配置位（影子状态随会话保留）",
+            params=(
+                ParamDef("field_id", "str", "ITR", description="0x52 字段名"),
+                ParamDef("value", "str", "0", description="字段值"),
+            ),
+            outputs=(
+                OutputPortDef("ack_ok", "bool"),
+                OutputPortDef("field_id", "str"),
+                OutputPortDef("value", "str"),
+                OutputPortDef("writes", "array"),
+            ),
+        ),
+        ModuleSpec(
+            module_id="detector.send_raw_cmd",
+            name="发送自定义 CC 指令",
+            category="探测器",
+            description="发送自定义 CC 指令字节（十六进制命令码 + 负载）并等待 ACK",
+            params=(
+                ParamDef("cmd_hex", "str", "0x52", description="命令码（十六进制）"),
+                ParamDef("payload_hex", "str", "00", description="负载字节（十六进制）"),
+            ),
+            outputs=(
+                OutputPortDef("ack_ok", "bool"),
+                OutputPortDef("cmd_hex", "str"),
+                OutputPortDef("writes", "array"),
+            ),
+        ),
+        ModuleSpec(
             module_id="blackbody.wait_stable",
             name="黑体控温达稳",
             category="黑体",

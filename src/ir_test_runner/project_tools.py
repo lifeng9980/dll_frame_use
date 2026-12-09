@@ -36,8 +36,11 @@ from __future__ import annotations
 
 from contextlib import AbstractContextManager
 from copy import deepcopy
+import json
+import math
 import os
 from pathlib import Path
+import re
 import uuid
 from typing import Any, Iterable, Iterator
 
@@ -59,6 +62,7 @@ __all__ = [
     "DMM_MODE_UNITS",
     "GATE_ACTIONS",
     "CONTAINER_KINDS",
+    "inspect_detector_profile",
     "project_revision",
     "inspect_ws_project",
     "validate_ws_project",
@@ -377,6 +381,460 @@ def validate_ws_project(project_dir: Path | str) -> dict[str, Any]:
             "summary": {"project_dir": str(root)},
         }
     return _validate_project_model(project, root)
+
+
+# --------------------------------------------------- detector CC profile (0x52)
+def _strip_jsonc_comments(text: str) -> str:
+    """Drop ``//`` / ``/* */`` comments outside string literals (JSONC -> JSON)."""
+    out: list[str] = []
+    index = 0
+    length = len(text)
+    in_string = False
+    escape = False
+    while index < length:
+        char = text[index]
+        if in_string:
+            out.append(char)
+            if escape:
+                escape = False
+            elif char == "\\":
+                escape = True
+            elif char == '"':
+                in_string = False
+            index += 1
+            continue
+        if char == '"':
+            in_string = True
+            out.append(char)
+            index += 1
+            continue
+        if char == "/" and index + 1 < length:
+            nxt = text[index + 1]
+            if nxt == "/":
+                index += 2
+                while index < length and text[index] not in "\r\n":
+                    index += 1
+                continue
+            if nxt == "*":
+                index += 2
+                while index + 1 < length and not (text[index] == "*" and text[index + 1] == "/"):
+                    index += 1
+                index += 2
+                continue
+        out.append(char)
+        index += 1
+    return "".join(out)
+
+
+def _strip_trailing_commas(text: str) -> str:
+    """Remove trailing commas before ``}`` / ``]`` outside string literals."""
+    out: list[str] = []
+    index = 0
+    length = len(text)
+    in_string = False
+    escape = False
+    while index < length:
+        char = text[index]
+        if in_string:
+            out.append(char)
+            if escape:
+                escape = False
+            elif char == "\\":
+                escape = True
+            elif char == '"':
+                in_string = False
+            index += 1
+            continue
+        if char == '"':
+            in_string = True
+            out.append(char)
+            index += 1
+            continue
+        if char == ",":
+            lookahead = index + 1
+            while lookahead < length and text[lookahead] in " \t\r\n":
+                lookahead += 1
+            if lookahead < length and text[lookahead] in "}]":
+                index += 1
+                continue
+        out.append(char)
+        index += 1
+    return "".join(out)
+
+
+def _parse_jsonc(text: str) -> Any:
+    """Parse a JSONC document (comments + trailing commas allowed)."""
+    cleaned = _strip_trailing_commas(_strip_jsonc_comments(text))
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"探测器配置 JSONC 解析失败: {exc}") from exc
+
+
+def _detector_profile_model() -> Any | None:
+    """Optional ``ir_test_runner.detector_profile.DetectorConfigProfile`` (may be absent)."""
+    try:
+        from ir_test_runner.detector_profile import DetectorConfigProfile  # noqa: PLC0415
+    except Exception:  # profile model not shipped on this branch/install
+        return None
+    return DetectorConfigProfile
+
+
+def _bits_text(value: Any) -> str:
+    """Normalize a bit-string / integer / hex value into a plain ``0101`` string."""
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    if isinstance(value, int):
+        return format(max(value, 0), "b")
+    text = str(value).strip().lower()
+    if not text:
+        return ""
+    if text.startswith("0b"):
+        text = text[2:]
+    elif text.startswith("0x"):
+        try:
+            return format(int(text, 16), "b")
+        except ValueError:
+            return ""
+    if re.fullmatch(r"[01]+", text):
+        return text
+    try:
+        return format(max(int(text), 0), "b")
+    except ValueError:
+        return ""
+
+
+def _as_int(value: Any) -> int | None:
+    """Finite integer or ``None`` (booleans are never treated as numbers)."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    try:
+        return int(str(value).strip(), 0)
+    except (TypeError, ValueError):
+        return None
+
+
+def _normalize_command(value: Any) -> str:
+    """Render a CC command byte as ``0x52`` (upper-case hex, one byte)."""
+    number = _as_int(value)
+    if number is None:
+        text = str(value if value not in (None, "") else "0x52").strip()
+        try:
+            number = int(text, 16)
+        except ValueError as exc:
+            raise ValueError(f"无法解析 CC 命令码: {value!r}") from exc
+    if not 0 <= number <= 0xFF:
+        raise ValueError(f"CC 命令码必须是单字节: {value!r}")
+    return f"0x{number:02X}"
+
+
+def _field_int(bits: str) -> int:
+    """Field integer value (bit *k* = ``bits[k]``, i.e. LSB-first like the CC driver)."""
+    if not bits or not re.fullmatch(r"[01]+", bits):
+        return 0
+    return int(bits[::-1], 2)
+
+
+def _group_profile_fields(raw_fields: Any) -> list[dict[str, Any]]:
+    """Group ``config_data.fields`` entries (one logical field may span several segments).
+
+    Accepts the detector profile schema (``start_bit`` / ``bit_length`` / ``value``) and the
+    simpler summary schema (``total_bits`` / ``segments`` / ``current_bits``).
+    """
+    if isinstance(raw_fields, dict):
+        raw_fields = list(raw_fields.values())
+    if not isinstance(raw_fields, (list, tuple)):
+        return []
+    grouped: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    for raw in raw_fields:
+        if isinstance(raw, str):
+            raw = {"id": raw}
+        if not isinstance(raw, dict):
+            continue
+        field_id = str(
+            raw.get("id") or raw.get("field_id") or raw.get("key") or raw.get("name") or ""
+        ).strip()
+        if not field_id:
+            continue
+        if field_id not in grouped:
+            grouped[field_id] = {
+                "id": field_id,
+                "name": str(raw.get("name") or raw.get("label") or field_id),
+                "segments": [],
+                "parts": [],
+                "explicit_int": None,
+            }
+            order.append(field_id)
+        entry = grouped[field_id]
+        explicit_int = _as_int(raw.get("current_int", raw.get("int", raw.get("value_int"))))
+        if explicit_int is not None and entry["explicit_int"] is None:
+            entry["explicit_int"] = explicit_int
+        start = _as_int(raw.get("start_bit"))
+        length = _as_int(raw.get("bit_length"))
+        if start is not None and length:
+            bits = _bits_text(raw.get("value") if raw.get("value") is not None else raw.get("bits"))
+            entry["segments"].append((start, int(length)))
+            entry["parts"].append((start, bits.rjust(int(length), "0")[: int(length)]))
+            continue
+        # Simple summary schema: an explicit total_bits/segments/current_bits triple.
+        explicit_segments = raw.get("segments")
+        segments: list[tuple[int, int]] = []
+        segment_bits: list[tuple[int, str]] = []
+        if isinstance(explicit_segments, (list, tuple)):
+            for item in explicit_segments:
+                if isinstance(item, (list, tuple)) and len(item) >= 2:
+                    seg_start = _as_int(item[0])
+                    seg_len = _as_int(item[1])
+                    if seg_start is not None and seg_len:
+                        segments.append((int(seg_start), int(seg_len)))
+                    continue
+                if isinstance(item, dict):
+                    seg_start = _as_int(item.get("start_bit"))
+                    seg_len = _as_int(item.get("bit_length"))
+                    if seg_start is not None and seg_len:
+                        segments.append((int(seg_start), int(seg_len)))
+                        segment_bits.append(
+                            (int(seg_start), _bits_text(item.get("bits", item.get("value"))))
+                        )
+                    continue
+                if isinstance(item, str) and item.strip():
+                    segments.append((len(segments), len(item.strip())))
+                    segment_bits.append((len(segments) - 1, _bits_text(item)))
+        current_bits = _bits_text(
+            raw.get("current_bits")
+            if raw.get("current_bits") is not None
+            else raw.get("bits", raw.get("value_bits", raw.get("current")))
+        )
+        explicit_total = _as_int(raw.get("total_bits"))
+        if segments:
+            entry["segments"].extend(segments)
+            entry["parts"].extend(segment_bits)
+        elif explicit_total:
+            entry["segments"].append((0, int(explicit_total)))
+            entry["parts"].append((0, current_bits.rjust(int(explicit_total), "0")))
+        elif current_bits:
+            entry["segments"].append((0, len(current_bits)))
+            entry["parts"].append((0, current_bits))
+
+    fields: list[dict[str, Any]] = []
+    for field_id in order:
+        entry = grouped[field_id]
+        segments = entry["segments"]
+        parts = sorted(entry["parts"], key=lambda part: part[0])
+        bits = "".join(part[1] for part in parts)
+        total_bits = sum(length for _start, length in segments) or len(bits)
+        fields.append(
+            {
+                "id": field_id,
+                "name": entry["name"],
+                "total_bits": int(total_bits),
+                "segments": [[int(start), int(length)] for start, length in segments],
+                "current_bits": bits,
+                "current_int": (
+                    entry["explicit_int"] if entry.get("explicit_int") is not None else _field_int(bits)
+                ),
+            }
+        )
+    return fields
+
+
+def _summary_from_profile_object(profile: Any) -> dict[str, Any] | None:
+    """Build the summary from a ``DetectorConfigProfile``-like object (``None`` if unusable)."""
+    reader = getattr(profile, "list_fields", None)
+    if not callable(reader):
+        return None
+    try:
+        listed = reader()
+    except Exception:
+        return None
+    if not isinstance(listed, (list, tuple)):
+        return None
+    fields: list[dict[str, Any]] = []
+    for entry in listed:
+        if not isinstance(entry, dict):
+            return None
+        segments: list[list[int]] = []
+        for item in entry.get("segments") or []:
+            if isinstance(item, (list, tuple)) and len(item) >= 2:
+                segments.append([int(item[0]), int(item[1])])
+        fields.append(
+            {
+                "id": str(entry.get("id") or ""),
+                "name": str(entry.get("name") or entry.get("id") or ""),
+                "total_bits": int(entry.get("total_bits") or 0),
+                "segments": segments,
+                "current_bits": str(entry.get("current_bits") or ""),
+                "current_int": int(entry.get("current_int") or 0),
+            }
+        )
+    mode = str(
+        getattr(profile, "integration_time_mode", getattr(profile, "integration_mode", "")) or ""
+    ).strip().lower()
+    integration_ids = [str(item) for item in getattr(profile, "integration_field_ids", ()) or ()]
+    blank_ids = [str(item) for item in getattr(profile, "blank_field_ids", ()) or ()]
+    return _finish_profile_summary(
+        detector_id=str(getattr(profile, "detector_id", "") or ""),
+        detector_name=str(getattr(profile, "detector_name", "") or ""),
+        revision=str(getattr(profile, "revision", "") or ""),
+        schema_version=_as_int(getattr(profile, "schema_version", 1)),
+        mode=mode,
+        integration_ids=integration_ids,
+        blank_ids=blank_ids,
+        command=getattr(profile, "command", 0x52),
+        byte_length=_as_int(getattr(profile, "byte_length", 0)),
+        fields=fields,
+    )
+
+
+def _finish_profile_summary(
+    *,
+    detector_id: str,
+    detector_name: str,
+    revision: str,
+    schema_version: int | None,
+    mode: str,
+    integration_ids: list[str],
+    blank_ids: list[str],
+    command: Any,
+    byte_length: int | None,
+    fields: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Shared tail: integration-mode inference, blank fields, byte length and command."""
+    if schema_version != 1:
+        raise ValueError(f"不支持的探测器配置 schema_version: {schema_version!r}")
+    if not integration_ids:
+        for field in fields:
+            upper = field["id"].upper()
+            if upper.startswith("TINT") or upper in ("INT_TIME", "INTEGRATION"):
+                integration_ids.append(field["id"])
+    if mode not in ("default", "fields"):
+        mode = "fields" if integration_ids else "default"
+    if not blank_ids:
+        blank_ids = [
+            field["id"]
+            for field in fields
+            if not field["current_bits"] or set(field["current_bits"]) <= {"0"}
+        ]
+    total_bits = sum(int(field["total_bits"]) for field in fields)
+    if byte_length is None or byte_length <= 0:
+        byte_length = math.ceil(total_bits / 8) if total_bits > 0 else 0
+    return {
+        "ok": True,
+        "detector_id": detector_id,
+        "detector_name": detector_name,
+        "revision": revision,
+        "integration_mode": mode,
+        "integration_field_ids": integration_ids,
+        "blank_field_ids": blank_ids,
+        "command": _normalize_command(command),
+        "byte_length": int(byte_length),
+        "fields": fields,
+    }
+
+
+def inspect_detector_profile(profile_path: str | Path) -> dict[str, Any]:
+    """Read-only summary of a detector ``0x52`` CC configuration profile (``.jsonc``).
+
+    Returns the detector identity plus every ``config_data.fields`` entry (grouped across
+    non-contiguous segments) with its ``id`` / ``name`` / ``total_bits`` / ``segments`` /
+    ``current_bits`` / ``current_int``, the ``integration_mode`` (``default`` vs
+    ``fields``), the integration/blank field ids, the CC ``command`` and the payload
+    ``byte_length``.  An agent can therefore inspect a profile *before* editing
+    ``project.json`` or a station file.
+
+    The optional ``ir_test_runner.detector_profile.DetectorConfigProfile`` model is used
+    when it is importable; otherwise a self-contained JSONC parser produces the identical
+    summary (so this tool works on branches/installs without the profile model).
+
+    Raises :class:`FileNotFoundError` for a missing file and :class:`ValueError` for a
+    malformed / unsupported document (the MCP wrapper turns both into ``ok=False``).
+    """
+    path = Path(profile_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"探测器配置文件不存在: {path}")
+    text = path.read_text(encoding="utf-8-sig")
+
+    factory = _detector_profile_model()
+    if factory is not None:
+        for loader_name in ("from_jsonc_file", "from_jsonc", "load"):
+            loader = getattr(factory, loader_name, None)
+            if not callable(loader):
+                continue
+            try:
+                profile = loader(path)
+            except Exception:
+                continue
+            summary = _summary_from_profile_object(profile)
+            if summary is not None:
+                return {"ok": True, "profile_path": str(path), **summary}
+
+    document = _parse_jsonc(text)
+    if not isinstance(document, dict):
+        raise ValueError("探测器配置根节点必须是 JSON 对象")
+    schema_version = _as_int(document.get("schema_version", 1))
+    if schema_version != 1:
+        raise ValueError(f"不支持的探测器配置 schema_version: {document.get('schema_version')!r}")
+
+    detector_node = document.get("detector")
+    detector: dict[str, Any] = dict(detector_node) if isinstance(detector_node, dict) else {}
+    config_node = document.get("config_data")
+    config: dict[str, Any] = dict(config_node) if isinstance(config_node, dict) else document
+    integration_node = document.get("integration_time_config")
+    integration: dict[str, Any] = (
+        dict(integration_node) if isinstance(integration_node, dict) else {}
+    )
+
+    def _first_text(*values: Any) -> str:
+        for value in values:
+            text_value = str(value or "").strip()
+            if text_value:
+                return text_value
+        return ""
+
+    def _id_list(*values: Any) -> list[str]:
+        for value in values:
+            if isinstance(value, (list, tuple)):
+                return [str(item).strip() for item in value if str(item).strip()]
+        return []
+
+    fields = _group_profile_fields(config.get("fields"))
+    summary = _finish_profile_summary(
+        detector_id=_first_text(
+            detector.get("id"), document.get("detector_id"), document.get("detector")
+        ),
+        detector_name=_first_text(
+            detector.get("name"), document.get("detector_name"), document.get("name")
+        ),
+        revision=_first_text(
+            detector.get("revision"), document.get("revision"), document.get("rev")
+        ),
+        schema_version=schema_version,
+        mode=str(
+            integration.get("mode")
+            or integration.get("integration_mode")
+            or config.get("integration_mode")
+            or ""
+        ).strip().lower(),
+        integration_ids=_id_list(
+            integration.get("integration_field_ids"),
+            integration.get("integration_fields"),
+            config.get("integration_field_ids"),
+        ),
+        blank_ids=_id_list(
+            integration.get("blank_field_ids"),
+            integration.get("blank_fields"),
+            config.get("blank_field_ids"),
+        ),
+        command=config.get("command", config.get("cmd_hex", "0x52")),
+        byte_length=_as_int(config.get("byte_length", config.get("payload_bytes"))),
+        fields=fields,
+    )
+    return {"ok": True, "profile_path": str(path), **summary}
 
 
 def _validate_project_model(project: ProjectSpec, root: Path) -> dict[str, Any]:

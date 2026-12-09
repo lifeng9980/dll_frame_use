@@ -24,12 +24,13 @@ ir_test_runner.ws_mcp_server   ← 薄路由层（顶层零 Qt）
 
 ---
 
-## 2. 暴露的 5 个 MCP 工具
+## 2. 暴露的 6 个 MCP 工具
 
 | 工具名 | 作用 | 主要参数 |
 |---|---|---|
 | `list_ws_modules` | 查询全部已注册仪器/分析/控制流模块及其参数、输出端口定义 | 无 |
 | `inspect_ws_project` | 查询工程的页面、控件、流程、参数、当前 `revision`（SHA-256），并自动反查 DMM 绑定变量的真实测量档位（如 `diode`）与单位（如 `V`） | `project_dir` |
+| `inspect_detector_profile` | 解析探测器 `.jsonc` 配置，返回 `integration_mode`（`default` / `fields`）、命令字与全部分组 `config_data.fields`（含跨段位域与当前值），便于研发按 `field_id` 增补控件 | `profile_path` |
 | `validate_ws_project` | 执行核心静态校验、悬空 `flow_id` 检查、未声明数据源告警与控件重叠布局提示 | `project_dir` |
 | `render_ws_preview` | 在**独立离屏子进程**（强制 `QT_QPA_PLATFORM=offscreen`）渲染指定页签至专用临时预览目录并返回 `png_path`，并发安全且绝不覆盖工程文件或弹窗 | `project_dir`, `page_index=0`, `dark=False`, `sample_vars_json=""`, `include_synthetic_frames=False` |
 | `apply_ws_project_edits` | 委托共享 `project_tools.edit_ws_project`：跨进程锁内校验 `expected_revision`（冲突返回 `conflict=True` 不丢改）、拒绝未知字段、校验通过后仅原子写 `project.json`（不重写未改脚本） | `project_dir`, `operations_json`, `expected_revision=""` |

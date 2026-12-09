@@ -1,8 +1,9 @@
 """Thin local stdio MCP server for WS-1000 IR Test Platform (zero Qt at import).
 
-Exposes 5 cohesive tools shared by Codex, Pi, and other MCP clients:
+Exposes 6 cohesive tools shared by Codex, Pi, and other MCP clients:
 - ``list_ws_modules``        — query all registered Runner/Designer modules & schemas
 - ``inspect_ws_project``     — inspect pages, widgets, resolved DMM modes/units, flows, revision
+- ``inspect_detector_profile`` — read-only summary of a detector ``0x52`` CC ``.jsonc`` profile
 - ``validate_ws_project``    — static validation + binding + layout checks
 - ``render_ws_preview``      — isolated offscreen subprocess PNG render in a dedicated preview dir
 - ``apply_ws_project_edits`` — atomic revision-checked edits delegating to ``project_tools.edit_ws_project``
@@ -34,6 +35,7 @@ import uuid
 from ir_test_runner.direct_hardware import create_runner_registry
 from ir_test_runner.project_tools import (
     edit_ws_project as _edit_ws_project,
+    inspect_detector_profile as _inspect_detector_profile,
     inspect_ws_project as _inspect_ws_project,
     validate_ws_project as _validate_ws_project,
 )
@@ -41,6 +43,7 @@ from ir_test_runner.project_tools import (
 __all__ = [
     "apply_ws_project_edits",
     "build_mcp_server",
+    "inspect_detector_profile",
     "inspect_ws_project",
     "list_ws_modules",
     "main",
@@ -94,6 +97,24 @@ def inspect_ws_project(project_dir: str) -> dict[str, Any]:
 def validate_ws_project(project_dir: str) -> dict[str, Any]:
     """Validate project schema, widget flow/source bindings, and layout bounds/overlaps."""
     return _validate_ws_project(Path(project_dir))
+
+
+def inspect_detector_profile(profile_path: str) -> dict[str, Any]:
+    """Read-only summary of a detector ``0x52`` CC profile (``.jsonc``).
+
+    Lists every ``config_data.fields`` entry (``id`` / ``name`` / ``total_bits`` /
+    ``current_bits`` / ``current_int``) plus ``integration_mode`` (``default`` vs
+    ``fields``), so an agent can inspect a profile before editing a project or station.
+    Never raises: a missing/malformed profile returns ``{"ok": False, "error": ...}``.
+    """
+    try:
+        return _inspect_detector_profile(Path(profile_path))
+    except FileNotFoundError as exc:
+        return {"ok": False, "error": str(exc)}
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    except OSError as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
 def render_ws_preview(
@@ -187,13 +208,14 @@ def build_mcp_server() -> Any:
     server = MCPServer(
         name="ws1000-ir-platform",
         instructions=(
-            "WS-1000 IR Test Platform MCP server: inspect projects/modules (with revision), "
-            "validate layouts and bindings, apply revision-checked atomic edits, and render "
-            "isolated offscreen PNG previews."
+            "WS-1000 IR Test Platform MCP server: inspect projects/modules/detector 0x52 "
+            "profiles (with revision), validate layouts and bindings, apply revision-checked "
+            "atomic edits, and render isolated offscreen PNG previews."
         ),
     )
     server.tool()(list_ws_modules)
     server.tool()(inspect_ws_project)
+    server.tool()(inspect_detector_profile)
     server.tool()(validate_ws_project)
     server.tool()(render_ws_preview)
     server.tool()(apply_ws_project_edits)

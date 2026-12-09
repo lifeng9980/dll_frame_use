@@ -1089,7 +1089,13 @@ class WsRunnerWindow(QWidget):
 
     # -- editable canvas widgets ------------------------------------------
     def _connect_input_signals(self, record: BoundWidget) -> None:
-        """Route each input widget's user-edit signal into the shared runtime vars."""
+        """Route each input widget's user-edit signal into the shared runtime vars.
+
+        Declarative ``props.on_commit`` adds a *second* opt-in connection that dispatches
+        ``bind.flow`` only on a real operator commit (Enter / focus loss, item activation,
+        click, slider release).  The default ``False`` keeps pure-local edits local: a
+        wheel tick or arrow key must never spam a serial command.
+        """
         widget = record.widget
         kind = record.spec.kind
         handler = lambda *_args, r=record: self._on_input_edited(r)  # noqa: E731 - Qt slot
@@ -1106,6 +1112,45 @@ class WsRunnerWindow(QWidget):
                 widget.valueChanged.connect(handler)
         except Exception:  # pragma: no cover - defensive: a widget without the signal
             return
+
+        if not self._commit_flow_id(record.spec):
+            return
+        commit = lambda *_args, r=record: self._dispatch_input_commit(r)  # noqa: E731
+        try:
+            if kind == "number_input":
+                # ``valueChanged`` fires on every wheel/arrow tick; only Enter or focus
+                # loss is an operator commit for a spin box.
+                widget.editingFinished.connect(commit)
+            elif kind == "combo":
+                # ``activated`` is user-only; ``setCurrentIndex`` never emits it.
+                widget.activated.connect(commit)
+            elif kind in ("checkbox", "radio"):
+                # ``clicked`` is user-only; programmatic ``setChecked`` never emits it.
+                widget.clicked.connect(commit)
+            elif kind == "slider":
+                # ``ValueSlider`` wraps a real ``QSlider``; its mouse release is the commit.
+                slider = getattr(widget, "slider", None)
+                owner = slider if slider is not None and hasattr(slider, "sliderReleased") else widget
+                owner.sliderReleased.connect(commit)
+        except Exception:  # pragma: no cover - defensive: a widget without the signal
+            return
+
+    def _commit_flow_id(self, spec: WidgetSpec) -> str:
+        """Flow dispatched on operator commit: ``props.on_commit`` (default false) + bind."""
+        props = spec.props or {}
+        if not bool(props.get("on_commit", False)):
+            return ""
+        bind = spec.bind or {}
+        return str(bind.get("flow") or bind.get("flow_id") or "").strip()
+
+    def _dispatch_input_commit(self, record: BoundWidget) -> None:
+        """Publish the committed value, then dispatch the opt-in ``bind.flow`` once."""
+        flow_id = self._commit_flow_id(record.spec)
+        if not flow_id:
+            return
+        # Runtime vars / tag bus first so the dispatch sees the exact committed value.
+        self._on_input_edited(record)
+        self._dispatch_flow(flow_id, record.spec.title or record.spec.id)
 
     def _binding_var(self, spec: WidgetSpec) -> str:
         """Canonical runtime variable name for a widget's ``source`` / ``param_id`` binding."""

@@ -19,7 +19,8 @@
 - **P3 `ir_test_runner` 无 Qt 模拟/实机执行引擎（已落地）**：
   - 不可变 `RunSnapshot`（冻结内存字节 + SHA-256 摘要校验）；
   - 无 Qt 状态机 `RunnerEngine`（支持顺序、循环、`flow.exit_loop`、结构化条件分支、`flow.gateway` 多路网关、`flow.parallel` 受约束并发分支、子流程、人工判定门 `flow.manual_gate`、同进程脚本、系统职能变量 `$start_time/$elapsed_s/$step_name/$step_ok`、按源序执行可达的 `always` 取消清理、取消后输出回滚、迟到回调拦截及终结上下文拒绝复用）与 `--headless` CLI；
-  - 零 Qt `DebugController`（节点断点与逐分支单步门控）+ Runner `ProcessDebugDlg`（`F9` / 顶栏菜单入口）、零 Qt `TagBus` 与声明式控件联动（`props.linkage`）。
+  - 零 Qt `DebugController`（节点断点与逐分支单步门控）+ Runner `ProcessDebugDlg`（`F9` / 顶栏菜单入口）、零 Qt `TagBus` 与声明式控件联动（`props.linkage`）、事件驱动后台多通道遥测（`props.telemetry_action`）、原生 `QPainter` 高帧率曲线控件（`LiveCurveCanvas`）与输入提交触发（`props.on_commit`）；
+  - 零 Qt 通用探测器 Profile 与 CC 协议指令层（`detector_profile.py`，统一适配 `default 0x50/0x51` 与 S10 等 `fields` 跨段位域 `0x52` 配置，提供 `detector.set_integration_time` / `set_gpol` / `set_timing` / `set_config_field` / `send_raw_cmd` 与强制供电联锁，以及只读 MCP `inspect_detector_profile`）。
 
 ## 3. 当前阶段限制（未实现范围）
 

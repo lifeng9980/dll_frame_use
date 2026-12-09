@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ctypes
 import importlib
+import inspect
 import json
 import math
 from pathlib import Path
@@ -94,6 +95,24 @@ _DMM_KINDS = frozenset({"dmm6500"})
 _ERROR_BYTES = 2048
 _IR_BUSY = 9
 
+#: Default (session-scoped) detector shadow state; reset on every project switch.
+_DETECTOR_STATE_DEFAULTS: dict[str, Any] = {
+    "integration_us": 5000,
+    "frame_hz": 50,
+    "gpol_v": 3.3,
+    "clock_mhz": 10,
+    "phase_ns": 0,
+    "sample_code": 0,
+    "last_cc_cmd": "",
+}
+
+
+def _default_detector_state() -> dict[str, Any]:
+    """Fresh detector shadow state (the ``config_fields`` dict is never shared)."""
+    state = dict(_DETECTOR_STATE_DEFAULTS)
+    state["config_fields"] = {}
+    return state
+
 
 def _as_dict(value: Any) -> dict[str, Any]:
     return dict(value) if isinstance(value, dict) else {}
@@ -120,6 +139,40 @@ def _as_channel(value: Any, default: int = 1) -> int:
     except (TypeError, ValueError):
         return default
     return channel if channel >= 1 else default
+
+
+def _as_int(value: Any, default: int) -> int:
+    """Coerce a node parameter (possibly ``"${var}"``-resolved text) to ``int``."""
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return default
+        try:
+            return int(text, 0) if text.lower().startswith(("0x", "0o", "0b")) else int(float(text))
+        except ValueError:
+            return default
+    number = _as_float(value, float(default))
+    return int(number)
+
+
+def _field_value_text(value: Any, label: str = "字段值") -> str:
+    """Canonical text for a ``0x52`` field value (decimal / ``0x`` hex / ``0b`` bits)."""
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    if isinstance(value, int):
+        return str(value)
+    text = str(value if value is not None else "").strip()
+    if not text:
+        raise ValueError(f"{label}不能为空")
+    lowered = text.lower()
+    base = 16 if lowered.startswith("0x") else (2 if lowered.startswith("0b") else 10)
+    try:
+        int(text if base == 10 else text[2:], base)
+    except ValueError as exc:
+        raise ValueError(f"{label}不是合法的数字/十六进制: {value!r}") from exc
+    return text
 
 
 def _normalize_role(value: Any) -> str:
@@ -154,6 +207,263 @@ def _driver_module() -> Any | None:
 def _driver_class(module: Any | None, name: str) -> Any | None:
     factory = getattr(module, name, None) if module is not None else None
     return factory if callable(factory) else None
+
+
+def _detector_profile_class() -> Any | None:
+    """Lazily resolve ``DetectorConfigProfile``; ``None`` while it is not installed."""
+    module = sys.modules.get("ir_test_runner.detector_profile")
+    if module is None:
+        try:
+            module = importlib.import_module("ir_test_runner.detector_profile")
+        except Exception:  # profile model not shipped on this branch/install
+            return None
+    factory = getattr(module, "DetectorConfigProfile", None)
+    return factory if factory is not None else None
+
+
+def _field_specs_from(raw: Any) -> list[dict[str, Any]]:
+    """Normalize a profile's ``0x52`` field table into plain ``{"field_id": ...}`` dicts."""
+    items: list[dict[str, Any]] = []
+    if isinstance(raw, dict):
+        for key, value in raw.items():
+            if isinstance(value, dict):
+                item = {"field_id": str(key)}
+                item.update({str(k): v for k, v in value.items()})
+            else:
+                item = {"field_id": str(key), "value": value}
+            items.append(item)
+        return items
+    if isinstance(raw, (list, tuple, set, frozenset)):
+        for entry in raw:
+            if isinstance(entry, dict):
+                item = {str(k): v for k, v in entry.items()}
+                if not item.get("field_id"):
+                    for key in ("id", "name", "key", "field"):
+                        if entry.get(key):
+                            item["field_id"] = str(entry[key])
+                            break
+                if item.get("field_id"):
+                    items.append(item)
+            elif isinstance(entry, str) and entry.strip():
+                items.append({"field_id": entry.strip()})
+            elif hasattr(entry, "__dict__"):
+                item = {str(k): v for k, v in vars(entry).items()}
+                if not item.get("field_id"):
+                    for key in ("id", "name", "key", "field"):
+                        if item.get(key):
+                            item["field_id"] = str(item[key])
+                            break
+                if item.get("field_id"):
+                    items.append(item)
+        return items
+    return items
+
+
+def _profile_field_specs(profile: Any) -> list[dict[str, Any]]:
+    """Duck-typed read of a detector profile's ``0x52`` field table."""
+    if profile is None:
+        return []
+    for name in ("list_fields", "list_config_fields", "field_specs", "describe_fields"):
+        reader = getattr(profile, name, None)
+        if not callable(reader):
+            continue
+        try:
+            specs = _field_specs_from(reader())
+        except Exception:
+            continue
+        if specs:
+            return specs
+    for attribute in ("config_fields", "fields", "field_defs", "schema_fields"):
+        raw = getattr(profile, attribute, None)
+        if callable(raw):
+            try:
+                raw = raw()
+            except Exception:
+                continue
+        specs = _field_specs_from(raw)
+        if specs:
+            return specs
+    return []
+
+
+def _profile_apply(profile: Any, values: dict[str, Any]) -> None:
+    """Best-effort shadow write of resolved CC values into a loaded profile."""
+    if profile is None:
+        return
+    for key, value in values.items():
+        setter = getattr(profile, f"set_{key}", None)
+        applied = False
+        if callable(setter):
+            for call_args, call_kwargs in (((value,), {}), ((), {key: value})):
+                try:
+                    setter(*call_args, **call_kwargs)
+                    applied = True
+                    break
+                except Exception:
+                    continue
+        if applied:
+            continue
+        if hasattr(profile, key):
+            try:
+                setattr(profile, key, value)
+                continue
+            except Exception:
+                pass
+        try:
+            profile[key] = value  # type: ignore[index]
+        except Exception:
+            pass
+
+
+def _profile_field_values(profile: Any) -> dict[str, Any]:
+    """Current ``0x52`` field values held by a loaded profile (best effort)."""
+    if profile is None:
+        return {}
+    for attribute in ("config_fields", "field_values", "values"):
+        raw = getattr(profile, attribute, None)
+        if callable(raw):
+            try:
+                raw = raw()
+            except Exception:
+                continue
+        if isinstance(raw, dict):
+            return {str(key): value for key, value in raw.items()}
+    reader = getattr(profile, "list_fields", None)
+    if callable(reader):
+        try:
+            entries = reader()
+        except Exception:
+            entries = None
+        if isinstance(entries, (list, tuple)):
+            values: dict[str, Any] = {}
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                field_id = str(entry.get("field_id") or entry.get("id") or "").strip()
+                if not field_id:
+                    continue
+                for key in ("current_int", "current_bits", "value"):
+                    if entry.get(key) not in (None, ""):
+                        values[field_id] = entry[key]
+                        break
+            if values:
+                return values
+    for name in ("get_fields", "as_dict", "to_dict"):
+        reader = getattr(profile, name, None)
+        if not callable(reader):
+            continue
+        try:
+            document = reader()
+        except Exception:
+            continue
+        if isinstance(document, dict):
+            nested = document.get("config_fields") or document.get("fields")
+            if isinstance(nested, dict):
+                return {str(key): value for key, value in nested.items()}
+    return {}
+
+
+def _profile_set_field(profile: Any, field_id: str, value: str) -> bool:
+    """Shadow-write one ``0x52`` field; returns ``True`` when the profile took it."""
+    if profile is None:
+        return False
+    for name in ("set_field", "set_config_field", "set"):
+        setter = getattr(profile, name, None)
+        if not callable(setter):
+            continue
+        for call_args, call_kwargs in (
+            ((field_id, value), {}),
+            ((), {"field_id": field_id, "value": value}),
+        ):
+            try:
+                setter(*call_args, **call_kwargs)
+                return True
+            except Exception:
+                continue
+    mapping = getattr(profile, "config_fields", None)
+    if isinstance(mapping, dict):
+        mapping[field_id] = value
+        return True
+    return False
+
+
+def _adapt_kwargs(function: Any, candidates: dict[str, Any]) -> dict[str, Any]:
+    """Keep only the candidate keywords the driver method actually accepts.
+
+    ``DetectorDriver``'s CC methods are shared with a parallel change, so the call site
+    passes the canonical parameter names plus legacy aliases and lets the signature pick:
+    a driver that renames ``integration_us`` to ``integration`` still receives the value.
+    """
+    try:
+        signature = inspect.signature(function)
+    except (TypeError, ValueError):  # builtins / C callables: pass everything
+        return dict(candidates)
+    parameters = signature.parameters
+    if any(param.kind is inspect.Parameter.VAR_KEYWORD for param in parameters.values()):
+        return dict(candidates)
+    accepted = {
+        name
+        for name, param in parameters.items()
+        if param.kind
+        in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    }
+    return {key: value for key, value in candidates.items() if key in accepted}
+
+
+def _hex_int(value: Any, label: str) -> int:
+    """Parse ``0x52`` / ``52`` / ``82`` as one byte, rejecting anything else."""
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"{label}必须为十六进制字节")
+    if isinstance(value, int):
+        number = value
+    else:
+        text = str(value).strip().replace("_", "")
+        if text.lower().startswith("0x"):
+            text = text[2:]
+        if not text:
+            raise ValueError(f"{label}不能为空")
+        try:
+            number = int(text, 16)
+        except ValueError as exc:
+            raise ValueError(f"{label}不是合法的十六进制: {value!r}") from exc
+    if not 0 <= number <= 0xFF:
+        raise ValueError(f"{label}超出单字节范围 (0x00-0xFF): {value!r}")
+    return number
+
+
+def _hex_bytes(value: Any, label: str) -> bytes:
+    """Parse an even-length hex byte string (``"00FF"`` / ``"0x00 0xFF"`` / ``""``)."""
+    if value is None:
+        return b""
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value)
+    text = str(value).strip().replace("_", "").replace("0x", "").replace("0X", "")
+    text = "".join(text.split()).replace(",", "")
+    if not text:
+        return b""
+    if len(text) % 2:
+        raise ValueError(f"{label}必须是偶数字节: {value!r}")
+    try:
+        return bytes.fromhex(text)
+    except ValueError as exc:
+        raise ValueError(f"{label}不是合法的十六进制: {value!r}") from exc
+
+
+def _writes_from_detail(detail: dict[str, Any], fallback: dict[str, Any]) -> list[dict[str, Any]]:
+    """Normalize a driver reply into an auditable list of written fields."""
+    raw = detail.get("writes")
+    if isinstance(raw, (list, tuple)):
+        writes: list[dict[str, Any]] = []
+        for entry in raw:
+            if isinstance(entry, dict):
+                writes.append({str(k): v for k, v in entry.items()})
+            else:
+                writes.append({"value": entry})
+        return writes
+    if isinstance(raw, int) and raw >= 0:
+        # A driver reporting a write *count* still gets the resolved plan as evidence.
+        return [{"field": name, "value": value} for name, value in fallback.items()]
+    return [{"field": name, "value": value} for name, value in fallback.items()]
 
 
 def _resolve_path_string(value: Any, base: Path | None) -> str:
@@ -879,6 +1189,10 @@ class DirectHardwareSession:
         self._power_io_lock = threading.Lock()
         self._detector_driver: Any | None = None
         self._detector_checked = False
+        # Project-scoped detector shadow state (CC protocol writes + 0x52 fields).
+        self._detector_profile: Any | None = None
+        self._detector_profile_checked = False
+        self._detector_state: dict[str, Any] = _default_detector_state()
         self._fx3: Any | None = None
         self._frame_callback: Callable[[], None] | None = None
         self._dmm_driver: Any | None = None
@@ -974,6 +1288,11 @@ class DirectHardwareSession:
     def is_simulation(self) -> bool:
         return self.mode != "hardware"
 
+    @property
+    def has_hardware(self) -> bool:
+        """True when the session drives real devices (station loaded, not simulating)."""
+        return self.mode == "hardware"
+
     def reset_runtime_state(self) -> None:
         """Forget project-scoped runtime measurements and live-capture caches.
 
@@ -989,6 +1308,11 @@ class DirectHardwareSession:
             self._last_batch_ref = ""
             self._dmm_last = None
             self._capture_info = {}
+            # Detector shadow state (CC writes + 0x52 fields) is project-scoped too:
+            # a project switch must never inherit Project A's integration/Gpol/fields.
+            self._detector_profile = None
+            self._detector_profile_checked = False
+            self._detector_state = _default_detector_state()
             has_capture = self._fx3 is not None
         if has_capture:
             # Drop the frame cached by the previous project's stream so an already
@@ -1168,6 +1492,88 @@ class DirectHardwareSession:
         section = self._section("capture")
         raw = self.station.get("sdk_prefix") or section.get("sdk_prefix") or ""
         return _resolve_path_string(raw, self._station_dir())
+
+    # -- detector shadow profile (station ``detector.profile``) -------------
+    def get_detector_profile(self) -> Any | None:
+        """Lazily load the station detector profile shadow; ``None`` when unavailable.
+
+        The profile object is session-scoped: the CC nodes pass it into
+        ``DetectorDriver`` so a ``0x52`` field written by one node is still visible to the
+        next one. ``reset_runtime_state()`` drops it on a project switch, and a missing
+        profile model (older install) degrades to ``None`` instead of failing the run.
+        """
+        with self._lock:
+            if self._detector_profile is not None:
+                return self._detector_profile
+            if self._detector_profile_checked:
+                return None
+            self._detector_profile_checked = True
+        profile = self._load_detector_profile()
+        with self._lock:
+            if profile is not None:
+                self._detector_profile = profile
+            return profile
+
+    def _load_detector_profile(self) -> Any | None:
+        """Parse ``detector.profile`` through ``DetectorConfigProfile`` (never raises)."""
+        section = self._section("detector")
+        if not section:
+            return None
+        config = _resolved_section(section, self._station_dir(), _DETECTOR_PATH_KEYS)
+        raw = str(config.get("profile") or "").strip()
+        if not raw:
+            return None
+        factory = _detector_profile_class()
+        if factory is None:
+            return None
+        path = Path(raw)
+        last_error: Exception | None = None
+        for name in ("from_jsonc_file", "from_jsonc", "load"):
+            loader = getattr(factory, name, None)
+            if not callable(loader):
+                continue
+            try:
+                profile = loader(path)
+            except Exception as exc:  # missing file / bad JSONC: keep the session running
+                last_error = exc
+                continue
+            if profile is not None:
+                return profile
+        with self._lock:
+            self.load_error = f"载入探测器配置失败: {last_error}"
+        return None
+
+    def list_detector_fields(self) -> list[dict[str, Any]]:
+        """Describe the ``0x52`` configuration fields plus their session shadow values."""
+        profile = self.get_detector_profile()
+        specs = _profile_field_specs(profile)
+        profile_values = _profile_field_values(profile)
+        with self._lock:
+            current = dict(self._detector_state.get("config_fields") or {})
+        fields: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for spec in specs:
+            field_id = str(spec.get("field_id") or "").strip()
+            if not field_id or field_id in seen:
+                continue
+            seen.add(field_id)
+            item = {"field_id": field_id}
+            item.update({key: value for key, value in spec.items() if key != "field_id"})
+            # Session shadow wins, then the profile's own current value, then the spec default.
+            fallback = profile_values.get(field_id, item.get("value", item.get("default", "")))
+            item["value"] = current.get(field_id, fallback)
+            fields.append(item)
+        for field_id, value in sorted(current.items()):
+            if field_id not in seen:
+                fields.append({"field_id": field_id, "value": value})
+        return fields
+
+    def detector_shadow_state(self) -> dict[str, Any]:
+        """Defensive copy of the session detector shadow state (CC writes + ``0x52``)."""
+        with self._lock:
+            state = dict(self._detector_state)
+            state["config_fields"] = dict(self._detector_state.get("config_fields") or {})
+        return state
 
     def _capture_backend(self, params: dict[str, Any]) -> str:
         section = self._section("capture")
@@ -1647,6 +2053,230 @@ class DirectHardwareSession:
                             raise RuntimeError(f"探测器初始化失败: {exc}") from exc
         return outputs
 
+    # -- detector CC protocol (0x52) ---------------------------------------
+    def _detector_cc_target(self) -> Any | None:
+        """Driver that owns the CC writes; ``None`` selects the simulation shadow path."""
+        if not self.has_hardware or not self._section("detector"):
+            return None
+        return self._ensure_detector_driver()
+
+    def _detector_cc_send(
+        self,
+        action: str,
+        kwargs: dict[str, Any],
+        fallback: dict[str, Any] | None = None,
+    ) -> tuple[str, list[dict[str, Any]], dict[str, Any]]:
+        """Run one CC write and return ``(mode, writes, driver_detail)``.
+
+        Hardware: the resolved parameters are handed to ``DetectorDriver.<action>`` together
+        with the session's shadow ``profile`` so a ``0x52`` update persists across nodes.
+        Simulation: nothing is sent and the same parameter list is reported as the write
+        plan, which keeps simulation output deterministic and auditable.
+        """
+        report = dict(fallback if fallback is not None else kwargs)
+        driver = self._detector_cc_target()
+        if driver is None:
+            return "sim", [{"field": name, "value": value} for name, value in report.items()], {}
+        method = getattr(driver, action, None)
+        if not callable(method):
+            raise RuntimeError(f"探测器驱动不支持 {action}，请升级硬件驱动包")
+        base = self._station_dir()
+        section = self._section("detector")
+        config = _resolved_section(section, base, _DETECTOR_PATH_KEYS)
+        sdk_dll = self._hardware_dll()
+        if sdk_dll is None:
+            config.setdefault("sdk_prefix", self._sdk_prefix())
+        candidates: dict[str, Any] = {
+            "detector_cfg": config,
+            "station_dir": str(base) if base else "",
+            **kwargs,
+            # The session profile is reused so the driver's shadow ``0x52`` blob persists.
+            "profile": self.get_detector_profile(),
+        }
+        if sdk_dll is not None:
+            candidates["sdk_dll_path"] = str(sdk_dll)
+        call_kwargs = _adapt_kwargs(method, candidates)
+        try:
+            detail = _reading_dict(method(**call_kwargs))
+        except Exception as exc:
+            raise RuntimeError(f"探测器 CC 指令 {action} 失败: {exc}") from exc
+        return "hardware", _writes_from_detail(detail, report), detail
+
+    def _remember_detector(
+        self,
+        updates: dict[str, Any],
+        *,
+        fields: dict[str, str] | None = None,
+        profile_values: dict[str, Any] | None = None,
+        apply_profile: bool = True,
+    ) -> None:
+        """Merge one CC write into the shadow profile, session state and runtime vars.
+
+        ``apply_profile`` is ``False`` on the hardware path: there the driver received the
+        profile object and owns the shadow mutation, so re-applying it here would duplicate
+        the write. Simulation has no driver, so the session keeps the shadow itself.
+        """
+        if apply_profile:
+            _profile_apply(self.get_detector_profile(), dict(profile_values or updates))
+        with self._lock:
+            self._detector_state.update(updates)
+            if fields:
+                merged = dict(self._detector_state.get("config_fields") or {})
+                merged.update(fields)
+                self._detector_state["config_fields"] = merged
+            self.runtime_vars.update(updates)
+
+    @staticmethod
+    def _ack_ok(detail: dict[str, Any]) -> bool:
+        return bool(detail.get("ack_ok", True)) if detail else True
+
+    def detector_set_integration_time(
+        self, ctx: RunContext, params: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Set integration time / frame rate / master clock over the CC protocol."""
+        integration_us = _as_int(params.get("integration_us"), 5000)
+        frame_hz = _as_int(params.get("frame_hz"), 50)
+        clock_mhz = _as_int(params.get("clock_mhz"), 10)
+        if frame_hz <= 0:
+            raise ValueError(f"帧频必须为正整数: {frame_hz}")
+        if integration_us <= 0:
+            raise ValueError(f"积分时间必须为正整数: {integration_us}")
+        period_us = 1_000_000 // frame_hz
+        if period_us <= 0:
+            raise ValueError(f"帧频过高: {frame_hz}Hz")
+        if integration_us > period_us:
+            raise ValueError(
+                f"积分时间 {integration_us}us 超过帧周期 {period_us}us（帧频 {frame_hz}Hz）"
+            )
+        if clock_mhz <= 0:
+            raise ValueError(f"主时钟必须为正整数: {clock_mhz}MHz")
+        values = {
+            "integration_us": integration_us,
+            "frame_hz": frame_hz,
+            "clock_mhz": clock_mhz,
+        }
+        mode, writes, detail = self._detector_cc_send(
+            "set_integration_time",
+            {
+                **values,
+                "integration": integration_us,
+                "frame_rate_hz": frame_hz,
+                "clock": clock_mhz,
+            },
+            fallback=values,
+        )
+        self._remember_detector(values, apply_profile=mode == "sim")
+        return {
+            "ack_ok": self._ack_ok(detail),
+            "mode": mode,
+            **values,
+            "writes": writes,
+        }
+
+    def detector_set_gpol(self, ctx: RunContext, params: dict[str, Any]) -> dict[str, Any]:
+        """Set the Gpol bias voltage over the CC protocol."""
+        voltage = _as_float(params.get("voltage_v"), 3.3)
+        if not math.isfinite(voltage):
+            raise ValueError(f"Gpol 偏压必须为有限数值: {params.get('voltage_v')!r}")
+        values = {"gpol_v": voltage}
+        mode, writes, detail = self._detector_cc_send(
+            "set_gpol",
+            {"voltage_v": voltage, "voltage": voltage, "gpol_v": voltage},
+            fallback={"voltage_v": voltage},
+        )
+        self._remember_detector(values, profile_values={"gpol_v": voltage}, apply_profile=mode == "sim")
+        return {
+            "ack_ok": self._ack_ok(detail),
+            "mode": mode,
+            "voltage_v": voltage,
+            "writes": writes,
+        }
+
+    def detector_set_timing(self, ctx: RunContext, params: dict[str, Any]) -> dict[str, Any]:
+        """Set master clock / sampling phase / sample code over the CC protocol."""
+        clock_mhz = _as_int(params.get("clock_mhz"), 10)
+        phase_ns = _as_int(params.get("phase_ns"), 0)
+        sample_code = _as_int(params.get("sample_code"), 0)
+        if clock_mhz <= 0:
+            raise ValueError(f"主时钟必须为正整数: {clock_mhz}MHz")
+        if phase_ns < 0:
+            raise ValueError(f"采样相位不能为负: {phase_ns}ns")
+        if sample_code < 0:
+            raise ValueError(f"采样码不能为负: {sample_code}")
+        values = {"clock_mhz": clock_mhz, "phase_ns": phase_ns, "sample_code": sample_code}
+        mode, writes, detail = self._detector_cc_send(
+            "set_timing",
+            {**values, "clock": clock_mhz, "phase": phase_ns, "sample": sample_code},
+            fallback=values,
+        )
+        self._remember_detector(values, apply_profile=mode == "sim")
+        return {
+            "ack_ok": self._ack_ok(detail),
+            "mode": mode,
+            **values,
+            "writes": writes,
+        }
+
+    def detector_set_config_field(
+        self, ctx: RunContext, params: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Patch one ``0x52`` configuration field, keeping the shadow value per session."""
+        field_id = str(params.get("field_id") if params.get("field_id") is not None else "ITR").strip()
+        if not field_id:
+            raise ValueError("0x52 字段名不能为空")
+        value = _field_value_text(params.get("value"), f"字段 {field_id} 的值")
+        mode, writes, detail = self._detector_cc_send(
+            "set_config_field",
+            {
+                "field_id": field_id,
+                "value": value,
+                "name": field_id,
+                "field": field_id,
+            },
+            fallback={"field_id": field_id, "value": value},
+        )
+        if mode == "sim":
+            _profile_set_field(self.get_detector_profile(), field_id, value)
+        self._remember_detector(
+            {"last_config_field": field_id},
+            fields={field_id: value},
+            apply_profile=False,
+        )
+        return {
+            "ack_ok": self._ack_ok(detail),
+            "mode": mode,
+            "field_id": field_id,
+            "value": value,
+            "writes": writes,
+        }
+
+    def detector_send_raw_cmd(self, ctx: RunContext, params: dict[str, Any]) -> dict[str, Any]:
+        """Send one raw CC command byte plus payload (validated hex, ACK awaited)."""
+        command = _hex_int(params.get("cmd_hex"), "CC 命令码")
+        payload = _hex_bytes(params.get("payload_hex"), "CC 负载")
+        command_text = f"0x{command:02X}"
+        payload_text = payload.hex().upper()
+        mode, writes, detail = self._detector_cc_send(
+            "send_raw_cmd",
+            {
+                "cmd_hex": command_text,
+                "payload_hex": payload_text,
+                "cmd": command,
+                "payload": payload,
+                "cmd_byte": command,
+            },
+            fallback={"cmd_hex": command_text, "payload_hex": payload_text},
+        )
+        last_cmd = f"{command_text} {payload_text}".strip()
+        self._remember_detector({"last_cc_cmd": last_cmd}, apply_profile=False)
+        return {
+            "ack_ok": self._ack_ok(detail),
+            "mode": mode,
+            "cmd_hex": command_text,
+            "payload_hex": payload_text,
+            "writes": writes,
+        }
+
     def capture_open(self, ctx: RunContext, params: dict[str, Any]) -> dict[str, Any]:
         """Open the FX3 live capture (kept streaming until ``capture.stop`` / ``close``)."""
         section = self._section("capture")
@@ -1964,6 +2594,11 @@ class DirectHardwareSession:
             "blackbody.wait_stable": self.blackbody_wait_stable,
             "dmm.read": self.dmm_read,
             "detector.init": self.detector_init,
+            "detector.set_integration_time": self.detector_set_integration_time,
+            "detector.set_gpol": self.detector_set_gpol,
+            "detector.set_timing": self.detector_set_timing,
+            "detector.set_config_field": self.detector_set_config_field,
+            "detector.send_raw_cmd": self.detector_send_raw_cmd,
             "capture.open": self.capture_open,
             "capture.acquire_batch": self.capture_acquire_batch,
             "capture.stop": self.capture_stop,

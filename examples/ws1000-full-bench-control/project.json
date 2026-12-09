@@ -109,6 +109,14 @@
       "default": 5.0,
       "unit": "s",
       "description": "人工判定门倒计时"
+    },
+    {
+      "id": "prm_itr_mode",
+      "name": "itr_mode",
+      "type": "str",
+      "default": "0",
+      "unit": "",
+      "description": "0x52 ITR 积分档位（写入前需确认探测器配置位表）"
     }
   ],
   "scripts": [],
@@ -351,7 +359,7 @@
           "title": "探测器初始化 (TC002A)",
           "x": 16,
           "y": 12,
-          "w": 243,
+          "w": 192,
           "h": 40,
           "props": { "variant": "primary" },
           "bind": { "flow_id": "flow_detector_init" }
@@ -360,9 +368,9 @@
           "id": "w_btn_fx3_open",
           "kind": "button",
           "title": "开启 FX3 实时画面",
-          "x": 271,
+          "x": 220,
           "y": 12,
-          "w": 243,
+          "w": 192,
           "h": 40,
           "props": { "variant": "success" },
           "bind": { "flow_id": "flow_fx3_live" }
@@ -371,9 +379,9 @@
           "id": "w_btn_fx3_rms",
           "kind": "button",
           "title": "批采均值 / RMS 双图",
-          "x": 526,
+          "x": 424,
           "y": 12,
-          "w": 243,
+          "w": 192,
           "h": 40,
           "props": { "variant": "primary" },
           "bind": { "flow_id": "flow_fx3_mean_rms" }
@@ -382,12 +390,23 @@
           "id": "w_btn_fx3_stop",
           "kind": "button",
           "title": "停止 FX3 采集",
-          "x": 781,
+          "x": 628,
           "y": 12,
-          "w": 243,
+          "w": 192,
           "h": 40,
           "props": { "variant": "danger" },
           "bind": { "flow_id": "flow_fx3_stop" }
+        },
+        {
+          "id": "w_btn_apply_tint",
+          "kind": "button",
+          "title": "下发积分时间",
+          "x": 832,
+          "y": 12,
+          "w": 192,
+          "h": 40,
+          "props": { "variant": "primary" },
+          "bind": { "flow_id": "flow_set_integration_time" }
         },
         {
           "id": "w_spin_tint",
@@ -404,7 +423,8 @@
             "max": 20000,
             "step": 500,
             "value": 5000,
-            "decimals": 0
+            "decimals": 0,
+            "on_commit": false
           },
           "bind": { "param": "integration_us" }
         },
@@ -919,8 +939,8 @@
           "name": "均值图与 RMS 噪声统计",
           "params": {
             "batch_ref": "${fx3_batch}",
-            "img_limit": "${img_limit}",
-            "rms_limit": "${rms_limit}",
+            "img_max": "${img_limit}",
+            "rms_max": "${rms_limit}",
             "_output_to_vars": {
               "mean_image": "mean_image",
               "rms_image": "rms_image",
@@ -942,6 +962,37 @@
           "module_id": "capture.stop",
           "name": "停止 FX3 采集流",
           "params": { "resource_id": "res_cam" }
+        }
+      ]
+    },
+    {
+      "id": "flow_set_integration_time",
+      "name": "下发积分时间 (CC 0x52)",
+      "nodes": [
+        {
+          "id": "n_set_integration_time",
+          "module_id": "detector.set_integration_time",
+          "name": "下发积分时间 / 帧频 / 主时钟",
+          "params": {
+            "integration_us": "${integration_us}",
+            "frame_hz": 50,
+            "clock_mhz": 10
+          }
+        }
+      ]
+    },
+    {
+      "id": "flow_set_itr_field",
+      "name": "下发 ITR 积分档位 (0x52 位字段)",
+      "nodes": [
+        {
+          "id": "n_set_itr_field",
+          "module_id": "detector.set_config_field",
+          "name": "写入 ITR 配置位",
+          "params": {
+            "field_id": "ITR",
+            "value": "${itr_mode}"
+          }
         }
       ]
     },
@@ -991,8 +1042,8 @@
           "name": "计算均值与 RMS 双图",
           "params": {
             "batch_ref": "${fx3_batch}",
-            "img_limit": "${img_limit}",
-            "rms_limit": "${rms_limit}",
+            "img_max": "${img_limit}",
+            "rms_max": "${rms_limit}",
             "_output_to_vars": {
               "mean_image": "mean_image",
               "rms_image": "rms_image",

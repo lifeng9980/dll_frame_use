@@ -131,6 +131,11 @@ _FPA_METADATA_DEFS: tuple[tuple[WidgetPropDef, frozenset[str]], ...] = (
         ),
         frozenset({"button"}),
     ),
+    (
+        # Opt-in commit dispatch: only input widgets that own a ``bind.flow`` can commit.
+        WidgetPropDef("on_commit", "提交时触发流程", FPA_METADATA_GROUP, "bool", False),
+        frozenset({"number_input", "combo", "checkbox", "radio", "slider"}),
+    ),
 )
 
 #: WS-1000 ``LinkageEditorDlg`` rules exposed on boolean/selection widgets. The keys are

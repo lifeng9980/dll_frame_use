@@ -732,9 +732,17 @@ def build_ws1000_instrument_handlers(session: Any) -> dict[str, NodeHandler]:
         # ``std`` of a single frame is exactly 0 over the frame axis (the N == 1 fallback).
         rms_image = data.std(axis=0).astype(np.float32)
         img_min = _as_float(params.get("img_min"), None)
-        img_max = _as_float(params.get("img_max"), None)
+        # ``img_limit`` / ``rms_limit`` are the legacy parameter names still used by
+        # shipped projects; the explicit ``*_max`` names keep precedence.
+        img_max = _as_float(
+            params.get("img_max") if params.get("img_max") is not None else params.get("img_limit"),
+            None,
+        )
         rms_min = _as_float(params.get("rms_min"), None)
-        rms_max = _as_float(params.get("rms_max"), None)
+        rms_max = _as_float(
+            params.get("rms_max") if params.get("rms_max") is not None else params.get("rms_limit"),
+            None,
+        )
         img_over_count = _count_out_of_bounds(mean_image, img_min, img_max)
         rms_over_count = _count_out_of_bounds(rms_image, rms_min, rms_max)
         return {

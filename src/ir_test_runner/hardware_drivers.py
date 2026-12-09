@@ -7,6 +7,9 @@ Public API (stable, self-contained, no designer/runner imports):
     PowerDriver.set_output(device_cfg, channel=1, *, enabled, voltage_v=None, current_limit_a=None)
     DetectorDriver.init_detector(detector_cfg, station_dir, *, sdk_dll_path=None,
                                  integration_us=None, frame_hz=None)
+    DetectorDriver.execute_frames(detector_cfg, station_dir, frames, *, sdk_dll_path=None)
+    DetectorDriver.set_integration_time(...)   # 0x50/0x51 or packed 0x52 bitfields
+    DetectorDriver.set_gpol(...) / set_timing(...) / set_config_field(...) / send_raw_cmd(...)
     Fx3LiveCapture(capture_cfg, sdk_prefix, *, backend=None)
     VisaDmmDriver(visa_resource="", *, timeout_ms=3000, resource_manager=None)
 
@@ -28,7 +31,9 @@ Safety rules kept from the hardware-verified adapter:
 * `IR_CloseDevice` is retried on `IR_BUSY` and always runs in a `finally`.
 * Detector ACKs are protocol acceptance only; they are not register readback and not
   physical readiness. Detector power interlocks are re-read before every register write
-  when, and only when, `detector_cfg["power"]` is configured.
+  when, and only when, `detector_cfg["power"]` is configured; `execute_frames` (and the
+  CC helpers built on it) additionally accept a caller-supplied `power_ready` callable
+  that is evaluated afresh before each frame.
 """
 from __future__ import annotations
 
@@ -42,9 +47,11 @@ import sys
 from queue import Empty, Queue
 import threading
 import time
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 import numpy as np
+
+from ir_test_runner.detector_profile import DetectorConfigProfile
 
 _ERROR_BYTES = 2048
 _IR_OK = 0
@@ -465,13 +472,19 @@ def _detector_session(sdk: Any, connection: Mapping[str, Any], profile: Any,
 
 
 class DetectorDriver:
-    """Detector serial initialization from an explicit profile, without a flow power node.
+    """Detector serial I/O from explicit profiles, without a flow power node.
 
     The caller supplies the station directory and the detector block of the station
     config; profile paths are resolved relative to it. No caller flow is inspected and
     no node is injected. When ``detector_cfg["power"]`` names a power device the supply
     output is re-read before every register write; otherwise only profile steps and
     protocol ACKs are reported.
+
+    ``init_detector`` keeps the historical multi-step profile initialization. The CC
+    helpers (``execute_frames`` and friends) send already-encoded frames from
+    :class:`ir_test_runner.detector_profile.DetectorConfigProfile`, which covers detector
+    families whose integration time lives in ``0x50``/``0x51`` commands as well as the
+    ones that pack it into the ``0x52`` shadow configuration blob.
     """
 
     @staticmethod
@@ -483,6 +496,324 @@ class DetectorDriver:
             if value is not None:
                 raise ValueError(f"detector.{key} must be a non-empty string")
         raise ValueError(f"detector_cfg is missing {label} ({' or '.join(keys)})")
+
+    # -- shared session plumbing (init_detector and the CC command helpers) ----
+    @staticmethod
+    def _supply_interlock(power_cfg: Any, sdk: Any) -> Callable[[], bool]:
+        """Fresh supply readback gate invoked before every detector register write."""
+        power_device = dict(_mapping(power_cfg, "detector.power"))
+        power_channel = power_device.get("channel", 1)
+        power_driver = PowerDriver(None, abi=sdk.libraries.station)
+
+        def power_ready() -> bool:
+            reading = power_driver.read(power_device, power_channel)
+            if not reading["output_enabled"]:
+                raise HardwareReadbackError(
+                    "detector supply output is not enabled; refusing to initialize")
+            return True
+
+        return power_ready
+
+    @staticmethod
+    def _with_session(
+        session: Any,
+        *,
+        boot_wait_ms: int,
+        serial_settle_ms: int,
+        body: Callable[[], Any],
+    ) -> Any:
+        """Boot wait, bounded serial open, settle delay and a guaranteed close."""
+        if boot_wait_ms:
+            _sleep(boot_wait_ms / 1000.0)
+
+        deadline = time.monotonic() + _DETECTOR_SERIAL_OPEN_TIMEOUT_SECONDS
+        while True:
+            try:
+                session.open()
+                break
+            except Exception as error:
+                # Only a still-enumerating port is retried; every other status is final.
+                if getattr(error, "status", None) != _IR_IO_ERROR:
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise HardwareDriverError(
+                        "IR_OpenDevice", _IR_IO_ERROR,
+                        "detector control serial port did not open before the retry deadline",
+                    ) from error
+                _sleep(min(_DETECTOR_SERIAL_RETRY_SECONDS, remaining))
+
+        primary_error: BaseException | None = None
+        try:
+            if serial_settle_ms:
+                _sleep(serial_settle_ms / 1000.0)
+            return body()
+        except BaseException as error:
+            primary_error = error
+            raise
+        finally:
+            try:
+                session.close()
+            except BaseException as close_error:
+                if primary_error is None:
+                    raise
+                primary_error.add_note(f"detector close also failed: {close_error}")
+
+    @staticmethod
+    def _validate_frames(frames: Any) -> tuple[tuple[int, bytes], ...]:
+        """Validate a ``(command, payload)`` plan before any device or port is opened."""
+        if isinstance(frames, (str, bytes, bytearray)) or not isinstance(frames, Iterable):
+            raise ValueError("frames must be an iterable of (command, payload) pairs")
+        planned: list[tuple[int, bytes]] = []
+        for index, frame in enumerate(frames):
+            if not isinstance(frame, (tuple, list)) or len(frame) != 2:
+                raise ValueError(f"frames[{index}] must be a (command, payload) pair")
+            command, payload = frame
+            command = _integer(command, f"frames[{index}] command", minimum=0, maximum=255)
+            if not isinstance(payload, (bytes, bytearray)):
+                raise ValueError(f"frames[{index}] payload must be immutable bytes")
+            if not 1 <= len(payload) <= 255:
+                raise ValueError(f"frames[{index}] payload must be 1..255 bytes")
+            planned.append((command, bytes(payload)))
+        if not planned:
+            raise ValueError("a detector write plan must contain at least one frame")
+        return tuple(planned)
+
+    @staticmethod
+    def _write_one_frame(session: Any, operation: str, command: int, payload: bytes) -> Any:
+        """Send exactly one frame through the session's per-frame power-checked writer."""
+        writer = getattr(session, "_write", None)
+        if callable(writer):
+            return writer(operation, ((command, payload),))
+        # Older/foreign sessions: fall back to the same SDK call ``Detector._write`` uses.
+        call = getattr(session, "_call", None)
+        handle = getattr(session, "_handle", None)
+        if not callable(call) or handle is None:
+            raise HardwareDriverError(
+                "IR_SetDetectorRegister", _IR_IO_ERROR,
+                "detector session exposes neither _write nor an open _handle")
+        data = (ctypes.c_uint8 * len(payload)).from_buffer_copy(payload)
+        call("IR_SetDetectorRegister", handle, command, data, len(payload))
+        return ()
+
+    @staticmethod
+    def _profile_from_config(
+        config: Mapping[str, Any],
+        station_dir: Path,
+        profile: Any = None,
+    ) -> Any:
+        """Return the caller's profile, or load ``detector_cfg['profile']`` as one."""
+        if profile is not None:
+            return profile
+        try:
+            path = DetectorDriver._cfg_path(config, station_dir, "profile", "profile", "profile_path")
+            return DetectorConfigProfile.from_jsonc_file(path)
+        except (ValueError, OSError) as error:
+            raise ValueError(
+                "this detector command needs a DetectorConfigProfile: pass profile=... or "
+                f"configure detector.profile with a schema_version 1 JSONC profile ({error})"
+            ) from error
+
+    @classmethod
+    def execute_frames(
+        cls,
+        detector_cfg: Mapping[str, Any],
+        station_dir: Path | str,
+        frames: Any,
+        *,
+        sdk_dll_path: Path | str | None = None,
+        power_ready: Callable[[], bool] | None = None,
+        profile: Any = None,
+        mode: str = "",
+    ) -> dict[str, Any]:
+        """Send pre-encoded ``(command, payload)`` frames with a per-frame power interlock.
+
+        The whole plan is validated before the serial port opens, and ``power_ready()``
+        is evaluated again immediately before **every** frame (config-derived supply
+        readback unless the caller injects its own interlock). No ACK is ever reported as
+        register readback or physical readiness.
+        """
+        config = _mapping(detector_cfg, "detector_cfg")
+        station_dir = Path(station_dir)
+        planned = cls._validate_frames(frames)
+        connection = dict(_mapping(config.get("connection"), "detector.connection"))
+        boot_wait_ms = _integer(config.get("boot_wait_ms", 0), "detector.boot_wait_ms", maximum=600000)
+        serial_settle_ms = _integer(
+            config.get("serial_settle_ms", 1000), "detector.serial_settle_ms", maximum=60000)
+
+        location = sdk_dll_path if sdk_dll_path is not None else config.get("sdk_prefix")
+        if location is None:
+            raise ValueError("real detector writes require sdk_dll_path or detector_cfg['sdk_prefix']")
+        if not isinstance(location, (str, Path)):
+            raise ValueError("sdk dll path/prefix must be a string or Path")
+        if sdk_dll_path is None:
+            location = resolve_station_relative(station_dir, str(location))
+        sdk = _station_sdk(location)
+
+        gate = power_ready
+        if gate is None:
+            power_cfg = config.get("power")
+            if power_cfg is None:
+                def gate() -> bool:
+                    # No supply binding: ACK evidence only, never physical readiness.
+                    return True
+            else:
+                gate = cls._supply_interlock(power_cfg, sdk)
+        elif not callable(gate):
+            raise ValueError("power_ready must be a callable returning True")
+
+        # Pre-flight: never touch the serial port when the interlock already refuses.
+        if gate() is not True:
+            raise HardwareReadbackError(
+                "detector power interlock is not satisfied; refusing to open the detector")
+
+        session = _detector_session(sdk, connection, profile, gate)
+
+        def body() -> list[Any]:
+            acks: list[Any] = []
+            for command, payload in planned:
+                # Fresh interlock evidence before EVERY frame, never a cached boolean.
+                if gate() is not True:
+                    raise HardwareReadbackError(
+                        "detector power interlock is not satisfied; refusing to write frames")
+                acks.extend(cls._write_one_frame(
+                    session, f"execute:0x{command:02X}", command, payload))
+            return acks
+
+        acks = cls._with_session(
+            session,
+            boot_wait_ms=boot_wait_ms,
+            serial_settle_ms=serial_settle_ms,
+            body=body,
+        )
+
+        result: dict[str, Any] = {
+            "ack_ok": True,
+            "writes": len(acks),
+            "commands": [f"0x{command:02X}" for command, _payload in planned],
+            "model": str(getattr(profile, "model", "") or config.get("model", "") or ""),
+        }
+        if mode:
+            result["mode"] = mode
+        if profile is not None and hasattr(profile, "config_data_hex"):
+            result["config_hex"] = profile.config_data_hex()
+        return result
+
+    # -- CC command helpers (optional persistent ``DetectorConfigProfile``) -----
+    @classmethod
+    def set_integration_time(
+        cls,
+        detector_cfg: Mapping[str, Any],
+        station_dir: Path | str,
+        *,
+        integration_us: int,
+        frame_hz: int = _DEFAULT_FRAME_HZ,
+        clock_mhz: int = 10,
+        profile: Any = None,
+        descriptor: Mapping[str, Any] | None = None,
+        sdk_dll_path: Path | str | None = None,
+        power_ready: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
+        """Set the integration time (``0x50``/``0x51`` or packed ``0x52`` bitfields).
+
+        Pass the same ``profile`` object across calls: the shadow ``0x52`` blob is updated
+        in place *after* the frames are acknowledged, so a packed-timing detector only ever
+        publishes complete configurations and never advances past a refused write.
+        """
+        resolved = cls._profile_from_config(detector_cfg, Path(station_dir), profile)
+        # Build on a clone and only adopt it once the detector acknowledged every frame.
+        candidate = resolved.clone()
+        mode, frames = candidate.set_integration_timing(
+            integration_us, frame_hz, clock_mhz=clock_mhz, descriptor=descriptor)
+        result = cls.execute_frames(
+            detector_cfg, station_dir, frames,
+            sdk_dll_path=sdk_dll_path, power_ready=power_ready, profile=candidate, mode=mode)
+        resolved.adopt(candidate)
+        return result
+
+    @classmethod
+    def set_gpol(
+        cls,
+        detector_cfg: Mapping[str, Any],
+        station_dir: Path | str,
+        *,
+        voltage_v: float,
+        profile: Any = None,
+        descriptor: Mapping[str, Any] | None = None,
+        sdk_dll_path: Path | str | None = None,
+        power_ready: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
+        """Set the GPOL bias voltage through the descriptor DAC formula."""
+        frames = DetectorConfigProfile.build_gpol_frame(voltage_v, descriptor=descriptor)
+        return cls.execute_frames(
+            detector_cfg, station_dir, frames,
+            sdk_dll_path=sdk_dll_path, power_ready=power_ready, profile=profile, mode="gpol")
+
+    @classmethod
+    def set_timing(
+        cls,
+        detector_cfg: Mapping[str, Any],
+        station_dir: Path | str,
+        *,
+        clock_mhz: int,
+        phase_ns: int,
+        sample_code: int,
+        profile: Any = None,
+        descriptor: Mapping[str, Any] | None = None,
+        sdk_dll_path: Path | str | None = None,
+        power_ready: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
+        """Set the clock divider, sample point and phase in one write plan."""
+        frames = DetectorConfigProfile.build_timing_frames(
+            clock_mhz, phase_ns, sample_code, descriptor=descriptor)
+        return cls.execute_frames(
+            detector_cfg, station_dir, frames,
+            sdk_dll_path=sdk_dll_path, power_ready=power_ready, profile=profile, mode="timing")
+
+    @classmethod
+    def set_config_field(
+        cls,
+        detector_cfg: Mapping[str, Any],
+        station_dir: Path | str,
+        field_id: str,
+        value: Any,
+        *,
+        profile: Any = None,
+        sdk_dll_path: Path | str | None = None,
+        power_ready: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
+        """Mutate one ``0x52`` configuration field and commit the whole shadow blob.
+
+        The caller's ``profile`` advances only when the write was acknowledged.
+        """
+        resolved = cls._profile_from_config(detector_cfg, Path(station_dir), profile)
+        # Build on a clone and only adopt it once the detector acknowledged the blob.
+        candidate = resolved.clone()
+        command, payload = candidate.set_field(field_id, value)
+        result = cls.execute_frames(
+            detector_cfg, station_dir, ((command, payload),),
+            sdk_dll_path=sdk_dll_path, power_ready=power_ready, profile=candidate,
+            mode=f"config:{field_id}")
+        resolved.adopt(candidate)
+        return result
+
+    @classmethod
+    def send_raw_cmd(
+        cls,
+        detector_cfg: Mapping[str, Any],
+        station_dir: Path | str,
+        cmd_hex: str | int,
+        payload_hex: str | bytes,
+        *,
+        profile: Any = None,
+        sdk_dll_path: Path | str | None = None,
+        power_ready: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
+        """R&D escape hatch: send one validated raw CC frame."""
+        frames = DetectorConfigProfile.parse_raw_cmd(cmd_hex, payload_hex)
+        return cls.execute_frames(
+            detector_cfg, station_dir, frames,
+            sdk_dll_path=sdk_dll_path, power_ready=power_ready, profile=profile, mode="raw")
 
     @classmethod
     def init_detector(
@@ -544,54 +875,15 @@ class DetectorDriver:
                 # No supply binding: ACK evidence only, never a claim of physical readiness.
                 return True
         else:
-            power_device = _mapping(power_cfg, "detector.power")
-            power_channel = power_device.get("channel", 1)
-            power_driver = PowerDriver(None, abi=sdk.libraries.station)
-
-            def power_ready() -> bool:
-                reading = power_driver.read(power_device, power_channel)
-                if not reading["output_enabled"]:
-                    raise HardwareReadbackError(
-                        "detector supply output is not enabled; refusing to initialize")
-                return True
+            power_ready = cls._supply_interlock(power_cfg, sdk)
 
         session = _detector_session(sdk, connection, profile, power_ready)
-        if boot_wait_ms:
-            _sleep(boot_wait_ms / 1000.0)
-
-        deadline = time.monotonic() + _DETECTOR_SERIAL_OPEN_TIMEOUT_SECONDS
-        while True:
-            try:
-                session.open()
-                break
-            except Exception as error:
-                # Only a still-enumerating port is retried; every other status is final.
-                if getattr(error, "status", None) != _IR_IO_ERROR:
-                    raise
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise HardwareDriverError(
-                        "IR_OpenDevice", _IR_IO_ERROR,
-                        "detector control serial port did not open before the retry deadline",
-                    ) from error
-                _sleep(min(_DETECTOR_SERIAL_RETRY_SECONDS, remaining))
-
-        primary_error: BaseException | None = None
-        acks: tuple[Any, ...] = ()
-        try:
-            if serial_settle_ms:
-                _sleep(serial_settle_ms / 1000.0)
-            acks = session.initialize(steps, settings)
-        except BaseException as error:
-            primary_error = error
-            raise
-        finally:
-            try:
-                session.close()
-            except BaseException as close_error:
-                if primary_error is None:
-                    raise
-                primary_error.add_note(f"detector close also failed: {close_error}")
+        acks = cls._with_session(
+            session,
+            boot_wait_ms=boot_wait_ms,
+            serial_settle_ms=serial_settle_ms,
+            body=lambda: session.initialize(steps, settings),
+        )
 
         return {
             "ack_ok": True,
