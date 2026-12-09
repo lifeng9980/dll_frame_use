@@ -606,6 +606,6 @@ def load_project_snapshot(project_dir: Path | str) -> tuple[ProjectSpec, str]:
         for scr in project.scripts:
             cached = script_bytes.get(scr.path)
             if cached is not None:
-                scr.content = cached.decode("utf-8")
+                scr.content = cached.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
         rev = project_revision(root, manifest_bytes=raw, script_contents=script_bytes)
         return project, rev
