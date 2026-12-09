@@ -2130,7 +2130,11 @@ class DirectHardwareSession:
         if not _as_dict(config.get("power")):
             detector_power = _as_dict(self._section("power").get("detector"))
             if detector_power:
-                config["power"] = _resolved_section(detector_power, base, _POWER_PATH_KEYS)
+                channel = _as_channel(detector_power.get("channel"), 1)
+                resolved_power = self._power_device_cfg({"role": "detector"}, channel)
+                config["power"] = resolved_power or _resolved_section(
+                    detector_power, base, _POWER_PATH_KEYS
+                )
         if self._hardware_dll() is None:
             config.setdefault("sdk_prefix", self._sdk_prefix())
         return config
@@ -2178,6 +2182,24 @@ class DirectHardwareSession:
         }
         if sdk_dll is not None:
             candidates["sdk_dll_path"] = str(sdk_dll)
+        # Reuse an already-open persistent PowerDriver handle so the interlock never opens
+        # a competing second handle to DP100/UDP6730 during telemetry polling (without
+        # forcing a power-driver load that could degrade detector-only sessions).
+        with self._lock:
+            power_driver = self._power_driver
+        power_cfg = _as_dict(detector_cfg.get("power"))
+        if power_driver is not None and power_cfg.get("connection"):
+            power_channel = _as_channel(power_cfg.get("channel"), 1)
+
+            def _session_power_ready() -> bool:
+                reading = _reading_dict(power_driver.read(power_cfg, power_channel))
+                if not bool(reading.get("output_enabled", False)):
+                    raise RuntimeError(
+                        "detector supply output is not enabled; refusing to write detector registers"
+                    )
+                return True
+
+            candidates["power_ready"] = _session_power_ready
         call_kwargs = _adapt_kwargs(method, candidates)
         try:
             detail = _reading_dict(method(**call_kwargs))
