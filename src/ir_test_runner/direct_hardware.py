@@ -257,10 +257,13 @@ def _power_outputs(
     if reported is None:
         reported = _reading_value(result, ("output_enabled", "enabled", "output", "on"), None)
     detail = _reading_dict(result)
+    v_val = _as_float(measured_v, voltage if enabled else 0.0)
+    a_val = _as_float(measured_a, fallback_current)
     outputs: dict[str, Any] = {
         "output_enabled": bool(reported) if reported is not None else enabled,
-        "voltage_v": _as_float(measured_v, voltage if enabled else 0.0),
-        "current_a": _as_float(measured_a, fallback_current),
+        "voltage_v": v_val,
+        "current_a": a_val,
+        "power_w": round(v_val * a_val, 4),
         "setpoint_v": _as_float(detail.get("setpoint_v", detail.get("setpoint")), voltage),
         "current_limit_a": _as_float(
             detail.get("current_limit_a", detail.get("current_limit")), limit
@@ -1461,10 +1464,13 @@ class DirectHardwareSession:
         with self._lock:
             state = self._power_state(channel, params)
             enabled = bool(state.get("enabled"))
+            v_val = state["setpoint_v"] if enabled else 0.0
+            a_val = state["current_a"] if enabled else 0.0
             return {
                 "output_enabled": enabled,
-                "voltage_v": state["setpoint_v"] if enabled else 0.0,
-                "current_a": state["current_a"] if enabled else 0.0,
+                "voltage_v": v_val,
+                "current_a": a_val,
+                "power_w": round(v_val * a_val, 4),
                 "setpoint_v": state["setpoint_v"],
                 "current_limit_a": state["current_limit_a"],
                 "channel": channel,

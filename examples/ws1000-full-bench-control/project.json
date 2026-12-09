@@ -1,0 +1,1043 @@
+{
+  "schema_version": 1,
+  "project_id": "proj_ws1000_full_bench_control",
+  "name": "WS-1000 实机全功能测试台（制冷机/探测器双电源 + DMM6500 + FX3/RMS）",
+  "description": "面向实机台架的完整测试工程（不使用任何千帧回放数据）：集成制冷机电源（UDP6730）与探测器电源（DP100）独立开关与实时功耗曲线、DMM6500 二极管电压曲线、探测器初始化、FX3 实时画面、均值/RMS 双图分析、灰度直方图、人工判定门、联动开关与 F9 单步流程调试。",
+  "dut_profile": {
+    "name": "tc002a_full_bench_live",
+    "detector": "TC002A",
+    "notes": "所有供电按钮仅执行工位预置安全限值下的输出开/关与回读，不改写电压/电流设定值；FX3 直连实机采集。"
+  },
+  "resources": [
+    {
+      "id": "res_cooler_pwr",
+      "name": "制冷机电源 (UDP6730)",
+      "kind": "power_supply",
+      "role": "cooler_power",
+      "config": {}
+    },
+    {
+      "id": "res_det_pwr",
+      "name": "探测器电源 (DP100)",
+      "kind": "power_supply",
+      "role": "detector_power",
+      "config": {}
+    },
+    {
+      "id": "res_dmm",
+      "name": "Keithley DMM6500 万用表",
+      "kind": "dmm",
+      "role": "dmm_diode",
+      "config": {}
+    },
+    {
+      "id": "res_det",
+      "name": "探测器串口 (TC002A)",
+      "kind": "detector",
+      "role": "detector_ctrl",
+      "config": {}
+    },
+    {
+      "id": "res_cam",
+      "name": "FX3 图像采集卡",
+      "kind": "camera",
+      "role": "capture_source",
+      "config": {}
+    }
+  ],
+  "parameters": [
+    {
+      "id": "prm_monitor_samples",
+      "name": "monitor_samples",
+      "type": "int",
+      "default": 20,
+      "unit": "点",
+      "description": "双路功耗与 DMM 连续采样点数"
+    },
+    {
+      "id": "prm_monitor_interval_ms",
+      "name": "monitor_interval_ms",
+      "type": "int",
+      "default": 300,
+      "unit": "ms",
+      "description": "连续监测每点间隔时间"
+    },
+    {
+      "id": "prm_integration_us",
+      "name": "integration_us",
+      "type": "int",
+      "default": 5000,
+      "unit": "us",
+      "description": "探测器积分时间"
+    },
+    {
+      "id": "prm_batch_frames",
+      "name": "batch_frames",
+      "type": "int",
+      "default": 16,
+      "unit": "帧",
+      "description": "FX3 批采计算均值/RMS 帧数"
+    },
+    {
+      "id": "prm_img_limit",
+      "name": "img_limit",
+      "type": "int",
+      "default": 50000,
+      "unit": "DN",
+      "description": "均值图 IMG 超标阈值"
+    },
+    {
+      "id": "prm_rms_limit",
+      "name": "rms_limit",
+      "type": "float",
+      "default": 300.0,
+      "unit": "DN",
+      "description": "RMS 噪声超标阈值"
+    },
+    {
+      "id": "prm_unlock_power",
+      "name": "unlock_power",
+      "type": "bool",
+      "default": true,
+      "unit": "",
+      "description": "电源开启按钮联动锁"
+    },
+    {
+      "id": "prm_gate_timeout_s",
+      "name": "gate_timeout_s",
+      "type": "float",
+      "default": 5.0,
+      "unit": "s",
+      "description": "人工判定门倒计时"
+    }
+  ],
+  "scripts": [],
+  "pages": [
+    {
+      "id": "page_power_dmm",
+      "title": "双路电源控制 · 功耗与 DMM 曲线",
+      "layout_mode": "free",
+      "widgets": [
+        {
+          "id": "w_btn_cooler_on",
+          "kind": "button",
+          "title": "开启制冷机电源",
+          "x": 16,
+          "y": 12,
+          "w": 243,
+          "h": 40,
+          "props": { "variant": "primary" },
+          "bind": { "flow_id": "flow_cooler_on" }
+        },
+        {
+          "id": "w_btn_cooler_off",
+          "kind": "button",
+          "title": "关闭制冷机电源",
+          "x": 271,
+          "y": 12,
+          "w": 243,
+          "h": 40,
+          "props": { "variant": "danger" },
+          "bind": { "flow_id": "flow_cooler_off" }
+        },
+        {
+          "id": "w_btn_det_on",
+          "kind": "button",
+          "title": "开启探测器电源",
+          "x": 526,
+          "y": 12,
+          "w": 243,
+          "h": 40,
+          "props": { "variant": "primary" },
+          "bind": { "flow_id": "flow_det_on" }
+        },
+        {
+          "id": "w_btn_det_off",
+          "kind": "button",
+          "title": "关闭探测器电源",
+          "x": 781,
+          "y": 12,
+          "w": 243,
+          "h": 40,
+          "props": { "variant": "danger" },
+          "bind": { "flow_id": "flow_det_off" }
+        },
+        {
+          "id": "w_btn_mon_all",
+          "kind": "button",
+          "title": "连续监测：双路功耗 + DMM",
+          "x": 16,
+          "y": 60,
+          "w": 243,
+          "h": 36,
+          "props": { "variant": "success" },
+          "bind": { "flow_id": "flow_monitor_power_dmm" }
+        },
+        {
+          "id": "w_btn_dmm_only",
+          "kind": "button",
+          "title": "仅采 DMM6500 二极管曲线",
+          "x": 271,
+          "y": 60,
+          "w": 192,
+          "h": 36,
+          "props": { "variant": "primary" },
+          "bind": { "flow_id": "flow_dmm_curve" }
+        },
+        {
+          "id": "w_spin_mon_n",
+          "kind": "number_input",
+          "title": "采样点数",
+          "x": 475,
+          "y": 60,
+          "w": 175,
+          "h": 36,
+          "props": {
+            "prefix": "采样点数: ",
+            "unit": "点",
+            "min": 1,
+            "max": 300,
+            "step": 5,
+            "value": 20,
+            "decimals": 0
+          },
+          "bind": { "param": "monitor_samples" }
+        },
+        {
+          "id": "w_spin_mon_ms",
+          "kind": "number_input",
+          "title": "采样间隔",
+          "x": 662,
+          "y": 60,
+          "w": 175,
+          "h": 36,
+          "props": {
+            "prefix": "间隔(ms): ",
+            "unit": "ms",
+            "min": 50,
+            "max": 5000,
+            "step": 50,
+            "value": 300,
+            "decimals": 0
+          },
+          "bind": { "param": "monitor_interval_ms" }
+        },
+        {
+          "id": "w_chk_unlock_pwr",
+          "kind": "checkbox",
+          "title": "解锁开电按钮 (联动)",
+          "x": 849,
+          "y": 60,
+          "w": 175,
+          "h": 36,
+          "props": {
+            "checked": true,
+            "linkage": {
+              "when_true_enable": ["w_btn_cooler_on", "w_btn_det_on"],
+              "when_true_disable": []
+            }
+          },
+          "bind": { "param": "unlock_power" }
+        },
+        {
+          "id": "w_kpi_cooler_w",
+          "kind": "kpi",
+          "title": "制冷机功耗 (UDP6730)",
+          "x": 16,
+          "y": 104,
+          "w": 192,
+          "h": 72,
+          "props": { "unit": "W" },
+          "bind": { "source": "cooler_power_w" }
+        },
+        {
+          "id": "w_kpi_cooler_a",
+          "kind": "kpi",
+          "title": "制冷机电流",
+          "x": 220,
+          "y": 104,
+          "w": 192,
+          "h": 72,
+          "props": { "unit": "A" },
+          "bind": { "source": "cooler_current_a" }
+        },
+        {
+          "id": "w_kpi_det_w",
+          "kind": "kpi",
+          "title": "探测器功耗 (DP100)",
+          "x": 424,
+          "y": 104,
+          "w": 192,
+          "h": 72,
+          "props": { "unit": "W" },
+          "bind": { "source": "det_power_w" }
+        },
+        {
+          "id": "w_kpi_det_a",
+          "kind": "kpi",
+          "title": "探测器电流",
+          "x": 628,
+          "y": 104,
+          "w": 192,
+          "h": 72,
+          "props": { "unit": "A" },
+          "bind": { "source": "det_current_a" }
+        },
+        {
+          "id": "w_kpi_dmm_v",
+          "kind": "kpi",
+          "title": "DMM6500 二极管电压",
+          "x": 832,
+          "y": 104,
+          "w": 192,
+          "h": 72,
+          "props": { "unit": "V" },
+          "bind": { "source": "dmm_voltage" }
+        },
+        {
+          "id": "w_plot_cooler_w",
+          "kind": "plot1d",
+          "title": "制冷机供电功耗曲线 (W)",
+          "x": 16,
+          "y": 184,
+          "w": 498,
+          "h": 240,
+          "props": { "unit": "W" },
+          "bind": { "source": "cooler_power_w" }
+        },
+        {
+          "id": "w_plot_det_w",
+          "kind": "plot1d",
+          "title": "探测器供电功耗曲线 (W)",
+          "x": 526,
+          "y": 184,
+          "w": 498,
+          "h": 240,
+          "props": { "unit": "W" },
+          "bind": { "source": "det_power_w" }
+        },
+        {
+          "id": "w_plot_dmm_v",
+          "kind": "plot1d",
+          "title": "DMM6500 二极管电压曲线 (V)",
+          "x": 16,
+          "y": 432,
+          "w": 498,
+          "h": 248,
+          "props": { "unit": "V" },
+          "bind": { "source": "dmm_voltage" }
+        },
+        {
+          "id": "w_log_main",
+          "kind": "log",
+          "title": "实机运行日志",
+          "x": 526,
+          "y": 432,
+          "w": 498,
+          "h": 248,
+          "props": {},
+          "bind": {}
+        }
+      ]
+    },
+    {
+      "id": "page_fx3_rms",
+      "title": "FX3 图像 · 均值与 RMS 分析",
+      "layout_mode": "free",
+      "widgets": [
+        {
+          "id": "w_btn_det_init",
+          "kind": "button",
+          "title": "探测器初始化 (TC002A)",
+          "x": 16,
+          "y": 12,
+          "w": 243,
+          "h": 40,
+          "props": { "variant": "primary" },
+          "bind": { "flow_id": "flow_detector_init" }
+        },
+        {
+          "id": "w_btn_fx3_open",
+          "kind": "button",
+          "title": "开启 FX3 实时画面",
+          "x": 271,
+          "y": 12,
+          "w": 243,
+          "h": 40,
+          "props": { "variant": "success" },
+          "bind": { "flow_id": "flow_fx3_live" }
+        },
+        {
+          "id": "w_btn_fx3_rms",
+          "kind": "button",
+          "title": "批采均值 / RMS 双图",
+          "x": 526,
+          "y": 12,
+          "w": 243,
+          "h": 40,
+          "props": { "variant": "primary" },
+          "bind": { "flow_id": "flow_fx3_mean_rms" }
+        },
+        {
+          "id": "w_btn_fx3_stop",
+          "kind": "button",
+          "title": "停止 FX3 采集",
+          "x": 781,
+          "y": 12,
+          "w": 243,
+          "h": 40,
+          "props": { "variant": "danger" },
+          "bind": { "flow_id": "flow_fx3_stop" }
+        },
+        {
+          "id": "w_spin_tint",
+          "kind": "number_input",
+          "title": "积分时间",
+          "x": 16,
+          "y": 60,
+          "w": 243,
+          "h": 36,
+          "props": {
+            "prefix": "积分时间(us): ",
+            "unit": "us",
+            "min": 100,
+            "max": 20000,
+            "step": 500,
+            "value": 5000,
+            "decimals": 0
+          },
+          "bind": { "param": "integration_us" }
+        },
+        {
+          "id": "w_spin_frames",
+          "kind": "number_input",
+          "title": "批采帧数",
+          "x": 271,
+          "y": 60,
+          "w": 243,
+          "h": 36,
+          "props": {
+            "prefix": "批采帧数: ",
+            "unit": "帧",
+            "min": 4,
+            "max": 128,
+            "step": 4,
+            "value": 16,
+            "decimals": 0
+          },
+          "bind": { "param": "batch_frames" }
+        },
+        {
+          "id": "w_spin_img_lim",
+          "kind": "number_input",
+          "title": "IMG 上限",
+          "x": 526,
+          "y": 60,
+          "w": 243,
+          "h": 36,
+          "props": {
+            "prefix": "IMG 上限: ",
+            "unit": "DN",
+            "min": 1000,
+            "max": 65535,
+            "step": 1000,
+            "value": 50000,
+            "decimals": 0
+          },
+          "bind": { "param": "img_limit" }
+        },
+        {
+          "id": "w_spin_rms_lim",
+          "kind": "number_input",
+          "title": "RMS 上限",
+          "x": 781,
+          "y": 60,
+          "w": 243,
+          "h": 36,
+          "props": {
+            "prefix": "RMS 上限: ",
+            "unit": "DN",
+            "min": 1,
+            "max": 5000,
+            "step": 10,
+            "value": 300,
+            "decimals": 1
+          },
+          "bind": { "param": "rms_limit" }
+        },
+        {
+          "id": "w_kpi_mean",
+          "kind": "kpi",
+          "title": "均值 DN",
+          "x": 16,
+          "y": 104,
+          "w": 243,
+          "h": 72,
+          "props": { "unit": "DN" },
+          "bind": { "source": "mean_dn" }
+        },
+        {
+          "id": "w_kpi_rms",
+          "kind": "kpi",
+          "title": "RMS 噪声均值",
+          "x": 271,
+          "y": 104,
+          "w": 243,
+          "h": 72,
+          "props": { "unit": "DN" },
+          "bind": { "source": "rms_mean_dn" }
+        },
+        {
+          "id": "w_kpi_img_over",
+          "kind": "kpi",
+          "title": "IMG 超标像元",
+          "x": 526,
+          "y": 104,
+          "w": 243,
+          "h": 72,
+          "props": { "unit": "px" },
+          "bind": { "source": "img_over_count" }
+        },
+        {
+          "id": "w_kpi_rms_over",
+          "kind": "kpi",
+          "title": "RMS 超标像元",
+          "x": 781,
+          "y": 104,
+          "w": 243,
+          "h": 72,
+          "props": { "unit": "px" },
+          "bind": { "source": "rms_over_count" }
+        },
+        {
+          "id": "w_plot_mean",
+          "kind": "plot2d",
+          "title": "FX3 实时画面 / 均值图 Mean",
+          "x": 16,
+          "y": 184,
+          "w": 498,
+          "h": 280,
+          "props": { "colormap": "gray" },
+          "bind": { "source": "mean_image" }
+        },
+        {
+          "id": "w_plot_rms",
+          "kind": "plot2d",
+          "title": "RMS 噪声图",
+          "x": 526,
+          "y": 184,
+          "w": 498,
+          "h": 280,
+          "props": { "colormap": "gray" },
+          "bind": { "source": "rms_image" }
+        },
+        {
+          "id": "w_hist_mean",
+          "kind": "histogram",
+          "title": "均值图灰度直方图",
+          "x": 16,
+          "y": 472,
+          "w": 498,
+          "h": 208,
+          "props": {},
+          "bind": { "source": "mean_image" }
+        },
+        {
+          "id": "w_tbl_summary_p2",
+          "kind": "table",
+          "title": "最新测试指标汇总",
+          "x": 526,
+          "y": 472,
+          "w": 498,
+          "h": 208,
+          "props": {},
+          "bind": { "source": "fpa_summary_table" }
+        }
+      ]
+    },
+    {
+      "id": "page_gate_export",
+      "title": "人工判定门与报表导出",
+      "layout_mode": "free",
+      "widgets": [
+        {
+          "id": "w_btn_full_closed_loop",
+          "kind": "button",
+          "title": "一键实机采测闭环 (并发 DMM+FX3 → 人工判定 → 导出)",
+          "x": 16,
+          "y": 12,
+          "w": 498,
+          "h": 40,
+          "props": { "variant": "primary" },
+          "bind": { "flow_id": "flow_full_closed_loop" }
+        },
+        {
+          "id": "w_btn_export_only",
+          "kind": "button",
+          "title": "导出本次实机报表 (CSV + JSON)",
+          "x": 526,
+          "y": 12,
+          "w": 498,
+          "h": 40,
+          "props": { "variant": "success" },
+          "bind": { "flow_id": "flow_export_report" }
+        },
+        {
+          "id": "w_btn_gate_pass",
+          "kind": "button",
+          "title": "通过并继续",
+          "x": 16,
+          "y": 60,
+          "w": 192,
+          "h": 36,
+          "props": { "variant": "success", "gate_action": "pass" },
+          "bind": {}
+        },
+        {
+          "id": "w_btn_gate_retry",
+          "kind": "button",
+          "title": "重新采集",
+          "x": 220,
+          "y": 60,
+          "w": 192,
+          "h": 36,
+          "props": { "variant": "primary", "gate_action": "retry" },
+          "bind": {}
+        },
+        {
+          "id": "w_btn_gate_skip",
+          "kind": "button",
+          "title": "跳过步骤",
+          "x": 424,
+          "y": 60,
+          "w": 192,
+          "h": 36,
+          "props": { "variant": "secondary", "gate_action": "skip" },
+          "bind": {}
+        },
+        {
+          "id": "w_btn_gate_fail",
+          "kind": "button",
+          "title": "判定失败",
+          "x": 628,
+          "y": 60,
+          "w": 192,
+          "h": 36,
+          "props": { "variant": "danger", "gate_action": "fail" },
+          "bind": {}
+        },
+        {
+          "id": "w_btn_gate_pause",
+          "kind": "button",
+          "title": "暂停倒计时",
+          "x": 832,
+          "y": 60,
+          "w": 192,
+          "h": 36,
+          "props": { "variant": "secondary", "gate_action": "toggle_pause" },
+          "bind": {}
+        },
+        {
+          "id": "w_kpi_cooler_v",
+          "kind": "kpi",
+          "title": "制冷机实测电压",
+          "x": 16,
+          "y": 104,
+          "w": 243,
+          "h": 72,
+          "props": { "unit": "V" },
+          "bind": { "source": "cooler_voltage_v" }
+        },
+        {
+          "id": "w_kpi_det_v",
+          "kind": "kpi",
+          "title": "探测器实测电压",
+          "x": 271,
+          "y": 104,
+          "w": 243,
+          "h": 72,
+          "props": { "unit": "V" },
+          "bind": { "source": "det_voltage_v" }
+        },
+        {
+          "id": "w_kpi_cooler_on",
+          "kind": "kpi",
+          "title": "制冷机输出状态",
+          "x": 526,
+          "y": 104,
+          "w": 243,
+          "h": 72,
+          "props": { "unit": "" },
+          "bind": { "source": "cooler_output_enabled" }
+        },
+        {
+          "id": "w_kpi_det_on",
+          "kind": "kpi",
+          "title": "探测器输出状态",
+          "x": 781,
+          "y": 104,
+          "w": 243,
+          "h": 72,
+          "props": { "unit": "" },
+          "bind": { "source": "det_output_enabled" }
+        },
+        {
+          "id": "w_tbl_summary_p3",
+          "kind": "table",
+          "title": "实机测试汇总报表",
+          "x": 16,
+          "y": 184,
+          "w": 1008,
+          "h": 496,
+          "props": {},
+          "bind": { "source": "fpa_summary_table" }
+        }
+      ]
+    }
+  ],
+  "flows": [
+    {
+      "id": "flow_cooler_on",
+      "name": "开启制冷机电源 (UDP6730)",
+      "nodes": [
+        {
+          "id": "n_cooler_on",
+          "module_id": "power.set_output",
+          "name": "制冷机输出开启",
+          "params": {
+            "resource_id": "res_cooler_pwr",
+            "enabled": true,
+            "_output_to_vars": {
+              "output_enabled": "cooler_output_enabled",
+              "voltage_v": "cooler_voltage_v",
+              "current_a": "cooler_current_a",
+              "power_w": "cooler_power_w"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "flow_cooler_off",
+      "name": "关闭制冷机电源 (UDP6730)",
+      "nodes": [
+        {
+          "id": "n_cooler_off",
+          "module_id": "power.set_output",
+          "name": "制冷机输出关闭",
+          "params": {
+            "resource_id": "res_cooler_pwr",
+            "enabled": false,
+            "_output_to_vars": {
+              "output_enabled": "cooler_output_enabled",
+              "voltage_v": "cooler_voltage_v",
+              "current_a": "cooler_current_a",
+              "power_w": "cooler_power_w"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "flow_det_on",
+      "name": "开启探测器电源 (DP100)",
+      "nodes": [
+        {
+          "id": "n_det_on",
+          "module_id": "power.set_output",
+          "name": "探测器输出开启",
+          "params": {
+            "resource_id": "res_det_pwr",
+            "enabled": true,
+            "_output_to_vars": {
+              "output_enabled": "det_output_enabled",
+              "voltage_v": "det_voltage_v",
+              "current_a": "det_current_a",
+              "power_w": "det_power_w"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "flow_det_off",
+      "name": "关闭探测器电源 (DP100)",
+      "nodes": [
+        {
+          "id": "n_det_off",
+          "module_id": "power.set_output",
+          "name": "探测器输出关闭",
+          "params": {
+            "resource_id": "res_det_pwr",
+            "enabled": false,
+            "_output_to_vars": {
+              "output_enabled": "det_output_enabled",
+              "voltage_v": "det_voltage_v",
+              "current_a": "det_current_a",
+              "power_w": "det_power_w"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "flow_monitor_power_dmm",
+      "name": "连续监测：制冷机功耗 + 探测器功耗 + DMM6500",
+      "nodes": [
+        {
+          "id": "n_mon_loop",
+          "module_id": "flow.loop",
+          "name": "三路电学连续采样",
+          "params": { "mode": "count", "count": "${monitor_samples}", "var_name": "k" },
+          "children": [
+            {
+              "id": "n_mon_cooler",
+              "module_id": "power.read",
+              "name": "读取制冷机功耗",
+              "params": {
+                "resource_id": "res_cooler_pwr",
+                "_output_to_vars": {
+                  "output_enabled": "cooler_output_enabled",
+                  "voltage_v": "cooler_voltage_v",
+                  "current_a": "cooler_current_a",
+                  "power_w": "cooler_power_w"
+                }
+              }
+            },
+            {
+              "id": "n_mon_det",
+              "module_id": "power.read",
+              "name": "读取探测器功耗",
+              "params": {
+                "resource_id": "res_det_pwr",
+                "_output_to_vars": {
+                  "output_enabled": "det_output_enabled",
+                  "voltage_v": "det_voltage_v",
+                  "current_a": "det_current_a",
+                  "power_w": "det_power_w"
+                }
+              }
+            },
+            {
+              "id": "n_mon_dmm",
+              "module_id": "dmm.read",
+              "name": "读取 DMM6500 二极管",
+              "params": {
+                "resource_id": "res_dmm",
+                "mode": "diode",
+                "into_var": "dmm_voltage",
+                "_output_to_vars": { "value": "dmm_voltage" }
+              }
+            },
+            {
+              "id": "n_mon_wait",
+              "module_id": "flow.countdown",
+              "name": "采样间隔",
+              "params": { "duration_ms": "${monitor_interval_ms}" }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "flow_dmm_curve",
+      "name": "仅采 DMM6500 二极管曲线",
+      "nodes": [
+        {
+          "id": "n_dmm_loop",
+          "module_id": "flow.loop",
+          "name": "DMM6500 连续采样",
+          "params": { "mode": "count", "count": "${monitor_samples}", "var_name": "k" },
+          "children": [
+            {
+              "id": "n_dmm_read",
+              "module_id": "dmm.read",
+              "name": "读取二极管电压",
+              "params": {
+                "resource_id": "res_dmm",
+                "mode": "diode",
+                "into_var": "dmm_voltage",
+                "_output_to_vars": { "value": "dmm_voltage" }
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "flow_detector_init",
+      "name": "探测器初始化 (TC002A)",
+      "nodes": [
+        {
+          "id": "n_det_init",
+          "module_id": "detector.init",
+          "name": "下发探测器初始化序列",
+          "params": {
+            "resource_id": "res_det",
+            "integration_us": "${integration_us}",
+            "frame_hz": 50
+          }
+        }
+      ]
+    },
+    {
+      "id": "flow_fx3_live",
+      "name": "开启 FX3 实时画面",
+      "nodes": [
+        {
+          "id": "n_fx3_open",
+          "module_id": "capture.open",
+          "name": "打开 FX3 实机视频流",
+          "params": { "resource_id": "res_cam" }
+        }
+      ]
+    },
+    {
+      "id": "flow_fx3_mean_rms",
+      "name": "FX3 批采均值与 RMS 双图分析",
+      "nodes": [
+        {
+          "id": "n_rms_open",
+          "module_id": "capture.open",
+          "name": "确保 FX3 已打开",
+          "params": { "resource_id": "res_cam" }
+        },
+        {
+          "id": "n_rms_batch",
+          "module_id": "capture.acquire_batch",
+          "name": "FX3 批量采帧",
+          "params": {
+            "resource_id": "res_cam",
+            "count": "${batch_frames}",
+            "batch_var": "fx3_batch"
+          }
+        },
+        {
+          "id": "n_rms_stats",
+          "module_id": "analysis.frame_stats",
+          "name": "均值图与 RMS 噪声统计",
+          "params": {
+            "batch_var": "fx3_batch",
+            "img_limit": "${img_limit}",
+            "rms_limit": "${rms_limit}",
+            "_output_to_vars": {
+              "mean_image": "mean_image",
+              "rms_image": "rms_image",
+              "mean_dn": "mean_dn",
+              "rms_mean_dn": "rms_mean_dn",
+              "img_over_count": "img_over_count",
+              "rms_over_count": "rms_over_count"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "flow_fx3_stop",
+      "name": "停止 FX3 采集",
+      "nodes": [
+        {
+          "id": "n_fx3_stop",
+          "module_id": "capture.stop",
+          "name": "停止 FX3 采集流",
+          "params": { "resource_id": "res_cam" }
+        }
+      ]
+    },
+    {
+      "id": "flow_full_closed_loop",
+      "name": "一键实机采测闭环 (并发 DMM+FX3 → 人工判定 → 导出)",
+      "nodes": [
+        {
+          "id": "n_cl_open",
+          "module_id": "capture.open",
+          "name": "确保 FX3 已打开",
+          "params": { "resource_id": "res_cam" }
+        },
+        {
+          "id": "n_cl_par",
+          "module_id": "flow.parallel",
+          "name": "并发读表与 FX3 批采",
+          "params": { "max_workers": 2 },
+          "children": [
+            {
+              "id": "n_cl_dmm",
+              "module_id": "dmm.read",
+              "name": "读取 DMM6500 二极管",
+              "params": {
+                "resource_id": "res_dmm",
+                "mode": "diode",
+                "into_var": "dmm_voltage",
+                "_output_to_vars": { "value": "dmm_voltage" }
+              }
+            },
+            {
+              "id": "n_cl_batch",
+              "module_id": "capture.acquire_batch",
+              "name": "FX3 批量采帧",
+              "params": {
+                "resource_id": "res_cam",
+                "count": "${batch_frames}",
+                "batch_var": "fx3_batch"
+              }
+            }
+          ]
+        },
+        {
+          "id": "n_cl_stats",
+          "module_id": "analysis.frame_stats",
+          "name": "计算均值与 RMS 双图",
+          "params": {
+            "batch_var": "fx3_batch",
+            "img_limit": "${img_limit}",
+            "rms_limit": "${rms_limit}",
+            "_output_to_vars": {
+              "mean_image": "mean_image",
+              "rms_image": "rms_image",
+              "mean_dn": "mean_dn",
+              "rms_mean_dn": "rms_mean_dn",
+              "img_over_count": "img_over_count",
+              "rms_over_count": "rms_over_count"
+            }
+          }
+        },
+        {
+          "id": "n_cl_gate",
+          "module_id": "flow.manual_gate",
+          "name": "人工判定门",
+          "params": {
+            "timeout_s": "${gate_timeout_s}",
+            "prompt": "请检查双路功耗、DMM 曲线与均值/RMS 双图"
+          }
+        },
+        {
+          "id": "n_cl_export",
+          "module_id": "file.export_fpa_report",
+          "name": "导出实机报表",
+          "params": {
+            "output_dir": "output",
+            "prefix": "full_bench_report",
+            "_output_to_vars": { "summary_table": "fpa_summary_table" }
+          }
+        }
+      ]
+    },
+    {
+      "id": "flow_export_report",
+      "name": "导出本次实机报表 (CSV + JSON)",
+      "nodes": [
+        {
+          "id": "n_exp_only",
+          "module_id": "file.export_fpa_report",
+          "name": "生成实机汇总报表",
+          "params": {
+            "output_dir": "output",
+            "prefix": "full_bench_report",
+            "_output_to_vars": { "summary_table": "fpa_summary_table" }
+          }
+        }
+      ]
+    }
+  ],
+  "subflows": []
+}

@@ -115,6 +115,7 @@ def create_default_registry() -> ModuleRegistry:
             outputs=(
                 OutputPortDef("voltage_v", "float", unit="V"),
                 OutputPortDef("current_a", "float", unit="A"),
+                OutputPortDef("power_w", "float", unit="W"),
             ),
         ),
         ModuleSpec(
