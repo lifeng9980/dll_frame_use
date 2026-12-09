@@ -150,9 +150,70 @@ DETECTOR_CFG = {
     "serial_settle_ms": 5,
 }
 
+#: One-byte profile whose first byte is ``0x1A`` (ITR=0, UPCOL=1, GAIN_SEL=1, ICAL_S=100),
+#: used by the raw ``0x52`` shadow-sync and case-insensitive lookup tests.
+MINI_JSONC = """
+{
+  "schema_version": 1,
+  "detector": { "id": "MINI", "name": "MINI", "revision": "1.0" },
+  "integration_time_config": { "mode": "default" },
+  "config_data": {
+    "command": "0x52",
+    "byte_length": "0x01",
+    "undefined_bit_value": 0,
+    "fields": [
+      { "id": "ITR", "name": "积分模式", "start_bit": 0, "bit_length": 1, "value": "0" },
+      { "id": "UPCOL", "name": "列翻转", "start_bit": 1, "bit_length": 1, "value": "1" },
+      { "id": "GAIN_SEL", "name": "增益", "start_bit": 3, "bit_length": 1, "value": "1" },
+      { "id": "ICAL_S", "name": "细调", "start_bit": 4, "bit_length": 3, "value": "100" },
+    ],
+  },
+}
+"""
+
+#: Two ids that differ only by case: an ambiguous case-insensitive lookup must be refused.
+CASE_CLASH_JSONC = """
+{
+  "schema_version": 1,
+  "detector": { "id": "CLASH", "name": "CLASH", "revision": "1.0" },
+  "config_data": {
+    "command": "0x52",
+    "byte_length": "0x01",
+    "undefined_bit_value": 0,
+    "fields": [
+      { "id": "ABC", "start_bit": 0, "bit_length": 1, "value": "0" },
+      { "id": "abc", "start_bit": 1, "bit_length": 1, "value": "0" },
+    ],
+  },
+}
+"""
+
+#: ``detector.features`` descriptor with a non-default GPOL DAC scale (13107 -> 12000).
+CUSTOM_FEATURES_JSONC = """
+{
+  schema_version: 1,
+  model: "TC002A",
+  features: [
+    { name: "GpolVoltageV", min: 0.0, max: 5.0,
+      binding: { transport: "detector_cmd", cmd: "0x21", scale: 12000.0 } },
+    { name: "IntegrationTimeUs", binding: { transport: "detector_cmd", cmd: "0x50", setting: "integration_us" } },
+    { name: "EmptyTimeUs", binding: { transport: "detector_cmd", cmd: "0x51", setting: "empty_us" } },
+  ],
+  detector_encoding: {
+    model: "TC002A",
+    timing: { frame_period_us: 400000, max_frame_hz: 2000, max_integration_us: 400000,
+              max_empty_us: 400000, bytes: 3 },
+  },
+}
+"""
+
 
 def _tc002a() -> DetectorConfigProfile:
     return DetectorConfigProfile.from_jsonc_text(TC002A_JSONC)
+
+
+def _mini() -> DetectorConfigProfile:
+    return DetectorConfigProfile.from_jsonc_text(MINI_JSONC)
 
 
 def _hms10() -> DetectorConfigProfile:
@@ -925,3 +986,179 @@ def test_helpers_propagate_profile_validation_errors(bench, tmp_path: Path) -> N
         DetectorDriver.send_raw_cmd(
             _cfg(), tmp_path, "0x10", "zz", sdk_dll_path=tmp_path / "sdk")
     assert bench.sessions == [], "a rejected command must never open the detector"
+
+
+# ------------------------------------------------- regressions: adversarial review
+def test_adopt_bytes_resyncs_the_shadow_blob_and_every_field_value() -> None:
+    profile = _mini()
+    assert profile.config_bytes() == b"\x1a"
+
+    profile.adopt_bytes(b"\x19")
+
+    assert profile.config_bytes() == b"\x19"
+    assert profile.get_field_bits("ITR") == "1"
+    assert profile.get_field_bits("UPCOL") == "0"
+    assert profile.get_field_int("ICAL_S") == 1  # "100" is LSB first: bit 0 set
+    # Only the field mirrors change: the field table itself is untouched.
+    assert [segment.id for segment in profile.fields] == ["ITR", "UPCOL", "GAIN_SEL", "ICAL_S"]
+
+    with pytest.raises(ValueError, match="exactly 1 bytes"):
+        profile.adopt_bytes(b"\x00\x00")
+    with pytest.raises(ValueError, match="bytes"):
+        profile.adopt_bytes("0x19")
+    assert profile.config_bytes() == b"\x19", "a rejected payload must not touch the blob"
+
+
+def test_raw_0x52_ack_advances_the_shadow_profile(bench, tmp_path: Path) -> None:
+    profile = _mini()
+    assert profile.config_bytes() == b"\x1a"
+
+    result = DetectorDriver.send_raw_cmd(
+        _cfg(), tmp_path, "0x52", "19", profile=profile, sdk_dll_path=tmp_path / "sdk")
+    assert result["ack_ok"] is True
+    assert bench.sessions[-1].frames == [(0x52, b"\x19")]
+    assert profile.config_bytes() == b"\x19", "an ACKed raw 0x52 must be adopted"
+
+    # The next field write keeps the raw frame's bit 0 instead of rolling it back to 0x1A.
+    DetectorDriver.set_config_field(
+        _cfg(), tmp_path, "upcol", 1, profile=profile, sdk_dll_path=tmp_path / "sdk")
+    sent = bench.sessions[-1].frames[0][1]
+    assert sent == b"\x1b"
+    assert _bit(sent, 0) == 1, "the raw-written ITR bit survives a later field patch"
+    assert _bit(sent, 1) == 1
+    assert profile.config_bytes() == b"\x1b"
+
+
+def test_failed_raw_0x52_leaves_the_shadow_profile_untouched(bench, tmp_path: Path) -> None:
+    profile = _mini()
+
+    with pytest.raises(HardwareReadbackError, match="interlock"):
+        DetectorDriver.send_raw_cmd(
+            _cfg(), tmp_path, "0x52", "19", profile=profile,
+            sdk_dll_path=tmp_path / "sdk", power_ready=lambda: False)
+
+    assert profile.config_bytes() == b"\x1a"
+    assert bench.sessions == []
+    assert bench.sdk_locations == []
+
+
+def test_wrong_length_raw_0x52_is_rejected_before_the_port_opens(bench, tmp_path: Path) -> None:
+    profile = _mini()
+
+    with pytest.raises(ValueError, match="exactly 1 bytes"):
+        DetectorDriver.send_raw_cmd(
+            _cfg(), tmp_path, 0x52, "19 20", profile=profile, sdk_dll_path=tmp_path / "sdk")
+
+    assert bench.sessions == []
+    assert bench.sdk_locations == [], "the length check must run before the SDK/port"
+    assert profile.config_bytes() == b"\x1a"
+
+    # A different command byte is not the profile blob: no length rule, no adoption.
+    other = DetectorDriver.send_raw_cmd(
+        _cfg(), tmp_path, "0x10", "19 20", profile=profile, sdk_dll_path=tmp_path / "sdk")
+    assert other["commands"] == ["0x10"]
+    assert profile.config_bytes() == b"\x1a"
+
+
+def test_detector_features_descriptor_drives_the_emitted_frames(bench, tmp_path: Path) -> None:
+    station = tmp_path / "bench"
+    descriptor_path = station / "config" / "custom.features.jsonc"
+    descriptor_path.parent.mkdir(parents=True)
+    descriptor_path.write_text(CUSTOM_FEATURES_JSONC, encoding="utf-8")
+    config = _cfg(features="config/custom.features.jsonc")
+
+    result = DetectorDriver.set_gpol(
+        config, station, voltage_v=3.3, sdk_dll_path=tmp_path / "sdk")
+
+    assert result["mode"] == "gpol"
+    # 3.3 V * 12000 -> 39600 (the TC002A default scale 13107 would emit 43253 -> F5A8).
+    assert bench.sessions[-1].frames == [(0x21, (39600).to_bytes(2, "little"))]
+    assert bench.sessions[-1].frames != [(0x21, (43253).to_bytes(2, "little"))]
+
+    # The descriptor's timing block replaces the 1 s frame period / 3 byte payload limits.
+    timing = DetectorDriver.set_integration_time(
+        config, station, integration_us=200_000, frame_hz=2, profile=_tc002a(),
+        sdk_dll_path=tmp_path / "sdk")
+    assert timing["mode"] == "default"
+    assert bench.sessions[-1].frames == [
+        (0x50, (200_000).to_bytes(3, "little")),
+        (0x51, (0).to_bytes(3, "little")),
+    ]
+
+    # An explicit descriptor still wins over the station file.
+    DetectorDriver.set_gpol(
+        config, station, voltage_v=3.3, descriptor=TC002A_DESCRIPTOR,
+        sdk_dll_path=tmp_path / "sdk")
+    assert bench.sessions[-1].frames == [(0x21, (43253).to_bytes(2, "little"))]
+
+    # A configured but unreadable descriptor fails loudly instead of silently using defaults.
+    with pytest.raises(ValueError, match="could not be read"):
+        DetectorDriver.set_gpol(
+            _cfg(features="config/missing.features.jsonc"), station, voltage_v=3.3,
+            sdk_dll_path=tmp_path / "sdk")
+
+
+def test_require_power_interlock_refuses_ack_only_writes(bench, tmp_path: Path) -> None:
+    assert "power" not in _cfg()
+
+    for call in (
+        lambda: DetectorDriver.execute_frames(
+            _cfg(), tmp_path, ((0x50, b"\x01"),), sdk_dll_path=tmp_path / "sdk",
+            require_power_interlock=True),
+        lambda: DetectorDriver.set_gpol(
+            _cfg(), tmp_path, voltage_v=3.3, sdk_dll_path=tmp_path / "sdk",
+            require_power_interlock=True),
+        lambda: DetectorDriver.set_timing(
+            _cfg(), tmp_path, clock_mhz=10, phase_ns=70, sample_code=3,
+            sdk_dll_path=tmp_path / "sdk", require_power_interlock=True),
+        lambda: DetectorDriver.set_config_field(
+            _cfg(), tmp_path, "upcol", 1, profile=_mini(), sdk_dll_path=tmp_path / "sdk",
+            require_power_interlock=True),
+        lambda: DetectorDriver.send_raw_cmd(
+            _cfg(), tmp_path, "0x10", "01", sdk_dll_path=tmp_path / "sdk",
+            require_power_interlock=True),
+        lambda: DetectorDriver.set_integration_time(
+            _cfg(), tmp_path, integration_us=1000, profile=_tc002a(),
+            sdk_dll_path=tmp_path / "sdk", require_power_interlock=True),
+    ):
+        with pytest.raises(HardwareReadbackError, match="supply interlock is required"):
+            call()
+
+    assert bench.sessions == []
+    assert bench.sdk_locations == [], "the refusal must happen before the SDK is loaded"
+
+    # An explicit caller interlock satisfies the requirement without a supply binding.
+    DetectorDriver.execute_frames(
+        _cfg(), tmp_path, ((0x50, b"\x01"),), sdk_dll_path=tmp_path / "sdk",
+        require_power_interlock=True, power_ready=lambda: True)
+    assert bench.sessions[-1].frames == [(0x50, b"\x01")]
+
+    # The default stays backwards compatible: no supply, ACK evidence only.
+    DetectorDriver.execute_frames(
+        _cfg(), tmp_path, ((0x50, b"\x01"),), sdk_dll_path=tmp_path / "sdk")
+    assert bench.sessions[-1].frames == [(0x50, b"\x01")]
+
+
+def test_case_insensitive_field_lookup_resolves_only_unique_matches() -> None:
+    profile = _mini()
+
+    assert profile.get_field_bits("itr") == profile.get_field_bits("ITR") == "0"
+    assert profile.get_field_int("Itr") == 0
+    assert profile.segments("ical_s") == profile.segments("ICAL_S") == ((4, 3),)
+
+    profile.set_field("upcol", 1)
+    assert profile.get_field_bits("UPCOL") == "1"
+    assert profile.config_bytes() == b"\x1a"  # bit 1 was already set in the fixture
+    profile.set_field("GAIN_SEL", False)
+    assert profile.get_field_bits("gain_sel") == "0"
+    assert _bit(profile.config_bytes(), 3) == 0
+
+    with pytest.raises(ValueError, match="unknown configuration field"):
+        profile.get_field_bits("NOPE")
+
+    clash = DetectorConfigProfile.from_jsonc_text(CASE_CLASH_JSONC)
+    assert clash.get_field_bits("ABC") == "0" and clash.get_field_bits("abc") == "0"
+    with pytest.raises(ValueError, match="ambiguous configuration field"):
+        clash.get_field_bits("Abc")
+    with pytest.raises(ValueError, match="ambiguous configuration field"):
+        clash.set_field("aBc", 1)

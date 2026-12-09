@@ -51,7 +51,7 @@ from typing import Any, Callable, Iterable, Mapping
 
 import numpy as np
 
-from ir_test_runner.detector_profile import DetectorConfigProfile
+from ir_test_runner.detector_profile import DetectorConfigProfile, parse_jsonc
 
 _ERROR_BYTES = 2048
 _IR_OK = 0
@@ -614,6 +614,59 @@ class DetectorDriver:
                 f"configure detector.profile with a schema_version 1 JSONC profile ({error})"
             ) from error
 
+    @staticmethod
+    def _interlock_gate(
+        config: Mapping[str, Any],
+        sdk: Any,
+        power_ready: Callable[[], bool] | None,
+        require_power_interlock: bool,
+    ) -> Callable[[], bool]:
+        """Resolve the fresh-readback gate, refusing ACK-only writes when asked to."""
+        if power_ready is not None:
+            if not callable(power_ready):
+                raise ValueError("power_ready must be a callable returning True")
+            return power_ready
+        power_cfg = config.get("power")
+        if power_cfg is not None:
+            return DetectorDriver._supply_interlock(power_cfg, sdk)
+        if require_power_interlock:
+            # A CC write with no supply evidence may never fall back to the ACK-only gate.
+            raise HardwareReadbackError(
+                "detector supply interlock is required before register writes")
+
+        def gate() -> bool:
+            # No supply binding: ACK evidence only, never physical readiness.
+            return True
+
+        return gate
+
+    @staticmethod
+    def _features_descriptor(
+        config: Mapping[str, Any],
+        station_dir: Path,
+    ) -> dict[str, Any] | None:
+        """Lazily load ``detector_cfg['features']``/``features_path`` as a parsed descriptor.
+
+        Without it the CC encoders would silently fall back to the TC002A defaults, which
+        is wrong for any detector family with a different DAC scale / command map.
+        """
+        for key in ("features", "features_path"):
+            value = config.get(key)
+            if value is None:
+                continue
+            if not isinstance(value, (str, Path)) or not str(value).strip():
+                raise ValueError(f"detector.{key} must be a non-empty string")
+            path = resolve_station_relative(station_dir, str(value))
+            try:
+                return parse_jsonc(path.read_text(encoding="utf-8-sig"))
+            except OSError as error:
+                raise ValueError(
+                    f"detector.{key} descriptor could not be read ({path}): {error}") from error
+            except ValueError as error:
+                raise ValueError(
+                    f"detector.{key} descriptor is not valid JSONC ({path}): {error}") from error
+        return None
+
     @classmethod
     def execute_frames(
         cls,
@@ -623,6 +676,7 @@ class DetectorDriver:
         *,
         sdk_dll_path: Path | str | None = None,
         power_ready: Callable[[], bool] | None = None,
+        require_power_interlock: bool = False,
         profile: Any = None,
         mode: str = "",
     ) -> dict[str, Any]:
@@ -630,12 +684,27 @@ class DetectorDriver:
 
         The whole plan is validated before the serial port opens, and ``power_ready()``
         is evaluated again immediately before **every** frame (config-derived supply
-        readback unless the caller injects its own interlock). No ACK is ever reported as
-        register readback or physical readiness.
+        readback unless the caller injects its own interlock).  With
+        ``require_power_interlock=True`` a detector block that names no supply and passes
+        no ``power_ready`` callable is refused before the port is touched.  No ACK is ever
+        reported as register readback or physical readiness.
         """
         config = _mapping(detector_cfg, "detector_cfg")
         station_dir = Path(station_dir)
         planned = cls._validate_frames(frames)
+        if (require_power_interlock and power_ready is None
+                and config.get("power") is None):
+            # Refuse before the SDK is loaded or the serial port is opened.
+            raise HardwareReadbackError(
+                "detector supply interlock is required before register writes")
+        injected = power_ready is not None
+        if injected:
+            if not callable(power_ready):
+                raise ValueError("power_ready must be a callable returning True")
+            # A caller-owned interlock is authoritative and needs no SDK: honour it first.
+            if power_ready() is not True:  # type: ignore[misc]
+                raise HardwareReadbackError(
+                    "detector power interlock is not satisfied; refusing to open the detector")
         connection = dict(_mapping(config.get("connection"), "detector.connection"))
         boot_wait_ms = _integer(config.get("boot_wait_ms", 0), "detector.boot_wait_ms", maximum=600000)
         serial_settle_ms = _integer(
@@ -650,20 +719,10 @@ class DetectorDriver:
             location = resolve_station_relative(station_dir, str(location))
         sdk = _station_sdk(location)
 
-        gate = power_ready
-        if gate is None:
-            power_cfg = config.get("power")
-            if power_cfg is None:
-                def gate() -> bool:
-                    # No supply binding: ACK evidence only, never physical readiness.
-                    return True
-            else:
-                gate = cls._supply_interlock(power_cfg, sdk)
-        elif not callable(gate):
-            raise ValueError("power_ready must be a callable returning True")
+        gate = cls._interlock_gate(config, sdk, power_ready, bool(require_power_interlock))
 
         # Pre-flight: never touch the serial port when the interlock already refuses.
-        if gate() is not True:
+        if not injected and gate() is not True:
             raise HardwareReadbackError(
                 "detector power interlock is not satisfied; refusing to open the detector")
 
@@ -713,21 +772,29 @@ class DetectorDriver:
         descriptor: Mapping[str, Any] | None = None,
         sdk_dll_path: Path | str | None = None,
         power_ready: Callable[[], bool] | None = None,
+        require_power_interlock: bool = False,
     ) -> dict[str, Any]:
         """Set the integration time (``0x50``/``0x51`` or packed ``0x52`` bitfields).
 
         Pass the same ``profile`` object across calls: the shadow ``0x52`` blob is updated
         in place *after* the frames are acknowledged, so a packed-timing detector only ever
-        publishes complete configurations and never advances past a refused write.
+        publishes complete configurations and never advances past a refused write.  The
+        ``detector.features`` descriptor is loaded automatically when ``descriptor`` is
+        not supplied, so a family DAC/command map is never silently replaced by TC002A
+        defaults.
         """
-        resolved = cls._profile_from_config(detector_cfg, Path(station_dir), profile)
+        base = Path(station_dir)
+        packed = descriptor if descriptor is not None else cls._features_descriptor(
+            _mapping(detector_cfg, "detector_cfg"), base)
+        resolved = cls._profile_from_config(detector_cfg, base, profile)
         # Build on a clone and only adopt it once the detector acknowledged every frame.
         candidate = resolved.clone()
         mode, frames = candidate.set_integration_timing(
-            integration_us, frame_hz, clock_mhz=clock_mhz, descriptor=descriptor)
+            integration_us, frame_hz, clock_mhz=clock_mhz, descriptor=packed)
         result = cls.execute_frames(
             detector_cfg, station_dir, frames,
-            sdk_dll_path=sdk_dll_path, power_ready=power_ready, profile=candidate, mode=mode)
+            sdk_dll_path=sdk_dll_path, power_ready=power_ready,
+            require_power_interlock=require_power_interlock, profile=candidate, mode=mode)
         resolved.adopt(candidate)
         return result
 
@@ -742,12 +809,20 @@ class DetectorDriver:
         descriptor: Mapping[str, Any] | None = None,
         sdk_dll_path: Path | str | None = None,
         power_ready: Callable[[], bool] | None = None,
+        require_power_interlock: bool = False,
     ) -> dict[str, Any]:
-        """Set the GPOL bias voltage through the descriptor DAC formula."""
-        frames = DetectorConfigProfile.build_gpol_frame(voltage_v, descriptor=descriptor)
+        """Set the GPOL bias voltage through the descriptor DAC formula.
+
+        The ``detector.features`` descriptor (``GpolVoltageV`` ``cmd``/``scale``) is used
+        when ``descriptor`` is not supplied.
+        """
+        packed = descriptor if descriptor is not None else cls._features_descriptor(
+            _mapping(detector_cfg, "detector_cfg"), Path(station_dir))
+        frames = DetectorConfigProfile.build_gpol_frame(voltage_v, descriptor=packed)
         return cls.execute_frames(
             detector_cfg, station_dir, frames,
-            sdk_dll_path=sdk_dll_path, power_ready=power_ready, profile=profile, mode="gpol")
+            sdk_dll_path=sdk_dll_path, power_ready=power_ready,
+            require_power_interlock=require_power_interlock, profile=profile, mode="gpol")
 
     @classmethod
     def set_timing(
@@ -762,13 +837,20 @@ class DetectorDriver:
         descriptor: Mapping[str, Any] | None = None,
         sdk_dll_path: Path | str | None = None,
         power_ready: Callable[[], bool] | None = None,
+        require_power_interlock: bool = False,
     ) -> dict[str, Any]:
-        """Set the clock divider, sample point and phase in one write plan."""
+        """Set the clock divider, sample point and phase in one write plan.
+
+        The ``detector.features`` descriptor is used when ``descriptor`` is not supplied.
+        """
+        packed = descriptor if descriptor is not None else cls._features_descriptor(
+            _mapping(detector_cfg, "detector_cfg"), Path(station_dir))
         frames = DetectorConfigProfile.build_timing_frames(
-            clock_mhz, phase_ns, sample_code, descriptor=descriptor)
+            clock_mhz, phase_ns, sample_code, descriptor=packed)
         return cls.execute_frames(
             detector_cfg, station_dir, frames,
-            sdk_dll_path=sdk_dll_path, power_ready=power_ready, profile=profile, mode="timing")
+            sdk_dll_path=sdk_dll_path, power_ready=power_ready,
+            require_power_interlock=require_power_interlock, profile=profile, mode="timing")
 
     @classmethod
     def set_config_field(
@@ -781,10 +863,12 @@ class DetectorDriver:
         profile: Any = None,
         sdk_dll_path: Path | str | None = None,
         power_ready: Callable[[], bool] | None = None,
+        require_power_interlock: bool = False,
     ) -> dict[str, Any]:
         """Mutate one ``0x52`` configuration field and commit the whole shadow blob.
 
-        The caller's ``profile`` advances only when the write was acknowledged.
+        The caller's ``profile`` advances only when the write was acknowledged.  ``field_id``
+        resolves case-insensitively when it is unambiguous (``"upcol"`` -> ``"UPCOL"``).
         """
         resolved = cls._profile_from_config(detector_cfg, Path(station_dir), profile)
         # Build on a clone and only adopt it once the detector acknowledged the blob.
@@ -792,7 +876,8 @@ class DetectorDriver:
         command, payload = candidate.set_field(field_id, value)
         result = cls.execute_frames(
             detector_cfg, station_dir, ((command, payload),),
-            sdk_dll_path=sdk_dll_path, power_ready=power_ready, profile=candidate,
+            sdk_dll_path=sdk_dll_path, power_ready=power_ready,
+            require_power_interlock=require_power_interlock, profile=candidate,
             mode=f"config:{field_id}")
         resolved.adopt(candidate)
         return result
@@ -808,12 +893,36 @@ class DetectorDriver:
         profile: Any = None,
         sdk_dll_path: Path | str | None = None,
         power_ready: Callable[[], bool] | None = None,
+        require_power_interlock: bool = False,
     ) -> dict[str, Any]:
-        """R&D escape hatch: send one validated raw CC frame."""
+        """R&D escape hatch: send one validated raw CC frame.
+
+        A raw ``0x52`` write of the profile's own blob length is adopted back into the
+        ``profile`` **after** the ACK, so the next ``set_config_field`` preserves the bits
+        the raw frame wrote instead of rolling them back to the stale shadow values.  A
+        payload of the wrong length is rejected before the serial port is opened.
+        """
         frames = DetectorConfigProfile.parse_raw_cmd(cmd_hex, payload_hex)
-        return cls.execute_frames(
+        command, payload = frames[0]
+        adopts = (
+            profile is not None
+            and getattr(profile, "command", None) == command
+        )
+        if adopts:
+            expected = getattr(profile, "byte_length", None)
+            if isinstance(expected, int) and len(payload) != expected:
+                raise ValueError(
+                    f"raw 0x{command:02X} payload must be exactly {expected} bytes to keep the "
+                    f"shadow profile in sync, got {len(payload)}")
+        result = cls.execute_frames(
             detector_cfg, station_dir, frames,
-            sdk_dll_path=sdk_dll_path, power_ready=power_ready, profile=profile, mode="raw")
+            sdk_dll_path=sdk_dll_path, power_ready=power_ready,
+            require_power_interlock=require_power_interlock, profile=profile, mode="raw")
+        if adopts and result.get("ack_ok") is True:
+            adopter = getattr(profile, "adopt_bytes", None)
+            if callable(adopter):
+                adopter(payload)
+        return result
 
     @classmethod
     def init_detector(

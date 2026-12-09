@@ -988,9 +988,9 @@
         {
           "id": "n_set_itr_field",
           "module_id": "detector.set_config_field",
-          "name": "写入 ITR 配置位",
+          "name": "写入 itr 配置位",
           "params": {
-            "field_id": "ITR",
+            "field_id": "itr",
             "value": "${itr_mode}"
           }
         }

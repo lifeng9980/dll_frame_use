@@ -472,10 +472,15 @@ def _parse_jsonc(text: str) -> Any:
 
 
 def _detector_profile_model() -> Any | None:
-    """Optional ``ir_test_runner.detector_profile.DetectorConfigProfile`` (may be absent)."""
+    """Optional ``ir_test_runner.detector_profile.DetectorConfigProfile`` (may be absent).
+
+    Only a missing model (``ImportError``) may fall back to the local JSONC parser: a
+    ``ValueError`` from the model itself (invalid profile) must always propagate, never be
+    masked by a looser second parser.
+    """
     try:
         from ir_test_runner.detector_profile import DetectorConfigProfile  # noqa: PLC0415
-    except Exception:  # profile model not shipped on this branch/install
+    except ImportError:  # profile model not shipped on this branch/install
         return None
     return DetectorConfigProfile
 
@@ -539,19 +544,40 @@ def _field_int(bits: str) -> int:
     return int(bits[::-1], 2)
 
 
-def _group_profile_fields(raw_fields: Any) -> list[dict[str, Any]]:
+def _profile_bit_string(value: Any, width: int, label: str) -> str:
+    """Validate a ``char[0] -> start_bit`` bit string exactly like ``DetectorConfigProfile``."""
+    if not isinstance(value, str):
+        raise ValueError(f"{label} 必须是长度为 {width} 的位串")
+    text = value.strip().replace(" ", "").replace("_", "")
+    if len(text) != width:
+        raise ValueError(f"{label} 必须正好包含 {width} 位（当前 {len(text)} 位）")
+    if set(text) - {"0", "1"}:
+        raise ValueError(f"{label} 只能包含 '0' 和 '1'")
+    return text
+
+
+def _group_profile_fields(raw_fields: Any, *, byte_length: int | None = None) -> list[dict[str, Any]]:
     """Group ``config_data.fields`` entries (one logical field may span several segments).
 
     Accepts the detector profile schema (``start_bit`` / ``bit_length`` / ``value``) and the
     simpler summary schema (``total_bits`` / ``segments`` / ``current_bits``).
+
+    The profile schema is validated as strictly as ``DetectorConfigProfile.from_dict`` so
+    the fallback can never accept a document the model rejects: every segment must fit the
+    ``byte_length`` blob, bit strings must be exact, bit ranges must not overlap, and both
+    fields and their segments are ordered by ``start_bit`` (which is what makes
+    ``current_bits`` / ``current_int`` match the model byte-for-byte).
     """
     if isinstance(raw_fields, dict):
         raw_fields = list(raw_fields.values())
     if not isinstance(raw_fields, (list, tuple)):
         return []
     grouped: dict[str, dict[str, Any]] = {}
-    order: list[str] = []
-    for raw in raw_fields:
+    first_seen: dict[str, int] = {}
+    occupied: dict[int, str] = {}
+    limit = byte_length * 8 if isinstance(byte_length, int) and byte_length > 0 else None
+
+    for index, raw in enumerate(raw_fields):
         if isinstance(raw, str):
             raw = {"id": raw}
         if not isinstance(raw, dict):
@@ -568,19 +594,39 @@ def _group_profile_fields(raw_fields: Any) -> list[dict[str, Any]]:
                 "segments": [],
                 "parts": [],
                 "explicit_int": None,
+                "declared_bits": "",
             }
-            order.append(field_id)
+            first_seen[field_id] = index
         entry = grouped[field_id]
         explicit_int = _as_int(raw.get("current_int", raw.get("int", raw.get("value_int"))))
         if explicit_int is not None and entry["explicit_int"] is None:
             entry["explicit_int"] = explicit_int
+
         start = _as_int(raw.get("start_bit"))
         length = _as_int(raw.get("bit_length"))
-        if start is not None and length:
-            bits = _bits_text(raw.get("value") if raw.get("value") is not None else raw.get("bits"))
-            entry["segments"].append((start, int(length)))
-            entry["parts"].append((start, bits.rjust(int(length), "0")[: int(length)]))
+        if start is not None and length is not None:
+            start, length = int(start), int(length)
+            if start < 0 or length < 1:
+                raise ValueError(f"字段 {field_id} 的 start_bit/bit_length 非法: {start}/{length}")
+            if limit is not None and (start >= limit or start + length > limit):
+                raise ValueError(
+                    f"字段 {field_id} 超出 {byte_length} 字节配置范围: bit [{start}, {start + length})"
+                )
+            bits = _profile_bit_string(
+                raw.get("value") if raw.get("value") is not None else raw.get("bits"),
+                length,
+                f"字段 {field_id} 的 value",
+            )
+            for offset in range(length):
+                absolute = start + offset
+                owner = occupied.get(absolute)
+                if owner is not None:
+                    raise ValueError(f"字段 {field_id} 在 bit {absolute} 与字段 {owner} 重叠")
+                occupied[absolute] = field_id
+            entry["segments"].append((start, length))
+            entry["parts"].append((start, bits))
             continue
+
         # Simple summary schema: an explicit total_bits/segments/current_bits triple.
         explicit_segments = raw.get("segments")
         segments: list[tuple[int, int]] = []
@@ -610,6 +656,8 @@ def _group_profile_fields(raw_fields: Any) -> list[dict[str, Any]]:
             if raw.get("current_bits") is not None
             else raw.get("bits", raw.get("value_bits", raw.get("current")))
         )
+        if current_bits and not entry["declared_bits"]:
+            entry["declared_bits"] = current_bits
         explicit_total = _as_int(raw.get("total_bits"))
         if segments:
             entry["segments"].extend(segments)
@@ -621,12 +669,19 @@ def _group_profile_fields(raw_fields: Any) -> list[dict[str, Any]]:
             entry["segments"].append((0, len(current_bits)))
             entry["parts"].append((0, current_bits))
 
+    order = sorted(
+        grouped,
+        key=lambda fid: (
+            min((segment[0] for segment in grouped[fid]["segments"]), default=0),
+            first_seen[fid],
+        ),
+    )
     fields: list[dict[str, Any]] = []
     for field_id in order:
         entry = grouped[field_id]
-        segments = entry["segments"]
+        segments = sorted(entry["segments"], key=lambda segment: segment[0])
         parts = sorted(entry["parts"], key=lambda part: part[0])
-        bits = "".join(part[1] for part in parts)
+        bits = "".join(part[1] for part in parts) or entry["declared_bits"]
         total_bits = sum(length for _start, length in segments) or len(bits)
         fields.append(
             {
@@ -761,14 +816,16 @@ def inspect_detector_profile(profile_path: str | Path) -> dict[str, Any]:
 
     factory = _detector_profile_model()
     if factory is not None:
-        for loader_name in ("from_jsonc_file", "from_jsonc", "load"):
-            loader = getattr(factory, loader_name, None)
-            if not callable(loader):
-                continue
-            try:
-                profile = loader(path)
-            except Exception:
-                continue
+        # Only a missing model (``ImportError``) may fall back to the local parser.  A
+        # ``ValueError`` / ``FileNotFoundError`` / ``OSError`` raised by the model is the
+        # authoritative answer and must propagate unchanged.
+        loader = getattr(factory, "from_jsonc_file", None)
+        profile = loader(path) if callable(loader) else None
+        if profile is None:
+            text_loader = getattr(factory, "from_jsonc_text", None)
+            if callable(text_loader):
+                profile = text_loader(text)
+        if profile is not None:
             summary = _summary_from_profile_object(profile)
             if summary is not None:
                 return {"ok": True, "profile_path": str(path), **summary}
@@ -784,6 +841,10 @@ def inspect_detector_profile(profile_path: str | Path) -> dict[str, Any]:
     detector: dict[str, Any] = dict(detector_node) if isinstance(detector_node, dict) else {}
     config_node = document.get("config_data")
     config: dict[str, Any] = dict(config_node) if isinstance(config_node, dict) else document
+    if isinstance(config_node, dict):
+        raw_fields = config.get("fields")
+        if not isinstance(raw_fields, (list, tuple)) or not raw_fields:
+            raise ValueError("config_data.fields 必须是非空数组")
     integration_node = document.get("integration_time_config")
     integration: dict[str, Any] = (
         dict(integration_node) if isinstance(integration_node, dict) else {}
@@ -802,7 +863,12 @@ def inspect_detector_profile(profile_path: str | Path) -> dict[str, Any]:
                 return [str(item).strip() for item in value if str(item).strip()]
         return []
 
-    fields = _group_profile_fields(config.get("fields"))
+    byte_length_hint = _as_int(config.get("byte_length", config.get("payload_bytes")))
+    fields = _group_profile_fields(config.get("fields"), byte_length=byte_length_hint)
+    command = _normalize_command(config.get("command", config.get("cmd_hex", "0x52")))
+    if command != "0x52":
+        # The only configuration blob command; same strictness as DetectorConfigProfile.
+        raise ValueError(f"config_data.command 必须是 0x52（配置块命令），当前 {command}")
     summary = _finish_profile_summary(
         detector_id=_first_text(
             detector.get("id"), document.get("detector_id"), document.get("detector")
@@ -830,8 +896,8 @@ def inspect_detector_profile(profile_path: str | Path) -> dict[str, Any]:
             integration.get("blank_fields"),
             config.get("blank_field_ids"),
         ),
-        command=config.get("command", config.get("cmd_hex", "0x52")),
-        byte_length=_as_int(config.get("byte_length", config.get("payload_bytes"))),
+        command=command,
+        byte_length=byte_length_hint,
         fields=fields,
     )
     return {"ok": True, "profile_path": str(path), **summary}

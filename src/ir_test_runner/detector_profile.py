@@ -386,7 +386,10 @@ class DetectorConfigProfile:
         self.byte_length = byte_length
         self.undefined_bit_value = undefined_bit_value
         self.fields: list[ConfigFieldSegment] = list(fields)
-        self.config_data = bytearray(config_data)
+        self._config_data = bytearray(config_data)
+        self._field_groups: dict[str, list[ConfigFieldSegment]] = {}
+        self._field_groups_ci: dict[str, list[str]] = {}
+        self._reindex()
 
     # -- constructors -------------------------------------------------------
     @classmethod
@@ -542,18 +545,42 @@ class DetectorConfigProfile:
         bits = self.get_field_bits(field_id)
         return int(bits[::-1], 2) if bits else 0
 
+    @property
+    def config_data(self) -> bytearray:
+        """Live shadow ``0x52`` blob (LSB0 bit order); mutate through the profile methods."""
+        return self._config_data
+
     def config_bytes(self) -> bytes:
-        return bytes(self.config_data)
+        return bytes(self._config_data)
 
     def config_data_hex(self) -> str:
-        return " ".join(f"{byte:02X}" for byte in self.config_data)
+        return " ".join(f"{byte:02X}" for byte in self._config_data)
 
     def command_frame(self) -> tuple[int, bytes]:
         """The commit frame for the current shadow blob: ``(0x52, config_bytes)``."""
-        return self.command, bytes(self.config_data)
+        return self.command, bytes(self._config_data)
 
     def clone(self) -> "DetectorConfigProfile":
-        return copy.deepcopy(self)
+        clone = copy.deepcopy(self)
+        clone._reindex()
+        return clone
+
+    def adopt_bytes(self, payload: bytes | bytearray) -> None:
+        """Adopt a raw ``0x52`` payload as the shadow blob and resync every field value.
+
+        Needed after an R&D escape-hatch raw ``0x52`` write: without it the profile would
+        keep the pre-write blob and the next ``set_field`` would silently roll the bits it
+        does not own back to stale values.
+        """
+        if not isinstance(payload, (bytes, bytearray)):
+            raise ValueError("payload must be bytes or a bytearray")
+        if len(payload) != self.byte_length:
+            raise ValueError(
+                f"payload must be exactly {self.byte_length} bytes, got {len(payload)}")
+        self._config_data = bytearray(payload)
+        self.fields = [replace(segment, value=_segment_bits(self._config_data, segment))
+                       for segment in self.fields]
+        self._reindex()
 
     def adopt(self, other: "DetectorConfigProfile") -> None:
         """Copy another compatible profile's shadow state into this one (commit/rollback).
@@ -565,7 +592,7 @@ class DetectorConfigProfile:
             raise ValueError("adopt expects a DetectorConfigProfile")
         if other.byte_length != self.byte_length or other.command != self.command:
             raise ValueError("cannot adopt a profile with a different configuration blob shape")
-        self._commit(other.config_data, other.fields)
+        self._commit(other.config_bytes(), other.fields)
 
     # -- mutation ------------------------------------------------------------
     def set_field(self, field_id: str, value: str | int | bool) -> tuple[int, bytes]:
@@ -577,14 +604,15 @@ class DetectorConfigProfile:
         never modified.  Returns ``(command_byte, config_bytes)``; on any validation
         error nothing changes.
         """
-        segments = self._segments_of(field_id)
+        resolved_id = self._resolve_field_id(field_id)
+        segments = self._field_groups[resolved_id]
         width = sum(segment.bit_length for segment in segments)
-        bits = _bits_from_value(value, width, f"field {field_id}")
-        candidate = bytearray(self.config_data)
+        bits = _bits_from_value(value, width, f"field {resolved_id}")
+        candidate = bytearray(self._config_data)
         updated = list(self.fields)
         cursor = 0
         for position, segment in enumerate(updated):
-            if segment.id != field_id:
+            if segment.id != resolved_id:
                 continue
             slice_bits = []
             for offset in range(segment.bit_length):
@@ -599,7 +627,7 @@ class DetectorConfigProfile:
                     candidate[absolute // 8] &= ~mask
             updated[position] = replace(segment, value="".join(slice_bits))
         self._commit(candidate, updated)
-        return self.command, bytes(self.config_data)
+        return self.command, bytes(self._config_data)
 
     def set_integration_timing(
         self,
@@ -642,12 +670,14 @@ class DetectorConfigProfile:
                 f"integration time {integration_us} us exceeds the frame period in clock cycles "
                 f"({integration_cycles} > {frame_cycles})")
         blank_cycles = frame_cycles - integration_cycles
-        candidate = bytearray(self.config_data)
+        integration_ids = tuple(self._resolve_field_id(item) for item in self.integration_field_ids)
+        blank_ids = tuple(self._resolve_field_id(item) for item in self.blank_field_ids)
+        candidate = bytearray(self._config_data)
         updated = list(self.fields)
-        _write_unsigned(candidate, updated, self.integration_field_ids, integration_cycles, "integration")
-        _write_unsigned(candidate, updated, self.blank_field_ids, blank_cycles, "blank")
+        _write_unsigned(candidate, updated, integration_ids, integration_cycles, "integration")
+        _write_unsigned(candidate, updated, blank_ids, blank_cycles, "blank")
         self._commit(candidate, updated)
-        return _MODE_FIELDS, ((self.command, bytes(self.config_data)),)
+        return _MODE_FIELDS, ((self.command, bytes(self._config_data)),)
 
     # -- pure frame builders -------------------------------------------------
     @staticmethod
@@ -716,20 +746,41 @@ class DetectorConfigProfile:
         return ((command, payload),)
 
     # -- internals -----------------------------------------------------------
-    def _segments_of(self, field_id: str) -> list[ConfigFieldSegment]:
+    def _reindex(self) -> None:
+        """Rebuild the exact / case-insensitive ``field id -> segments`` indexes."""
+        groups: dict[str, list[ConfigFieldSegment]] = {}
+        for segment in self.fields:
+            groups.setdefault(segment.id, []).append(segment)
+        folded: dict[str, list[str]] = {}
+        for field_id in groups:
+            folded.setdefault(field_id.casefold(), []).append(field_id)
+        self._field_groups = groups
+        self._field_groups_ci = folded
+
+    def _resolve_field_id(self, field_id: str) -> str:
+        """Exact id first, then a **unique** case-insensitive match (``"itr"`` -> ``"ITR"``)."""
         if not isinstance(field_id, str) or not field_id.strip():
             raise ValueError("field id must be a non-empty string")
         wanted = field_id.strip()
-        segments = [segment for segment in self.fields if segment.id == wanted]
-        if not segments:
-            raise ValueError(f"unknown configuration field: {wanted}")
-        return segments
+        if wanted in self._field_groups:
+            return wanted
+        candidates = self._field_groups_ci.get(wanted.casefold(), [])
+        if len(candidates) == 1:
+            return candidates[0]
+        if len(candidates) > 1:
+            raise ValueError(
+                f"ambiguous configuration field {wanted!r}: matches {sorted(candidates)}")
+        raise ValueError(f"unknown configuration field: {wanted}")
+
+    def _segments_of(self, field_id: str) -> list[ConfigFieldSegment]:
+        return self._field_groups[self._resolve_field_id(field_id)]
 
     def _commit(self, config_data: bytearray, fields: Sequence[ConfigFieldSegment]) -> None:
         if len(config_data) != self.byte_length:
             raise ValueError("configuration blob length changed")
-        self.config_data[:] = config_data
+        self._config_data[:] = config_data
         self.fields = list(fields)
+        self._reindex()
 
     def __repr__(self) -> str:  # pragma: no cover - diagnostics only
         return (f"DetectorConfigProfile(model={self.detector_id!r}, "
@@ -885,6 +936,15 @@ def _timing_frames(encoding: Mapping[str, Any], integration_us: int, blank_us: i
     return (
         (int(timing["integration_command"]), integration_us.to_bytes(width, "little")),
         (int(timing["empty_command"]), blank_us.to_bytes(width, "little")),
+    )
+
+
+def _segment_bits(config_data: bytearray, segment: ConfigFieldSegment) -> str:
+    """Read one segment's ``char[0] -> start_bit`` bits back out of a shadow blob."""
+    return "".join(
+        "1" if config_data[(segment.start_bit + offset) // 8]
+        & (1 << ((segment.start_bit + offset) % 8)) else "0"
+        for offset in range(segment.bit_length)
     )
 
 

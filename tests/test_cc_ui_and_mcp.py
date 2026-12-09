@@ -58,6 +58,10 @@ def _commit_project(
     kind: str = "number_input",
     props: dict | None = None,
     bind: dict | None = None,
+    param_name: str = "integration_us",
+    extra_page: bool = False,
+    project_id: str = "proj_cc_ui",
+    name: str = "CC UI 测试工程",
 ) -> ProjectSpec:
     """Minimal project with one input widget bound to ``flow_apply`` + a runtime param."""
     widget_props: dict = {"min_val": 0, "max_val": 20000, "step": 100, "value": 5000}
@@ -73,7 +77,11 @@ def _commit_project(
         w=240,
         h=36,
         props=widget_props,
-        bind=dict(bind) if bind is not None else {"param_id": "prm_integration", "flow_id": "flow_apply"},
+        bind=(
+            dict(bind)
+            if bind is not None
+            else {"param_id": "prm_integration", "flow_id": "flow_apply"}
+        ),
     )
     flow = FlowSpec(
         id="flow_apply",
@@ -82,18 +90,27 @@ def _commit_project(
             FlowNodeSpec(id="n_wait", module_id="flow.countdown", name="等待", params={"duration_ms": 1})
         ],
     )
+    pages = [PageSpec(id="page_cc", title="CC 控制", widgets=[widget])]
+    if extra_page:
+        pages.append(PageSpec(id="page_other", title="其他页", widgets=[]))
     return ProjectSpec(
-        project_id="proj_cc_ui",
-        name="CC UI 测试工程",
-        pages=[PageSpec(id="page_cc", title="CC 控制", widgets=[widget])],
+        project_id=project_id,
+        name=name,
+        pages=pages,
         flows=[flow],
-        parameters=[ParamSpec(id="prm_integration", name="integration_us", type="int", default=5000)],
+        parameters=[ParamSpec(id="prm_integration", name=param_name, type="int", default=5000)],
     )
 
 
-def _window(project: ProjectSpec) -> WsRunnerWindow:
+def _window(project: ProjectSpec, *, show: bool = True) -> WsRunnerWindow:
     _app()
-    return WsRunnerWindow(project, simulation=True)
+    window = WsRunnerWindow(project, simulation=True)
+    if show:
+        # The commit guard rejects an invisible page, exactly like a hidden tab.  A shown
+        # offscreen window makes the widgets `isVisible()` like on a real desktop.
+        window.show()
+        QApplication.processEvents()
+    return window
 
 
 def _record(window: WsRunnerWindow):
@@ -146,15 +163,18 @@ def test_on_commit_true_dispatches_only_on_editing_finished() -> None:
         assert calls == []
         assert window.session.runtime_vars["integration_us"] == 6500
 
-        # Programmatic re-render from a live snapshot also never dispatches.
+        # Programmatic re-render from a live snapshot also never dispatches *and* marks
+        # the widget clean, so a later focus loss can not commit the stale typed value.
         window._apply_values({"integration_us": 7200})
         assert spin.value() == 7200
-        assert calls == []
+        spin.editingFinished.emit()
+        assert calls == [], "a snapshot re-render must never arm a commit"
 
-        # Enter / focus loss is the operator commit.
+        # A real operator edit followed by Enter / focus loss is the operator commit.
+        spin.setValue(7300)
         spin.editingFinished.emit()
         assert calls == [("flow_apply", "积分时间")]
-        assert window.session.runtime_vars["integration_us"] == 7200
+        assert window.session.runtime_vars["integration_us"] == 7300
         assert window.presenter.queue_snapshot() == []
     finally:
         window.close()
@@ -217,6 +237,92 @@ def test_on_commit_true_without_bound_flow_never_dispatches() -> None:
     finally:
         window.close()
         QApplication.processEvents()
+
+
+# ---------------------------------------------- 6.2astra P1-2 regression probes
+def test_focus_loss_after_project_switch_never_dispatches_a_stale_value() -> None:
+    """Probe 1: A is focused + re-rendered, then A -> B; B must see **0** dispatches."""
+    project_a = _commit_project(True, param_name="gain", project_id="proj_a", name="工程 A")
+    project_b = _commit_project(True, param_name="gain", project_id="proj_b", name="工程 B")
+    window = _window(project_a)
+    try:
+        calls = _spy_dispatches(window)
+        spin = _record(window).widget
+        spin.setFocus()
+        QApplication.processEvents()
+        assert spin.hasFocus() is True
+
+        # A live snapshot lands in the focused box *before* the project is swapped.
+        window._apply_values({"gain": 42})
+        assert spin.value() == 42
+
+        assert window.set_project(project_b) is True
+        QApplication.processEvents()
+
+        assert calls == [], "the stale A value must never dispatch on project B"
+        assert window.is_running is False
+        assert window.presenter.queue_snapshot() == []
+        assert window.project is project_b
+
+        # B's own widget still commits normally (the guard is not over-blocking).
+        b_spin = _record(window).widget
+        b_spin.setValue(1234)
+        b_spin.editingFinished.emit()
+        assert calls == [("flow_apply", "积分时间")]
+    finally:
+        window.close()
+        QApplication.processEvents()
+
+
+def test_enter_commit_is_not_double_fired_by_tab_switch_or_blur() -> None:
+    """Probe 2: Enter dispatches once; the following tab-switch/blur must not re-fire."""
+    window = _window(_commit_project(True, extra_page=True))
+    try:
+        calls = _spy_dispatches(window)
+        spin = _record(window).widget
+        spin.setFocus()
+        QApplication.processEvents()
+
+        spin.setValue(6800)
+        spin.editingFinished.emit()  # Enter
+        assert calls == [("flow_apply", "积分时间")]
+
+        # Tab switch hides page 0; its focus loss must not dispatch again.
+        window.tab_widget.set_current_index(1)
+        QApplication.processEvents()
+        spin.editingFinished.emit()
+        assert len(calls) == 1
+        assert spin.isVisible() is False
+
+        # Back on page 0 a plain blur without a new edit also stays silent.
+        window.tab_widget.set_current_index(0)
+        QApplication.processEvents()
+        assert spin.isVisible() is True
+        spin.editingFinished.emit()
+        assert len(calls) == 1
+    finally:
+        window.close()
+        QApplication.processEvents()
+
+
+def test_uncommitted_edit_is_dropped_on_window_close() -> None:
+    """Probe 3: typing without Enter, then closing the window, dispatches **0** times."""
+    window = _window(_commit_project(True))
+    calls = _spy_dispatches(window)
+    spin = _record(window).widget
+    spin.setFocus()
+    QApplication.processEvents()
+    spin.setValue(6900)
+    assert getattr(spin, "_commit_dirty", False) is True
+    assert calls == []
+
+    window.close()
+    QApplication.processEvents()
+
+    assert calls == [], "window close must never dispatch a pending edit"
+    # Teardown made the old widget inert: even an explicit emit is swallowed.
+    spin.editingFinished.emit()
+    assert calls == []
 
 
 # ------------------------------------------------------------------ designer side
@@ -296,12 +402,12 @@ HMS10_PROFILE = """/* HMS10 探测器配置：积分时间由 TINT_LOW / TINT_HI
   "detector": {
     "id": "HMS10",
     "name": "HMS10 短波红外探测器",
-    "revision": 3,
+    "revision": "3",
   },
   "integration_time_config": {
     "mode": "fields",
     "integration_field_ids": ["TINT_LOW", "TINT_HIGH"],
-    "blank_field_ids": [],
+    "blank_field_ids": ["FORCE0"],
   },
   "config_data": {
     "command": "0x52",
@@ -311,6 +417,7 @@ HMS10_PROFILE = """/* HMS10 探测器配置：积分时间由 TINT_LOW / TINT_HI
       { "id": "TINT_LOW", "name": "积分时间低位", "start_bit": 2, "bit_length": 2, "value": "11" },
       { "id": "TINT_HIGH", "name": "积分时间高位", "start_bit": 4, "bit_length": 2, "value": "10" },
       { "id": "TINT_LOW", "name": "积分时间低位", "start_bit": 6, "bit_length": 2, "value": "01" },
+      { "id": "FORCE0", "name": "强制 0 填充位", "start_bit": 8, "bit_length": 2, "value": "00" },
     ],
   },
 }
@@ -369,10 +476,15 @@ def test_inspect_detector_profile_reads_split_tint_fields(tmp_path: Path) -> Non
     assert result["revision"] == "3"
     assert result["integration_mode"] == "fields"
     assert result["integration_field_ids"] == ["TINT_LOW", "TINT_HIGH"]
-    assert result["blank_field_ids"] == []
+    assert result["blank_field_ids"] == ["FORCE0"]
     assert result["command"] == "0x52"
     assert result["byte_length"] == 2
-    assert [field["id"] for field in result["fields"]] == ["ITR", "TINT_LOW", "TINT_HIGH"]
+    assert [field["id"] for field in result["fields"]] == [
+        "ITR",
+        "TINT_LOW",
+        "TINT_HIGH",
+        "FORCE0",
+    ]
     by_id = {field["id"]: field for field in result["fields"]}
     # TINT_LOW is one logical field split across bits [2,4) and [6,8).
     assert by_id["TINT_LOW"]["total_bits"] == 4
@@ -384,6 +496,7 @@ def test_inspect_detector_profile_reads_split_tint_fields(tmp_path: Path) -> Non
     assert by_id["TINT_HIGH"]["current_int"] == 1
     assert by_id["ITR"]["current_bits"] == "01"
     assert by_id["ITR"]["current_int"] == 2
+    assert by_id["FORCE0"]["current_bits"] == "00"
 
 
 def test_inspect_detector_profile_fallback_matches_the_profile_model(
@@ -410,6 +523,77 @@ def test_inspect_detector_profile_rejects_missing_and_malformed_profiles(
     broken = _write_profile(tmp_path, "broken.jsonc", "{ not json ")
     with pytest.raises(ValueError):
         inspect_detector_profile(broken)
+
+
+#: 6.2astra probe: two fields claiming the same bit range must be rejected.
+OVERLAP_PROFILE = """\
+{
+  "schema_version": 1,
+  "detector": { "id": "OVERLAP", "name": "重叠位域探测器" },
+  "integration_time_config": { "mode": "default" },
+  "config_data": {
+    "command": "0x52",
+    "byte_length": 1,
+    "fields": [
+      { "id": "FIELD_A", "start_bit": 0, "bit_length": 2, "value": "01" },
+      { "id": "FIELD_B", "start_bit": 1, "bit_length": 2, "value": "01" },
+    ],
+  },
+}
+"""
+
+#: 6.2astra probe: segments listed 6 -> 0 must come back sorted 0 -> 6.
+OUT_OF_ORDER_PROFILE = """\
+{
+  "schema_version": 1,
+  "detector": { "id": "ORDERED", "name": "乱序位域探测器" },
+  "integration_time_config": { "mode": "default" },
+  "config_data": {
+    "command": "0x52",
+    "byte_length": 1,
+    "fields": [
+      { "id": "TINT", "start_bit": 6, "bit_length": 2, "value": "01" },
+      { "id": "TINT", "start_bit": 0, "bit_length": 2, "value": "10" },
+    ],
+  },
+}
+"""
+
+
+def test_inspect_detector_profile_rejects_overlapping_bitfields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Probe 4: overlapping 0x52 fields raise ``ValueError`` (model *and* fallback)."""
+    path = _write_profile(tmp_path, "overlap.jsonc", OVERLAP_PROFILE)
+    with pytest.raises(ValueError):
+        inspect_detector_profile(path)
+    wrapped = ws_mcp_server.inspect_detector_profile(str(path))
+    assert wrapped["ok"] is False
+    assert "重叠" in wrapped["error"] or "overlap" in wrapped["error"].lower()
+
+    # The ImportError-only fallback must be just as strict, never launder the error away.
+    monkeypatch.setattr(project_tools, "_detector_profile_model", lambda: None)
+    with pytest.raises(ValueError):
+        project_tools.inspect_detector_profile(path)
+
+
+def test_inspect_detector_profile_sorts_out_of_order_segments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Probe 5: ``6 -> 0`` segments come back ``[[0, 2], [6, 2]]`` with the model's int."""
+    path = _write_profile(tmp_path, "out-of-order.jsonc", OUT_OF_ORDER_PROFILE)
+    result = inspect_detector_profile(path)
+    field = next(item for item in result["fields"] if item["id"] == "TINT")
+    assert field["segments"] == [[0, 2], [6, 2]]
+    assert field["total_bits"] == 4
+    assert field["current_bits"] == "1001"
+    # bit k of the field = bits[k] (LSB-first): "1001" == 9, identical to the model.
+    assert field["current_int"] == int("1001"[::-1], 2) == 9
+
+    # The fallback parser must sort and value the same document identically.
+    monkeypatch.setattr(project_tools, "_detector_profile_model", lambda: None)
+    fallback = project_tools.inspect_detector_profile(path)
+    assert fallback == result
 
 
 def test_mcp_tool_wrapper_returns_the_same_summary_and_never_raises(tmp_path: Path) -> None:
@@ -491,7 +675,7 @@ def test_full_bench_tab2_wires_the_integration_and_itr_commands() -> None:
     }
     itr = flows["flow_set_itr_field"]["nodes"][0]
     assert itr["module_id"] == "detector.set_config_field"
-    assert itr["params"] == {"field_id": "ITR", "value": "${itr_mode}"}
+    assert itr["params"] == {"field_id": "itr", "value": "${itr_mode}"}
     parameters = {param["name"]: param for param in project["parameters"]}
     assert parameters["itr_mode"]["default"] == "0"
     assert parameters["itr_mode"]["type"] == "str"

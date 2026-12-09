@@ -130,8 +130,15 @@ def _sim_session() -> DirectHardwareSession:
     return session
 
 
-def _write_station(root: Path, *, power: bool = False) -> Path:
-    """Workbench station profile with a detector block pointing at a JSONC profile."""
+def _write_station(
+    root: Path, *, power: bool = True, detector_power: bool = False
+) -> Path:
+    """Station profile with a detector block pointing at a JSONC profile.
+
+    ``power`` writes the detector supply where real Workbench / Stage 5 stations keep it:
+    **root** ``power.detector``. ``detector_power`` additionally writes an explicit
+    ``detector.power`` override (which must win over the root section).
+    """
     (root / "config").mkdir(parents=True, exist_ok=True)
     (root / "config" / "tc002a.profile.jsonc").write_text(
         '{"model": "tc002a", /* comment */ "itr": 0}', encoding="utf-8"
@@ -147,10 +154,25 @@ def _write_station(root: Path, *, power: bool = False) -> Path:
             "kind": "tc002a",
             "profile": "config/tc002a.profile.jsonc",
             "boot_wait_ms": 0,
+            "serial_settle_ms": 0,
         },
     }
     if power:
-        document["detector"]["power"] = {"channel": 1, "voltage_v": 5.0}
+        document["power"] = {
+            "detector": {
+                "kind": "it6332a",
+                "device_id": "det_main",
+                "channel": 1,
+                "voltage_v": 5.0,
+                "current_limit_a": 0.8,
+            }
+        }
+    if detector_power:
+        document["detector"]["power"] = {
+            "kind": "it6332a",
+            "device_id": "det_main",
+            "channel": 2,
+        }
     path = root / "station.local.json"
     path.write_text(json.dumps(document, ensure_ascii=False, indent=2), encoding="utf-8")
     return path
@@ -649,7 +671,6 @@ def test_hardware_cc_nodes_delegate_to_detector_driver(
     args, init_kwargs = driver.find("init_detector")
     detector_cfg, station_dir = args
     assert detector_cfg["kind"] == "tc002a"
-    assert detector_cfg["power"] == {"channel": 1, "voltage_v": 5.0}
     assert Path(station_dir) == tmp_path
     assert init_kwargs["integration_us"] == 4000
     assert init_kwargs["frame_hz"] == 60
@@ -668,6 +689,9 @@ def test_hardware_cc_nodes_delegate_to_detector_driver(
         assert {key: kwargs[key] for key in expected} == expected, name
         assert kwargs["profile"] is profile, name
         assert str(kwargs["sdk_dll_path"]).endswith("IR_station.dll"), name
+        # P1-1: the root ``power.detector`` binding travels with the detector block.
+        assert args[0]["power"]["channel"] == 1, name
+        assert args[0]["power"]["kind"] == "it6332a", name
 
     args, kwargs = driver.find("set_config_field")
     assert args[2:] == ("GAIN", "2")
@@ -829,17 +853,38 @@ REAL_PROFILE_JSONC = """
 """
 
 
-def _write_real_profile_station(root: Path) -> Path:
+def _write_real_profile_station(root: Path, *, power: bool = True) -> Path:
+    """Stage 5 shaped station: detector block + root ``power.detector`` supply binding."""
     (root / "config").mkdir(parents=True, exist_ok=True)
     (root / "config" / "tc002a.profile.jsonc").write_text(
         REAL_PROFILE_JSONC, encoding="utf-8"
     )
-    document = {
+    (root / "sdk").mkdir(parents=True, exist_ok=True)
+    (root / "sdk" / "IR_station.dll").write_bytes(b"\x00")
+    document: dict[str, Any] = {
         "station_id": "cc002a-real-profile",
+        "sdk_prefix": "sdk",
         "devices": {},
         "roles": {},
-        "detector": {"kind": "tc002a", "profile": "config/tc002a.profile.jsonc"},
+        "detector": {
+            "kind": "tc002a",
+            "profile": "config/tc002a.profile.jsonc",
+            "connection": {"port": "COM_TEST", "baudrate": 921600},
+            "boot_wait_ms": 0,
+            "serial_settle_ms": 0,
+        },
     }
+    if power:
+        # Real Workbench / Stage 5 layout: the detector supply sits at root ``power``.
+        document["power"] = {
+            "detector": {
+                "kind": "it6332a",
+                "device_id": "det_main",
+                "channel": 1,
+                "voltage_v": 5.0,
+                "current_limit_a": 0.8,
+            }
+        }
     path = root / "station.local.json"
     path.write_text(json.dumps(document, ensure_ascii=False, indent=2), encoding="utf-8")
     return path
@@ -974,3 +1019,521 @@ def test_adapted_kwargs_match_the_shipped_detector_driver_signatures() -> None:
         assert set(picked) == expected, action
         assert picked["profile"] is profile, action
         assert picked["station_dir"] == "C:/station", action
+
+
+# ---------------------------------------------- P1-1: supply interlock (Stage 5 layout)
+
+
+class _RecordingPowerDriver:
+    """``PowerDriver`` stub: records the device config the interlock asked it to read."""
+
+    reads: list[tuple[dict[str, Any], int]] = []
+    output_enabled = False
+
+    def __init__(self, sdk_dll_path: Any = None, abi: Any = None) -> None:
+        self.sdk_dll_path = sdk_dll_path
+        self.abi = abi
+
+    def read(self, device_cfg: dict[str, Any], channel: int) -> dict[str, Any]:
+        type(self).reads.append((dict(device_cfg), channel))
+        enabled = type(self).output_enabled
+        return {
+            "output_enabled": enabled,
+            "voltage_v": 5.0 if enabled else 0.0,
+            "current_a": 0.4 if enabled else 0.0,
+        }
+
+
+class _CountingDetectorSession:
+    """Detector serial session stub: counts how often the port was opened."""
+
+    opens: int = 0
+
+    def __init__(self) -> None:
+        self.writes = 0
+
+    def open(self) -> None:
+        type(self).opens += 1
+
+    def close(self) -> None:
+        pass
+
+    def _write(self, operation: str, frames: Any) -> tuple[Any, ...]:
+        self.writes += 1
+        return (object(),)
+
+
+#: The five CC nodes exercised against the shipped ``DetectorDriver`` wiring.
+CC_NODE_PARAMS: tuple[tuple[str, dict[str, Any]], ...] = (
+    ("detector.set_integration_time", {"integration_us": 2000, "frame_hz": 50}),
+    ("detector.set_gpol", {"voltage_v": 3.3}),
+    ("detector.set_timing", {"clock_mhz": 10, "phase_ns": 0, "sample_code": 0}),
+    ("detector.set_config_field", {"field_id": "ITR", "value": "1"}),
+    ("detector.send_raw_cmd", {"cmd_hex": "0x52", "payload_hex": "0000"}),
+)
+
+
+@pytest.fixture()
+def real_driver_wiring(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """Wire the shipped ``DetectorDriver`` onto a stub SDK / supply / serial session."""
+    from ir_test_runner import hardware_drivers as hd
+
+    _RecordingPowerDriver.reads.clear()
+    _RecordingPowerDriver.output_enabled = False
+    _CountingDetectorSession.opens = 0
+    sdk_calls: list[str] = []
+
+    def _station_sdk(location: Any) -> SimpleNamespace:
+        sdk_calls.append(str(location))
+        return SimpleNamespace(libraries=SimpleNamespace(station=object()))
+
+    monkeypatch.setattr(hd, "_station_sdk", _station_sdk)
+    monkeypatch.setattr(hd, "PowerDriver", _RecordingPowerDriver)
+    monkeypatch.setattr(
+        hd,
+        "_detector_session",
+        lambda sdk, connection, profile, power_ready: _CountingDetectorSession(),
+    )
+    # Use the SHIPPED DetectorDriver: the interlock lives in it, not in a test double.
+    monkeypatch.setattr(direct_hardware, "_driver_module", lambda: hd)
+    return SimpleNamespace(
+        power=_RecordingPowerDriver,
+        session=_CountingDetectorSession,
+        sdk_calls=sdk_calls,
+    )
+
+
+def test_stage5_root_power_detector_interlock_refuses_when_supply_is_off(
+    real_driver_wiring: SimpleNamespace, tmp_path: Path
+) -> None:
+    """P1-1: the supply at root ``power.detector`` must gate every CC write."""
+    station = _write_real_profile_station(tmp_path)
+    document = json.loads(station.read_text(encoding="utf-8"))
+    # Stage 5 layout: the detector supply is NOT nested inside ``detector``.
+    assert "power" not in document["detector"]
+    assert document["power"]["detector"]["channel"] == 1
+
+    session = DirectHardwareSession(station)
+    assert session.has_hardware is True
+    resolved = session._resolved_detector_cfg()
+    assert resolved["power"]["channel"] == 1
+    assert resolved["power"]["kind"] == "it6332a"
+
+    handlers = session.handlers()
+    real_driver_wiring.power.output_enabled = False
+    for module_id, params in CC_NODE_PARAMS:
+        with pytest.raises(RuntimeError) as error:
+            handlers[module_id](RunContext(), params)
+        assert "supply output is not enabled" in str(error.value), module_id
+    # The interlock really read the root ``power.detector`` binding, and no serial
+    # session was ever opened while the supply was off.
+    assert real_driver_wiring.power.reads
+    assert all(channel == 1 for _cfg, channel in real_driver_wiring.power.reads)
+    assert all(cfg["kind"] == "it6332a" for cfg, _channel in real_driver_wiring.power.reads)
+    assert real_driver_wiring.session.opens == 0
+    assert session.detector_shadow_state()["last_cc_cmd"] == ""
+
+
+def test_stage5_root_power_detector_interlock_allows_writes_when_supply_is_on(
+    real_driver_wiring: SimpleNamespace, tmp_path: Path
+) -> None:
+    """Positive control: with the supply ON the same five nodes do reach the driver."""
+    session = DirectHardwareSession(_write_real_profile_station(tmp_path))
+    profile = session.get_detector_profile()
+    assert profile is not None
+    real_driver_wiring.power.output_enabled = True
+
+    handlers = session.handlers()
+    outputs = {
+        module_id: handlers[module_id](RunContext(), params)
+        for module_id, params in CC_NODE_PARAMS
+    }
+    assert all(output["ack_ok"] is True for output in outputs.values())
+    assert real_driver_wiring.session.opens == len(CC_NODE_PARAMS)
+    assert real_driver_wiring.power.reads
+    # The raw ``0x52`` payload became the shadow blob of the persistent profile.
+    assert profile.config_bytes() == bytes(2)
+    assert session.detector_shadow_state()["last_cc_cmd"] == "0x52 0000"
+
+
+def test_missing_detector_power_binding_refuses_before_touching_the_driver(
+    real_driver_wiring: SimpleNamespace, tmp_path: Path
+) -> None:
+    """No supply binding at all: refuse loudly, never load the SDK or open serial."""
+    session = DirectHardwareSession(_write_real_profile_station(tmp_path, power=False))
+    assert session.has_hardware is True
+    assert "power" not in session._resolved_detector_cfg()
+
+    handlers = session.handlers()
+    for module_id, params in CC_NODE_PARAMS:
+        with pytest.raises(RuntimeError) as error:
+            handlers[module_id](RunContext(), params)
+        assert "未配置探测器供电联锁" in str(error.value), module_id
+    assert real_driver_wiring.sdk_calls == []
+    assert real_driver_wiring.session.opens == 0
+    assert real_driver_wiring.power.reads == []
+
+
+def test_explicit_detector_power_override_wins_over_the_root_section(tmp_path: Path) -> None:
+    station = _write_station(tmp_path, power=True, detector_power=True)
+    session = DirectHardwareSession(station)
+    resolved = session._resolved_detector_cfg()
+    # ``detector.power`` (channel 2) is an explicit station-specific override.
+    assert resolved["power"]["channel"] == 2
+
+
+# ------------------------------------- P2-3: ack_ok=False must not advance the shadow
+
+
+class _RejectingDetectorDriver:
+    """Driver stub whose CC methods answer ``ack_ok=False`` (no ACK from the detector)."""
+
+    instances: list["_RejectingDetectorDriver"] = []
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+        _RejectingDetectorDriver.instances.append(self)
+
+    def init_detector(
+        self, detector_cfg: dict[str, Any], station_dir: str, **kwargs: Any
+    ) -> dict[str, Any]:
+        return {"ack_ok": True}
+
+    def set_integration_time(
+        self, detector_cfg: dict[str, Any], station_dir: str, **kwargs: Any
+    ) -> dict[str, Any]:
+        self.calls.append("set_integration_time")
+        return {"ack_ok": False, "writes": 0}
+
+    def set_gpol(
+        self, detector_cfg: dict[str, Any], station_dir: str, **kwargs: Any
+    ) -> dict[str, Any]:
+        self.calls.append("set_gpol")
+        return {"ack_ok": False}
+
+    def set_timing(
+        self, detector_cfg: dict[str, Any], station_dir: str, **kwargs: Any
+    ) -> dict[str, Any]:
+        self.calls.append("set_timing")
+        return {"ack_ok": False}
+
+    def set_config_field(
+        self,
+        detector_cfg: dict[str, Any],
+        station_dir: str,
+        field_id: str,
+        value: Any,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        self.calls.append("set_config_field")
+        return {"ack_ok": False}
+
+    def send_raw_cmd(
+        self,
+        detector_cfg: dict[str, Any],
+        station_dir: str,
+        cmd_hex: Any,
+        payload_hex: Any,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        self.calls.append("send_raw_cmd")
+        return {"ack_ok": False}
+
+
+def test_ack_failure_never_mutates_the_shadow_state_or_profile(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _RejectingDetectorDriver.instances.clear()
+    monkeypatch.setattr(
+        direct_hardware,
+        "_driver_module",
+        lambda: SimpleNamespace(DetectorDriver=_RejectingDetectorDriver),
+    )
+    monkeypatch.setattr(direct_hardware, "_detector_profile_class", lambda: _FakeProfile)
+    session = DirectHardwareSession(_write_station(tmp_path))
+    profile = session.get_detector_profile()
+    assert isinstance(profile, _FakeProfile)
+    pristine = session.detector_shadow_state()
+    before_fields = dict(profile.config_fields)
+
+    handlers = session.handlers()
+    for module_id, params in CC_NODE_PARAMS:
+        with pytest.raises(RuntimeError) as error:
+            handlers[module_id](RunContext(), params)
+        assert "ack_ok=False" in str(error.value), module_id
+
+    driver = _RejectingDetectorDriver.instances[0]
+    assert len(driver.calls) == len(CC_NODE_PARAMS)
+    # Nothing was recorded: no shadow state, no runtime vars, no profile mutation.
+    assert session.detector_shadow_state() == pristine
+    assert profile.config_fields == before_fields
+    assert profile.writes == []
+    assert "last_cc_cmd" not in session.runtime_vars
+    assert "gpol_v" not in session.runtime_vars
+    assert all(module_id not in session.runtime_vars for module_id, _params in CC_NODE_PARAMS)
+
+
+# ------------------------------- P2-3/P1-3: simulation validates against the real profile
+
+#: HMS10-like profile: integration/blank cycles live inside split ``0x52`` bitfields.
+HMS10_JSONC = """
+{
+  "schema_version": 1,
+  "detector": { "id": "HMS10", "name": "HMS10", "revision": "1.0" },
+  "integration_time_config": {
+    "mode": "fields",
+    "integration_field_ids": ["TINT_LOW"],
+    "blank_field_ids": ["TINT_HIGH"]
+  },
+  "config_data": {
+    "command": "0x52",
+    "byte_length": "0x20",
+    "undefined_bit_value": 0,
+    "fields": [
+      { "id": "FORCE0", "name": "FORCE0", "start_bit": 0, "bit_length": 1, "value": "0" },
+      { "id": "GAIN_SEL", "name": "增益模式选择", "start_bit": 3, "bit_length": 1, "value": "1" },
+      { "id": "TINT_HIGH", "name": "空白时间工作周期数", "start_bit": 148, "bit_length": 20,
+        "value": "00000000010001110010" },
+      { "id": "TINT_LOW", "name": "积分时间工作周期数", "start_bit": 171, "bit_length": 18,
+        "value": "000000000000000000" },
+      { "id": "FORCE0", "name": "FORCE0", "start_bit": 189, "bit_length": 1, "value": "0" },
+      { "id": "TINT_LOW", "name": "积分时间工作周期数", "start_bit": 190, "bit_length": 4,
+        "value": "1000" }
+    ]
+  }
+}
+"""
+
+
+def _write_hms10_station(root: Path) -> Path:
+    (root / "config").mkdir(parents=True, exist_ok=True)
+    (root / "config" / "hms10.profile.jsonc").write_text(HMS10_JSONC, encoding="utf-8")
+    document = {
+        "station_id": "hms10-detector",
+        "devices": {},
+        "roles": {},
+        "detector": {"kind": "hms10", "profile": "config/hms10.profile.jsonc"},
+    }
+    path = root / "station.local.json"
+    path.write_text(json.dumps(document, ensure_ascii=False, indent=2), encoding="utf-8")
+    return path
+
+
+def test_simulation_config_field_validates_against_the_loaded_profile(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    pytest.importorskip("ir_test_runner.detector_profile")
+    # No driver module: the nodes take the deterministic shadow path with the real profile.
+    monkeypatch.setattr(direct_hardware, "_driver_module", lambda: None)
+    session = DirectHardwareSession(_write_hms10_station(tmp_path))
+    profile = session.get_detector_profile()
+    assert profile is not None
+    pristine = session.detector_shadow_state()
+
+    with pytest.raises(ValueError) as error:
+        session.handlers()["detector.set_config_field"](
+            RunContext(), {"field_id": "NO_SUCH_FIELD", "value": "1"}
+        )
+    assert "unknown configuration field" in str(error.value)
+    # A refused field never claims an ACK nor touches the shadow state.
+    assert session.detector_shadow_state() == pristine
+
+    with pytest.raises(ValueError):
+        session.handlers()["detector.set_config_field"](
+            RunContext(), {"field_id": "GAIN_SEL", "value": "0b101"}
+        )
+    assert session.detector_shadow_state() == pristine
+
+    # A valid field still works and lands in the profile + session shadow.
+    session.handlers()["detector.set_config_field"](
+        RunContext(), {"field_id": "GAIN_SEL", "value": "0"}
+    )
+    assert profile.get_field_int("GAIN_SEL") == 0
+    assert session.detector_shadow_state()["config_fields"]["GAIN_SEL"] == "0"
+
+
+def test_simulation_integration_time_updates_the_profile_bitmap(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    pytest.importorskip("ir_test_runner.detector_profile")
+    monkeypatch.setattr(direct_hardware, "_driver_module", lambda: None)
+    session = DirectHardwareSession(_write_hms10_station(tmp_path))
+    profile = session.get_detector_profile()
+    assert profile is not None
+    before = profile.config_bytes()
+
+    output = session.handlers()["detector.set_integration_time"](
+        RunContext(), {"integration_us": 2000, "frame_hz": 50, "clock_mhz": 10}
+    )
+    assert output["ack_ok"] is True
+    assert profile.config_bytes() != before
+    # TINT_LOW carries the packed integration cycles: 2000 us * 10 MHz = 20000 cycles.
+    assert profile.get_field_int("TINT_LOW") == 20000
+    assert session.detector_shadow_state()["integration_us"] == 2000
+
+    # Overflow is rejected before the shadow state moves (frame period = 20000 us).
+    snapshot = session.detector_shadow_state()
+    with pytest.raises(ValueError):
+        session.handlers()["detector.set_integration_time"](
+            RunContext(), {"integration_us": 21000, "frame_hz": 50, "clock_mhz": 10}
+        )
+    assert session.detector_shadow_state() == snapshot
+
+
+# -------------------------------------- P1-3: raw 0x52 payload syncs the shadow profile
+
+
+def test_simulated_raw_0x52_payload_syncs_the_profile_and_keeps_its_bits(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    pytest.importorskip("ir_test_runner.detector_profile")
+    monkeypatch.setattr(direct_hardware, "_driver_module", lambda: None)
+    session = DirectHardwareSession(_write_real_profile_station(tmp_path))
+    profile = session.get_detector_profile()
+    assert profile is not None
+    assert profile.byte_length == 2
+    handlers = session.handlers()
+
+    # A 0x52 payload is the configuration blob: a wrong length must be refused.
+    with pytest.raises(ValueError) as error:
+        handlers["detector.send_raw_cmd"](RunContext(), {"cmd_hex": "0x52", "payload_hex": "00"})
+    assert "2 字节" in str(error.value)
+    with pytest.raises(ValueError):
+        handlers["detector.send_raw_cmd"](
+            RunContext(), {"cmd_hex": "0x52", "payload_hex": "000000"}
+        )
+
+    adopted: list[bytes] = []
+    original_adopt = profile.adopt_bytes
+
+    def _spy(payload: bytes | bytearray) -> None:
+        adopted.append(bytes(payload))
+        original_adopt(payload)
+
+    monkeypatch.setattr(profile, "adopt_bytes", _spy, raising=False)
+    output = handlers["detector.send_raw_cmd"](
+        RunContext(), {"cmd_hex": "0x52", "payload_hex": "0FF0"}
+    )
+    assert output["ack_ok"] is True
+    # The shadow blob adopts the raw payload through ``adopt_bytes``...
+    assert adopted == [b"\x0f\xf0"]
+    assert profile.config_bytes() == b"\x0f\xf0"
+    # ...and the session field cache is refreshed from the profile.
+    fields = session.detector_shadow_state()["config_fields"]
+    assert fields["ITR"] == "1"
+    assert fields["UPCOL"] == "1"
+    assert fields["GAIN_SEL"] == "0"
+
+    # The next field write only touches its own bits: the raw payload bits survive.
+    handlers["detector.set_config_field"](RunContext(), {"field_id": "GAIN_SEL", "value": "0b010"})
+    assert profile.config_bytes() == b"\x2f\xf0"
+    assert profile.get_field_int("ITR") == 1
+    assert profile.get_field_int("UPCOL") == 1
+    assert profile.get_field_int("GAIN_SEL") == 0b010
+
+
+def test_non_config_raw_command_never_touches_the_profile(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    pytest.importorskip("ir_test_runner.detector_profile")
+    monkeypatch.setattr(direct_hardware, "_driver_module", lambda: None)
+    session = DirectHardwareSession(_write_real_profile_station(tmp_path))
+    profile = session.get_detector_profile()
+    assert profile is not None
+    before = profile.config_bytes()
+    output = session.handlers()["detector.send_raw_cmd"](
+        RunContext(), {"cmd_hex": "0x50", "payload_hex": "0000"}
+    )
+    assert output["ack_ok"] is True
+    assert profile.config_bytes() == before
+    assert session.detector_shadow_state()["last_cc_cmd"] == "0x50 0000"
+
+
+def test_raw_blob_sync_falls_back_for_profiles_without_adopt_bytes() -> None:
+    """Older/foreign profile models still get their shadow blob resynced (private commit)."""
+    import dataclasses
+
+    @dataclasses.dataclass
+    class _Segment:
+        id: str
+        start_bit: int
+        bit_length: int
+        value: str
+
+    class _LegacyProfile:
+        """Duck-typed profile without ``adopt_bytes`` (only segments + ``_commit``)."""
+
+        command = 0x52
+        byte_length = 2
+
+        def __init__(self) -> None:
+            self.fields = [_Segment("ITR", 0, 1, "0"), _Segment("GAIN_SEL", 4, 3, "101")]
+            self.config_data = bytearray(2)
+
+        def config_bytes(self) -> bytes:
+            return bytes(self.config_data)
+
+        def list_fields(self) -> list[dict[str, Any]]:
+            return [{"field_id": s.id, "current_bits": s.value} for s in self.fields]
+
+        def _commit(self, config_data: bytearray, fields: Any) -> None:
+            self.config_data[:] = config_data
+            self.fields = list(fields)
+
+    session = DirectHardwareSession(None)
+    profile = _LegacyProfile()
+    assert not hasattr(profile, "adopt_bytes")
+    assert profile.config_bytes() == bytes(2)
+
+    session._adopt_detector_config_bytes(profile, bytes.fromhex("0FF0"))
+
+    assert profile.config_bytes() == bytes.fromhex("0FF0")
+    assert [segment.value for segment in profile.fields] == ["1", "000"]
+    assert session.detector_shadow_state()["config_fields"] == {"ITR": "1", "GAIN_SEL": "000"}
+
+
+def test_cc_calls_forward_require_power_interlock_when_the_driver_supports_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """P1-1: the hardening flag is passed to a driver that accepts it (filtered otherwise)."""
+    seen: list[dict[str, Any]] = []
+
+    class _InterlockAwareDriver:
+        def __init__(self) -> None:
+            pass
+
+        def set_gpol(
+            self,
+            detector_cfg: dict[str, Any],
+            station_dir: str,
+            *,
+            voltage_v: float,
+            profile: Any = None,
+            require_power_interlock: bool = False,
+        ) -> dict[str, Any]:
+            seen.append(
+                {
+                    "require_power_interlock": require_power_interlock,
+                    "power": detector_cfg.get("power"),
+                    "voltage_v": voltage_v,
+                    "profile": profile,
+                }
+            )
+            return {"ack_ok": True, "writes": 1}
+
+    monkeypatch.setattr(
+        direct_hardware,
+        "_driver_module",
+        lambda: SimpleNamespace(DetectorDriver=_InterlockAwareDriver),
+    )
+    monkeypatch.setattr(direct_hardware, "_detector_profile_class", lambda: _FakeProfile)
+    session = DirectHardwareSession(_write_station(tmp_path))
+
+    output = session.handlers()["detector.set_gpol"](RunContext(), {"voltage_v": 3.3})
+
+    assert output["ack_ok"] is True
+    assert len(seen) == 1
+    assert seen[0]["require_power_interlock"] is True
+    assert seen[0]["power"]["channel"] == 1
+    assert seen[0]["voltage_v"] == 3.3
+    assert seen[0]["profile"] is session.get_detector_profile()

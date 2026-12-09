@@ -14,6 +14,7 @@ import importlib
 import inspect
 import json
 import math
+from dataclasses import replace
 from pathlib import Path
 import sys
 import threading
@@ -361,6 +362,60 @@ def _profile_field_values(profile: Any) -> dict[str, Any]:
             if isinstance(nested, dict):
                 return {str(key): value for key, value in nested.items()}
     return {}
+
+
+def _profile_command(profile: Any) -> int:
+    """Command byte of the profile's configuration blob (``0x52``), or ``-1``."""
+    command = getattr(profile, "command", None) if profile is not None else None
+    if callable(command):
+        try:
+            command = command()
+        except Exception:
+            return -1
+    try:
+        return int(command)
+    except (TypeError, ValueError):
+        return -1
+
+
+def _profile_byte_length(profile: Any) -> int:
+    """Expected payload length of the profile's configuration blob (``0`` when unknown)."""
+    length = getattr(profile, "byte_length", None) if profile is not None else None
+    if callable(length):
+        try:
+            length = length()
+        except Exception:
+            return 0
+    try:
+        return max(0, int(length))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _sim_set_config_field(profile: Any, field_id: str, value: str) -> None:
+    """Simulation: apply and validate the field on the shadow profile (errors propagate)."""
+    if profile is None:
+        return
+    setter = getattr(profile, "set_field", None)
+    if callable(setter):
+        # Unknown fields / out-of-range values must raise instead of faking an ACK.
+        setter(field_id, value)
+        return
+    _profile_set_field(profile, field_id, value)
+
+
+def _sim_set_integration_timing(
+    profile: Any, integration_us: int, frame_hz: int, clock_mhz: int
+) -> None:
+    """Simulation: pack the timing into the shadow profile's ``0x52`` bitfields."""
+    if profile is None:
+        return
+    setter = getattr(profile, "set_integration_timing", None)
+    if callable(setter):
+        # Overflow / invalid timing must raise here, exactly like the hardware path.
+        setter(integration_us, frame_hz, clock_mhz=clock_mhz)
+        return
+    _profile_apply(profile, {"integration_us": integration_us, "frame_hz": frame_hz})
 
 
 def _profile_set_field(profile: Any, field_id: str, value: str) -> bool:
@@ -2060,38 +2115,66 @@ class DirectHardwareSession:
             return None
         return self._ensure_detector_driver()
 
+    def _resolved_detector_cfg(self) -> dict[str, Any]:
+        """Station ``detector`` block with its supply interlock binding attached.
+
+        Workbench ``station.local.json`` (and the Stage 5 ``station.json`` layout) keeps the
+        detector supply at **root** ``power.detector``, not inside ``detector.power``. A
+        detector block without an explicit ``power`` key therefore inherits that resolved
+        section: handing the driver a ``detector_cfg`` with ``power = None`` would let it
+        fall back to the ACK-only gate and write registers with the supply switched off.
+        An explicit ``detector.power`` always wins (station-specific override).
+        """
+        base = self._station_dir()
+        config = _resolved_section(self._section("detector"), base, _DETECTOR_PATH_KEYS)
+        if not _as_dict(config.get("power")):
+            detector_power = _as_dict(self._section("power").get("detector"))
+            if detector_power:
+                config["power"] = _resolved_section(detector_power, base, _POWER_PATH_KEYS)
+        if self._hardware_dll() is None:
+            config.setdefault("sdk_prefix", self._sdk_prefix())
+        return config
+
     def _detector_cc_send(
         self,
         action: str,
         kwargs: dict[str, Any],
         fallback: dict[str, Any] | None = None,
+        on_sim: Callable[[Any], None] | None = None,
     ) -> tuple[str, list[dict[str, Any]], dict[str, Any]]:
         """Run one CC write and return ``(mode, writes, driver_detail)``.
 
         Hardware: the resolved parameters are handed to ``DetectorDriver.<action>`` together
-        with the session's shadow ``profile`` so a ``0x52`` update persists across nodes.
-        Simulation: nothing is sent and the same parameter list is reported as the write
-        plan, which keeps simulation output deterministic and auditable.
+        with the merged station detector block (supply interlock included) and the session's
+        shadow ``profile`` so a ``0x52`` update persists across nodes. A run whose detector
+        supply binding cannot be resolved is refused **before** the driver is touched.
+        Simulation: nothing is sent; ``on_sim`` may validate/mutate the shadow profile, and
+        the resolved parameter list is reported as the write plan.
         """
         report = dict(fallback if fallback is not None else kwargs)
         driver = self._detector_cc_target()
         if driver is None:
+            if on_sim is not None:
+                on_sim(self.get_detector_profile())
             return "sim", [{"field": name, "value": value} for name, value in report.items()], {}
         method = getattr(driver, action, None)
         if not callable(method):
             raise RuntimeError(f"探测器驱动不支持 {action}，请升级硬件驱动包")
+        detector_cfg = self._resolved_detector_cfg()
+        if not _as_dict(detector_cfg.get("power")):
+            # No detector supply binding: the driver would ACK without any readback gate.
+            raise RuntimeError("未配置探测器供电联锁，拒绝下发探测器寄存器指令")
         base = self._station_dir()
-        section = self._section("detector")
-        config = _resolved_section(section, base, _DETECTOR_PATH_KEYS)
         sdk_dll = self._hardware_dll()
-        if sdk_dll is None:
-            config.setdefault("sdk_prefix", self._sdk_prefix())
         candidates: dict[str, Any] = {
-            "detector_cfg": config,
+            "detector_cfg": detector_cfg,
             "station_dir": str(base) if base else "",
             **kwargs,
             # The session profile is reused so the driver's shadow ``0x52`` blob persists.
             "profile": self.get_detector_profile(),
+            # Forward-compatible hardening: a driver that understands it must never fall
+            # back to the "no supply bound" ACK-only gate.
+            "require_power_interlock": True,
         }
         if sdk_dll is not None:
             candidates["sdk_dll_path"] = str(sdk_dll)
@@ -2127,8 +2210,85 @@ class DirectHardwareSession:
             self.runtime_vars.update(updates)
 
     @staticmethod
-    def _ack_ok(detail: dict[str, Any]) -> bool:
-        return bool(detail.get("ack_ok", True)) if detail else True
+    def _require_ack(action: str, mode: str, detail: dict[str, Any]) -> None:
+        """Refuse to advance the shadow state when the detector did not acknowledge."""
+        if mode != "hardware":
+            return
+        if not detail.get("ack_ok", False):
+            raise RuntimeError(
+                f"探测器 CC 指令 {action} 未收到 ACK（ack_ok=False），影子配置未更新"
+            )
+
+    def _refresh_detector_fields_from_profile(self, profile: Any) -> None:
+        """Mirror the profile's current ``0x52`` field values into the session shadow state."""
+        reader = getattr(profile, "list_fields", None) if profile is not None else None
+        if not callable(reader):
+            return
+        try:
+            entries = reader()
+        except Exception:
+            return
+        if not isinstance(entries, (list, tuple)):
+            return
+        values: dict[str, str] = {}
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            field_id = str(entry.get("field_id") or entry.get("id") or "").strip()
+            if not field_id:
+                continue
+            for key in ("current_int", "current_bits", "value"):
+                if entry.get(key) not in (None, ""):
+                    values[field_id] = str(entry[key])
+                    break
+        if not values:
+            return
+        with self._lock:
+            merged = dict(self._detector_state.get("config_fields") or {})
+            merged.update(values)
+            self._detector_state["config_fields"] = merged
+
+    def _adopt_detector_config_bytes(self, profile: Any, payload: bytes) -> None:
+        """Make the shadow profile match a raw ``0x52`` blob that was just accepted.
+
+        A raw command bypasses the field encoder, so the shadow ``0x52`` bitmap must take
+        the payload as-is — otherwise the next ``set_config_field`` would silently roll the
+        bits it does not own back to the profile's old defaults.
+        """
+        if profile is None or not payload:
+            return
+        current = getattr(profile, "config_bytes", None)
+        try:
+            already = bytes(current()) if callable(current) else None
+        except Exception:
+            already = None
+        if already == bytes(payload):
+            return  # the driver already synced the shadow blob
+        adopter = getattr(profile, "adopt_bytes", None)
+        if callable(adopter):
+            adopter(payload)
+            self._refresh_detector_fields_from_profile(profile)
+            return
+        segments = getattr(profile, "fields", None)
+        commit = getattr(profile, "_commit", None)
+        if callable(commit) and isinstance(segments, list):
+            updated = []
+            for segment in segments:
+                bits = "".join(
+                    "1"
+                    if payload[(segment.start_bit + offset) // 8]
+                    & (1 << ((segment.start_bit + offset) % 8))
+                    else "0"
+                    for offset in range(segment.bit_length)
+                )
+                updated.append(replace(segment, value=bits))
+            commit(bytearray(payload), updated)
+            self._refresh_detector_fields_from_profile(profile)
+            return
+        data = getattr(profile, "config_data", None)
+        if isinstance(data, bytearray) and len(data) == len(payload):
+            data[:] = payload
+            self._refresh_detector_fields_from_profile(profile)
 
     def detector_set_integration_time(
         self, ctx: RunContext, params: dict[str, Any]
@@ -2164,10 +2324,14 @@ class DirectHardwareSession:
                 "clock": clock_mhz,
             },
             fallback=values,
+            on_sim=lambda profile: _sim_set_integration_timing(
+                profile, integration_us, frame_hz, clock_mhz
+            ),
         )
+        self._require_ack("set_integration_time", mode, detail)
         self._remember_detector(values, apply_profile=mode == "sim")
         return {
-            "ack_ok": self._ack_ok(detail),
+            "ack_ok": True,
             "mode": mode,
             **values,
             "writes": writes,
@@ -2184,9 +2348,10 @@ class DirectHardwareSession:
             {"voltage_v": voltage, "voltage": voltage, "gpol_v": voltage},
             fallback={"voltage_v": voltage},
         )
+        self._require_ack("set_gpol", mode, detail)
         self._remember_detector(values, profile_values={"gpol_v": voltage}, apply_profile=mode == "sim")
         return {
-            "ack_ok": self._ack_ok(detail),
+            "ack_ok": True,
             "mode": mode,
             "voltage_v": voltage,
             "writes": writes,
@@ -2209,9 +2374,10 @@ class DirectHardwareSession:
             {**values, "clock": clock_mhz, "phase": phase_ns, "sample": sample_code},
             fallback=values,
         )
+        self._require_ack("set_timing", mode, detail)
         self._remember_detector(values, apply_profile=mode == "sim")
         return {
-            "ack_ok": self._ack_ok(detail),
+            "ack_ok": True,
             "mode": mode,
             **values,
             "writes": writes,
@@ -2234,16 +2400,16 @@ class DirectHardwareSession:
                 "field": field_id,
             },
             fallback={"field_id": field_id, "value": value},
+            on_sim=lambda profile: _sim_set_config_field(profile, field_id, value),
         )
-        if mode == "sim":
-            _profile_set_field(self.get_detector_profile(), field_id, value)
+        self._require_ack("set_config_field", mode, detail)
         self._remember_detector(
             {"last_config_field": field_id},
             fields={field_id: value},
             apply_profile=False,
         )
         return {
-            "ack_ok": self._ack_ok(detail),
+            "ack_ok": True,
             "mode": mode,
             "field_id": field_id,
             "value": value,
@@ -2251,11 +2417,24 @@ class DirectHardwareSession:
         }
 
     def detector_send_raw_cmd(self, ctx: RunContext, params: dict[str, Any]) -> dict[str, Any]:
-        """Send one raw CC command byte plus payload (validated hex, ACK awaited)."""
+        """Send one raw CC command byte plus payload (validated hex, ACK awaited).
+
+        A raw ``0x52`` payload *is* the configuration blob: its length is checked against the
+        profile, and after the ACK the shadow profile adopts those bytes so later
+        ``set_config_field`` writes keep the raw bits they do not own.
+        """
         command = _hex_int(params.get("cmd_hex"), "CC 命令码")
         payload = _hex_bytes(params.get("payload_hex"), "CC 负载")
         command_text = f"0x{command:02X}"
         payload_text = payload.hex().upper()
+        profile = self.get_detector_profile()
+        config_blob = bool(profile is not None and command == _profile_command(profile))
+        if config_blob:
+            expected = _profile_byte_length(profile)
+            if expected and len(payload) != expected:
+                raise ValueError(
+                    f"0x52 配置负载必须为 {expected} 字节（当前 {len(payload)} 字节）: {payload_text}"
+                )
         mode, writes, detail = self._detector_cc_send(
             "send_raw_cmd",
             {
@@ -2267,10 +2446,14 @@ class DirectHardwareSession:
             },
             fallback={"cmd_hex": command_text, "payload_hex": payload_text},
         )
+        self._require_ack("send_raw_cmd", mode, detail)
+        if config_blob:
+            # Hardware: the driver may not adopt raw bytes; simulation: nothing was sent.
+            self._adopt_detector_config_bytes(profile, payload)
         last_cmd = f"{command_text} {payload_text}".strip()
         self._remember_detector({"last_cc_cmd": last_cmd}, apply_profile=False)
         return {
-            "ack_ok": self._ack_ok(detail),
+            "ack_ok": True,
             "mode": mode,
             "cmd_hex": command_text,
             "payload_hex": payload_text,
