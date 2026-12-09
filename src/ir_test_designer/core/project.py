@@ -519,11 +519,7 @@ def project_write_lock(project_dir: Path | str, timeout_s: float = 10.0) -> Iter
 
 
 def _manifest_script_rel_path(entry: dict[str, Any]) -> str:
-    raw_path = str(entry.get("path") or "").strip()
-    if not raw_path:
-        scr_id = str(entry.get("id") or "script").strip() or "script"
-        raw_path = f"scripts/{scr_id}.py"
-    return raw_path.replace("\\", "/")
+    return str(entry.get("path") or f"scripts/{entry.get('id', 'script')}.py")
 
 
 def project_revision(
@@ -601,14 +597,15 @@ def load_project_snapshot(project_dir: Path | str) -> tuple[ProjectSpec, str]:
                     )
                 if rel not in script_bytes:
                     target = _resolve_script_path(root, rel)
-                    script_bytes[rel] = target.read_bytes() if target.is_file() else None
+                    if not target.is_file():
+                        raise FileNotFoundError(f"未找到工程脚本文件: {target}")
+                    script_bytes[rel] = target.read_bytes()
         # Build ProjectSpec from manifest without re-reading scripts from disk so the
         # in-memory script bodies and the computed revision are guaranteed identical.
         project = ProjectSpec.from_dict(data, base_dir=None)
         for scr in project.scripts:
-            rel = scr.path.replace("\\", "/").strip()
-            cached = script_bytes.get(rel)
+            cached = script_bytes.get(scr.path)
             if cached is not None:
-                scr.content = cached.decode("utf-8-sig")
+                scr.content = cached.decode("utf-8")
         rev = project_revision(root, manifest_bytes=raw, script_contents=script_bytes)
         return project, rev

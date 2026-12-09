@@ -1537,23 +1537,25 @@ class IrTestDesignerWindow(QMainWindow):
         old_project_revision = self._project_revisions.get(self.project.project_id)
         same_dir = old_dir is not None and Path(old_dir).resolve() == target_dir
 
-        if not same_dir:
-            self.project_dir = target_dir
-            # 目标目录作为新目标：若锁内发现已存在 project.json，必须弹窗确认覆盖。
-            self._loaded_revision = ""
-            self.config_page.set_project_dir(target_dir)
-        if self.save_current_project(require_new_target=not same_dir):
-            return True
-
-        # 失败/取消 → 回滚目录绑定与基线，避免“另存为”把工程指向被拒绝的目录。
-        self.project_dir = old_dir
-        self._loaded_revision = old_revision
-        if old_project_revision is None:
-            self._project_revisions.pop(self.project.project_id, None)
-        else:
-            self._project_revisions[self.project.project_id] = old_project_revision
-        self.config_page.set_project_dir(old_dir)
-        return False
+        succeeded = False
+        try:
+            if not same_dir:
+                self.project_dir = target_dir
+                # 目标目录作为新目标：若锁内发现已存在 project.json，必须弹窗确认覆盖。
+                self._loaded_revision = ""
+                self.config_page.set_project_dir(target_dir)
+            succeeded = self.save_current_project(require_new_target=not same_dir)
+            return succeeded
+        finally:
+            if not succeeded:
+                # 失败/取消/锁超时异常 → 强制回滚目录绑定与基线，避免“另存为”把工程指向被拒绝的目录。
+                self.project_dir = old_dir
+                self._loaded_revision = old_revision
+                if old_project_revision is None:
+                    self._project_revisions.pop(self.project.project_id, None)
+                else:
+                    self._project_revisions[self.project.project_id] = old_project_revision
+                self.config_page.set_project_dir(old_dir)
 
     def quick_save(self) -> bool:
         return self.save_current_project()

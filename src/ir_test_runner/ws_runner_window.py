@@ -2196,6 +2196,8 @@ class WsRunnerWindow(QWidget):
         setter(_on_frame)
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        # Invalidate any already-queued telemetry or live-frame signals before closing.
+        self._project_generation += 1
         self._stop_telemetry()
         setter = getattr(self.session, "set_frame_callback", None)
         if callable(setter):
