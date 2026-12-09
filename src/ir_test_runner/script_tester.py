@@ -178,9 +178,14 @@ def _diff(actual, expected, rtol, atol, path, out):
         for index, item in enumerate(expected):
             _diff(actual[index], item, rtol, atol, "%s[%d]" % (path, index), out)
         return
-    if isinstance(expected, bool) or isinstance(actual, bool):
-        if bool(actual) != bool(expected):
-            out.append("%s: 期望 %r 实际 %r" % (path, expected, actual))
+    if isinstance(expected, bool):
+        # Strict boolean contract: only a real ``bool`` of the same value may pass, so a
+        # script returning the *string* ``"False"`` can never satisfy ``expected: True``.
+        if not isinstance(actual, bool) or actual is not expected:
+            out.append("%s: 期望 %r 实际 %r（布尔必须严格相等）" % (path, expected, actual))
+        return
+    if isinstance(actual, bool):
+        out.append("%s: 期望 %r 实际 %r（实际值为布尔，与期望类型不符）" % (path, expected, actual))
         return
     if _is_number(expected):
         if not _is_number(actual):
@@ -241,7 +246,19 @@ def _check_files(item, check_files):
         item["files"][relative] = info
 
 
-def _run_vector(fn, index, vector):
+def _run_vector(fn, index, vector, root_dir):
+    """Run one vector inside its own fresh ``vector_N`` directory (artifacts isolated)."""
+    vector_dir = os.path.join(root_dir, "vector_%d" % (index + 1))
+    os.makedirs(vector_dir, exist_ok=True)
+    previous = os.getcwd()
+    os.chdir(vector_dir)
+    try:
+        return _run_vector_in_cwd(fn, index, vector)
+    finally:
+        os.chdir(previous)
+
+
+def _run_vector_in_cwd(fn, index, vector):
     if not isinstance(vector, dict):
         vector = {}
     name = str(vector.get("name") or ("vector_%d" % (index + 1)))
@@ -302,6 +319,7 @@ def _run_vector(fn, index, vector):
 
 
 def _run():
+    root_dir = os.getcwd()
     payload = json.loads(sys.stdin.read() or "{}")
     source = str(payload.get("source") or "")
     entry = str(payload.get("entry") or "run")
@@ -324,11 +342,12 @@ def _run():
         return result
 
     for index, vector in enumerate(vectors):
-        result["results"].append(_run_vector(fn, index, vector))
+        result["results"].append(_run_vector(fn, index, vector, root_dir))
     return result
 
 
 def _main():
+    root_dir = os.getcwd()
     try:
         result = _run()
     except BaseException as exc:  # noqa: BLE001
@@ -337,8 +356,9 @@ def _main():
             "error": "%s: %s" % (type(exc).__name__, exc),
             "traceback": traceback.format_exc(),
         }
-    result["cwd"] = os.getcwd()
-    with open(os.path.join(os.getcwd(), RESULT_NAME), "w", encoding="utf-8") as handle:
+    os.chdir(root_dir)
+    result["cwd"] = root_dir
+    with open(os.path.join(root_dir, RESULT_NAME), "w", encoding="utf-8") as handle:
         json.dump(result, handle, ensure_ascii=False)
     return result
 

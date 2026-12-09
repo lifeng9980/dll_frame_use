@@ -20,14 +20,18 @@
     def run(ctx, inputs, params) -> dict
 
 参数（``params``）：
-    points   电压扫描点；缺省依次读 ``inputs["gpol_points"]``、``inputs["scan_points"]``
+    points          电压扫描点；缺省依次读 ``inputs["gpol_points"]``、``inputs["scan_points"]``
+    fail_on_invalid ``True`` 时选点无效直接抛 ``RuntimeError(原因)``，让流程以 ``FAILED``
+                    收尾（运行器状态栏与日志必须显示真实原因，不能显示「完成」）；
+                    默认 ``False``，只返回结构化 ``gpol3_valid=False`` 供离线向量核对。
 
 返回：
     ``gpol3_valid``、``gpol3_method``、``gpol3_v``、``gpol3_point_index``（1 基序号）、
     ``gpol3_mean_dn``、``gpol3_steepest_slope_dn_per_v``、
     ``gpol3_threshold_slope_dn_per_v``、``gpol3_invalid_reason``、``gpol3_result``。
 
-无效时与 C++ 一致：不抛异常，只置 ``gpol3_valid=False`` 并带原因，流程继续。
+无效时与 C++ 一致：默认不抛异常，只置 ``gpol3_valid=False`` 并带原因；产测流程里显式传
+``fail_on_invalid=True`` 时则抛 ``RuntimeError(原因)``，使运行器以 ``FAILED`` 结束。
 """
 from __future__ import annotations
 
@@ -71,7 +75,25 @@ def _points(params: Mapping[str, Any], inputs: Mapping[str, Any]) -> list:
     return list(raw) if isinstance(raw, (list, tuple)) else []
 
 
-def _invalid(reason: str) -> dict:
+def _flag(value: Any, default: bool = False) -> bool:
+    """Tolerant boolean (JSON bool / 数字 / ``"true"`` 文案均可，绝不把 ``"false"`` 当 ``True``)。"""
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "on", "是", "真"):
+        return True
+    if text in ("", "0", "false", "no", "off", "否", "假"):
+        return False
+    return default
+
+
+def _invalid(reason: str, *, fail_on_invalid: bool = False) -> dict:
+    if fail_on_invalid:
+        raise RuntimeError(reason)
     return {
         "gpol3_valid": False,
         "gpol3_method": GPOL3_METHOD,
@@ -107,6 +129,7 @@ def run(ctx: Any, inputs: Mapping[str, Any] | None, params: Mapping[str, Any] | 
     """Return the Gpol3 working voltage found on the main-drop leading edge."""
     inputs = inputs if isinstance(inputs, Mapping) else {}
     params = params if isinstance(params, Mapping) else {}
+    fail_on_invalid = _flag(params.get("fail_on_invalid", False))
     raw_points = _points(params, inputs)
 
     points: list[tuple[float, float]] = []  # (gpol_v, mean_dn)
@@ -123,17 +146,17 @@ def run(ctx: Any, inputs: Mapping[str, Any] | None, params: Mapping[str, Any] | 
             or mean_dn > 65535
             or (points and voltage <= points[-1][0])
         ):
-            return _invalid(REASON_BAD_VALUE)
+            return _invalid(REASON_BAD_VALUE, fail_on_invalid=fail_on_invalid)
         points.append((voltage, mean_dn))
 
     if len(points) < 12:
-        return _invalid(REASON_COUNT)
+        return _invalid(REASON_COUNT, fail_on_invalid=fail_on_invalid)
 
     step = points[1][0] - points[0][0]
     tolerance = max(1e-6, step * 0.01)
     for index in range(2, len(points)):
         if abs((points[index][0] - points[index - 1][0]) - step) > tolerance:
-            return _invalid(REASON_STEP)
+            return _invalid(REASON_STEP, fail_on_invalid=fail_on_invalid)
 
     smooth = _smooth([point[1] for point in points])
     slopes = [(smooth[index + 1] - smooth[index]) / step for index in range(len(smooth) - 1)]
@@ -153,7 +176,7 @@ def run(ctx: Any, inputs: Mapping[str, Any] | None, params: Mapping[str, Any] | 
         or abs(left_slope) > -steepest * 0.2
         or abs(right_slope) > -steepest * 0.2
     ):
-        return _invalid(REASON_SHAPE)
+        return _invalid(REASON_SHAPE, fail_on_invalid=fail_on_invalid)
 
     # 在主下降段前缘回溯：连续两段斜率都低于阈值后，选其后的实测点。
     threshold = steepest * 0.10
@@ -168,7 +191,7 @@ def run(ctx: Any, inputs: Mapping[str, Any] | None, params: Mapping[str, Any] | 
         or smooth[crossing] - smooth[-1] < span * 0.5
         or smooth[0] - smooth[-1] < span * 0.5
     ):
-        return _invalid(REASON_EDGE)
+        return _invalid(REASON_EDGE, fail_on_invalid=fail_on_invalid)
 
     voltage, mean_dn = points[crossing]
     selection = {

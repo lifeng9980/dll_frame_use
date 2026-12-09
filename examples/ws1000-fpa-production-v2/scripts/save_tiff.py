@@ -3,10 +3,16 @@
 不引入 Pillow / tifffile 等任何新依赖：直接按 TIFF 6.0 规范写出**未压缩、单页、小端**
 （``II`` + 42）灰度 TIFF。
 
-* ``<prefix>_mean.tiff``：均值图，``uint16``（SampleFormat=1）或 ``float32``（SampleFormat=3）；
+* ``<prefix>_mean.tiff``：均值图，**默认 ``float32``（SampleFormat=3，0.0 DN 精度损失）**；
+  需要量化存档时才显式选择 ``uint16``（SampleFormat=1）；
 * ``<prefix>_rms.tiff``：RMS 噪声图，恒为 ``float32``（SampleFormat=3，保留亚 DN 精度）。
 
 两文件都先写同目录临时文件再 ``os.replace`` 原子落盘，断电/异常不会留下半个 TIFF。
+
+输出根目录是**确定性**的：显式 ``base_dir`` → 脚本所在工程目录
+（``<project>/scripts/<script>.py`` 的 ``parent.parent``）→ 当前工作目录（仅当 ``__file__``
+不是真实文件时，例如 ``test_ws_script`` 在临时目录里跑的未落盘候选源码）。因此从不同目录
+启动 Runner 不会把产测产物散落到启动目录。
 
 契约::
 
@@ -14,11 +20,11 @@
 
 参数（``params``）：
     output_dir    输出目录（默认 ``output``），**必须严格位于 ``base_dir`` 内**（拒绝 ``..`` 逃逸）
-    base_dir      输出根目录；缺省取 ``inputs["base_dir"]``，再缺省取当前工作目录
+    base_dir      输出根目录；缺省取 ``inputs["base_dir"]``，再缺省取工程目录（见上）
     prefix        文件名前缀（默认 ``fpa``），只允许纯文件名，不含路径分隔符
     mean_var      均值图变量名（默认 ``mean_image``）
     rms_var       RMS 图变量名（默认 ``rms_image``）
-    mean_dtype    均值图位深 ``uint16``（默认）或 ``float32``
+    mean_dtype    均值图位深 ``float32``（默认，全精度）或显式 ``uint16``（量化存档）
 
 返回：
     ``mean_tiff_path``、``rms_tiff_path``、``width``、``height``、``saved_ok``
@@ -46,9 +52,31 @@ def _text(value: Any, default: str = "") -> str:
     return text or default
 
 
+def _project_dir() -> Path:
+    """Deterministic output root: ``<project>/scripts/<script>.py`` → ``<project>``.
+
+    ``RunnerEngine`` executes project scripts from a bare ``exec`` namespace (no
+    ``__file__``), and ``test_ws_script`` may run an unsaved candidate source from a temp
+    dir, so fall back to the current working directory whenever ``__file__`` is missing or
+    not a real file. Never guess from ``os.getcwd()`` while a real script path exists: that
+    is exactly what scattered 产测产物 across launch directories before.
+    """
+    raw = globals().get("__file__")
+    if isinstance(raw, str) and raw.strip():
+        try:
+            candidate = Path(raw).expanduser().resolve()
+        except (OSError, RuntimeError):
+            candidate = None
+        if candidate is not None and candidate.is_file():
+            return candidate.parent.parent
+    return Path.cwd()
+
+
 def _base_dir(params: Mapping[str, Any], inputs: Mapping[str, Any]) -> Path:
-    raw = _text(params.get("base_dir")) or _text(inputs.get("base_dir")) or os.getcwd()
-    return Path(raw).expanduser().resolve()
+    raw = _text(params.get("base_dir")) or _text(inputs.get("base_dir"))
+    if raw:
+        return Path(raw).expanduser().resolve()
+    return _project_dir().resolve()
 
 
 def _safe_prefix(params: Mapping[str, Any]) -> str:
@@ -158,9 +186,9 @@ def run(ctx: Any, inputs: Mapping[str, Any] | None, params: Mapping[str, Any] | 
 
     mean_name = _text(params.get("mean_var"), "mean_image")
     rms_name = _text(params.get("rms_var"), "rms_image")
-    mean_dtype = _text(params.get("mean_dtype"), "uint16").lower()
+    mean_dtype = _text(params.get("mean_dtype"), "float32").lower()
     if mean_dtype not in ("uint16", "float32"):
-        raise ValueError(f"mean_dtype 只支持 uint16 / float32: {mean_dtype!r}")
+        raise ValueError(f"mean_dtype 只支持 float32（默认）/ uint16: {mean_dtype!r}")
 
     mean_array = _image_array(inputs.get(mean_name), mean_name)
     rms_array = _image_array(inputs.get(rms_name), rms_name)

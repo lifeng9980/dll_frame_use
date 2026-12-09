@@ -14,7 +14,9 @@
 
 参数（``params``）：
     output_dir   输出目录（默认 ``output``），**必须严格位于 ``base_dir`` 内**（拒绝 ``..`` 逃逸）
-    base_dir     输出根目录；缺省取 ``inputs["base_dir"]``，再缺省取当前工作目录
+    base_dir     输出根目录；缺省取 ``inputs["base_dir"]``，再缺省取脚本所在工程目录
+                 （``<project>/scripts/<script>.py`` 的 ``parent.parent``），
+                 仅当 ``__file__`` 不是真实文件时才回落当前工作目录
     prefix       文件名前缀（默认 ``fpa``）
     title        报告标题（默认 ``WS-1000 FPA 产测报告``）
 
@@ -66,9 +68,29 @@ def _finite(value: Any) -> float | None:
     return number if math.isfinite(number) else None
 
 
+def _project_dir() -> Path:
+    """Deterministic output root: ``<project>/scripts/<script>.py`` → ``<project>``.
+
+    Falls back to the current working directory only when ``__file__`` is absent (engine
+    ``exec`` namespace) or not a real file (unsaved candidate source in a temp dir), so the
+    same project always writes its report next to the project instead of the launch dir.
+    """
+    raw = globals().get("__file__")
+    if isinstance(raw, str) and raw.strip():
+        try:
+            candidate = Path(raw).expanduser().resolve()
+        except (OSError, RuntimeError):
+            candidate = None
+        if candidate is not None and candidate.is_file():
+            return candidate.parent.parent
+    return Path.cwd()
+
+
 def _base_dir(params: Mapping[str, Any], inputs: Mapping[str, Any]) -> Path:
-    raw = _text(params.get("base_dir")) or _text(inputs.get("base_dir")) or os.getcwd()
-    return Path(raw).expanduser().resolve()
+    raw = _text(params.get("base_dir")) or _text(inputs.get("base_dir"))
+    if raw:
+        return Path(raw).expanduser().resolve()
+    return _project_dir().resolve()
 
 
 def _safe_prefix(params: Mapping[str, Any]) -> str:

@@ -781,3 +781,160 @@ def test_engine_run_rejects_bad_only_when_before_executing(only_when: object, fr
     assert report.state == RunnerState.FAILED
     assert fragment in report.error
     assert report.trace == []
+
+
+# --------------------------- only_when: strict references, logic & freshness (P1-4/P1-5)
+
+
+def test_engine_gate_only_when_dotted_missing_reference_fails_the_node() -> None:
+    """``${missing.kpi} == 0`` must never fall back to ``None == 0`` → ``auto_bypass``."""
+    group = {"logic": "and", "items": [{"left": "${missing.kpi}", "op": "==", "right": 0}]}
+    ctx = RunContext()
+    started = time.monotonic()
+
+    report = _kpi_engine([0]).run(
+        _project([_gate(timeout_s=5.0, only_when=group), _follow()]), ctx=ctx)
+
+    item = _trace(report, "n_gate")
+    assert report.state == RunnerState.FAILED
+    assert item.status == "FAILED"
+    assert item.error == "人工判定条件变量 missing.kpi 不存在，禁止静默放行"
+    assert item.outputs.get("decision") != "auto_bypass"
+    assert _trace(report, "n_follow").status == "SKIPPED"
+    assert time.monotonic() - started < 2.0
+
+
+def test_engine_gate_only_when_dotted_reference_resolves_a_nested_value() -> None:
+    """A nested path measured by this attempt is a legitimate, fresh reference."""
+    group = {"logic": "and", "items": [{"left": "${payload.kpi}", "op": ">", "right": 0}]}
+    ctx = RunContext()
+
+    report = RunnerEngine(handlers={
+        "comm.connect": lambda _ctx, _params: {"payload": {"kpi": 0}},
+    }).run(_project([_gate(timeout_s=5.0, only_when=group)]), ctx=ctx)
+
+    item = _trace(report, "n_gate")
+    assert report.state == RunnerState.COMPLETED
+    assert item.outputs == {
+        "decision": "auto_bypass",
+        "attempts": 1,
+        "passed": True,
+        "triggered": False,
+    }
+
+
+@pytest.mark.parametrize("logic", ["orr", "xor", "ANDD", "1"])
+def test_validate_project_rejects_unknown_condition_logic(logic: str) -> None:
+    group = {"logic": logic, "items": [{"left": "rms_over_count", "op": ">", "right": 0}]}
+
+    issues = validate_project(_project([_gate(only_when=group)]), create_default_registry())
+
+    errors = [i for i in issues if i.severity == "error" and i.location_id == "n_gate"]
+    assert any("条件逻辑" in i.message and logic in i.message for i in errors), [
+        i.message for i in issues
+    ]
+
+
+@pytest.mark.parametrize("logic", ["orr", "xor"])
+def test_runtime_gate_rejects_unknown_condition_logic(logic: str) -> None:
+    engine = RunnerEngine()
+    ctx = RunContext()
+    node = _gate(only_when={"logic": logic, "items": [{"left": "rms_over_count", "op": ">", "right": 0}]})
+
+    with pytest.raises(ValueError):
+        engine._exec_manual_gate(node, _project([node]), ctx, set(), dict(node.params))
+
+    assert ctx.trace == []
+    assert ctx.manual_gate.state().active is False
+
+
+@pytest.mark.parametrize("logic", ["orr", "xor"])
+def test_engine_run_rejects_unknown_condition_logic_before_executing(logic: str) -> None:
+    group = {"logic": logic, "items": [{"left": "rms_over_count", "op": ">", "right": 0}]}
+
+    report = RunnerEngine().run(_project([_gate(timeout_s=5.0, only_when=group)]))
+
+    assert report.state == RunnerState.FAILED
+    assert "条件逻辑" in report.error
+    assert report.trace == []
+
+
+def test_engine_gate_only_when_ignores_a_stale_numpy_kpi() -> None:
+    """A NumPy array left over from an earlier flow is never treated as "just measured"."""
+    numpy = pytest.importorskip("numpy")
+
+    def handler(_ctx: RunContext, _params: dict) -> dict:
+        return {"noise_map": numpy.zeros(3)}  # produces another field only
+
+    ctx = RunContext(initial_vars={"rms_over_count": numpy.zeros(4)})
+
+    report = RunnerEngine(handlers={"comm.connect": handler}).run(
+        _project([_gate(timeout_s=5.0, only_when="rms_over_count > 0")]), ctx=ctx)
+
+    item = _trace(report, "n_gate")
+    assert report.state == RunnerState.FAILED
+    assert item.status == "FAILED"
+    assert item.error == "人工判定条件变量 rms_over_count 未在本轮测量中产出"
+    assert item.outputs.get("decision") != "auto_bypass"
+    assert ctx.vars["noise_map"].shape == (3,)
+
+
+def test_engine_gate_pure_numpy_child_still_counts_as_produced() -> None:
+    """The trace ``outputs`` path keeps a *real* NumPy measurement usable."""
+    numpy = pytest.importorskip("numpy")
+
+    def handler(_ctx: RunContext, _params: dict) -> dict:
+        return {"rms_over_count": int(numpy.array([0, 0]).sum())}
+
+    ctx = RunContext()
+
+    report = RunnerEngine(handlers={"comm.connect": handler}).run(
+        _project([_gate(timeout_s=5.0, only_when="rms_over_count > 0")]), ctx=ctx)
+
+    item = _trace(report, "n_gate")
+    assert report.state == RunnerState.COMPLETED
+    assert item.outputs["decision"] == "auto_bypass"
+    assert item.outputs["triggered"] is False
+
+
+def test_validate_project_rejects_childless_only_when_gate() -> None:
+    node = _gate(timeout_s=5.0, only_when="rms_over_count > 0", children=[])
+
+    issues = validate_project(_project([node]), create_default_registry())
+
+    errors = [i for i in issues if i.severity == "error" and i.location_id == "n_gate"]
+    assert any("必须包含产生指标的子节点" in i.message for i in errors), [
+        i.message for i in issues
+    ]
+
+
+def test_validate_project_allows_childless_gate_without_only_when() -> None:
+    node = _gate(timeout_s=5.0, children=[])
+
+    issues = validate_project(_project([node]), create_default_registry())
+
+    assert [i.message for i in issues if i.severity == "error"] == []
+
+
+def test_engine_gate_childless_only_when_fails_instead_of_reusing_history() -> None:
+    node = _gate(timeout_s=5.0, only_when="rms_over_count > 0", children=[])
+    project = _project([node])
+    engine = RunnerEngine()
+    ctx = RunContext(initial_vars={"rms_over_count": 0})
+
+    # Runtime guard: even with static validation bypassed, the node fails loudly.
+    with pytest.raises(RuntimeError, match="必须包含产生指标的子节点"):
+        engine._exec_manual_gate(node, project, ctx, set(), dict(node.params))
+
+    failed, err = engine._exec_node_list([node], project, ctx, set())
+    assert failed is True
+    assert "必须包含产生指标的子节点" in err
+    assert ctx.trace[-1].status == "FAILED"
+    assert ctx.trace[-1].outputs.get("decision") != "auto_bypass"
+
+    # End-to-end: static validation blocks the run before any node executes.
+    report = engine.run(project, ctx=RunContext(initial_vars={"rms_over_count": 0}))
+    assert report.state == RunnerState.FAILED
+    assert "必须包含产生指标的子节点" in report.error
+    assert report.trace == []
+    assert ctx.manual_gate.state().active is False

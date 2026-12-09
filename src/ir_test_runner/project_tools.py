@@ -54,7 +54,6 @@ from ir_test_designer.core.project import (
     WidgetSpec,
     canonical_bind_flow,
     canonical_bind_param,
-    load_project,
     load_project_snapshot,
     normalize_widget_bind,
     project_revision as _core_project_revision,
@@ -392,10 +391,16 @@ def inspect_ws_project(project_dir: Path | str) -> dict[str, Any]:
 
 # --------------------------------------------------------------------------- validate
 def validate_ws_project(project_dir: Path | str) -> dict[str, Any]:
-    """Validate a project directory: static contracts + layout diagnostics (no Qt)."""
+    """Validate a project directory: static contracts + layout diagnostics (no Qt).
+
+    The model comes from :func:`load_project_snapshot`, i.e. one locked read of
+    ``project.json`` **and** every external script.  An in-flight ``edit_ws_project`` commit
+    (new script already on disk, new manifest not yet replaced) can never be validated as a
+    mixed old-manifest + new-script state.
+    """
     root = Path(project_dir).resolve()
     try:
-        project = load_project(root)
+        project, _revision = load_project_snapshot(root)
     except Exception as exc:  # missing/unreadable manifest: report, never raise
         return {
             "ok": False,
@@ -1299,7 +1304,8 @@ def render_project_preview(
     """
     _prepare_offscreen_env()
     root = Path(project_dir).resolve()
-    project = load_project(root)
+    # One locked snapshot: the preview must never mix an old manifest with a new script.
+    project, _revision = load_project_snapshot(root)
     target = _validate_preview_output_path(Path(output_png).expanduser(), root)
 
     app = _ensure_qapp()

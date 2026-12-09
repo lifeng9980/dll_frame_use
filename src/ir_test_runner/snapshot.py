@@ -8,7 +8,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Mapping
 
-from ir_test_designer.core.project import ProjectSpec, load_project
+from ir_test_designer.core.project import ProjectSpec, read_project_bytes
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -70,18 +70,23 @@ def snapshot_from_project(project: ProjectSpec) -> RunSnapshot:
 
 
 def load_snapshot(project_dir: Path | str) -> RunSnapshot:
-    """Load an immutable RunSnapshot from a project directory with SHA-256 digests."""
+    """Load an immutable RunSnapshot from a project directory with SHA-256 digests.
+
+    The manifest bytes and **every** script body are read through
+    :func:`ir_test_designer.core.project.read_project_bytes`, which holds the shared
+    cross-process ``project_write_lock``.  A concurrent ``edit_ws_project`` / Designer save
+    (which writes the new script before swapping in the new manifest) can therefore never be
+    observed half-committed by a headless runner.
+    """
     root = Path(project_dir).resolve()
-    project = load_project(root)
-    manifest_raw = (root / "project.json").read_bytes()
+    manifest_raw, script_bytes = read_project_bytes(root)
     manifest_json = manifest_raw.decode("utf-8-sig")
     manifest_sha = _sha256_bytes(manifest_raw)
+    project = ProjectSpec.from_dict(json.loads(manifest_json))
     scripts: dict[str, str] = {}
     digests: dict[str, str] = {}
     for scr in project.scripts:
-        p = (root / scr.path).resolve()
-        p.relative_to(root)
-        raw = p.read_bytes() if p.is_file() else b""
+        raw = script_bytes.get(scr.path, b"")
         scripts[scr.path] = raw.decode("utf-8")
         digests[scr.path] = _sha256_bytes(raw)
     return RunSnapshot(

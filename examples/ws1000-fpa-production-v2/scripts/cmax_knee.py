@@ -18,6 +18,9 @@
 参数（``params``）：
     points          扫描点列表；缺省读 ``inputs["scan_points"]``
     frame_rate_hz   目标帧频（默认 50 Hz）；扫描点自带 ``frame_rate_hz`` 时以点为准
+    fail_on_invalid ``True`` 时选点无效直接抛 ``RuntimeError(原因)``，让流程以 ``FAILED``
+                    收尾（运行器状态栏与日志必须显示真实原因，不能显示「完成」）；
+                    默认 ``False``，只返回结构化 ``cmax_valid=False`` 供离线向量核对。
 
 返回（全部标量，便于直接绑定 KPI）：
     ``cmax_valid``、``cmax_method``、``cmax_turning_point``（1 基序号）、
@@ -25,8 +28,9 @@
     ``gpol_v``、``half_well_dn``、``tint_half_well_us``、``recommended_hz``、
     ``cmax_invalid_reason``、``cmax_result``（汇总字典）。
 
-无效时的口径与 C++ 一致：不抛异常，只把 ``cmax_valid`` 置 ``False`` 并带上
-``cmax_invalid_reason``，让流程继续执行并把原因原样带进报告。
+无效时的口径与 C++ 一致：默认不抛异常，只把 ``cmax_valid`` 置 ``False`` 并带上
+``cmax_invalid_reason``；产测流程里显式传 ``fail_on_invalid=True`` 时则抛
+``RuntimeError(原因)``，使运行器以 ``FAILED`` 结束并把原因显示在状态栏与日志。
 """
 from __future__ import annotations
 
@@ -68,6 +72,22 @@ def _int_param(value: Any, default: int) -> int:
     return default if number is None else int(number)
 
 
+def _flag(value: Any, default: bool = False) -> bool:
+    """Tolerant boolean (JSON bool / 数字 / ``"true"`` 文案均可，绝不把 ``"false"`` 当 ``True``)。"""
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "on", "是", "真"):
+        return True
+    if text in ("", "0", "false", "no", "off", "否", "假"):
+        return False
+    return default
+
+
 def _points(params: Mapping[str, Any], inputs: Mapping[str, Any]) -> list:
     raw = params.get("points")
     if not isinstance(raw, (list, tuple)) or not raw:
@@ -75,8 +95,14 @@ def _points(params: Mapping[str, Any], inputs: Mapping[str, Any]) -> list:
     return list(raw) if isinstance(raw, (list, tuple)) else []
 
 
-def _invalid(reason: str) -> dict:
-    """Same shape as a valid result so every bound KPI keeps a stable contract."""
+def _invalid(reason: str, *, fail_on_invalid: bool = False) -> dict:
+    """Same shape as a valid result so every bound KPI keeps a stable contract.
+
+    With ``fail_on_invalid`` the rejection is raised so ``RunnerEngine`` marks the node
+    (and the flow) as ``FAILED`` with this exact reason instead of a silent 「完成」.
+    """
+    if fail_on_invalid:
+        raise RuntimeError(reason)
     return {
         "cmax_valid": False,
         "cmax_method": CMAX_METHOD,
@@ -149,13 +175,14 @@ def run(ctx: Any, inputs: Mapping[str, Any] | None, params: Mapping[str, Any] | 
     inputs = inputs if isinstance(inputs, Mapping) else {}
     params = params if isinstance(params, Mapping) else {}
     frame_rate_hz = _int_param(params.get("frame_rate_hz", 50), 50)
+    fail_on_invalid = _flag(params.get("fail_on_invalid", False))
     points = _points(params, inputs)
 
     selected, reason = _select(points, frame_rate_hz)
     if not reason and len(selected) < 3:
         reason = REASON_COUNT
     if reason:
-        return _invalid(reason)
+        return _invalid(reason, fail_on_invalid=fail_on_invalid)
 
     chosen, minimum = _turning_point(selected)
     index, tint, gpol, mean_dn = selected[chosen]

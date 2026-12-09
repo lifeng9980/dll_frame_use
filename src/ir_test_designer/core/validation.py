@@ -38,13 +38,27 @@ def _iter_nodes(nodes: list[FlowNodeSpec]):
 _GROUP_OPS: tuple[str, ...] = ("==", "!=", "<", "<=", ">", ">=", "in", "contains")
 
 
-def manual_gate_only_when_issues(raw: object) -> list[str]:
+def manual_gate_only_when_issues(raw: object, *, has_children: bool = True) -> list[str]:
     """Static issues for the ``only_when`` gate condition of ``flow.manual_gate``.
 
     ``None`` / empty text means "wait on every attempt" (no condition). A structured
     ``ConditionGroup`` without rules is rejected outright: an empty group evaluates to
     ``True``, which would silently turn a conditional gate into an unconditional one.
+    Likewise an unknown ``logic`` word raises in :meth:`ConditionGroup.from_dict` instead
+    of degrading to ``"and"``. A conditional gate without judgment children is rejected
+    too, because it could only reuse a historical variable from an earlier flow.
     """
+    problems = _only_when_condition_issues(raw)
+    has_condition = raw is not None and not (isinstance(raw, str) and not raw.strip())
+    if has_condition and not has_children:
+        problems.append(
+            "带 only_when 条件的 flow.manual_gate 必须包含产生指标的子节点（禁止沿用历史变量静默放行）"
+        )
+    return problems
+
+
+def _only_when_condition_issues(raw: object) -> list[str]:
+    """Syntax / structure issues of one ``only_when`` value (no child check)."""
     if raw is None:
         return []
     if isinstance(raw, dict):
@@ -200,7 +214,9 @@ def validate_project(project: ProjectSpec, registry: ModuleRegistry) -> list[Val
             if node.module_id == "flow.loop" and not node.children:
                 issues.append(ValidationIssue("warning", "node", node.id, "循环容器当前没有子节点", parent_id=flow.id))
             if node.module_id == "flow.manual_gate":
-                for message in manual_gate_only_when_issues(node.params.get("only_when")):
+                for message in manual_gate_only_when_issues(
+                    node.params.get("only_when"), has_children=bool(node.children)
+                ):
                     issues.append(ValidationIssue("error", "node", node.id, message, parent_id=flow.id))
             if node.module_id == "flow.branch":
                 raw_cond = node.params.get("condition")

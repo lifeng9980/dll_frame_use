@@ -46,6 +46,7 @@ from ir_test_runner.project_tools import (
     render_project_preview,
     validate_ws_project,
 )
+from ir_test_runner.ws_runner_window import WsRunnerWindow
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "ws1000-fpa-production-v2"
@@ -210,6 +211,17 @@ def _tiff_pixels(data: bytes, tags: dict, dtype: str, shape: tuple[int, int]) ->
     offset = tags[273][2]
     byte_count = tags[279][2]
     return np.frombuffer(data[offset : offset + byte_count], dtype=dtype).reshape(shape)
+
+
+def _load_script_copy(name: str, project_root: Path):
+    """Load a copy living at ``<project_root>/scripts/<name>.py`` (real ``__file__``)."""
+    target = project_root / "scripts" / f"{name}.py"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text((SCRIPTS / f"{name}.py").read_text(encoding="utf-8"), encoding="utf-8")
+    module = types.ModuleType(f"fpa_v2_copy_{name}")
+    module.__file__ = str(target)
+    exec(compile(target.read_text(encoding="utf-8"), str(target), "exec"), module.__dict__)
+    return module
 
 
 def _write_tiffs(tmp_path: Path, mean_image, rms_image, **params) -> dict:
@@ -453,10 +465,33 @@ def test_gpol3_reads_scan_points_when_no_gpol_list_is_given() -> None:
     assert from_scan_points["gpol3_v"] == from_gpol_points["gpol3_v"] == 1.55
 
 
+def test_selection_scripts_raise_the_exact_reason_when_fail_on_invalid_is_set() -> None:
+    """P1-6: ``fail_on_invalid`` 默认软返回，显式开启时抛原因，让流程 FAILED。"""
+    flat_gpol = [{"gpol_v": round(1.0 + 0.15 * index, 2), "mean_dn": 3200.0} for index in range(14)]
+    non_uniform_cmax = _cmax_points([(1000, 1000.0), (3000, 2500.0), (6000, 3900.0)])
+
+    # 默认：结构化软返回（离线向量核对用）
+    assert GPOL3.run(None, {}, {"points": flat_gpol})["gpol3_valid"] is False
+    assert CMAX.run(None, {}, {"points": non_uniform_cmax})["cmax_valid"] is False
+
+    with pytest.raises(RuntimeError, match="GPOL曲线缺少明显的主下降段或两端平台"):
+        GPOL3.run(None, {}, {"points": flat_gpol, "fail_on_invalid": True})
+    with pytest.raises(RuntimeError, match="二阶差分要求积分时间等间隔"):
+        CMAX.run(None, {}, {"points": non_uniform_cmax, "fail_on_invalid": True})
+
+    # 字符串 "false" / 0 不得被当成 True
+    assert GPOL3.run(None, {}, {"points": flat_gpol, "fail_on_invalid": "false"})["gpol3_valid"] is False
+    assert CMAX.run(None, {}, {"points": non_uniform_cmax, "fail_on_invalid": 0})["cmax_valid"] is False
+    # 有效选点时 fail_on_invalid 不得误报
+    valid = GPOL3.run(None, {}, {"points": _gpol_s_curve(), "fail_on_invalid": True})
+    assert valid["gpol3_valid"] is True and valid["gpol3_v"] == 1.55
+
+
 # ======================================================================= save_tiff
 def test_tiff_header_is_a_valid_uncompressed_single_page_float32(tmp_path: Path) -> None:
+    # 默认就是 float32（不传 mean_dtype）：全精度、0.0 DN 损失
     mean = np.array([[0.0, 1.5], [65535.0, 1234.25]], dtype="float32")
-    result = _write_tiffs(tmp_path, mean, mean / 2.0, mean_dtype="float32")
+    result = _write_tiffs(tmp_path, mean, mean / 2.0)
 
     assert result["saved_ok"] is True
     assert (result["width"], result["height"]) == (2, 2)
@@ -482,10 +517,27 @@ def test_tiff_header_is_a_valid_uncompressed_single_page_float32(tmp_path: Path)
     assert np.array_equal(_tiff_pixels(data, tags, "<f4", (2, 2)), mean)
 
 
+def test_tiff_default_float32_preserves_sub_dn_precision(tmp_path: Path) -> None:
+    """P1-7: 默认均值图必须是 float32，``2.25`` 回读仍是 ``2.25``（0.0 DN 误差）。"""
+    mean = np.array([[2.25, 1234.75], [0.125, 65534.5]], dtype="float32")
+    result = _write_tiffs(tmp_path, mean, mean)
+    assert result["mean_sample_format"] == 3
+    data, tags = _read_tiff(Path(result["mean_tiff_path"]))
+    assert tags[258] == (3, 1, 32) and tags[339] == (3, 1, 3)
+    pixels = _tiff_pixels(data, tags, "<f4", (2, 2))
+    assert np.array_equal(pixels, mean)
+    assert float(pixels[0, 0]) == 2.25 and float(pixels[1, 0]) == 0.125
+    # 量化是显式 opt-in：同一图像请求 uint16 时才舍入到整数 DN
+    quantized = _write_tiffs(tmp_path, mean, mean, mean_dtype="uint16", prefix="quant")
+    assert quantized["mean_sample_format"] == 1
+    q_data, q_tags = _read_tiff(Path(quantized["mean_tiff_path"]))
+    assert _tiff_pixels(q_data, q_tags, "<u2", (2, 2)).tolist() == [[2, 1235], [0, 65534]]
+
+
 def test_tiff_uint16_mean_is_bit_exact_and_rms_stays_float32(tmp_path: Path) -> None:
     mean = np.array([[100, 2000], [30000, 65535]], dtype="uint16")
     rms = np.array([[0.5, 1.75], [12.25, 40.125]], dtype="float32")
-    result = _write_tiffs(tmp_path, mean, rms)
+    result = _write_tiffs(tmp_path, mean, rms, mean_dtype="uint16")
 
     assert result["mean_sample_format"] == 1 and result["rms_sample_format"] == 3
     mean_data, mean_tags = _read_tiff(Path(result["mean_tiff_path"]))
@@ -503,7 +555,7 @@ def test_tiff_uint16_mean_is_bit_exact_and_rms_stays_float32(tmp_path: Path) -> 
 
 def test_tiff_uint16_clamps_and_rounds_non_integer_values(tmp_path: Path) -> None:
     mean = np.array([[70000.0, -5.0], [float("nan"), 10.4]], dtype="float32")
-    result = _write_tiffs(tmp_path, mean, mean)
+    result = _write_tiffs(tmp_path, mean, mean, mean_dtype="uint16")
     data, tags = _read_tiff(Path(result["mean_tiff_path"]))
     pixels = _tiff_pixels(data, tags, "<u2", (2, 2))
     assert pixels.tolist() == [[65535, 0], [0, 10]]
@@ -540,6 +592,52 @@ def test_tiff_requires_2d_images(tmp_path: Path) -> None:
         _write_tiffs(tmp_path, np.zeros((4,), dtype="uint16"), np.zeros((4,), dtype="uint16"))
     with pytest.raises(ValueError):
         SAVE_TIFF.run(None, {"rms_image": np.zeros((2, 2))}, {"base_dir": str(tmp_path)})
+
+
+def test_relative_output_dir_follows_the_project_dir_not_the_launch_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2-3: 相对 ``output_dir`` 解析到工程目录（``<project>/scripts`` 的上一级），不是 ``cwd``。"""
+    project_root = tmp_path / "copied_project"
+    launch_dir = tmp_path / "launch_dir"
+    launch_dir.mkdir()
+    save_tiff = _load_script_copy("save_tiff", project_root)
+    export_html = _load_script_copy("export_html_report", project_root)
+    mean = np.full((2, 2), 2.25, dtype="float32")
+
+    monkeypatch.chdir(launch_dir)
+    tiff = save_tiff.run(None, {"mean_image": mean, "rms_image": mean}, {"prefix": "fpa"})
+    assert Path(tiff["mean_tiff_path"]) == (project_root / "output" / "fpa_mean.tiff").resolve()
+    assert Path(tiff["mean_tiff_path"]).is_file()
+    report = export_html.run(None, {}, {"prefix": "fpa"})
+    assert Path(report["html_report_path"]) == (project_root / "output" / "fpa_report.html").resolve()
+    assert Path(report["html_report_path"]).is_file()
+    assert not (launch_dir / "output").exists(), "产物不得散落到启动目录"
+
+    # 显式 base_dir 优先于 __file__ 推断（runner 里的 `${base_dir}` 口径）
+    explicit = tmp_path / "explicit_root"
+    explicit_tiff = SAVE_TIFF.run(
+        None,
+        {"mean_image": mean, "rms_image": mean},
+        {"base_dir": str(explicit), "prefix": "explicit"},
+    )
+    assert Path(explicit_tiff["mean_tiff_path"]) == (explicit / "output" / "explicit_mean.tiff").resolve()
+    explicit_report = EXPORT_HTML.run(
+        None, {}, {"base_dir": str(explicit), "output_dir": "report", "prefix": "explicit"}
+    )
+    assert Path(explicit_report["html_report_path"]) == (explicit / "report" / "explicit_report.html").resolve()
+    assert not (launch_dir / "output").exists()
+
+    # 逃逸仍必须被拒绝（base_dir 也救不了 ../）
+    with pytest.raises(ValueError):
+        save_tiff.run(
+            None,
+            {"mean_image": mean, "rms_image": mean},
+            {"base_dir": str(project_root), "output_dir": "../escape"},
+        )
+    with pytest.raises(ValueError):
+        export_html.run(None, {}, {"base_dir": str(project_root), "output_dir": "../escape"})
+    assert not (project_root.parent / "escape").exists()
 
 
 # ======================================================================= export_html_report
@@ -639,26 +737,63 @@ def test_engine_scan_cmax_accumulates_six_points_and_selects_the_knee() -> None:
     assert isinstance(ctx.vars["rms_image"], np.ndarray)
 
 
-def test_engine_scan_gpol3_accumulates_fourteen_points_and_reports_the_selection() -> None:
+def test_engine_scan_gpol3_fails_visibly_when_the_selection_is_invalid() -> None:
+    """P1-6: 无效选点必须让流程 ``FAILED`` 并在状态栏/日志显示真实原因。"""
     project = load_project(EXAMPLE)
     session = _session()
     report, ctx = _run_flow(project, session, "flow_scan_gpol3", _initial_vars(project, session))
 
-    assert report.state == RunnerState.COMPLETED, report.error
+    # 仿真采集不建模 GPOL 响应 => 曲线无跨度；fail_on_invalid=true 时流程必须以 FAILED 收尾
+    assert report.state == RunnerState.FAILED, "无效 GPOL3 选点不得显示为「完成」"
+    assert report.error == "GPOL曲线缺少明显的主下降段或两端平台"
+    assert ctx.vars["gpol_points"], "失败前已完成 14 个扫描点采集"
     points = ctx.vars["gpol_points"]
     assert len(points) == 14 >= 12
     assert [point["gpol_v"] for point in points] == GPOL_VOLTS
     assert all(math.isfinite(point["mean_dn"]) for point in points)
     assert [item.node_id for item in report.trace].count("n_v2_gpol_append") == 14
     assert report.trace[-1].node_id == "n_v2_gpol_select"
-
-    # 仿真采集不建模 GPOL 响应 => 曲线无跨度，选点必须如实判无效并给出原因
-    assert ctx.vars["gpol3_method"] == "smoothed_main_drop_slope_10_percent"
-    assert ctx.vars["gpol3_valid"] is False
-    assert ctx.vars["gpol3_invalid_reason"] == "GPOL曲线缺少明显的主下降段或两端平台"
-    assert ctx.vars["gpol3_result"]["gpol3_valid"] is False
-    # 扫描点累加脚本必须逐点更新扫描点列表
+    assert report.trace[-1].status == "FAILED"
+    assert "GPOL曲线缺少明显的主下降段或两端平台" in report.trace[-1].error
+    # 失败即拒绝采纳：无效选择不得把任何 gpol3_* 结果写进会话变量
+    assert "gpol3_v" not in ctx.vars
+    assert "gpol3_valid" not in ctx.vars
+    # 扫描点累加脚本仍逐点更新扫描点列表
     assert ctx.vars["scan_count"] == 14
+
+
+def test_runner_window_shows_the_gpol3_rejection_in_status_bar_and_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-6 运行器侧回归：无效选点绝不得显示「完成」，状态栏与日志必须带算法原因。"""
+    monkeypatch.chdir(tmp_path)  # 任何相对输出都落在临时目录，不污染仓库
+    app = _app()
+    window = WsRunnerWindow(load_project(EXAMPLE), simulation=True)
+    try:
+        window.show()
+        app.processEvents()
+        window.run_flow("flow_scan_gpol3")
+        assert window.wait_for_idle(120000), "GPOL 扫描流程未在超时内结束"
+
+        report = window.last_report
+        assert report is not None
+        assert report.state == RunnerState.FAILED
+        assert report.error == "GPOL曲线缺少明显的主下降段或两端平台"
+
+        status = window.status_label.text()
+        assert "失败" in status and "完成" not in status
+        assert "GPOL曲线缺少明显的主下降段或两端平台" in status
+
+        logs = [
+            record.widget.toPlainText()
+            for record in window.bound_widgets
+            if record.spec.kind == "log" and hasattr(record.widget, "toPlainText")
+        ]
+        assert any("GPOL曲线缺少明显的主下降段或两端平台" in text for text in logs)
+        assert all("完成：" not in text for text in logs)
+    finally:
+        window.close()
+        app.processEvents()
 
 
 def test_engine_cross_button_handoff_feeds_tiff_and_html_exports(tmp_path: Path, monkeypatch) -> None:
@@ -681,9 +816,18 @@ def test_engine_cross_button_handoff_feeds_tiff_and_html_exports(tmp_path: Path,
     assert mean_path.is_file() and rms_path.is_file()
     assert mean_path.name == "ws1000_fpa_mean.tiff"
     mean_data, mean_tags = _read_tiff(mean_path)
-    assert mean_tags[339] == (3, 1, 1)  # 均值图 uint16
+    # P1-7: 流程默认导出 float32 均值图，且像素级与运行时会话图像完全一致（0.0 DN 误差）
+    assert mean_tags[339] == (3, 1, 3) and mean_tags[258] == (3, 1, 32)
     assert mean_tags[256] == (4, 1, tiff_ctx.vars["width"])
     assert mean_tags[257] == (4, 1, tiff_ctx.vars["height"])
+    exported = _tiff_pixels(mean_data, mean_tags, "<f4", (
+        int(tiff_ctx.vars["height"]),
+        int(tiff_ctx.vars["width"]),
+    ))
+    runtime_image = np.asarray(session.runtime_vars["mean_image"], dtype="float32")
+    assert np.array_equal(exported, runtime_image), "均值 TIFF 必须无损保留 float32 原始值"
+    fractional = np.abs(runtime_image - np.rint(runtime_image))
+    assert float(fractional.max()) > 0.0, "仿真均值本身含小数，uint16 默认会造成量化误差"
     assert _read_tiff(rms_path)[1][339] == (3, 1, 3)  # RMS 图 float32
 
     html_report, html_ctx = _run_flow(project, session, "flow_export_html", _initial_vars(project, session))
@@ -843,6 +987,8 @@ def test_tab_one_flows_reset_loop_and_select_in_that_order() -> None:
     assert loop["children"][0]["params"]["integration_us"] == "${cmax_tint}"
     assert loop["children"][-1]["params"]["script_id"] == "scr_append_scan_point"
     assert cmax_nodes[-1]["params"]["script_id"] == "scr_cmax_knee"
+    # P1-6: 无效 Cmax 选点必须让按钮流程 FAILED，而不是静默「完成」
+    assert cmax_nodes[-1]["params"]["fail_on_invalid"] is True
 
     gpol_nodes = flows["flow_scan_gpol3"]["nodes"]
     assert gpol_nodes[0]["params"] == {
@@ -864,6 +1010,8 @@ def test_tab_one_flows_reset_loop_and_select_in_that_order() -> None:
         "script.python",
     ]
     assert gpol_nodes[-1]["params"]["script_id"] == "scr_gpol3_select"
+    # P1-6: 无效 GPOL3 选点必须让按钮流程 FAILED，而不是静默「完成」
+    assert gpol_nodes[-1]["params"]["fail_on_invalid"] is True
 
 
 def test_tab_two_declares_the_strict_conditional_gate() -> None:
@@ -930,6 +1078,8 @@ def test_tab_three_exports_tiff_and_offline_html() -> None:
     assert tiff_node["params"]["script_id"] == "scr_save_tiff"
     assert tiff_node["params"]["output_dir"] == "${output_dir}"
     assert tiff_node["params"]["prefix"] == "${output_prefix}"
+    # P1-7: 样板工程必须请求全精度 float32 均值图（uint16 只能显式 opt-in）
+    assert tiff_node["params"]["mean_dtype"] == "float32"
     html_node = flows["flow_export_html"]["nodes"][0]
     assert html_node["params"]["script_id"] == "scr_export_html_report"
 

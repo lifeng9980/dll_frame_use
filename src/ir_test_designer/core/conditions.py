@@ -19,6 +19,27 @@ _OPS: dict[str, Callable[[Any, Any], bool]] = {
 }
 
 
+#: Condition-group logic words accepted by the shipped project documents.
+CONDITION_LOGIC_WORDS: tuple[str, ...] = ("and", "or")
+
+
+def normalize_condition_logic(raw: Any) -> Literal["and", "or"]:
+    """Normalize one ``ConditionGroup`` logic word (case-insensitive).
+
+    ``None`` / blank defaults to ``"and"``. Any other word (``"orr"``, ``"xor"`` …) raises
+    instead of silently degrading to ``"and"``: a conditional manual gate or gateway
+    fallback would otherwise change meaning without any diagnostic.
+    """
+    if raw is None:
+        return "and"
+    text = str(raw).strip().lower()
+    if not text:
+        return "and"
+    if text not in CONDITION_LOGIC_WORDS:
+        raise ValueError(f"不支持的条件逻辑: {raw}（仅支持 and / or）")
+    return "and" if text == "and" else "or"
+
+
 @dataclass
 class ConditionItem:
     left: str
@@ -41,9 +62,8 @@ class ConditionGroup:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ConditionGroup:
-        logic = "or" if data.get("logic") == "or" else "and"
         return cls(
-            logic=logic,
+            logic=normalize_condition_logic(data.get("logic")),
             items=[ConditionItem.from_dict(x) for x in (data.get("items") or [])],
         )
 
@@ -66,6 +86,7 @@ def eval_condition_group(group: ConditionGroup, env: dict[str, Any]) -> bool:
     """Evaluate a structured ConditionGroup without eval()."""
     if not group.items:
         return True
+    logic = normalize_condition_logic(group.logic)
     results: list[bool] = []
     for item in group.items:
         fn = _OPS.get(item.op)
@@ -74,7 +95,7 @@ def eval_condition_group(group: ConditionGroup, env: dict[str, Any]) -> bool:
         lval = _resolve_left(item.left, env)
         rval = _resolve_right(item.right, env)
         results.append(bool(fn(lval, rval)))
-    return all(results) if group.logic == "and" else any(results)
+    return all(results) if logic == "and" else any(results)
 
 
 _ALLOWED_NODES = (

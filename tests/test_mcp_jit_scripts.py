@@ -21,6 +21,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -34,15 +35,18 @@ from ir_test_designer.core.project import (
     WidgetSpec,
     load_project,
     project_revision,
+    resolve_project_script_path,
     save_project,
 )
 from ir_test_runner import project_tools, ws_mcp_server
+from ir_test_runner.engine import RunnerEngine, RunnerState
 from ir_test_runner.project_tools import (
     edit_ws_project,
     validate_script_source,
     validate_ws_project,
 )
 from ir_test_runner.script_tester import test_ws_script as run_ws_script_test
+from ir_test_runner.snapshot import load_snapshot
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -795,3 +799,296 @@ def test_ws_mcp_server_test_ws_script_wrapper(tmp_path: Path) -> None:
         script_id="scr_edit",
     )
     assert on_disk["ok"] is True, on_disk
+
+
+# --------------------------------------------------- P1-1: byte-exact CRLF script writes
+CRLF_CONTINUATION_SOURCE = (
+    '"""CRLF script whose line continuation must survive the save verbatim."""\r\n'
+    "\r\n"
+    "\r\n"
+    "def run(ctx, inputs, params):\r\n"
+    "    total = 1 + \\\r\n"
+    "        2\r\n"
+    '    return {"total": total}\r\n'
+)
+
+
+def test_crlf_line_continuation_script_round_trips_byte_exact(tmp_path: Path) -> None:
+    """P1-1: ``write_text`` turned CRLF into ``\\r\\r\\n`` and broke line continuations."""
+    source = CRLF_CONTINUATION_SOURCE
+    assert "1 + \\\r\n" in source
+    expected_sha = hashlib.sha256(source.encode("utf-8")).hexdigest()
+
+    # 1) The candidate passes the offline contract test (proves the source itself is valid).
+    candidate = run_ws_script_test(
+        script_content=source, test_vectors=[{"expected": {"total": 3}}]
+    )
+    assert candidate["ok"] is True, candidate
+    assert candidate["source_sha256"] == expected_sha
+
+    # 2) Committing those exact bytes must not reformat them.
+    root = _project_dir(tmp_path)
+    result = edit_ws_project(root, [_upsert("scr_crlf", "scripts/crlf.py", source)])
+    assert result["saved"] is True, result
+
+    on_disk = (root / "scripts" / "crlf.py").read_bytes()
+    assert b"\r\r\n" not in on_disk, "CRLF 脚本被写成 \\r\\r\\n"
+    assert on_disk == source.encode("utf-8"), "脚本字节必须与验证过的候选源码完全一致"
+    assert hashlib.sha256(on_disk).hexdigest() == candidate["source_sha256"]
+
+    # 3) The headless engine executes the committed CRLF script cleanly.
+    flow_result = edit_ws_project(
+        root,
+        [
+            {
+                "op": "add_flow",
+                "flow": {
+                    "id": "flow_crlf",
+                    "name": "CRLF 流程",
+                    "nodes": [
+                        {
+                            "id": "n_crlf",
+                            "module_id": "script.python",
+                            "name": "CRLF 脚本",
+                            "params": {"script_id": "scr_crlf"},
+                        }
+                    ],
+                },
+            }
+        ],
+        expected_revision=result["revision"],
+    )
+    assert flow_result["saved"] is True, flow_result
+
+    snapshot = load_snapshot(root)
+    assert snapshot.verify_digests() is True
+    assert snapshot.script_digests["scripts/crlf.py"] == expected_sha
+
+    report = RunnerEngine().run(snapshot, flow_id="flow_crlf")
+    assert report.state == RunnerState.COMPLETED, report.error
+    assert report.vars["total"] == 3
+
+
+# --------------------------------------------------- P1-2: scripts/ junction escape
+def _make_dir_link(link: Path, target: Path) -> bool:
+    """Create a directory symlink or Windows junction (best effort)."""
+    try:
+        os.symlink(target, link, target_is_directory=True)
+        return True
+    except (OSError, NotImplementedError, AttributeError):
+        pass
+    if os.name == "nt":
+        proc = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return proc.returncode == 0 and link.is_dir()
+    return False
+
+
+def test_scripts_directory_link_outside_project_is_rejected(tmp_path: Path) -> None:
+    """P1-2: ``scripts/`` itself must stay inside the project (junction/symlink escape)."""
+    outside = tmp_path / "outside_scripts"
+    outside.mkdir()
+    root = tmp_path / "proj_linked"
+    root.mkdir()
+    if not _make_dir_link(root / "scripts", outside):
+        pytest.skip("本机无法创建目录联接/符号链接，无法构造逃逸场景")
+
+    with pytest.raises(ValueError, match="scripts|工程"):
+        resolve_project_script_path(root, "scripts/evil.py")
+
+    with pytest.raises(ValueError, match="scripts|工程"):
+        save_project(_base_project(), root)
+    assert list(outside.iterdir()) == [], "工程外目录不得被写入任何脚本"
+    assert not (root / "project.json").exists()
+
+
+def test_scripts_directory_resolve_escape_is_rejected(tmp_path: Path, monkeypatch) -> None:
+    """P1-2 (deterministic): a ``scripts/`` resolving outside ``project_root`` is refused."""
+    root = tmp_path / "proj"
+    (root / "scripts").mkdir(parents=True)
+    outside = (tmp_path / "outside").resolve()
+    outside.mkdir()
+    scripts_inside = (root / "scripts").resolve()
+    real_resolve = Path.resolve
+
+    def fake_resolve(self, *args, **kwargs):
+        resolved = real_resolve(self, *args, **kwargs)
+        if os.path.normcase(str(resolved)) == os.path.normcase(str(scripts_inside)):
+            return outside
+        return resolved
+
+    monkeypatch.setattr(Path, "resolve", fake_resolve)
+    with pytest.raises(ValueError, match="scripts"):
+        resolve_project_script_path(root, "scripts/evil.py")
+    with pytest.raises(ValueError, match="scripts"):
+        resolve_project_script_path(root, "scripts/nested/deep.py")
+
+
+# --------------------------------------------------- P1-3: readers wait for the commit
+def test_load_snapshot_blocks_until_commit_finishes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-3: a lockless reader could see the new script with the old manifest."""
+    root = _project_dir(tmp_path)
+    real_replace = os.replace
+    paused = threading.Event()
+    release = threading.Event()
+
+    def pausing_replace(src, dst):
+        if Path(str(dst)).name == "project.json" and Path(str(src)).name.endswith(".tmp"):
+            paused.set()
+            if not release.wait(20):
+                raise AssertionError("提交线程等待释放超时")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr("ir_test_designer.core.project.os.replace", pausing_replace)
+
+    new_source = 'def run(ctx, inputs, params):\n    return {"consistent": True}\n'
+    commit_result: dict = {}
+    reader_result: dict = {}
+
+    def commit() -> None:
+        commit_result["value"] = edit_ws_project(
+            root, [_upsert("scr_new", "scripts/new.py", new_source)]
+        )
+
+    def read() -> None:
+        reader_result["value"] = load_snapshot(root)
+
+    committer = threading.Thread(target=commit, daemon=True)
+    committer.start()
+    reader = threading.Thread(target=read, daemon=True)
+    try:
+        assert paused.wait(20), "未能暂停到提交中点"
+        # Mid-commit: the new script is on disk, the manifest is still the old one.
+        assert (root / "scripts" / "new.py").is_file()
+        manifest_path = root / "project.json"
+        pending_manifest = (
+            manifest_path.read_text(encoding="utf-8") if manifest_path.exists() else ""
+        )
+        assert "scr_new" not in pending_manifest
+
+        reader.start()
+        reader.join(0.5)
+        assert reader.is_alive(), "load_snapshot 未在提交期间阻塞"
+    finally:
+        release.set()
+        committer.join(30)
+
+    assert commit_result["value"]["saved"] is True, commit_result
+    reader.join(30)
+    assert not reader.is_alive()
+
+    snapshot = reader_result["value"]
+    assert snapshot.verify_digests() is True
+    assert "scripts/new.py" in snapshot.script_contents
+    assert snapshot.script_contents["scripts/new.py"] == new_source
+    assert "scr_new" in {script.id for script in snapshot.project.scripts}
+    assert snapshot.manifest_sha256 == hashlib.sha256(
+        (root / "project.json").read_bytes()
+    ).hexdigest()
+
+
+# --------------------------------------------------- P2-1: transactional delete_file
+def test_delete_file_is_restored_when_the_commit_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2-1: deleting a script file must roll back together with the manifest."""
+    root = _project_dir(tmp_path)
+    manifest_before = (root / "project.json").read_bytes()
+    writer_before = (root / "scripts" / "writer.py").read_bytes()
+    real_replace = os.replace
+
+    def flaky_replace(src, dst):
+        if Path(str(dst)).name == "project.json" and Path(str(src)).name.endswith(".tmp"):
+            raise OSError("injected manifest failure")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr("ir_test_designer.core.project.os.replace", flaky_replace)
+    with pytest.raises(OSError, match="injected manifest failure"):
+        edit_ws_project(
+            root, [{"op": "delete_script", "script_id": "scr_writer", "delete_file": True}]
+        )
+    monkeypatch.undo()
+
+    assert (root / "project.json").read_bytes() == manifest_before
+    assert (root / "scripts" / "writer.py").read_bytes() == writer_before
+    assert not list(root.glob(".*")), "回滚后不得残留 .bak/.tmp"
+
+
+def test_delete_file_permission_error_leaves_manifest_and_file_intact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2-1: a failing delete-rename aborts before any manifest change."""
+    root = _project_dir(tmp_path)
+    manifest_before = (root / "project.json").read_bytes()
+    writer_before = (root / "scripts" / "writer.py").read_bytes()
+    real_replace = os.replace
+
+    def flaky_replace(src, dst):
+        if Path(str(src)).name == "writer.py" and Path(str(dst)).name.endswith(".bak"):
+            raise PermissionError("injected delete permission error")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr("ir_test_designer.core.project.os.replace", flaky_replace)
+    with pytest.raises(PermissionError, match="injected"):
+        edit_ws_project(
+            root, [{"op": "delete_script", "script_id": "scr_writer", "delete_file": True}]
+        )
+    monkeypatch.undo()
+
+    assert (root / "project.json").read_bytes() == manifest_before
+    assert (root / "scripts" / "writer.py").read_bytes() == writer_before
+    assert not list(root.glob(".*"))
+
+
+# --------------------------------------------------- P2-2: strict bools + vector isolation
+def test_boolean_expected_values_require_a_real_bool() -> None:
+    """P2-2: the string ``"False"`` must never satisfy ``expected: True``."""
+    string_source = 'def run(ctx, inputs, params):\n    return {"flag": "False"}\n'
+    result = run_ws_script_test(
+        script_content=string_source, test_vectors=[{"expected": {"flag": True}}]
+    )
+    assert result["ok"] is False
+    assert result["results"][0]["diffs"], "字符串 'False' 不得匹配布尔 True"
+
+    int_source = 'def run(ctx, inputs, params):\n    return {"flag": 1}\n'
+    numeric = run_ws_script_test(
+        script_content=int_source, test_vectors=[{"expected": {"flag": True}}]
+    )
+    assert numeric["ok"] is False
+
+    bool_source = 'def run(ctx, inputs, params):\n    return {"flag": True}\n'
+    strict_ok = run_ws_script_test(
+        script_content=bool_source, test_vectors=[{"expected": {"flag": True}}]
+    )
+    assert strict_ok["ok"] is True, strict_ok
+
+
+def test_each_vector_runs_in_its_own_temp_directory() -> None:
+    """P2-2: vector 1's artifact must never satisfy vector 2's ``check_files``."""
+    source = (
+        "def run(ctx, inputs, params):\n"
+        '    if params.get("write"):\n'
+        '        with open("out.txt", "w", encoding="utf-8") as handle:\n'
+        '            handle.write("from vector 1")\n'
+        '    return {"written": bool(params.get("write"))}\n'
+    )
+
+    result = run_ws_script_test(
+        script_content=source,
+        test_vectors=[
+            {"name": "writes", "params": {"write": True}, "check_files": ["out.txt"]},
+            {"name": "must_not_see_it", "params": {"write": False}, "check_files": ["out.txt"]},
+        ],
+    )
+
+    first, second = result["results"]
+    assert first["files"]["out.txt"]["ok"] is True
+    assert second["files"]["out.txt"]["ok"] is False
+    assert "不存在" in second["files"]["out.txt"]["error"]
+    assert result["ok"] is False

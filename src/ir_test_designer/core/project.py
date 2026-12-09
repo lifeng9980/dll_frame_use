@@ -261,14 +261,22 @@ def resolve_project_script_path(project_dir: Path | str, rel_path: str) -> Path:
         raise ValueError(f"脚本路径不得包含 '..': {text}")
     scripts_root = (root / "scripts").resolve()
     target = (root / rel).resolve()
+    # ``scripts/`` itself may be a symlink / Windows directory junction that points outside
+    # the project.  Checking ``target`` against ``scripts_root`` alone would then happily
+    # write **outside** the project, so both the scripts folder and the final target must be
+    # inside the resolved project root (``is_relative_to`` is case-insensitive on Windows).
+    if not scripts_root.is_relative_to(root):
+        raise ValueError(
+            f"工程 scripts/ 目录不得为指向工程外部的链接（符号链接/目录联接）: {scripts_root}"
+        )
+    if not target.is_relative_to(root):
+        raise ValueError(f"脚本路径必须位于工程目录内: {text}")
     if os.path.normcase(str(target)) == os.path.normcase(str(root / "project.json")):
         raise ValueError(f"脚本路径不得覆盖工程清单 project.json: {text}")
     if target == scripts_root:
         raise ValueError(f"脚本路径必须指向 .py 文件: {text}")
-    try:
-        target.relative_to(scripts_root)
-    except ValueError as exc:
-        raise ValueError(f"脚本路径必须位于工程 scripts/ 目录内: {text}") from exc
+    if not target.is_relative_to(scripts_root):
+        raise ValueError(f"脚本路径必须位于工程 scripts/ 目录内: {text}")
     if target.suffix.lower() != ".py":
         raise ValueError(f"脚本路径必须以 .py 结尾: {text}")
     return target
@@ -671,8 +679,9 @@ def save_project(
       scripts with those ids.  Every other ``scripts/*.py`` keeps its exact bytes — including
       CRLF/LF line endings — because it is never opened for writing, so an agent patch of
       one script can never rewrite (or silently reformat) its siblings.
-    * ``delete_script_paths=<rel paths>`` removes those script files *after* a successful
-      commit (an orphan file is harmless; a half-written project is not).
+    * ``delete_script_paths=<rel paths>`` moves those script files to rollbackable backups
+      before any replace and only deletes them once every replace succeeded — a failed
+      commit restores both the manifest and every script file.
 
     Safety:
 
@@ -711,10 +720,24 @@ def save_project(
     payload = json.dumps(project.to_manifest_dict(), ensure_ascii=False, indent=2)
 
     try:
+        # Deletions are moved into rollbackable backups **before** anything is replaced, so a
+        # later failure can restore them.  Only the ``finally`` cleanup (runs after a fully
+        # successful commit) unlinks those backups for real — a failed commit never leaves a
+        # manifest that dropped a script while the script file is gone.
+        for removal in removals:
+            if not removal.exists():
+                continue
+            backup = removal.with_name(f".{removal.name}.{token}.bak")
+            os.replace(removal, backup)
+            records.append((removal, backup))
+
         for scr, target in script_targets:
             target.parent.mkdir(parents=True, exist_ok=True)
             tmp_scr = target.with_name(f".{target.name}.{token}.tmp")
-            tmp_scr.write_text(scr.content, encoding="utf-8")
+            # Byte-exact write: ``write_text`` translates ``\n`` to ``\r\n`` on Windows and
+            # would turn an existing CRLF body into ``\r\r\n`` (a SyntaxError for line
+            # continuations such as ``x = 1 + \\\r\n 2``).
+            tmp_scr.write_bytes(scr.content.encode("utf-8"))
             staged.append((tmp_scr, target))
 
         tmp_manifest = root / f".project.json.{token}.tmp"
@@ -757,16 +780,6 @@ def save_project(
         for _target, backup in records:
             if backup is not None and str(backup) not in preserved:
                 backup.unlink(missing_ok=True)
-
-    for removal in removals:
-        try:
-            removal.unlink()
-        except FileNotFoundError:
-            continue
-        except OSError as exc:
-            raise OSError(
-                f"工程已提交，但删除脚本文件失败（已成为无主文件）: {removal}: {exc}"
-            ) from exc
 
     return manifest_path
 
@@ -917,8 +930,17 @@ def project_revision(
     return h.hexdigest()
 
 
-def load_project_snapshot(project_dir: Path | str) -> tuple[ProjectSpec, str]:
-    """Atomically load a ProjectSpec and its matching revision under the project lock."""
+def read_project_bytes(project_dir: Path | str) -> tuple[bytes, dict[str, bytes]]:
+    """Read the manifest **and** every referenced script as raw bytes under the project lock.
+
+    This is the single locked read primitive behind :func:`load_project_snapshot` and
+    ``ir_test_runner.snapshot.load_snapshot``: the manifest bytes and the script bytes are
+    taken while holding :func:`project_write_lock`, so a reader can never observe the
+    half-committed state (new script on disk + old manifest, or the reverse).
+
+    Raises :class:`FileNotFoundError` for a missing manifest/script and :class:`ValueError`
+    when the manifest still carries inline script ``content`` (which must live in the file).
+    """
     root = Path(project_dir).resolve()
     manifest_path = root / "project.json"
     with project_write_lock(root):
@@ -926,7 +948,7 @@ def load_project_snapshot(project_dir: Path | str) -> tuple[ProjectSpec, str]:
             raise FileNotFoundError(f"未找到工程清单: {manifest_path}")
         raw = manifest_path.read_bytes()
         data = json.loads(raw.decode("utf-8-sig"))
-        script_bytes: dict[str, bytes | None] = {}
+        script_bytes: dict[str, bytes] = {}
         if isinstance(data, dict) and isinstance(data.get("scripts"), list):
             for entry in data["scripts"]:
                 if not isinstance(entry, dict):
@@ -936,17 +958,26 @@ def load_project_snapshot(project_dir: Path | str) -> tuple[ProjectSpec, str]:
                     raise ValueError(
                         f"工程清单脚本项不应包含内联 content（请写入外部文件）: {rel}"
                     )
-                if rel not in script_bytes:
-                    target = _resolve_script_path(root, rel)
-                    if not target.is_file():
-                        raise FileNotFoundError(f"未找到工程脚本文件: {target}")
-                    script_bytes[rel] = target.read_bytes()
-        # Build ProjectSpec from manifest without re-reading scripts from disk so the
-        # in-memory script bodies and the computed revision are guaranteed identical.
-        project = ProjectSpec.from_dict(data, base_dir=None)
-        for scr in project.scripts:
-            cached = script_bytes.get(scr.path)
-            if cached is not None:
-                scr.content = cached.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
-        rev = project_revision(root, manifest_bytes=raw, script_contents=script_bytes)
-        return project, rev
+                if rel in script_bytes:
+                    continue
+                target = _resolve_script_path(root, rel)
+                if not target.is_file():
+                    raise FileNotFoundError(f"未找到工程脚本文件: {target}")
+                script_bytes[rel] = target.read_bytes()
+    return raw, script_bytes
+
+
+def load_project_snapshot(project_dir: Path | str) -> tuple[ProjectSpec, str]:
+    """Atomically load a ProjectSpec and its matching revision under the project lock."""
+    root = Path(project_dir).resolve()
+    raw, script_bytes = read_project_bytes(root)
+    data = json.loads(raw.decode("utf-8-sig"))
+    # Build ProjectSpec from manifest without re-reading scripts from disk so the
+    # in-memory script bodies and the computed revision are guaranteed identical.
+    project = ProjectSpec.from_dict(data, base_dir=None)
+    for scr in project.scripts:
+        cached = script_bytes.get(scr.path)
+        if cached is not None:
+            scr.content = cached.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    rev = project_revision(root, manifest_bytes=raw, script_contents=script_bytes)
+    return project, rev

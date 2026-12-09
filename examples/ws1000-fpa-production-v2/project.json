@@ -2,7 +2,7 @@
   "project_id": "proj_ws1000_fpa_production_v2",
   "name": "WS-1000 FPA 产测 2.0（扫描选点 / 条件门 / 离线报告）",
   "schema_version": 1,
-  "description": "WS-1000 FPA 产测 2.0 样板工程（3 页签，统一 1008 px 内容栅格：x=16..1024，12 px 栏距，8 px 行距）：① 自动扫描与选点——flow_scan_cmax 清空 scan_points 后按 items 模式循环 6 个积分时间（1000/3000/5000/7000/9000/11000 us），每点下发积分时间 → 采集 → 同批均值/RMS → append_scan_point.py 累加，循环结束后由 cmax_knee.py 用二阶差分最小值选 Cmax 并投影半阱积分时间与推荐帧频；flow_scan_gpol3 清空 gpol_points 后循环 14 个 GPOL 电压（1.00→2.95 V，0.15 V 等间隔）并由 gpol3_select.py 按「平滑主下降段 10% 斜率前缘」选 Gpol3；② 室温条件门与图像——flow.manual_gate 显式设置 only_when=rms_over_count > 0、allow_auto_pass=false、result=self，RMS 未超标时自动放行、超标才弹窗等待人工判定（5 个 gate_action 按钮），配套均值/RMS 双图与 4 个 KPI；③ TIFF 与 HTML 报告——导出脚本复用前面按钮留下的会话变量（mean_image/rms_image/scan_points/gpol_points/cmax_result/gpol3_result），原子写出 <prefix>_mean.tiff（uint16）与 <prefix>_rms.tiff（float32），并生成单文件离线 HTML 报告（纯内嵌 SVG 折线，无任何外部链接）与 JSONC 测试信息。全部脚本零 Qt、零新增依赖，工程内不含任何本机路径、串口号或仪器地址；工位连接请在运行器的「切换工位」中加载本机 station.local.json。仿真模式的采集不建模探测器对积分时间/GPOL 的响应，因此仿真扫描曲线为恒定值：Cmax 仍可选出转折点，GPOL3 会如实返回「缺少明显的主下降段」；实机验收必须按 docs/current-phase.md 的人工门禁流程执行。",
+  "description": "WS-1000 FPA 产测 2.0 样板工程（3 页签，统一 1008 px 内容栅格：x=16..1024，12 px 栏距，8 px 行距）：① 自动扫描与选点——flow_scan_cmax 清空 scan_points 后按 items 模式循环 6 个积分时间（1000/3000/5000/7000/9000/11000 us），每点下发积分时间 → 采集 → 同批均值/RMS → append_scan_point.py 累加，循环结束后由 cmax_knee.py 用二阶差分最小值选 Cmax 并投影半阱积分时间与推荐帧频；flow_scan_gpol3 清空 gpol_points 后循环 14 个 GPOL 电压（1.00→2.95 V，0.15 V 等间隔）并由 gpol3_select.py 按「平滑主下降段 10% 斜率前缘」选 Gpol3；② 室温条件门与图像——flow.manual_gate 显式设置 only_when=rms_over_count > 0、allow_auto_pass=false、result=self，RMS 未超标时自动放行、超标才弹窗等待人工判定（5 个 gate_action 按钮），配套均值/RMS 双图与 4 个 KPI；③ TIFF 与 HTML 报告——导出脚本复用前面按钮留下的会话变量（mean_image/rms_image/scan_points/gpol_points/cmax_result/gpol3_result），原子写出 <prefix>_mean.tiff（默认 float32 全精度，可显式改 uint16 量化存档）与 <prefix>_rms.tiff（float32），并生成单文件离线 HTML 报告（纯内嵌 SVG 折线，无任何外部链接）与 JSONC 测试信息；相对 output_dir 解析到工程目录（<project>/scripts 的上一级）而不是启动目录。全部脚本零 Qt、零新增依赖，工程内不含任何本机路径、串口号或仪器地址；工位连接请在运行器的「切换工位」中加载本机 station.local.json。仿真模式的采集不建模探测器对积分时间/GPOL 的响应，因此仿真扫描曲线为恒定值：Cmax 仍可选出转折点，GPOL3 会如实返回「缺少明显的主下降段」并因 fail_on_invalid=true 让流程以 FAILED 结束（原因写入状态栏与日志，绝不显示「完成」）；实机验收必须按 docs/current-phase.md 的人工门禁流程执行。",
   "pages": [
     {
       "id": "page_v2_scan",
@@ -779,6 +779,7 @@
           "params": {
             "script_id": "scr_cmax_knee",
             "points": "${scan_points}",
+            "fail_on_invalid": true,
             "frame_rate_hz": "${cmax_frame_hz}",
             "_output_to_vars": {
               "cmax_valid": "cmax_valid",
@@ -919,6 +920,7 @@
           "params": {
             "script_id": "scr_gpol3_select",
             "points": "${gpol_points}",
+            "fail_on_invalid": true,
             "_output_to_vars": {
               "gpol3_valid": "gpol3_valid",
               "gpol3_method": "gpol3_method",
@@ -1023,7 +1025,7 @@
             "prefix": "${output_prefix}",
             "mean_var": "mean_image",
             "rms_var": "rms_image",
-            "mean_dtype": "uint16",
+            "mean_dtype": "float32",
             "_output_to_vars": {
               "mean_tiff_path": "mean_tiff_path",
               "rms_tiff_path": "rms_tiff_path",

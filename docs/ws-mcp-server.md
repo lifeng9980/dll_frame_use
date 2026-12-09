@@ -20,6 +20,7 @@ ir_test_runner.ws_mcp_server        ← 薄路由层（顶层零 Qt）
 
 ### 为什么后续界面性能优化不影响 MCP？
 - **契约与渲染解耦**：`list_ws_modules`、`inspect_ws_project`、`validate_ws_project`、`apply_ws_project_edits`、`test_ws_script` 只依赖纯 Python 数据模型（`project.json` 与 `ModuleRegistry`），与 Qt/silx/OpenGL/三缓冲实现完全无关。
+- **读入口统一走工程写锁**：`inspect_ws_project`、`validate_ws_project`、`render_ws_preview` 与运行器快照（`load_snapshot`）都经同一把 `project_write_lock` 下的单次快照读，提交进行中（新脚本已落盘、新清单尚未替换）绝不可能被读成混合状态。
 - **离屏渲染复用运行器公开入口**：`render_ws_preview` 仅在函数内部惰性导入 `WsRunnerWindow` 并在 `QT_QPA_PLATFORM=offscreen` 下截屏；后续替换 2D 渲染控件、升级 OpenGL 或调整缓冲策略时，MCP 代码无需修改，反而可直接用它做视觉回归校验。
 - **不热改正在打开的 Designer 进程**：第一版只做文件级原子编辑 + 写前校验，避免与手工编辑的撤销栈/脏状态产生并发冲突。
 
@@ -34,7 +35,7 @@ ir_test_runner.ws_mcp_server        ← 薄路由层（顶层零 Qt）
 | `inspect_detector_profile` | 解析探测器 `.jsonc` 配置，返回 `integration_mode`（`default` / `fields`）、命令字与全部分组 `config_data.fields`（含跨段位域与当前值），便于研发按 `field_id` 增补控件 | `profile_path` |
 | `validate_ws_project` | 执行核心静态校验、悬空 `flow_id` 检查、未声明数据源告警与控件重叠布局提示 | `project_dir` |
 | `render_ws_preview` | 在**独立离屏子进程**（强制 `QT_QPA_PLATFORM=offscreen`）渲染指定页签至专用临时预览目录并返回 `png_path`，并发安全且绝不覆盖工程文件或弹窗 | `project_dir`, `page_index=0`, `dark=False`, `sample_vars_json=""`, `include_synthetic_frames=False` |
-| `apply_ws_project_edits` | 委托共享 `project_tools.edit_ws_project`：跨进程锁内校验 `expected_revision`（冲突返回 `conflict=True` 不丢改）、拒绝未知字段、校验通过后**只原子写** `project.json` 与本批次实际改动的脚本（未改脚本字节与换行符完全不变） | `project_dir`, `operations_json`, `expected_revision=""` |
+| `apply_ws_project_edits` | 委托共享 `project_tools.edit_ws_project`：跨进程锁内校验 `expected_revision`（冲突返回 `conflict=True` 不丢改）、拒绝未知字段、校验通过后**只原子写** `project.json` 与本批次实际改动的脚本（未改脚本字节与换行符完全不变，改动脚本按原始字节写入） | `project_dir`, `operations_json`, `expected_revision=""` |
 | `test_ws_script` | **离线脚本契约验通**：在 `python -I -B -X utf8` 隔离子进程中按测试向量执行候选脚本（载荷走 stdin、独立临时 `cwd`、超时强杀），可验未落盘源码（返回 `source_sha256`）或已落盘工程脚本 | `test_vectors_json`, `project_dir=""`, `script_id=""`, `script_content=""`, `entry="run"`, `timeout_s=5.0` |
 
 ### `apply_ws_project_edits` 操作一览
@@ -43,8 +44,8 @@ ir_test_runner.ws_mcp_server        ← 薄路由层（顶层零 Qt）
 |---|---|---|
 | `update_parameter` | `{"op": "update_parameter", "name": "...", "default": 5}` | 参数必须已存在 |
 | `add_widget` / `update_widget` / `remove_widget` | 见下方示例 | 未知字段直接报错（防 typo 静默生效）、悬空 `flow`/`param` 绑定由校验拒绝 |
-| `upsert_script` | `{"op": "upsert_script", "script": {"id","name","path","entry"}, "content": "...", "allow_overwrite_untracked": false}` | `content` 需通过 `ast` 语法 + **零 Qt 导入** + 顶层 `def <entry>` 预检；`path` 必须是 `scripts/*.py`（拒绝 `..`、绝对路径、符号链接/目录联接逃逸、大小写不敏感重名）；磁盘上已存在但未被清单跟踪的无主文件默认拒绝覆盖 |
-| `delete_script` | `{"op": "delete_script", "script_id": "...", "delete_file": false}` | `flows` 与 `subflows` 仍引用该脚本时拒绝删除；`delete_file=true` 才在提交成功后删除 `scripts/*.py` |
+| `upsert_script` | `{"op": "upsert_script", "script": {"id","name","path","entry"}, "content": "...", "allow_overwrite_untracked": false}` | `content` 需通过 `ast` 语法 + **零 Qt 导入** + 顶层 `def <entry>` 预检；`path` 必须是 `scripts/*.py`（拒绝 `..`、绝对路径、符号链接/目录联接逃逸——包括 `scripts/` 本身被链接到工程外、大小写不敏感重名）；磁盘上已存在但未被清单跟踪的无主文件默认拒绝覆盖；`content` 按**原始字节**落盘（不重写 CRLF/LF） |
+| `delete_script` | `{"op": "delete_script", "script_id": "...", "delete_file": false}` | `flows` 与 `subflows` 仍引用该脚本时拒绝删除；`delete_file=true` 时先把文件重命名为可回滚备份，提交全部成功后才真正删除，任何一步失败都连清单一起回滚 |
 | `add_flow` | `{"op": "add_flow", "flow": {"id","name","group","nodes": [...]}}` | 拒绝重复 `flow.id`（含与子流程 ID 冲突）；节点递归解析 `FlowNodeSpec`，未知字段报错 |
 | `update_flow` | `{"op": "update_flow", "flow_id": "...", "patch": {"name"?, "nodes"?}}` | 只允许改 `name` / `nodes`，保持整批原子校验 |
 

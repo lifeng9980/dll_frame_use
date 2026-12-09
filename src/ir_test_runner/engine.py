@@ -12,6 +12,7 @@ plus the ``ProcessVarFuncCfgWidget`` system built-in variables (``$start_time``,
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
 from enum import Enum
@@ -60,12 +61,51 @@ _CONDITION_LITERAL_NAMES: frozenset[str] = frozenset({"True", "False", "None"})
 _CONDITION_GROUP_OPS: tuple[str, ...] = ("==", "!=", "<", "<=", ">", ">=", "in", "contains")
 
 
-def _var_ref_name(value: Any) -> str:
-    """Resolve one condition operand into a variable name (``""`` for literals)."""
+#: Sentinel for "this variable reference does not exist" (never ``None``!).
+_MISSING: Any = object()
+
+
+def _var_ref_path(value: Any) -> str:
+    """Resolve one condition operand into a variable path (``""`` for literals).
+
+    ``"${missing.kpi}"`` / ``"missing.kpi"`` both yield the dotted path ``"missing.kpi"``;
+    non-identifier text and Python literals (``True``/``False``/``None``) yield ``""``.
+    """
     text = str(value if value is not None else "").strip()
     if text.startswith("${") and text.endswith("}"):
         text = text[2:-1].strip()
-    return text if text.isidentifier() and text not in _CONDITION_LITERAL_NAMES else ""
+    parts = text.split(".")
+    if not text or any(not part.isidentifier() for part in parts):
+        return ""
+    if len(parts) == 1 and parts[0] in _CONDITION_LITERAL_NAMES:
+        return ""
+    return text
+
+
+def _ref_root(ref: str) -> str:
+    """Root variable name of a (possibly dotted) reference."""
+    return ref.split(".", 1)[0]
+
+
+def _resolve_var_ref(vars_map: Mapping[str, Any], ref: str) -> Any:
+    """Resolve ``ref`` (``a`` / ``a.b.c``) against ``vars_map``; ``_MISSING`` if absent.
+
+    A dotted reference is accepted either as a literal top-level key (``"a.b"`` set as one
+    variable) or as a nested path (``vars_map["a"]["b"]``). Nothing ever defaults to
+    ``None``, so a missing KPI can never be mistaken for a real value.
+    """
+    if ref in vars_map:
+        return vars_map[ref]
+    parts = ref.split(".")
+    current: Any = vars_map.get(parts[0], _MISSING)
+    for part in parts[1:]:
+        if current is _MISSING:
+            return _MISSING
+        if isinstance(current, Mapping) and part in current:
+            current = current[part]
+        else:
+            return _MISSING
+    return current
 
 
 def gate_condition_var_names(raw: Any) -> list[str]:
@@ -74,11 +114,13 @@ def gate_condition_var_names(raw: Any) -> list[str]:
     Accepts the two shipped condition shapes: an AST-whitelisted string expression (names
     from ``ast.Name``, Python ``True``/``False``/``None`` excluded) and a structured
     ``ConditionGroup`` mapping (``left`` / ``field`` / ``var`` operands plus ``${var}``
-    right-hand references). ``None`` / empty text carries no condition and yields ``[]``.
+    right-hand references, dotted paths preserved). ``None`` / empty text carries no
+    condition and yields ``[]``.
 
     Raises:
-        ValueError: empty structured group, invalid syntax, or unsupported type. An empty
-            group would evaluate to ``True``, so it is always rejected here.
+        ValueError: empty structured group, unknown ``logic`` word, invalid syntax, or
+            unsupported type. An empty group would evaluate to ``True`` and an unknown
+            logic word used to silently mean ``"and"``, so both are always rejected here.
     """
     if raw is None:
         return []
@@ -99,10 +141,10 @@ def gate_condition_var_names(raw: Any) -> list[str]:
             if not isinstance(item, dict):
                 continue
             for key in ("left", "field", "var"):
-                _add(_var_ref_name(item.get(key)))
+                _add(_var_ref_path(item.get(key)))
             right = item.get("right")
             if isinstance(right, str) and right.strip().startswith("${"):
-                _add(_var_ref_name(right))
+                _add(_var_ref_path(right))
         return names
     if isinstance(raw, str):
         text = raw.strip()
@@ -230,18 +272,27 @@ class RunnerEngine:
         env["prev_ok"] = ctx.prev_ok
         return env
 
-    def _eval_condition(self, raw: Any, ctx: RunContext) -> bool:
+    def _eval_condition(
+        self,
+        raw: Any,
+        ctx: RunContext,
+        *,
+        env: dict[str, Any] | None = None,
+    ) -> bool:
         """Evaluate a branch condition: structured ``ConditionGroup`` dict or AST string.
 
         An empty/absent condition has no truth value of its own and is reported as
-        ``True`` (callers decide whether that means "fallback").
+        ``True`` (callers decide whether that means "fallback"). ``env`` overrides the
+        default ``ctx.vars`` scope (used by ``flow.manual_gate`` to inject strictly
+        resolved ``only_when`` references, including dotted paths).
         """
+        scope = self._condition_env(ctx) if env is None else env
         if isinstance(raw, dict):
-            return bool(eval_condition_group(ConditionGroup.from_dict(raw), self._condition_env(ctx)))
+            return bool(eval_condition_group(ConditionGroup.from_dict(raw), scope))
         text = str(raw or "").strip()
         if not text:
             return True
-        return bool(eval_condition_expr(text, self._condition_env(ctx)))
+        return bool(eval_condition_expr(text, scope))
 
     @staticmethod
     def _is_fallback_condition(raw: Any) -> bool:
@@ -341,7 +392,8 @@ class RunnerEngine:
         2. a stop request wins over everything else (``CANCELLED``, ``triggered=False``);
         3. a failed child always fails the node (never bypassed by ``only_when``);
         4. a non-empty ``only_when`` must reference variables that exist **and** were
-           produced by this very attempt (a ``retry`` may not reuse a stale KPI);
+           produced by this very attempt (a ``retry`` may not reuse a stale KPI, a gate
+           without judgment children may not reuse history);
         5. ``only_when`` false ⇒ ``auto_bypass`` without waiting;
         6. otherwise wait for ``pass`` / ``retry`` / ``skip`` / ``fail`` / ``cancel``.
 
@@ -354,17 +406,22 @@ class RunnerEngine:
         max_retries = max(0, int(params.get("max_retries", 5)))
         allow_auto_pass = bool(params.get("allow_auto_pass", True))
         raw_only_when = params.get("only_when")
-        # Config errors (bad syntax / empty group / wrong type) fail the node up front,
-        # before any measurement child runs.
+        # Config errors (bad syntax / empty group / unknown logic / wrong type) fail the
+        # node up front, before any measurement child runs.
         condition_names = gate_condition_var_names(raw_only_when)
         only_when_active = not gate_condition_is_empty(raw_only_when)
+        if only_when_active and not node.children:
+            raise RuntimeError(
+                "带 only_when 条件的 flow.manual_gate 必须包含产生指标的子节点，禁止沿用历史变量静默放行"
+            )
         cancelled_outputs = {"decision": "cancel", "attempts": 0, "passed": False, "triggered": False}
         attempt = 0
         while True:
             attempt += 1
             if ctx.is_stopped():
                 return True, "", dict(cancelled_outputs, attempts=attempt), "CANCELLED"
-            vars_before = ctx.snapshot_vars()
+            # Shallow view: value identity must survive the attempt (no deepcopy, no ``!=``).
+            vars_before = self._var_refs(ctx)
             trace_len_before = self._trace_len(ctx)
             child_fail, child_err = self._exec_node_list(node.children, project, ctx, subflow_stack)
             if ctx.is_stopped():
@@ -377,12 +434,9 @@ class RunnerEngine:
                     "",
                 )
             if only_when_active:
-                if condition_names:
-                    produced = self._attempt_produced_vars(ctx, trace_len_before, vars_before)
-                    self._assert_fresh_condition_vars(
-                        ctx, condition_names, produced, has_children=bool(node.children)
-                    )
-                if not self._eval_condition(raw_only_when, ctx):
+                produced = self._attempt_produced_vars(ctx, trace_len_before, vars_before)
+                scope = self._gate_condition_env(ctx, condition_names, produced)
+                if not self._eval_condition(raw_only_when, ctx, env=scope):
                     ctx.log(f"人工判定 {node.name} 条件未触发，自动放行")
                     return (
                         True,
@@ -425,6 +479,12 @@ class RunnerEngine:
             return len(ctx.trace)
 
     @staticmethod
+    def _var_refs(ctx: RunContext) -> dict[str, Any]:
+        """Shallow ``ctx.vars`` view: value identity survives the attempt (no deepcopy)."""
+        with ctx.lock:
+            return dict(ctx.vars)
+
+    @staticmethod
     def _attempt_produced_vars(
         ctx: RunContext,
         trace_len_before: int,
@@ -432,47 +492,52 @@ class RunnerEngine:
     ) -> set[str]:
         """Variable keys produced/updated by the children of *this* attempt only.
 
-        Two independent signals are merged so a re-published identical value still counts:
-        the ``outputs`` of every trace entry appended since ``trace_len_before``, and every
-        key newly added to / changed in ``ctx.vars`` since ``vars_before``.
+        Three **comparison-free** signals are merged: the ``outputs`` keys of every trace
+        entry appended since ``trace_len_before`` (so a re-published identical value still
+        counts), keys newly added to ``ctx.vars``, and value object-identity changes.
+        ``vars_before`` is a *shallow* view and no ``!=`` comparison is ever made, so a
+        NumPy array (or any other non-scalar) can neither raise nor be mistaken for a
+        freshly measured variable.
         """
         with ctx.lock:
             new_items = list(ctx.trace[max(0, trace_len_before) :])
             vars_after = dict(ctx.vars)
-        produced: set[str] = set()
-        for item in new_items:
-            produced.update(str(key) for key in item.outputs)
-        for key, value in vars_after.items():
+        produced: set[str] = {str(key) for item in new_items for key in item.outputs}
+        for key, actual in vars_after.items():
             name = str(key)
             if name in produced:
                 continue
-            if name not in vars_before:
-                produced.add(name)
-                continue
-            try:
-                changed = bool(vars_before[name] != value)
-            except Exception:  # noqa: BLE001 - 不可比较的值（如 ndarray）保守视为已更新
-                changed = True
-            if changed:
+            if name not in vars_before or actual is not vars_before[name]:
                 produced.add(name)
         return produced
 
-    @staticmethod
-    def _assert_fresh_condition_vars(
+    def _gate_condition_env(
+        self,
         ctx: RunContext,
-        names: list[str],
+        refs: list[str],
         produced: set[str],
-        *,
-        has_children: bool,
-    ) -> None:
-        """Fail loudly instead of letting a missing/stale variable evaluate to ``False``."""
+    ) -> dict[str, Any]:
+        """Evaluation scope for ``only_when`` with every reference strictly resolved.
+
+        A reference such as ``${missing.kpi}`` is resolved against ``ctx.vars`` either as a
+        literal top-level key or as a nested path (``ctx.vars["missing"]["kpi"]``). Missing
+        paths and variables that this attempt did not produce raise instead of letting
+        ``None == 0`` evaluate to ``False`` and silently auto-bypass the operator gate.
+        """
+        scope = self._condition_env(ctx)
         with ctx.lock:
-            present = {str(key) for key in ctx.vars}
-        for name in names:
-            if name not in present:
-                raise RuntimeError(f"人工判定条件变量 {name} 不存在，禁止静默放行")
-            if has_children and name not in produced:
-                raise RuntimeError(f"人工判定条件变量 {name} 未在本轮测量中产出")
+            vars_map = dict(ctx.vars)
+        for ref in refs:
+            value = _resolve_var_ref(vars_map, ref)
+            if value is _MISSING:
+                raise RuntimeError(f"人工判定条件变量 {ref} 不存在，禁止静默放行")
+            root = _ref_root(ref)
+            # Freshness may be reported under the root name (whole object re-published) or
+            # under the literal dotted key (``{"a.b": 0}`` published as one variable).
+            if not ({root, ref} & produced):
+                raise RuntimeError(f"人工判定条件变量 {ref} 未在本轮测量中产出")
+            scope[ref] = value
+        return scope
 
     def _run_children_ok(
         self,
