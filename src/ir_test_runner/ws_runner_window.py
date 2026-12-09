@@ -1240,7 +1240,7 @@ class WsRunnerWindow(QWidget):
                 source = source[len(prefix) :].strip()
         if source:
             return source
-        param_id = str(bind.get("param_id") or "").strip()
+        param_id = str(bind.get("param_id") or bind.get("param") or "").strip()
         return self._param_names.get(param_id, param_id) if param_id else ""
 
     def _widget_value(self, widget: QWidget, kind: str) -> Any:

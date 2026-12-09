@@ -802,3 +802,25 @@ def test_inspect_detector_profile_fallback_ignores_conflicting_current_int(
     assert field["segments"] == [[0, 2], [6, 2]]
     assert field["current_bits"] == "0110"
     assert field["current_int"] == 6
+
+
+def test_full_bench_spinboxes_with_bind_param_write_runtime_vars() -> None:
+    """``bind.param`` (used by full-bench spinboxes) must resolve and update runtime_vars."""
+    qapp = _app()
+    project = load_project(EXAMPLE_DIR)
+    window = WsRunnerWindow(project, station_path=None)
+    try:
+        window.show()
+        qapp.processEvents()
+        tint = next(item.widget for item in window.bound_widgets if item.spec.id == "w_spin_tint")
+        img_lim = next(item.widget for item in window.bound_widgets if item.spec.id == "w_spin_img_lim")
+        rms_lim = next(item.widget for item in window.bound_widgets if item.spec.id == "w_spin_rms_lim")
+        tint.setValue(15000)
+        img_lim.setValue(60000)
+        rms_lim.setValue(9)
+        qapp.processEvents()
+        assert window.session.runtime_vars["integration_us"] == 15000
+        assert window.session.runtime_vars["img_limit"] == 60000
+        assert window.session.runtime_vars["rms_limit"] == 9
+    finally:
+        window.close()
