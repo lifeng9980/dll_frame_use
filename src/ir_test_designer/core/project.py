@@ -70,6 +70,16 @@ def _bind_text(value: Any) -> str:
     return str(value).strip()
 
 
+def _resolve_param_target(
+    value: Any, by_id: Mapping[str, str], by_name: Mapping[str, str]
+) -> str:
+    """Canonical ``ParamSpec.id`` for a ``bind.param``/``param_id`` value (or ``""``)."""
+    text = _bind_text(value)
+    if not text:
+        return ""
+    return by_id.get(text) or by_name.get(text) or ""
+
+
 def canonical_bind_param(bind: Mapping[str, Any] | None) -> str:
     """Parameter a widget binds to, resolving both accepted aliases.
 
@@ -130,11 +140,15 @@ def widget_bind_problems(project: ProjectSpec) -> list[tuple[str, str]]:
     Covers the three silent-typo classes the schema contract must reject:
     an unknown ``bind`` key, an alias pair that resolves to two different targets, and a
     dangling ``flow`` / ``flow_id`` / ``param`` / ``param_id`` reference. A parameter may be
-    referenced by ``ParamSpec.id`` **or** its display ``name`` (shipped projects use both).
+    referenced by ``ParamSpec.id`` **or** its display ``name`` (shipped projects use both),
+    so an alias pair is compared **after** resolution: ``param="gain"`` +
+    ``param_id="prm_gain"`` pointing at the same parameter is not a conflict.
     """
     flow_targets = {flow.id for flow in (*project.flows, *project.subflows)}
-    param_targets = {param.id for param in project.parameters}
-    param_targets.update(param.name for param in project.parameters if param.name)
+    param_ids = {param.id: param.id for param in project.parameters}
+    param_names = {
+        param.name: param.id for param in project.parameters if param.name
+    }
     problems: list[tuple[str, str]] = []
     for page in project.pages:
         for widget in page.widgets:
@@ -142,30 +156,48 @@ def widget_bind_problems(project: ProjectSpec) -> list[tuple[str, str]]:
             for key in sorted(str(key) for key in bind):
                 if key not in KNOWN_WIDGET_BIND_KEYS:
                     problems.append((widget.id, f"控件 {widget.id} 包含未知绑定键: {key}"))
-            flows = {_bind_text(bind.get("flow")), _bind_text(bind.get("flow_id"))} - {""}
-            if len(flows) > 1:
+
+            # -- flow aliases (``flow`` wins at runtime, ids only) --------------
+            flow_aliases = {
+                alias: _bind_text(bind.get(alias))
+                for alias in ("flow", "flow_id")
+                if _bind_text(bind.get(alias))
+            }
+            if len({target for target in flow_aliases.values()}) > 1:
                 problems.append(
                     (
                         widget.id,
                         f"控件 {widget.id} 的 bind.flow 与 bind.flow_id 指向不同流程: "
-                        f"{' / '.join(sorted(flows))}",
+                        f"{' / '.join(sorted(set(flow_aliases.values())))}",
                     )
                 )
-            params = {_bind_text(bind.get("param")), _bind_text(bind.get("param_id"))} - {""}
-            if len(params) > 1:
+            for target in flow_aliases.values():
+                if target not in flow_targets:
+                    problems.append((widget.id, f"控件绑定了不存在的流程: {target}"))
+
+            # -- parameter aliases (resolved to a canonical ParamSpec.id first) --
+            param_aliases = {
+                alias: _bind_text(bind.get(alias))
+                for alias in ("param", "param_id")
+                if _bind_text(bind.get(alias))
+            }
+            resolved = {
+                alias: _resolve_param_target(target, param_ids, param_names)
+                for alias, target in param_aliases.items()
+            }
+            resolved_ids = {value for value in resolved.values() if value}
+            if len(resolved_ids) > 1:
                 problems.append(
                     (
                         widget.id,
                         f"控件 {widget.id} 的 bind.param 与 bind.param_id 指向不同参数: "
-                        f"{' / '.join(sorted(params))}",
+                        f"{' / '.join(sorted(alias for alias in param_aliases.values()))}",
                     )
                 )
-            flow = canonical_bind_flow(bind)
-            if flow and flow not in flow_targets:
-                problems.append((widget.id, f"控件绑定了不存在的流程: {flow}"))
-            param = canonical_bind_param(bind)
-            if param and param not in param_targets:
-                problems.append((widget.id, f"控件绑定了不存在的工程参数: {param}"))
+            for alias, target in param_aliases.items():
+                if not resolved[alias]:
+                    # Same-parameter aliases resolve to one id; only unknown ones dangle.
+                    problems.append((widget.id, f"控件绑定了不存在的工程参数: {target}"))
     return problems
 
 

@@ -7,7 +7,16 @@ from pathlib import Path
 
 from ir_test_designer.core.conditions import ConditionGroup, validate_condition_expr
 from ir_test_designer.core.modules import ModuleRegistry
-from ir_test_designer.core.project import FlowNodeSpec, FlowSpec, PageSpec, ProjectSpec, WidgetSpec
+from ir_test_designer.core.project import (
+    FlowNodeSpec,
+    FlowSpec,
+    PageSpec,
+    ProjectSpec,
+    WidgetSpec,
+    canonical_bind_flow,
+    canonical_bind_param,
+    widget_bind_problems,
+)
 
 
 @dataclass(frozen=True)
@@ -31,12 +40,10 @@ def validate_project(project: ProjectSpec, registry: ModuleRegistry) -> list[Val
 
     page_ids: set[str] = set()
     widget_ids: set[str] = set()
-    flow_ids = {f.id for f in project.flows}
     subflow_ids = {sf.id for sf in project.subflows}
     script_ids = {s.id for s in project.scripts}
     resource_ids = {r.id for r in project.resources}
     resource_kinds = {r.kind for r in project.resources}
-    param_ids = {p.id for p in project.parameters}
 
     # Check duplicate top-level IDs
     for kind, items in (
@@ -72,12 +79,22 @@ def validate_project(project: ProjectSpec, registry: ModuleRegistry) -> list[Val
             cmd = str(bind.get("command") or "").strip()
             if cmd and not registry.has(cmd):
                 issues.append(ValidationIssue("error", "widget", w.id, f"控件绑定了未注册模块: {cmd}", parent_id=page.id))
-            fid = str(bind.get("flow_id") or "").strip()
-            if fid and fid not in flow_ids:
-                issues.append(ValidationIssue("error", "widget", w.id, f"控件绑定了不存在的流程: {fid}", parent_id=page.id))
-            pid = str(bind.get("param_id") or "").strip()
-            if pid and pid not in param_ids:
-                issues.append(ValidationIssue("error", "widget", w.id, f"控件绑定了不存在的工程参数: {pid}", parent_id=page.id))
+
+    # Widget ``bind`` schema contract (unknown keys / ambiguous aliases / dangling
+    # ``flow`` / ``flow_id`` / ``param`` / ``param_id``). One shared implementation keeps the
+    # Designer validator and ``validate_ws_project`` in perfect agreement; ``parent_id`` is
+    # kept so the issue list can still jump to the owning page.
+    widget_pages = {widget.id: page.id for page in project.pages for widget in page.widgets}
+    for widget_id, message in widget_bind_problems(project):
+        issues.append(
+            ValidationIssue(
+                "error",
+                "widget",
+                widget_id,
+                message,
+                parent_id=widget_pages.get(widget_id, ""),
+            )
+        )
 
     # Scripts
     script_paths: dict[str, str] = {}
@@ -172,15 +189,23 @@ def validate_project(project: ProjectSpec, registry: ModuleRegistry) -> list[Val
 
 
 def find_references(project: ProjectSpec, target_kind: str, target_id: str) -> list[tuple[str, str, str]]:
-    """Find all references to a given target_kind ('flow'|'subflow'|'script'|'resource'|'parameter')."""
+    """Find all references to a given target_kind ('flow'|'subflow'|'script'|'resource'|'parameter').
+
+    Widget ``bind`` references resolve through the canonical aliases (``flow``/``flow_id``,
+    ``param``/``param_id``), and a parameter may be referenced by id or display name, so
+    delete-protection can never miss a widget the strict bind contract accepts.
+    """
     refs: list[tuple[str, str, str]] = []
+    param_by_name = {p.name: p.id for p in project.parameters if p.name}
     for page in project.pages:
         for w in page.widgets:
             bind = w.bind or {}
-            if target_kind == "flow" and bind.get("flow_id") == target_id:
+            if target_kind == "flow" and canonical_bind_flow(bind) == target_id:
                 refs.append(("widget", w.id, f"页面 '{page.title}' 控件 '{w.title}'"))
-            elif target_kind == "parameter" and bind.get("param_id") == target_id:
-                refs.append(("widget", w.id, f"页面 '{page.title}' 控件 '{w.title}'"))
+            elif target_kind == "parameter":
+                alias = canonical_bind_param(bind)
+                if alias and (alias == target_id or param_by_name.get(alias) == target_id):
+                    refs.append(("widget", w.id, f"页面 '{page.title}' 控件 '{w.title}'"))
 
     for flow in (*project.flows, *project.subflows):
         for node in _iter_nodes(flow.nodes):
@@ -196,11 +221,20 @@ def find_references(project: ProjectSpec, target_kind: str, target_id: str) -> l
 def find_widget_bindings(widget: WidgetSpec) -> list[str]:
     """Return human-readable descriptions of active bindings on a WidgetSpec."""
     bind = widget.bind or {}
+    title = widget.title or widget.id
     items: list[str] = []
-    for key, label in (("flow_id", "流程"), ("command", "模块"), ("param_id", "参数"), ("source", "数据源")):
-        val = str(bind.get(key) or "").strip()
-        if val:
-            items.append(f"{widget.title or widget.id} ({label}: {val})")
+    flow = canonical_bind_flow(bind)
+    if flow:
+        items.append(f"{title} (流程: {flow})")
+    command = str(bind.get("command") or "").strip()
+    if command:
+        items.append(f"{title} (模块: {command})")
+    param = canonical_bind_param(bind)
+    if param:
+        items.append(f"{title} (参数: {param})")
+    source = str(bind.get("source") or "").strip()
+    if source:
+        items.append(f"{title} (数据源: {source})")
     return items
 
 

@@ -296,6 +296,259 @@ def test_invisible_or_unbound_widget_is_blocked_without_side_effects() -> None:
     assert guard.is_dirty(unrelated) is True
 
 
+def test_consume_commit_is_blocked_while_applying_values() -> None:
+    """P1-4: a widget disabled by linkage emits ``editingFinished`` *during* ``_apply_values``."""
+    guard = InputCommitGuard()
+    key = "spin"
+    guard.mark_user_edited(key)
+    kwargs = dict(generation=guard.ui_generation, key=key, requires_dirty=True,
+                  is_visible=True, is_bound=True)
+
+    with guard.applying_values_scope():
+        assert guard.consume_commit(**kwargs) is False
+        assert guard.is_dirty(key) is True, "a blocked programmatic commit keeps the edit"
+        with guard.applying_values_scope():
+            assert guard.consume_commit(**kwargs) is False
+        assert guard.is_dirty(key) is True
+
+    # Once the snapshot pass finished, the pending operator edit commits normally.
+    assert guard.consume_commit(**kwargs) is True
+    assert guard.is_dirty(key) is False
+
+
+# ------------------------------------------- 6.2astra P1-4 window reproduction
+def _linkage_guard_project() -> object:
+    """Checkbox linkage gate + one committed spin box bound to ``gain``."""
+    from ir_test_designer.core.project import (
+        FlowNodeSpec,
+        FlowSpec,
+        PageSpec,
+        ParamSpec,
+        ProjectSpec,
+        WidgetSpec,
+    )
+
+    return ProjectSpec(
+        project_id="proj_linkage_guard",
+        name="联动与提交",
+        pages=[
+            PageSpec(
+                id="page_cc",
+                title="CC 控制",
+                widgets=[
+                    WidgetSpec(
+                        id="w_in",
+                        kind="number_input",
+                        title="增益",
+                        x=16,
+                        y=12,
+                        w=240,
+                        h=36,
+                        props={
+                            "min_val": 0,
+                            "max_val": 100,
+                            "value": 25,
+                            "on_commit": True,
+                        },
+                        bind={"param_id": "prm_gain", "flow_id": "flow_apply"},
+                    ),
+                    WidgetSpec(
+                        id="w_gate",
+                        kind="checkbox",
+                        title="使能",
+                        x=16,
+                        y=60,
+                        w=240,
+                        h=32,
+                        props={
+                            "checked": True,
+                            "linkage": {
+                                "when_true_enable": ["w_in"],
+                                "when_true_disable": [],
+                            },
+                        },
+                        bind={"param": "gate"},
+                    ),
+                ],
+            )
+        ],
+        flows=[
+            FlowSpec(
+                id="flow_apply",
+                name="下发增益",
+                nodes=[
+                    FlowNodeSpec(
+                        id="n_wait", module_id="flow.countdown", name="等待", params={"duration_ms": 1}
+                    )
+                ],
+            )
+        ],
+        parameters=[
+            ParamSpec(id="prm_gain", name="gain", type="int", default=25),
+            ParamSpec(id="prm_gate", name="gate", type="bool", default=True),
+        ],
+    )
+
+
+def test_apply_values_linkage_disable_cannot_fire_a_commit() -> None:
+    """P1-4: edit 25 -> 26, then a snapshot disables the widget via linkage -> 0 dispatches."""
+    from PySide6.QtWidgets import QApplication, QSpinBox
+
+    from ir_test_runner.ws_runner_window import WsRunnerWindow
+
+    app = QApplication.instance() or QApplication([])
+    window = WsRunnerWindow(_linkage_guard_project(), simulation=True)
+    dispatched: list[str] = []
+    window._dispatch_flow = lambda flow_id, title="": dispatched.append(flow_id)  # type: ignore[method-assign]
+    try:
+        window.show()
+        app.processEvents()
+        spin = next(item.widget for item in window.bound_widgets if item.spec.id == "w_in")
+        assert isinstance(spin, QSpinBox)
+        spin.setFocus()
+        app.processEvents()
+        assert spin.hasFocus() is True
+
+        spin.setValue(26)  # operator edit: pending commit
+        assert window._commit_guard.is_dirty(id(spin)) is True
+        assert spin.isEnabled() is True
+
+        # The snapshot renders the gate checkbox False -> linkage disables the focused spin
+        # box, and Qt emits ``editingFinished`` while the guard is still applying values.
+        applied_flags: list[bool] = []
+        spin.editingFinished.connect(lambda: applied_flags.append(window._commit_guard.applying_values))
+        window._apply_values({"gate": False})
+        app.processEvents()
+
+        assert spin.isEnabled() is False
+        assert applied_flags, "the linkage disable must have emitted editingFinished"
+        assert applied_flags[0] is True, "the signal arrived during the snapshot pass"
+        assert dispatched == [], "a programmatic linkage disable must never commit"
+        # The pending edit was not consumed: it is still the operator's value.
+        assert window._commit_guard.is_dirty(id(spin)) is True
+
+        # The same widget still commits normally once the snapshot pass is over.
+        spin.setEnabled(True)
+        spin.setFocus()
+        app.processEvents()
+        spin.setValue(27)
+        spin.editingFinished.emit()
+        assert dispatched == ["flow_apply"]
+    finally:
+        window.close()
+        QApplication.processEvents()
+
+
+# ------------------------------------------- 6.2astra P1-3 window reproduction
+def _bind_alias_project() -> object:
+    """Button bound with ``bind.flow`` + two inputs bound with ``bind.param`` (id / name)."""
+    from ir_test_designer.core.project import (
+        FlowNodeSpec,
+        FlowSpec,
+        PageSpec,
+        ParamSpec,
+        ProjectSpec,
+        WidgetSpec,
+    )
+
+    return ProjectSpec(
+        project_id="proj_bind_alias",
+        name="绑定别名",
+        pages=[
+            PageSpec(
+                id="page_cc",
+                title="绑定别名",
+                widgets=[
+                    WidgetSpec(
+                        id="w_btn",
+                        kind="button",
+                        title="应用",
+                        x=16,
+                        y=12,
+                        w=200,
+                        h=36,
+                        bind={"flow": "f1"},
+                    ),
+                    WidgetSpec(
+                        id="w_num_id",
+                        kind="number_input",
+                        title="参数id绑定",
+                        x=16,
+                        y=60,
+                        w=200,
+                        h=36,
+                        props={"min_val": 0, "max_val": 1000, "value": 0},
+                        bind={"param": "prm"},
+                    ),
+                    WidgetSpec(
+                        id="w_num_name",
+                        kind="number_input",
+                        title="参数名绑定",
+                        x=240,
+                        y=60,
+                        w=200,
+                        h=36,
+                        props={"min_val": 0, "max_val": 1000, "value": 0},
+                        bind={"param": "gain"},
+                    ),
+                ],
+            )
+        ],
+        flows=[
+            FlowSpec(
+                id="f1",
+                name="应用参数",
+                nodes=[
+                    FlowNodeSpec(
+                        id="n_wait", module_id="flow.countdown", name="等待", params={"duration_ms": 1}
+                    )
+                ],
+            )
+        ],
+        parameters=[ParamSpec(id="prm", name="gain", type="int", default=42)],
+    )
+
+
+def test_bind_flow_and_bind_param_aliases_drive_the_canvas() -> None:
+    """P1-3: ``bind.flow`` dispatches and ``bind.param`` (id or name) reads the parameter."""
+    from PySide6.QtWidgets import QApplication, QPushButton, QSpinBox
+
+    from ir_test_runner.ws_runner_window import WsRunnerWindow
+
+    app = QApplication.instance() or QApplication([])
+    window = WsRunnerWindow(_bind_alias_project(), simulation=True)
+    dispatched: list[str] = []
+    window._dispatch_flow = lambda flow_id, title="": dispatched.append(flow_id)  # type: ignore[method-assign]
+    try:
+        window.show()
+        app.processEvents()
+
+        button = next(item.widget for item in window.bound_widgets if item.spec.id == "w_btn")
+        assert isinstance(button, QPushButton)
+        button.click()
+        assert dispatched == ["f1"], "bind.flow must dispatch on click"
+
+        by_id = next(item.widget for item in window.bound_widgets if item.spec.id == "w_num_id")
+        by_name = next(item.widget for item in window.bound_widgets if item.spec.id == "w_num_name")
+        assert isinstance(by_id, QSpinBox) and isinstance(by_name, QSpinBox)
+        # Initial value population resolves bind.param by parameter id *and* by name.
+        assert by_id.value() == 42
+        assert by_name.value() == 42
+
+        # Snapshot keyed by the parameter id and by its name both reach the widgets.
+        window._apply_values({"prm": 81})
+        assert (by_id.value(), by_name.value()) == (81, 81)
+        window._apply_values({"gain": 90})
+        assert (by_id.value(), by_name.value()) == (90, 90)
+
+        # Editing the alias-bound input publishes into the parameter's runtime variable.
+        by_id.setValue(91)
+        assert window.session.runtime_vars["gain"] == 91
+    finally:
+        window.close()
+        QApplication.processEvents()
+
+
 # ------------------------------------------------------- WsRunnerWindow integration
 class _MiniProjectFactory:
     """Build tiny projects with one ``on_commit`` spin box bound to ``flow_apply``."""

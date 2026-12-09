@@ -58,7 +58,6 @@ from ir_test_designer.core.project import (
     project_revision as _core_project_revision,
     project_write_lock as _core_project_write_lock,
     save_project,
-    widget_bind_problems,
 )
 from ir_test_designer.core.validation import ValidationIssue, validate_project
 from ir_test_runner.direct_hardware import create_runner_registry
@@ -709,6 +708,10 @@ def _group_profile_fields(raw_fields: Any, *, byte_length: int | None = None) ->
             # bits are derived from it (never the other way round).
             current_int = int(explicit_int)
             if total_bits:
+                if not 0 <= current_int < (1 << int(total_bits)):
+                    raise ValueError(
+                        f"字段 {field_id} 的 current_int={current_int} 超出 {total_bits} 位无符号范围"
+                    )
                 bits = "".join(
                     "1" if (current_int >> k) & 1 else "0" for k in range(int(total_bits))
                 )
@@ -942,9 +945,6 @@ def _validate_project_model(project: ProjectSpec, root: Path) -> dict[str, Any]:
 
     flow_ids = {flow.id for flow in project.flows}
     declared_vars = _declared_variables(project)
-    # Strict ``bind`` schema contract (unknown keys / ambiguous aliases / dangling refs).
-    for widget_id, message in widget_bind_problems(project):
-        errors.append(f"[binding] {widget_id}: {message}")
 
     resolved_root = Path(root).resolve()
     for script in project.scripts:

@@ -42,7 +42,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ir_test_designer.core.project import ProjectSpec, WidgetSpec
+from ir_test_designer.core.project import (
+    ProjectSpec,
+    WidgetSpec,
+    canonical_bind_flow,
+    canonical_bind_param,
+)
 from ir_test_designer.gui.widget_factory import create_widget_instance
 from ir_test_runner.context import RunContext
 from ir_test_runner.debug_controller import DebugController
@@ -608,6 +613,8 @@ class WsRunnerWindow(QWidget):
 
         self.bound_widgets: list[BoundWidget] = []
         self._param_names = {param.id: param.name for param in project.parameters}
+        #: Inverse map so a snapshot keyed by parameter id also reaches name-bound widgets.
+        self._param_ids_by_name = {param.name: param.id for param in project.parameters}
         self._nodes_by_id = {
             node.id: node
             for flow in (*project.flows, *project.subflows)
@@ -955,6 +962,8 @@ class WsRunnerWindow(QWidget):
             self.project = project
             self.project_dir = project_dir
             self._param_names = {param.id: param.name for param in project.parameters}
+            #: Inverse map so a snapshot keyed by parameter id reaches name-bound widgets.
+            self._param_ids_by_name = {param.name: param.id for param in project.parameters}
             self._nodes_by_id = {
                 node.id: node
                 for flow in (*project.flows, *project.subflows)
@@ -1185,8 +1194,8 @@ class WsRunnerWindow(QWidget):
         props = spec.props or {}
         if not bool(props.get("on_commit", False)):
             return ""
-        bind = spec.bind or {}
-        return str(bind.get("flow") or bind.get("flow_id") or "").strip()
+        # ``bind.flow`` and the legacy ``bind.flow_id`` both resolve through the contract.
+        return canonical_bind_flow(spec.bind)
 
     def _dispatch_input_commit(self, generation: int, widget: QWidget, spec: WidgetSpec) -> None:
         """Dispatch ``bind.flow`` once for a *real* operator commit (never on teardown).
@@ -1222,7 +1231,7 @@ class WsRunnerWindow(QWidget):
         self._dispatch_flow(flow_id, spec.title or spec.id)
 
     def _binding_var(self, spec: WidgetSpec) -> str:
-        """Canonical runtime variable name for a widget's ``source`` / ``param_id`` binding."""
+        """Canonical runtime variable name for a widget's ``source`` / ``param`` binding."""
         bind = spec.bind or {}
         source = str(bind.get("source") or "").strip()
         for prefix in ("vars.", "var.", "ctx.", "$"):
@@ -1230,8 +1239,19 @@ class WsRunnerWindow(QWidget):
                 source = source[len(prefix) :].strip()
         if source:
             return source
-        param_id = str(bind.get("param_id") or bind.get("param") or "").strip()
-        return self._param_names.get(param_id, param_id) if param_id else ""
+        # ``bind.param`` / ``bind.param_id`` resolve to the parameter *name* the flow sees.
+        param = canonical_bind_param(bind)
+        return self._param_names.get(param, param) if param else ""
+
+    def _bound_scalar_source(self, spec: WidgetSpec) -> str:
+        """Runtime variable a scalar widget reflects (``bind.source`` or ``bind.param``)."""
+        bind = spec.bind or {}
+        source = str(bind.get("source") or "").strip()
+        if source:
+            return source
+        # Resolve either the parameter id or its name to the canonical variable name.
+        param = canonical_bind_param(bind)
+        return self._param_names.get(param, param) if param else ""
 
     def _widget_value(self, widget: QWidget, kind: str) -> Any:
         """Read the operator-editable value out of a canvas input widget."""
@@ -1456,12 +1476,7 @@ class WsRunnerWindow(QWidget):
                 continue
             if not callable(getattr(record.widget, "addCurve", None)):
                 continue
-            bind = record.spec.bind or {}
-            source = str(bind.get("source") or "").strip()
-            if not source:
-                param_id = str(bind.get("param_id") or "").strip()
-                if param_id:
-                    source = self._param_names.get(param_id, param_id)
+            source = self._bound_scalar_source(record.spec)
             if not source:
                 continue
             value = self._resolve_source(source, payload)
@@ -1811,7 +1826,7 @@ class WsRunnerWindow(QWidget):
         if telemetry_action:
             self._handle_telemetry_action(telemetry_action, title, props)
             return
-        flow_id = str((spec.bind or {}).get("flow_id") or "").strip()
+        flow_id = canonical_bind_flow(spec.bind)
         if not flow_id:
             self._set_status(f"按钮「{title}」未绑定流程", error=True)
             return
@@ -1844,7 +1859,7 @@ class WsRunnerWindow(QWidget):
         props = spec.props or {}
         on_flow_id = str(props.get("on_flow_id") or "").strip()
         off_flow_id = str(props.get("off_flow_id") or "").strip()
-        default_flow_id = str((spec.bind or {}).get("flow_id") or "").strip()
+        default_flow_id = canonical_bind_flow(spec.bind)
         title = spec.title or spec.id
         if on_flow_id or off_flow_id:
             flow_id = on_flow_id if checked else off_flow_id
@@ -2176,12 +2191,7 @@ class WsRunnerWindow(QWidget):
                 continue
             if not callable(getattr(record.widget, "addCurve", None)):
                 continue
-            bind = record.spec.bind or {}
-            source = str(bind.get("source") or "").strip()
-            if not source:
-                param_id = str(bind.get("param_id") or "").strip()
-                if param_id:
-                    source = self._param_names.get(param_id, param_id)
+            source = self._bound_scalar_source(record.spec)
             if source:
                 bound_sources[record.spec.id] = source
                 records_by_id[record.spec.id] = record
@@ -2375,10 +2385,19 @@ class WsRunnerWindow(QWidget):
             value = self._resolve_source(source, values)
             if value is not _MISSING:
                 return value
-        param_id = str(bind.get("param_id") or "").strip()
-        if param_id:
-            name = self._param_names.get(param_id, param_id)
-            return self._resolve_source(name, values)
+        # ``bind.param`` / ``bind.param_id`` may carry the parameter id *or* its name; the
+        # snapshot is normally keyed by name, but accept the id key as well (and vice
+        # versa), so tools/MCP snapshots can use either spelling.
+        param = canonical_bind_param(bind)
+        if param:
+            name = self._param_names.get(param, param)
+            candidates = [name, param, self._param_ids_by_name.get(param, "")]
+            for candidate in candidates:
+                if not candidate:
+                    continue
+                value = self._resolve_source(candidate, values)
+                if value is not _MISSING:
+                    return value
         return _MISSING
 
     def _resolve_source(self, source: str, values: dict[str, Any]) -> Any:
@@ -2855,7 +2874,7 @@ class WsRunnerWindow(QWidget):
             if record.spec.kind != "log":
                 continue
             bind = record.spec.bind or {}
-            if str(bind.get("source") or "").strip() or str(bind.get("param_id") or "").strip():
+            if str(bind.get("source") or "").strip() or canonical_bind_param(bind):
                 continue  # a bound log mirrors its data source instead
             self._append_log_line(record, text)
 

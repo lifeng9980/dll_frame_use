@@ -18,7 +18,9 @@ imports (stdlib only):
   :meth:`enter_teardown` / :meth:`exit_teardown` and :meth:`set_closing` for
   ``closeEvent`` where teardown stays active permanently.
 * **programmatic-apply nesting** — :meth:`applying_values_scope` (nesting-safe).  While a
-  snapshot is being mirrored into widgets, nothing may become dirty.
+  snapshot is being mirrored into widgets, nothing may become dirty *and* no commit may
+  fire: a linkage rule can disable or focus-steal a widget, making Qt emit
+  ``editingFinished`` in the middle of the snapshot pass.
 * **dirty keys** — :meth:`mark_user_edited` / :meth:`mark_clean` / :meth:`is_dirty` /
   :meth:`clear_dirty`, keyed by ``id(widget)`` (or any caller-supplied hashable key).
   :meth:`consume_commit` is the single decision point and removes the key *before*
@@ -160,13 +162,19 @@ class InputCommitGuard:
     ) -> bool:
         """Decide whether one commit signal may dispatch a flow.
 
-        Returns ``False`` when the canvas is tearing down, the signal belongs to an older
-        canvas epoch, the widget is no longer bound to the live canvas, its page is not
-        visible (tab switch / window close), or a spin box commit arrives without a
-        pending edit.  On success the pending edit is discarded **before** returning
-        ``True``, so the same edit can never be committed twice.
+        Returns ``False`` when the canvas is tearing down, a programmatic snapshot is being
+        applied (linkage can disable/focus-steal a widget and make Qt emit
+        ``editingFinished``), the signal belongs to an older canvas epoch, the widget is no
+        longer bound to the live canvas, its page is not visible (tab switch / window
+        close), or a spin box commit arrives without a pending edit.  On success the
+        pending edit is discarded **before** returning ``True``, so the same edit can never
+        be committed twice.
         """
         if self.tearing_down or generation != self._ui_generation:
+            return False
+        if self.applying_values:
+            # A programmatic snapshot may disable/focus-steal a widget (``props.linkage``),
+            # and Qt then emits ``editingFinished``.  That is never an operator commit.
             return False
         if not is_bound or not is_visible:
             return False

@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
 from types import SimpleNamespace
 from typing import Any
 
@@ -117,12 +118,15 @@ class _FakeDetectorSession:
         open_errors: list[BaseException] | None = None,
         write_errors: list[BaseException] | None = None,
         checks_power: bool = True,
+        fail_after_writes: int | None = None,
     ) -> None:
         self._power_ready = power_ready
         self._checks_power = checks_power
         self._open = False
         self._open_errors = list(open_errors or [])
         self._write_errors = list(write_errors or [])
+        #: Raise the first scripted error once this many frames were written (partial plan).
+        self._fail_after_writes = fail_after_writes
         self.open_calls = 0
         self.close_calls = 0
         self.write_calls = 0
@@ -144,6 +148,11 @@ class _FakeDetectorSession:
         self._open = False
 
     def _write(self, operation: str, frames: Any) -> tuple[Any, ...]:
+        if (self._fail_after_writes is not None
+                and self.write_calls >= self._fail_after_writes):
+            self._open = False
+            raise self._write_errors.pop(0) if self._write_errors else OSError(
+                "serial port vanished mid-plan")
         if self._write_errors:
             self._open = False  # a vanished USB-CDC handle is no longer usable
             raise self._write_errors.pop(0)
@@ -185,6 +194,7 @@ def bench(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         open_scripts=[],
         write_scripts=[],
         session_checks_power=True,
+        session_factory=None,
         encoder=_FakeEncoder(),
     )
 
@@ -193,6 +203,10 @@ def bench(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         return SimpleNamespace(libraries=SimpleNamespace(station=object()))
 
     def fake_session(sdk: Any, connection: Any, profile: Any, power_ready: Any) -> Any:
+        if callable(state.session_factory):
+            session = state.session_factory(power_ready)
+            state.sessions.append(session)
+            return session
         session = _FakeDetectorSession(
             power_ready,
             open_errors=state.open_scripts.pop(0) if state.open_scripts else [],
@@ -348,6 +362,7 @@ def test_transient_error_is_retried_only_once(bench, tmp_path: Path) -> None:
     assert all(session.close_calls == 1 for session in bench.sessions)
     assert driver.cached_session_count() == 0
     assert not any(session.frames for session in bench.sessions)
+    driver.close()  # stops the idle owner thread too
 
 
 def test_transient_open_error_is_retried_once(bench, tmp_path: Path) -> None:
@@ -374,6 +389,7 @@ def test_nontransient_error_is_not_retried_and_leaves_no_session(
     assert len(bench.sessions) == 1
     assert bench.sessions[0].close_calls == 1
     assert driver.cached_session_count() == 0
+    driver.close()  # stops the idle owner thread too
 
 
 def test_closed_cached_session_is_replaced_not_reused(bench, tmp_path: Path) -> None:
@@ -416,6 +432,7 @@ def test_init_detector_drops_the_cached_session_first(bench, tmp_path: Path) -> 
     assert init_session.close_calls == 1, "init stays a one-shot open -> write -> close"
     assert result["ack_ok"] is True
     assert driver.cached_session_count() == 0
+    driver.close()  # stops the idle owner thread too
 
 
 def test_class_level_calls_stay_stateless(bench, tmp_path: Path) -> None:
@@ -545,3 +562,220 @@ def test_session_close_releases_the_cached_detector_session(bench, tmp_path: Pat
     assert cached.close_calls == 1
     assert driver.cached_session_count() == 0
     assert session._detector_driver is None
+
+
+# ------------------------------------------- single owner-thread affinity (P1-1)
+class _ThreadAffineSession:
+    """``irworkbench.Detector`` stand-in with its strict single-owner-thread check.
+
+    ``Detector.open`` / ``is_open`` / ``_write`` / ``close`` all call ``_check_owner`` and
+    raise ``RuntimeError("Detector must be used on its construction thread")`` when another
+    thread touches the handle (``irworkbench/detector.py`` ``_check_owner``).  Opening an
+    already-open handle also fails like the real SDK ("port already held").
+    """
+
+    def __init__(self, power_ready: Any) -> None:
+        self._power_ready = power_ready
+        self._owner_ident = threading.get_ident()
+        self._owner_name = threading.current_thread().name
+        self._open = False
+        self._open_guard = threading.Lock()
+        self.open_calls = 0
+        self.close_calls = 0
+        self.frames: list[tuple[int, bytes]] = []
+        self.owner_errors: list[str] = []
+        self.used_from: list[str] = []
+
+    def _check_owner(self) -> None:
+        name = threading.current_thread().name
+        if threading.get_ident() != self._owner_ident:
+            self.owner_errors.append(name)
+            raise RuntimeError("Detector must be used on its construction thread")
+        self.used_from.append(name)
+
+    @property
+    def is_open(self) -> bool:
+        self._check_owner()
+        return self._open
+
+    def open(self) -> None:
+        self._check_owner()
+        with self._open_guard:
+            if self._open:
+                raise RuntimeError("detector control serial port already held")
+            self.open_calls += 1
+            self._open = True
+
+    def close(self) -> None:
+        self._check_owner()
+        with self._open_guard:
+            self.close_calls += 1
+            self._open = False
+
+    def _write(self, operation: str, frames: Any) -> tuple[Any, ...]:
+        self._check_owner()
+        if self._power_ready is not None and self._power_ready() is not True:
+            raise RuntimeError("power interlock refused the write")
+        acks = []
+        for command, payload in frames:
+            self.frames.append((command, bytes(payload)))
+            acks.append(object())
+        return tuple(acks)
+
+
+def _in_thread(name: str, function: Any) -> Any:
+    """Run ``function`` on a fresh thread and re-raise whatever it raised."""
+    outcome: dict[str, Any] = {}
+
+    def runner() -> None:
+        try:
+            outcome["result"] = function()
+        except BaseException as error:  # surfaced on the test thread below
+            outcome["error"] = error
+
+    thread = threading.Thread(target=runner, name=name, daemon=True)
+    thread.start()
+    thread.join(timeout=30)
+    assert not thread.is_alive(), f"thread {name} did not finish"
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome.get("result")
+
+
+def test_every_persistent_session_touch_happens_on_one_owner_thread(
+    bench, tmp_path: Path
+) -> None:
+    """``Detector`` is thread affine while every runner flow is a fresh ``QThread``."""
+    bench.session_factory = _ThreadAffineSession
+    driver = DetectorDriver(persistent=True)
+    profile = _profile()
+    sdk = tmp_path / "sdk"
+
+    # Thread A: first CC write opens handle 1.
+    _in_thread("flow-A", lambda: driver.set_integration_time(
+        _cfg(), tmp_path, integration_us=1000, frame_hz=50, profile=profile,
+        sdk_dll_path=sdk, power_ready=lambda: True))
+    assert len(bench.sessions) == 1
+    first = bench.sessions[0]
+    assert first.open_calls == 1 and first._open is True
+
+    # Thread B: reuses handle 1 (no second open, no owner-thread violation).
+    _in_thread("flow-B", lambda: driver.set_config_field(
+        _cfg(), tmp_path, "ITR", 1, profile=profile,
+        sdk_dll_path=sdk, power_ready=lambda: True))
+    assert len(bench.sessions) == 1, "the cached handle is reused, never reopened"
+    assert first.open_calls == 1
+    assert first.owner_errors == []
+    assert first.used_from and set(first.used_from) == {hd._DETECTOR_OWNER_THREAD_NAME}
+
+    # Thread C: close() releases the handle on the owner thread BEFORE it returns.
+    _in_thread("flow-C", driver.close)
+    assert first.close_calls == 1
+    assert first._open is False, "close() must have really released the COM handle"
+    assert first.owner_errors == []
+    assert driver.cached_session_count() == 0
+
+    # Thread D: a later write cleanly opens handle 2 on the owner thread again.
+    _in_thread("flow-D", lambda: driver.set_integration_time(
+        _cfg(), tmp_path, integration_us=2000, frame_hz=50, profile=profile,
+        sdk_dll_path=sdk, power_ready=lambda: True))
+    assert len(bench.sessions) == 2
+    second = bench.sessions[1]
+    assert second is not first
+    assert second.open_calls == 1 and second._open is True
+    assert second.owner_errors == []
+    assert second.used_from and set(second.used_from) == {hd._DETECTOR_OWNER_THREAD_NAME}
+
+    driver.close()
+    assert second.close_calls == 1 and second._open is False
+    assert not first.owner_errors and not second.owner_errors
+
+    # The double really does enforce affinity (the test never broke it).
+    with pytest.raises(RuntimeError, match="construction thread"):
+        _ = first.is_open
+
+
+def test_power_off_release_is_synchronous_across_threads(bench, tmp_path: Path) -> None:
+    """``power_set_output(enabled=False)`` must not race a still-open COM handle."""
+    bench.session_factory = _ThreadAffineSession
+    session = DirectHardwareSession(None)
+    driver = DetectorDriver(persistent=True)
+    session._detector_driver = driver
+    session._detector_checked = True
+
+    _in_thread("flow-write", lambda: driver.set_config_field(
+        _cfg(), tmp_path, "ITR", 1, profile=_profile(),
+        sdk_dll_path=tmp_path / "sdk", power_ready=lambda: True))
+    handle = bench.sessions[0]
+    assert handle._open is True
+
+    # Power off happens on the GUI thread, the flow thread never touches the handle again.
+    _in_thread("gui-power", lambda: session.power_set_output(
+        None, {"enabled": False, "role": "detector"}))
+
+    assert handle.close_calls == 1
+    assert handle._open is False, "the supply is switched off only after the port is closed"
+    assert handle.owner_errors == []
+    assert session._detector_driver is driver, "the driver stays cached for a later reopen"
+
+
+# --------------------------------------------- no replay of ACKed frames (P1-2)
+def test_partial_write_failure_never_replays_acknowledged_frames(
+    bench, tmp_path: Path
+) -> None:
+    """Frame #1 is ACKed, frame #2 dies: reconnect would replay an applied register."""
+    bench.session_factory = lambda power_ready: _FakeDetectorSession(
+        power_ready, fail_after_writes=1)
+    driver = DetectorDriver(persistent=True)
+    plan = ((0x50, (5000).to_bytes(3, "little")), (0x51, (15000).to_bytes(3, "little")))
+
+    with pytest.raises(OSError, match="mid-plan") as info:
+        driver.execute_frames(
+            _cfg(), tmp_path, plan,
+            sdk_dll_path=tmp_path / "sdk", power_ready=lambda: True)
+
+    session = bench.sessions[0]
+    assert [command for command, _payload in session.frames] == [0x50], (
+        "the ACKed 0x50 frame must never be sent a second time")
+    assert len(bench.sessions) == 1, "no reconnect is attempted after a partial write"
+    assert session.close_calls == 1 and session._open is False
+    assert driver.cached_session_count() == 0
+    notes = "\n".join(getattr(info.value, "__notes__", []))
+    assert "already-ACKed frames are never replayed" in notes
+    assert "1 of 2" in notes
+    driver.close()  # stops the idle owner thread too
+
+
+def test_first_frame_failure_still_gets_the_single_reconnect_retry(
+    bench, tmp_path: Path
+) -> None:
+    """Nothing was ACKed yet, so the stale-handle retry stays available."""
+    attempts = {"count": 0}
+
+    def factory(power_ready: Any) -> Any:
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            # The very first frame dies on a stale handle: 0 frames ACKed.
+            return _FakeDetectorSession(
+                power_ready,
+                write_errors=[
+                    hd.HardwareDriverError("IR_SetDetectorRegister", hd._IR_IO_ERROR, "lost")],
+                fail_after_writes=0,
+            )
+        return _FakeDetectorSession(power_ready)
+
+    bench.session_factory = factory
+    driver = DetectorDriver(persistent=True)
+    plan = ((0x50, b"\x01\x02\x03"), (0x51, b"\x04\x05\x06"))
+
+    result = driver.execute_frames(
+        _cfg(), tmp_path, plan, sdk_dll_path=tmp_path / "sdk", power_ready=lambda: True)
+
+    assert result["writes"] == len(plan)
+    assert len(bench.sessions) == 2
+    assert bench.sessions[0].frames == [], "nothing was ACKed on the stale handle"
+    assert bench.sessions[0].close_calls == 1
+    assert bench.sessions[1].frames == list(plan)
+    assert driver.cached_session_count() == 1
+    driver.close()
+    assert bench.sessions[1].close_calls == 1

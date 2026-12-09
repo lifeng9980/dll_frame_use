@@ -24,6 +24,7 @@ import pytest
 
 from ir_test_designer.core.project import (
     KNOWN_WIDGET_BIND_KEYS,
+    ParamSpec,
     ProjectSpec,
     WidgetSpec,
     canonical_bind_flow,
@@ -34,6 +35,9 @@ from ir_test_designer.core.project import (
     save_project,
     widget_bind_problems,
 )
+from ir_test_designer.core.modules import create_default_registry
+from ir_test_designer.core.validation import validate_project
+from ir_test_runner.direct_hardware import create_runner_registry
 from ir_test_runner.project_tools import _group_profile_fields, validate_ws_project
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -96,10 +100,17 @@ def _string_constants(path: Path) -> set[str]:
     }
 
 
-def _bind_project(tmp_path: Path, widgets: list[WidgetSpec]) -> Path:
+def _bind_project(
+    tmp_path: Path,
+    widgets: list[WidgetSpec],
+    *,
+    parameters: list[ParamSpec] | None = None,
+) -> Path:
     """Save a minimal valid project whose page carries the widgets under test."""
     project = new_default_project("绑定契约测试工程")
     project.pages[0].widgets = list(widgets)
+    if parameters is not None:
+        project.parameters = list(parameters)
     root = tmp_path / "bind_project"
     save_project(project, root)
     return root
@@ -308,6 +319,7 @@ def test_dangling_bind_flow_fails_validation(tmp_path: Path) -> None:
 
 
 def test_ambiguous_alias_pair_fails_validation(tmp_path: Path) -> None:
+    """Two *different* existing parameters/flow targets in one widget are a conflict."""
     root = _bind_project(
         tmp_path,
         [
@@ -315,6 +327,10 @@ def test_ambiguous_alias_pair_fails_validation(tmp_path: Path) -> None:
                 "w_conflict",
                 {"flow": "flow_main", "flow_id": "flow_other", "param": "a", "param_id": "b"},
             )
+        ],
+        parameters=[
+            ParamSpec(id="prm_a", name="a", type="float", default=1.0),
+            ParamSpec(id="prm_b", name="b", type="float", default=2.0),
         ],
     )
 
@@ -324,6 +340,94 @@ def test_ambiguous_alias_pair_fails_validation(tmp_path: Path) -> None:
     errors = _errors(result)
     assert any("w_conflict" in message and "指向不同流程" in message for message in errors), errors
     assert any("w_conflict" in message and "指向不同参数" in message for message in errors), errors
+
+
+def test_same_parameter_alias_pair_is_not_a_conflict(tmp_path: Path) -> None:
+    """P2-1: ``param`` + ``param_id`` resolving to one parameter must pass everything."""
+    parameters = [ParamSpec(id="prm", name="gain", type="float", default=1.0)]
+    root = _bind_project(
+        tmp_path,
+        [_widget("w_same", {"param": "gain", "param_id": "prm"})],
+        parameters=parameters,
+    )
+
+    project = load_project(root)
+    assert widget_bind_problems(project) == []
+    bind_issues = [
+        issue
+        for issue in validate_project(project, create_runner_registry())
+        if issue.location_id == "w_same"
+    ]
+    assert bind_issues == []
+
+    result = validate_ws_project(root)
+    assert result["ok"] is True, result["errors"]
+    assert result["errors"] == []
+    assert result["warnings"] == []
+
+
+def test_unresolved_alias_pair_reports_the_dangling_side(tmp_path: Path) -> None:
+    parameters = [ParamSpec(id="prm_gain", name="gain", type="float", default=1.0)]
+    root = _bind_project(
+        tmp_path,
+        [_widget("w_mixed", {"param": "ghost", "param_id": "prm_gain"})],
+        parameters=parameters,
+    )
+
+    result = validate_ws_project(root)
+
+    assert result["ok"] is False
+    errors = _errors(result)
+    assert any("w_mixed" in message and "不存在的工程参数: ghost" in message for message in errors), (
+        errors
+    )
+    # The resolvable side must not be reported as dangling too.
+    assert not any("不存在的工程参数: prm_gain" in message for message in errors), errors
+
+
+def test_core_validator_rejects_bind_contract_violations() -> None:
+    """P2-1: the Designer's core ``validate_project`` owns the same strict contract."""
+    project = new_default_project("核心校验工程")
+    flow_id = project.flows[0].id
+    project.parameters = [
+        ParamSpec(id="prm_gain", name="gain", type="float", default=1.0),
+        ParamSpec(id="prm_offset", name="offset", type="float", default=0.0),
+    ]
+    project.pages[0].widgets = [
+        WidgetSpec(id="w_typo", kind="kpi", title="typo", bind={"paramm": "gain"}),
+        WidgetSpec(id="w_bad_param", kind="kpi", title="dp", bind={"param": "ghost"}),
+        WidgetSpec(id="w_bad_flow", kind="kpi", title="df", bind={"flow": "ghost_flow"}),
+        WidgetSpec(
+            id="w_flow_conflict",
+            kind="kpi",
+            title="cf",
+            bind={"flow": flow_id, "flow_id": "flow_other"},
+        ),
+        WidgetSpec(
+            id="w_param_conflict",
+            kind="kpi",
+            title="pc",
+            bind={"param": "gain", "param_id": "prm_offset"},
+        ),
+        WidgetSpec(id="w_ok", kind="kpi", title="ok", bind={"param": "gain", "param_id": "prm_gain"}),
+    ]
+
+    issues = validate_project(project, create_runner_registry())
+    bind_issues = [issue for issue in issues if issue.location_kind == "widget"]
+    by_widget: dict[str, list[str]] = {}
+    for issue in bind_issues:
+        by_widget.setdefault(issue.location_id, []).append(issue.message)
+
+    assert all(issue.severity == "error" for issue in bind_issues)
+    assert any("未知绑定键: paramm" in message for message in by_widget["w_typo"])
+    assert any("不存在的工程参数: ghost" in message for message in by_widget["w_bad_param"])
+    assert any("不存在的流程: ghost_flow" in message for message in by_widget["w_bad_flow"])
+    assert any("指向不同流程" in message for message in by_widget["w_flow_conflict"])
+    assert any("指向不同参数" in message for message in by_widget["w_param_conflict"])
+    # Same-parameter aliases are valid and must stay silent.
+    assert "w_ok" not in by_widget
+    # The issue still points at the owning page (Designer double-click navigation).
+    assert all(issue.parent_id == project.pages[0].id for issue in bind_issues)
 
 
 def test_widget_bind_problems_reports_contract_violations_directly(tmp_path: Path) -> None:
@@ -467,3 +571,50 @@ def test_profile_inspect_cli_keeps_summary_only_int(
     field = next(field for field in report["fields"] if field["id"] == "MODE")
     assert field["current_int"] == 3
     assert field["current_bits"] == "1100"
+
+
+def test_fallback_summary_rejects_out_of_range_explicit_int(tmp_path: Path) -> None:
+    """P2-2: ``current_int`` must fit the declared width instead of yielding contradictions."""
+    for value, total_bits in ((16, 4), (-1, 4), (256, 8)):
+        with pytest.raises(ValueError) as error:
+            _group_profile_fields([{"id": "X", "total_bits": total_bits, "current_int": value}])
+        assert f"current_int={value}" in str(error.value)
+        assert f"超出 {total_bits} 位无符号范围" in str(error.value)
+    # The inclusive upper bound of the width is still valid.
+    field = _group_profile_fields([{"id": "X", "total_bits": 4, "current_int": 15}])[0]
+    assert field["current_int"] == 15
+    assert field["current_bits"] == "1111"
+
+
+def test_mcp_profile_tool_reports_out_of_range_explicit_int(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """P2-2 end-to-end: the MCP wrapper turns the range error into ``ok=False``."""
+    from ir_test_runner import project_tools, ws_mcp_server
+
+    monkeypatch.setattr(project_tools, "_detector_profile_model", lambda: None)
+    profile_path = tmp_path / "profile.json"
+    profile_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "detector": {"id": "MINI", "name": "MINI"},
+                "config_data": {
+                    "command": "0x52",
+                    "byte_length": "0x01",
+                    "fields": [
+                        {"id": "MODE", "name": "模式", "total_bits": 4, "current_int": 16}
+                    ],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError):
+        project_tools.inspect_detector_profile(profile_path)
+
+    report = ws_mcp_server.inspect_detector_profile(str(profile_path))
+    assert report["ok"] is False
+    assert "current_int=16" in report["error"]
+    assert "超出 4 位无符号范围" in report["error"]

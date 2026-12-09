@@ -60,6 +60,9 @@ _IR_IO_ERROR = 6
 _IR_BUSY = 9
 #: Serial statuses that mean "the handle went away" and are worth one reconnect retry.
 _TRANSIENT_DETECTOR_STATUSES = (3, 6, 7, _IR_BUSY)
+#: Name of the single thread that owns every persistent detector serial handle.
+_DETECTOR_OWNER_THREAD_NAME = "ir-detector-serial"
+_DETECTOR_OWNER_JOIN_SECONDS = 5.0
 _CLOSE_BUSY_MAX_ATTEMPTS = 3
 _CLOSE_BUSY_RETRY_SECONDS = 0.01
 _DETECTOR_SERIAL_OPEN_TIMEOUT_SECONDS = 30.0
@@ -516,35 +519,138 @@ class DetectorDriver:
 
     ``DetectorDriver(persistent=True)`` additionally caches the SDK detector session
     (``IR_OpenDevice(IR_DETECTOR_SERIAL)`` handle) per ``(sdk, connection)`` pair and
-    reuses it across CC writes, serialising every use with a re-entrant lock. The handle
-    is still opened/closed exclusively through the frozen SDK — no C ABI change — and is
-    released on ``close()``, on a cold-boot ``init_detector`` and whenever detector power
-    is switched off (see ``DirectHardwareSession.power_set_output``).
+    reuses it across CC writes.  ``irworkbench.detector.Detector`` is strictly single
+    owner-thread affine (``Detector._check_owner``), while the runner starts every flow in
+    a fresh ``QThread``, so all persistent ``open``/``write``/``close`` work runs on one
+    dedicated daemon thread (``ir-detector-serial``) and callers are handed the result
+    synchronously. ``close()`` therefore also guarantees the handle is really released on
+    that thread before it returns — powering detector off can never race a live COM port.
+    The handle is opened/closed exclusively through the frozen SDK (no C ABI change) and
+    is released on ``close()``, on a cold-boot ``init_detector`` and whenever detector
+    power is switched off (see ``DirectHardwareSession.power_set_output``).
     """
 
     def __init__(self, *, persistent: bool = False) -> None:
         self._persistent = bool(persistent)
+        #: Guards the owner-thread bookkeeping and the cached-session map. It is never
+        #: held while waiting on the owner thread, so ``close()`` cannot deadlock a write.
         self._session_lock = threading.RLock()
         #: ``(str(sdk location), canonical connection json) -> open detector session``
         self._sessions: dict[tuple[str, str], Any] = {}
+        self._owner_thread: threading.Thread | None = None
+        self._owner_queue: Queue[Any] | None = None
+        self._owner_ident: int | None = None
 
     # -- persistent serial handles -----------------------------------------
     def close(self) -> None:
-        """Close every cached detector serial session (idempotent, never raises)."""
+        """Close every cached detector serial session on its owner thread (idempotent).
+
+        Blocks until the owner thread has actually released the handles, so the caller may
+        cut detector power immediately afterwards without racing a live COM port.
+        """
+        if not self._persistent:
+            self._close_cached_sessions()
+            return
+        with self._session_lock:
+            thread = self._owner_thread
+            busy = bool(self._sessions) or (thread is not None and thread.is_alive())
+        if not busy:
+            self._close_cached_sessions()
+            return
+        try:
+            self._run_on_owner_thread(self._close_cached_sessions)
+        finally:
+            self._stop_owner_thread()
+
+    def invalidate(self) -> None:
+        """Alias of :meth:`close` for callers that talk about invalidation."""
+        self.close()
+
+    def __del__(self) -> None:  # pragma: no cover - GC / interpreter shutdown best effort
+        try:
+            self._stop_owner_thread()
+        except Exception:
+            pass
+
+    def cached_session_count(self) -> int:
+        """Number of serial handles currently held open (tests / diagnostics)."""
+        with self._session_lock:
+            return len(self._sessions)
+
+    def _close_cached_sessions(self) -> None:
+        """Owner-thread body of :meth:`close`: drop and release every cached handle."""
         with self._session_lock:
             sessions = list(self._sessions.values())
             self._sessions.clear()
         for session in sessions:
             self._close_quietly(session)
 
-    def invalidate(self) -> None:
-        """Alias of :meth:`close` for callers that talk about invalidation."""
-        self.close()
+    # -- single owner thread (``Detector`` is thread affine) ----------------
+    def _owner_loop(self, queue_ref: "Queue[Any]") -> None:
+        """Run submitted callables one at a time; this thread owns every session."""
+        self._owner_ident = threading.get_ident()
+        while True:
+            item = queue_ref.get()
+            if item is None:  # shutdown sentinel
+                return
+            function, future = item
+            if not future.set_running_or_notify_cancel():
+                continue
+            try:
+                future.set_result(function())
+            except BaseException as error:  # re-raised on the submitting thread
+                future.set_exception(error)
 
-    def cached_session_count(self) -> int:
-        """Number of serial handles currently held open (tests / diagnostics)."""
+    def _ensure_owner_thread_locked(self) -> "Queue[Any]":
+        """Start the owner thread if needed; caller must hold ``_session_lock``."""
+        thread = self._owner_thread
+        if thread is not None and thread.is_alive() and self._owner_queue is not None:
+            return self._owner_queue
+        queue_ref: Queue[Any] = Queue()
+        self._owner_queue = queue_ref
+        self._owner_ident = None
+        self._owner_thread = threading.Thread(
+            target=self._owner_loop,
+            args=(queue_ref,),
+            name=_DETECTOR_OWNER_THREAD_NAME,
+            daemon=True,
+        )
+        self._owner_thread.start()
+        return queue_ref
+
+    def _on_owner_thread(self) -> bool:
+        """``True`` when the current thread is the live serial-owner thread."""
+        thread = self._owner_thread
+        return (self._owner_ident is not None
+                and threading.get_ident() == self._owner_ident
+                and thread is not None
+                and thread.is_alive())
+
+    def _run_on_owner_thread(self, function: Callable[[], Any]) -> Any:
+        """Run ``function`` on the session-owner thread and return/re-raise its outcome."""
+        if not self._persistent:
+            return function()
+        if self._on_owner_thread():
+            return function()  # already serialised: never re-submit (deadlock)
         with self._session_lock:
-            return len(self._sessions)
+            queue_ref = self._ensure_owner_thread_locked()
+            if self._on_owner_thread():
+                return function()
+            future: Future = Future()
+            queue_ref.put((function, future))
+        return future.result()
+
+    def _stop_owner_thread(self) -> None:
+        """Drain, stop and join the owner thread (safe to call repeatedly)."""
+        with self._session_lock:
+            thread, queue_ref = self._owner_thread, self._owner_queue
+            self._owner_thread = None
+            self._owner_queue = None
+            self._owner_ident = None
+        if queue_ref is not None:
+            queue_ref.put(None)  # sentinel behind any already-queued work
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=_DETECTOR_OWNER_JOIN_SECONDS)
 
     @staticmethod
     def _session_key(location: Any, connection: Mapping[str, Any]) -> tuple[str, str]:
@@ -601,6 +707,16 @@ class DetectorDriver:
             return None
         return session
 
+    def _evict_session_on_owner(self, key: tuple[str, str]) -> Any | None:
+        """Evict ``key`` on the serial-owner thread (no thread is started when idle)."""
+        with self._session_lock:
+            pending = key in self._sessions
+            thread = self._owner_thread
+            alive = thread is not None and thread.is_alive()
+        if self._persistent and (pending or alive):
+            return self._run_on_owner_thread(lambda: self._evict_session(key))
+        return self._evict_session(key)
+
     def _evict_session(self, key: tuple[str, str], session: Any | None = None) -> Any | None:
         """Drop (and close) the cached session for ``key``; returns what was dropped."""
         with self._session_lock:
@@ -645,48 +761,75 @@ class DetectorDriver:
         gate: Callable[[], bool],
         boot_wait_ms: int,
         serial_settle_ms: int,
-        body_for: Callable[[Any], list[Any]],
+        body_for: Callable[[Any, list[int]], list[Any]],
+        frame_total: int = 0,
     ) -> list[Any]:
-        """Reuse the cached handle, with one reconnect retry on a lost serial port."""
-        with self._session_lock:
-            attempt = 0
-            while True:
-                session = self._cached_session(key)
-                if session is not None:
-                    self._refresh_session_gate(session, gate)
-                    try:
-                        return body_for(session)
-                    except BaseException as error:
-                        # A failed write may have left the handle half-dead: never keep it.
-                        self._evict_session(key, session)
-                        if attempt > 0 or not self._is_transient_detector_error(error):
-                            raise
-                        self._require_gate(gate)
-                        attempt += 1
-                        continue
+        """Reuse the cached handle, with at most one reconnect while nothing was ACKed.
 
-                session = _detector_session(sdk, connection, profile, gate)
+        Must run on the session-owner thread. ``body_for(session, sent)`` records the
+        number of ACKed frames in ``sent`` so an already-applied frame is **never**
+        replayed: a reconnect retry is only allowed while ``sent[0] == 0``.
+        """
+        attempt = 0
+        while True:
+            sent: list[int] = [0]
+            session = self._cached_session(key)
+            if session is not None:
+                self._refresh_session_gate(session, gate)
                 try:
-                    self._open_cached(
-                        key, session,
-                        boot_wait_ms=boot_wait_ms, serial_settle_ms=serial_settle_ms)
+                    return body_for(session, sent)
                 except BaseException as error:
-                    # A half-open handle must be released exactly once before any retry.
+                    # A failed write may have left the handle half-dead: never keep it.
                     self._evict_session(key, session)
-                    if attempt > 0 or not self._is_transient_detector_error(error):
+                    if not self._retry_allowed(error, sent, frame_total, attempt):
                         raise
                     self._require_gate(gate)
                     attempt += 1
                     continue
-                try:
-                    return body_for(session)
-                except BaseException as error:
-                    self._evict_session(key, session)
-                    if attempt > 0 or not self._is_transient_detector_error(error):
-                        raise
-                    self._require_gate(gate)
-                    attempt += 1
-                    continue
+
+            session = _detector_session(sdk, connection, profile, gate)
+            try:
+                self._open_cached(
+                    key, session,
+                    boot_wait_ms=boot_wait_ms, serial_settle_ms=serial_settle_ms)
+            except BaseException as error:
+                # A half-open handle must be released exactly once before any retry.
+                self._evict_session(key, session)
+                if not self._retry_allowed(error, sent, frame_total, attempt):
+                    raise
+                self._require_gate(gate)
+                attempt += 1
+                continue
+            try:
+                return body_for(session, sent)
+            except BaseException as error:
+                self._evict_session(key, session)
+                if not self._retry_allowed(error, sent, frame_total, attempt):
+                    raise
+                self._require_gate(gate)
+                attempt += 1
+                continue
+
+    @classmethod
+    def _retry_allowed(
+        cls,
+        error: BaseException,
+        sent: list[int],
+        frame_total: int,
+        attempt: int,
+    ) -> bool:
+        """``True`` only when nothing was ACKed yet and one transparent retry is left."""
+        acknowledged = sent[0] if sent else 0
+        if acknowledged > 0:
+            # Never replay an applied frame: report exactly where the plan stopped.
+            try:
+                error.add_note(
+                    f"detector write aborted after {acknowledged} of {frame_total} "
+                    "acknowledged frame(s); already-ACKed frames are never replayed")
+            except Exception:  # pragma: no cover - exotic BaseException subclass
+                pass
+            return False
+        return attempt == 0 and cls._is_transient_detector_error(error)
 
     @staticmethod
     def _require_gate(gate: Callable[[], bool]) -> None:
@@ -951,7 +1094,7 @@ class DetectorDriver:
             raise HardwareReadbackError(
                 "detector power interlock is not satisfied; refusing to open the detector")
 
-        def body_for(session: Any) -> list[Any]:
+        def body_for(session: Any, sent: list[int]) -> list[Any]:
             acks: list[Any] = []
             for command, payload in planned:
                 # Fresh interlock evidence before EVERY frame, never a cached boolean.
@@ -960,18 +1103,24 @@ class DetectorDriver:
                         "detector power interlock is not satisfied; refusing to write frames")
                 acks.extend(owner._write_one_frame(
                     session, f"execute:0x{command:02X}", command, payload))
+                sent[0] += 1
             return acks
 
         if driver is not None and driver._persistent:
-            acks = driver._persistent_write(
-                driver._session_key(location, connection),
-                sdk=sdk,
-                connection=connection,
-                profile=profile,
-                gate=gate,
-                boot_wait_ms=boot_wait_ms,
-                serial_settle_ms=serial_settle_ms,
-                body_for=body_for,
+            # ``Detector`` is single owner-thread affine: every cached-session touch runs
+            # on the driver's dedicated serial thread, never on the calling flow thread.
+            acks = driver._run_on_owner_thread(
+                lambda: driver._persistent_write(
+                    driver._session_key(location, connection),
+                    sdk=sdk,
+                    connection=connection,
+                    profile=profile,
+                    gate=gate,
+                    boot_wait_ms=boot_wait_ms,
+                    serial_settle_ms=serial_settle_ms,
+                    body_for=body_for,
+                    frame_total=len(planned),
+                )
             )
         else:
             session = _detector_session(sdk, connection, profile, gate)
@@ -979,7 +1128,7 @@ class DetectorDriver:
                 session,
                 boot_wait_ms=boot_wait_ms,
                 serial_settle_ms=serial_settle_ms,
-                body=lambda: body_for(session),
+                body=lambda: body_for(session, [0]),
             )
 
         result: dict[str, Any] = {
@@ -1206,10 +1355,10 @@ class DetectorDriver:
 
         # A cold-boot init must start from a clean handle: a cached persistent session for
         # the same port would make IR_OpenDevice fail with IR_BUSY against the stale handle.
+        # The eviction (and its close) must happen on the serial-owner thread.
         driver = owner if isinstance(owner, DetectorDriver) else None
         if driver is not None:
-            with driver._session_lock:
-                driver._evict_session(driver._session_key(location, connection))
+            driver._evict_session_on_owner(driver._session_key(location, connection))
 
         sdk = _station_sdk(location)
 
