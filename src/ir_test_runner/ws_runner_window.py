@@ -45,6 +45,7 @@ from PySide6.QtWidgets import (
 from ir_test_designer.core.project import ProjectSpec, WidgetSpec
 from ir_test_designer.gui.widget_factory import create_widget_instance
 from ir_test_runner.context import RunContext
+from ir_test_runner.debug_controller import DebugController
 from ir_test_runner.direct_hardware import (
     DirectHardwareSession,
     create_runner_registry,
@@ -54,8 +55,9 @@ from ir_test_runner.direct_hardware import (
 from ir_test_runner.engine import RunReport, RunnerEngine, RunnerState
 from ir_test_runner.runner_presenter import ACTION_PREEMPT, ACTION_START, RunnerPresenter
 from ir_test_runner.snapshot import snapshot_from_project
+from ir_test_runner.tag_bus import TagBus, evaluate_linkage
 from ir_test_runner.telemetry_monitor import StationTelemetryMonitor
-from ir_test_runner.ws_runner_dialogs import AboutDlg, CmdDebugDlg, LoginDlg, SelectProjDlg
+from ir_test_runner.ws_runner_dialogs import AboutDlg, CmdDebugDlg, LoginDlg, ProcessDebugDlg, SelectProjDlg
 
 try:  # ``np`` only formats live values; the window works without it.
     import numpy as np
@@ -83,6 +85,9 @@ INPUT_KINDS: tuple[str, ...] = (
     "radio",
     "slider",
 )
+
+#: Edited input kinds whose value may drive declarative ``props.linkage`` targets.
+LINKAGE_KINDS: tuple[str, ...] = ("checkbox", "radio", "combo", "slider", "number_input")
 
 #: Title-bar ``moreBtn`` menu texts, in WS-1000 order (§5.4).
 MORE_MENU_SELECT_PROJ = "工程选择…"
@@ -585,6 +590,11 @@ class WsRunnerWindow(QWidget):
             for node in _iter_nodes(flow.nodes)
         }
         self.presenter = RunnerPresenter()
+        #: Project-scoped runtime tag cache, decoupled from the single-flow RunContext.
+        self.tag_bus = TagBus()
+        #: Breakpoint / single-step flow debugger controller (WS-1000 ProcessDebugDlg).
+        self.debug_controller = DebugController()
+        self.process_debug_dialog: ProcessDebugDlg | None = None
         self.telemetry: StationTelemetryMonitor | None = None
         self._running = False
         self._thread: QThread | None = None
@@ -626,6 +636,7 @@ class WsRunnerWindow(QWidget):
         # ``about_action`` exist from construction (public API kept stable).
         self.more_menu = self._build_more_menu()
         self._apply_values(self._initial_values())
+        self._apply_all_linkages()
         # Separate 12 ms PreciseTimer for live FX3 frames (50+ FPS) and 40 ms timer for scalar/DMM UI.
         self._poll_timer.start()
         self._frame_timer.start()
@@ -803,6 +814,14 @@ class WsRunnerWindow(QWidget):
         dialog.raise_()
         return dialog
 
+    def open_process_debug_dialog(self) -> ProcessDebugDlg:
+        """Open the WS-1000 流程调试 dialog (breakpoints, single-step, live var watch)."""
+        dialog = ProcessDebugDlg(self.project, self.debug_controller, self)
+        self.process_debug_dialog = dialog
+        dialog.show()
+        dialog.raise_()
+        return dialog
+
     def open_about_dialog(self) -> AboutDlg:
         """Open the WS-1000 关于 / 版本信息 dialog (non-modal)."""
         dialog = AboutDlg(self.project.name, self)
@@ -890,6 +909,7 @@ class WsRunnerWindow(QWidget):
         self.setWindowTitle(f"{project.name} - IR 测试运行器")
         self._replace_content(candidate)
         self._apply_values(self._initial_values())
+        self._apply_all_linkages()
         self._sync_initial_hardware_state()
         self._set_status(f"工程已加载，正在初始化数据（{project.name}）", hold_s=2.5)
         return True
@@ -908,6 +928,7 @@ class WsRunnerWindow(QWidget):
             except Exception:  # pragma: no cover - defensive only
                 self.session.runtime_vars.clear()
         self.presenter = RunnerPresenter()
+        self.tag_bus.clear()
         self._ctx = None
         self.last_report = None
         self.last_reports = []
@@ -1069,15 +1090,47 @@ class WsRunnerWindow(QWidget):
         return _MISSING
 
     def _on_input_edited(self, record: BoundWidget) -> None:
-        """Publish a live operator edit so the next flow run reads the edited value."""
-        var_name = self._binding_var(record.spec)
-        if not var_name:
-            return
+        """Publish a live operator edit and refresh its declarative linkage targets."""
         value = self._widget_value(record.widget, record.spec.kind)
         if value is _MISSING:
             return
-        self.session.runtime_vars[var_name] = value
-        record.last_render = repr(value)
+        var_name = self._binding_var(record.spec)
+        if var_name:
+            self.session.runtime_vars[var_name] = value
+            self.tag_bus.set(var_name, value)
+            record.last_render = repr(value)
+        # Linkage is pure UI enable/disable: never dispatch a flow from here.
+        self._apply_linkage(record, value)
+
+    def _linkage_config(self, record: BoundWidget) -> dict[str, Any]:
+        """Return the widget's non-empty ``props.linkage`` mapping (or ``{}``)."""
+        if record.spec.kind not in LINKAGE_KINDS:
+            return {}
+        linkage = (record.spec.props or {}).get("linkage")
+        return dict(linkage) if isinstance(linkage, dict) and linkage else {}
+
+    def _apply_linkage(self, record: BoundWidget, source_value: Any) -> None:
+        """Enable/disable bound target widgets from one source widget's linkage rules."""
+        linkage = self._linkage_config(record)
+        if not linkage:
+            return
+        targets = evaluate_linkage(source_value, linkage)
+        if not targets:
+            return
+        by_id = {bound.spec.id: bound for bound in self.bound_widgets}
+        for target_id, enabled in targets.items():
+            target = by_id.get(str(target_id))
+            if target is not None:
+                target.widget.setEnabled(bool(enabled))
+
+    def _apply_all_linkages(self) -> None:
+        """Apply every linkage rule from the widgets' current (initial) values."""
+        for record in self.bound_widgets:
+            if not self._linkage_config(record):
+                continue
+            value = self._widget_value(record.widget, record.spec.kind)
+            if value is not _MISSING:
+                self._apply_linkage(record, value)
 
     # -- station -----------------------------------------------------------
     def switch_station(self) -> None:
@@ -1119,6 +1172,7 @@ class WsRunnerWindow(QWidget):
         notice = self.session.load_error or "工位配置已加载"
         self._set_status(notice, hold_s=2.5)
         self._apply_values(self._initial_values())
+        self._apply_all_linkages()
         self._sync_initial_hardware_state()
 
     def _stop_telemetry(self) -> None:
@@ -1253,6 +1307,7 @@ class WsRunnerWindow(QWidget):
             return
         action, _queued = self.presenter.enqueue_flow(flow, running=self._running)
         if action == ACTION_PREEMPT:
+            self.debug_controller.cancel()
             if self._ctx is not None:
                 self._ctx.request_cancel()
             self._set_status(f"正在中断当前流程并立即执行：{flow.name}…")
@@ -1286,7 +1341,12 @@ class WsRunnerWindow(QWidget):
 
         self._ctx = RunContext(initial_vars=self._initial_values())
         self.presenter.reset_trace_cursor()
-        engine = RunnerEngine(registry=self.registry, handlers=self.session.handlers())
+        self.debug_controller.reset()
+        engine = RunnerEngine(
+            registry=self.registry,
+            handlers=self.session.handlers(),
+            debug_controller=self.debug_controller,
+        )
         self._running = True
         self._running_flow_name = flow.name
         self.stop_btn.setEnabled(True)
@@ -1378,6 +1438,7 @@ class WsRunnerWindow(QWidget):
 
     def stop_run(self) -> None:
         """Request cooperative cancellation of the active flow."""
+        self.debug_controller.cancel()
         if self._ctx is not None:
             self._ctx.request_cancel()
             self._set_status("正在停止…")
@@ -1678,6 +1739,9 @@ class WsRunnerWindow(QWidget):
         record.image_ready = True
 
     def _apply_values(self, values: dict[str, Any], *, skip_live_plot1d: bool = False) -> None:
+        # Publish the runtime snapshot first so tag subscribers see the same values the
+        # canvas is about to render (ShareParam / RefreshTag parity).
+        self.tag_bus.update(values)
         for record in self.bound_widgets:
             value = self._value_for(record.spec, values)
             if value is _MISSING:
@@ -1689,6 +1753,8 @@ class WsRunnerWindow(QWidget):
                 continue
             record.last_render = rendered
             self._render_value(record, value)
+            if record.spec.kind in LINKAGE_KINDS and self._linkage_config(record):
+                self._apply_linkage(record, value)
 
     def _value_for(self, spec: WidgetSpec, values: dict[str, Any]) -> Any:
         bind = spec.bind or {}
@@ -2198,6 +2264,7 @@ class WsRunnerWindow(QWidget):
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
         # Invalidate any already-queued telemetry or live-frame signals before closing.
         self._project_generation += 1
+        self.debug_controller.cancel()
         self._stop_telemetry()
         setter = getattr(self.session, "set_frame_callback", None)
         if callable(setter):

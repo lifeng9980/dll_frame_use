@@ -1,19 +1,70 @@
-"""Headless flow execution state machine for ir_test_runner (zero Qt)."""
+"""Headless flow execution state machine for ir_test_runner (zero Qt).
+
+Supports the WS-1000 structured flow primitives on top of loops/branches/subflows:
+
+* ``flow.gateway``  (多路条件网关) — first matching ``flow.branch`` child wins;
+* ``flow.exit_loop`` (跳出循环) — clean early exit of the nearest enclosing loop;
+* ``flow.parallel`` (并发分支) — ``ThreadPoolExecutor`` fan-out of direct children;
+
+plus the ``ProcessVarFuncCfgWidget`` system built-in variables (``$start_time``,
+``$elapsed_s``, ``$step_name``, ``$step_ok``) maintained in ``ctx.vars``.
+"""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
+import threading
 import time
 from typing import Any
 from uuid import uuid4
 
-from ir_test_designer.core.conditions import eval_condition_expr
+from ir_test_designer.core.conditions import ConditionGroup, eval_condition_expr, eval_condition_group
 from ir_test_designer.core.modules import ModuleRegistry, create_default_registry
 from ir_test_designer.core.project import FlowNodeSpec, FlowSpec, ProjectSpec
 from ir_test_designer.core.validation import validate_project
 from ir_test_runner.context import ExecutionTraceItem, NodeHandler, RunContext, default_simulated_handlers
 from ir_test_runner.snapshot import RunSnapshot, snapshot_from_project
+
+
+#: WS-1000 ``ProcessVarFuncCfgWidget`` system built-in variables (reserved ``$`` namespace).
+SYSTEM_VAR_START_TIME = "$start_time"
+SYSTEM_VAR_ELAPSED_S = "$elapsed_s"
+SYSTEM_VAR_STEP_NAME = "$step_name"
+SYSTEM_VAR_STEP_OK = "$step_ok"
+SYSTEM_VAR_NAMES: tuple[str, ...] = (
+    SYSTEM_VAR_START_TIME,
+    SYSTEM_VAR_ELAPSED_S,
+    SYSTEM_VAR_STEP_NAME,
+    SYSTEM_VAR_STEP_OK,
+)
+
+#: ``flow.parallel`` hard caps: requested workers and thread-pool size.
+PARALLEL_DEFAULT_WORKERS = 8
+PARALLEL_MAX_WORKERS_CAP = 8
+
+#: Branch aliases understood by ``flow.gateway`` / ``flow.branch`` children.
+BRANCH_SLOT_MODULES = ("flow.branch.then", "flow.branch.else")
+
+
+def format_start_time() -> str:
+    """``$start_time`` value format: ``YYYY-MM-DD HH:MM:SS`` (local wall clock)."""
+    return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+class _ExitLoopSignal(BaseException):
+    """Internal control signal raised by ``flow.exit_loop`` (never a failure).
+
+    Derives from ``BaseException`` on purpose: every per-node handler in the engine
+    catches ``Exception`` to turn errors into ``FAILED`` trace entries, and an early loop
+    exit must pass through those untouched until the owning ``flow.loop`` consumes it.
+    """
+
+    def __init__(self, node_id: str = "", node_name: str = "") -> None:
+        super().__init__(f"退出循环: {node_name or node_id}")
+        self.node_id = node_id
+        self.node_name = node_name
 
 
 class RunnerState(str, Enum):
@@ -33,6 +84,9 @@ class RunReport:
     trace: list[ExecutionTraceItem]
     vars: dict[str, Any]
     error: str = ""
+    #: Reserved WS-1000 system variables (``$start_time`` / ``$elapsed_s`` / ...).
+    #: ``vars`` keeps carrying user data only, so existing callers stay compatible.
+    system_vars: dict[str, Any] = field(default_factory=dict)
 
 
 class RunnerEngine:
@@ -43,19 +97,102 @@ class RunnerEngine:
         *,
         registry: ModuleRegistry | None = None,
         handlers: dict[str, NodeHandler] | None = None,
+        debug_controller: Any | None = None,
     ) -> None:
         self.registry = registry or create_default_registry()
         self.handlers = dict(default_simulated_handlers())
         if handlers:
             self.handlers.update(handlers)
+        self.debug_controller = debug_controller
+        self._active_flow_id: str = ""
         self.state = RunnerState.IDLE
+        #: ``time.monotonic()`` at flow start (``$elapsed_s`` source); ``None`` before a run.
+        self._run_start_mono: float | None = None
+        #: Per-thread ``flow.loop`` nesting depth (``flow.exit_loop`` only breaks its own loop).
+        self._local = threading.local()
+
+    # ------------------------------------------------------------------ 系统变量
+    def _elapsed_s(self) -> float:
+        """Seconds since flow start, rounded for ``$elapsed_s`` (``0.0`` outside a run)."""
+        start = self._run_start_mono
+        if start is None:
+            return 0.0
+        return round(max(0.0, time.monotonic() - start), 4)
+
+    def _mark_step_start(self, ctx: RunContext, node: FlowNodeSpec) -> None:
+        """Publish ``$step_name`` / ``$elapsed_s`` before a node dispatches."""
+        ctx.update_vars(
+            {
+                SYSTEM_VAR_STEP_NAME: node.name or node.id,
+                SYSTEM_VAR_ELAPSED_S: self._elapsed_s(),
+            }
+        )
+
+    def _mark_step_end(self, ctx: RunContext, ok: bool) -> None:
+        """Publish ``$step_ok`` / ``$elapsed_s`` after a node finished."""
+        ctx.update_vars({SYSTEM_VAR_STEP_OK: bool(ok), SYSTEM_VAR_ELAPSED_S: self._elapsed_s()})
+
+    # ------------------------------------------------------------------ 循环深度
+    @property
+    def _loop_depth(self) -> int:
+        return int(getattr(self._local, "loop_depth", 0))
+
+    def _push_loop(self) -> None:
+        self._local.loop_depth = self._loop_depth + 1
+
+    def _pop_loop(self) -> None:
+        self._local.loop_depth = max(0, self._loop_depth - 1)
+
+    # ------------------------------------------------------------------ 条件求值
+    def _condition_env(self, ctx: RunContext) -> dict[str, Any]:
+        """Thread-safe shallow view of ``ctx.vars`` plus ``prev_ok`` for condition eval."""
+        with ctx.lock:
+            env = dict(ctx.vars)
+        env["prev_ok"] = ctx.prev_ok
+        return env
+
+    def _eval_condition(self, raw: Any, ctx: RunContext) -> bool:
+        """Evaluate a branch condition: structured ``ConditionGroup`` dict or AST string.
+
+        An empty/absent condition has no truth value of its own and is reported as
+        ``True`` (callers decide whether that means "fallback").
+        """
+        if isinstance(raw, dict):
+            return bool(eval_condition_group(ConditionGroup.from_dict(raw), self._condition_env(ctx)))
+        text = str(raw or "").strip()
+        if not text:
+            return True
+        return bool(eval_condition_expr(text, self._condition_env(ctx)))
+
+    @staticmethod
+    def _is_fallback_condition(raw: Any) -> bool:
+        """A branch with no expression (or ``default=True``) is a gateway fallback."""
+        if isinstance(raw, dict):
+            return not (raw.get("items") or [])
+        return not str(raw or "").strip()
+
+    def _branch_selected_children(
+        self,
+        branch: FlowNodeSpec,
+        ctx: RunContext,
+        params: dict[str, Any],
+    ) -> list[FlowNodeSpec]:
+        """Children of one ``flow.branch`` that its own condition selects."""
+        matched = self._eval_condition(params.get("condition"), ctx)
+        target_slot = BRANCH_SLOT_MODULES[0] if matched else BRANCH_SLOT_MODULES[1]
+        slot = next((child for child in branch.children if child.module_id == target_slot), None)
+        if slot is not None:
+            return list(slot.children)
+        if not matched:
+            return []
+        return [child for child in branch.children if child.module_id not in BRANCH_SLOT_MODULES]
 
     def _resolve_params(self, params: dict[str, Any], ctx: RunContext) -> dict[str, Any]:
         resolved: dict[str, Any] = {}
         for k, v in (params or {}).items():
             if isinstance(v, str) and v.startswith("${") and v.endswith("}"):
                 var_name = v[2:-1].strip()
-                resolved[k] = deepcopy(ctx.vars.get(var_name, v))
+                resolved[k] = deepcopy(ctx.get_var(var_name, v))
             else:
                 resolved[k] = deepcopy(v)
         return resolved
@@ -104,17 +241,7 @@ class RunnerEngine:
             return self._exec_cancel_cleanup(node.children, project, ctx, subflow_stack)
         try:
             params = self._resolve_params(node.params, ctx)
-            matched = eval_condition_expr(
-                str(params.get("condition") or "True"),
-                {**ctx.vars, "prev_ok": ctx.prev_ok},
-            )
-            target_slot = "flow.branch.then" if matched else "flow.branch.else"
-            slot = next((child for child in node.children if child.module_id == target_slot), None)
-            selected = slot.children if slot is not None else (
-                [child for child in node.children if child.module_id not in ("flow.branch.then", "flow.branch.else")]
-                if matched
-                else []
-            )
+            selected = self._branch_selected_children(node, ctx, params)
             return self._exec_cancel_cleanup(selected, project, ctx, subflow_stack)
         except Exception as exc:
             return True, str(exc)
@@ -180,6 +307,150 @@ class RunnerEngine:
             ctx.request_cancel()
             return True, "", outputs, "CANCELLED"
 
+    def _run_children_ok(
+        self,
+        nodes: list[FlowNodeSpec],
+        project: ProjectSpec,
+        ctx: RunContext,
+        subflow_stack: set[str],
+    ) -> tuple[bool, str]:
+        """Run ``nodes`` and normalize the engine's ``(failure, error)`` into ``(ok, error)``."""
+        failed, err = self._exec_node_list(nodes, project, ctx, subflow_stack)
+        return (not failed), err
+
+    def _exec_gateway(
+        self,
+        node: FlowNodeSpec,
+        project: ProjectSpec,
+        ctx: RunContext,
+        subflow_stack: set[str],
+        outputs: dict[str, Any],
+    ) -> tuple[bool, str]:
+        """``flow.gateway``: run the children of the first matching child branch.
+
+        Children are evaluated in document order. A ``flow.branch`` child participates as a
+        conditional candidate; when it carries ``params.default=True`` (or an empty/absent
+        condition) it only runs if no earlier conditional branch matched. A non-branch child
+        is an unconditional candidate. No match at all is a clean, successful no-op.
+        """
+        fallback: tuple[int, FlowNodeSpec] | None = None
+        chosen: tuple[int, FlowNodeSpec] | None = None
+        label = node.name or node.id
+        for index, child in enumerate(node.children):
+            if ctx.is_stopped():
+                break
+            if child.module_id == "flow.branch":
+                branch_params = self._resolve_params(child.params, ctx)
+                if bool(branch_params.get("default")) or self._is_fallback_condition(branch_params.get("condition")):
+                    if fallback is None:
+                        fallback = (index, child)
+                    continue
+                if self._eval_condition(branch_params.get("condition"), ctx):
+                    chosen = (index, child)
+                    break
+            else:
+                chosen = (index, child)
+                break
+        if chosen is None:
+            chosen = fallback
+        outputs.update(
+            {
+                "gateway": label,
+                "branch_index": -1 if chosen is None else chosen[0],
+                "branch_id": "" if chosen is None else chosen[1].id,
+                "branches": len(node.children),
+            }
+        )
+        if chosen is None:
+            ctx.log(f"网关 {label}：无匹配分支，跳过")
+            return True, ""
+
+        index, child = chosen
+        ctx.log(f"网关 {label}：命中第 {index + 1} 个分支（{child.name or child.id}）")
+        if child.module_id == "flow.branch":
+            branch_params = self._resolve_params(child.params, ctx)
+            targets = self._branch_selected_children(child, ctx, branch_params)
+            return self._run_children_ok(targets, project, ctx, subflow_stack)
+        return self._run_children_ok([child], project, ctx, subflow_stack)
+
+    def _should_exit_loop(self, params: dict[str, Any], ctx: RunContext) -> bool:
+        """``flow.exit_loop`` fires unconditionally when no condition is configured."""
+        raw = params.get("condition")
+        if self._is_fallback_condition(raw):
+            return True
+        return self._eval_condition(raw, ctx)
+
+    def _exec_parallel(
+        self,
+        node: FlowNodeSpec,
+        project: ProjectSpec,
+        ctx: RunContext,
+        subflow_stack: set[str],
+        params: dict[str, Any],
+        outputs: dict[str, Any],
+    ) -> tuple[bool, str]:
+        """``flow.parallel``: run every direct child concurrently on a bounded thread pool.
+
+        All children are submitted up front so the wall-clock cost is the slowest branch,
+        not the sum. Results are collected in document order so the reported failure is
+        deterministic. A ``_ExitLoopSignal`` raised in a worker thread cannot break the
+        caller's loop, so it degrades to a clean no-op for that branch.
+        """
+        children = list(node.children)
+        if not children:
+            outputs.update({"branches": 0, "completed": 0, "failed": 0})
+            return True, ""
+        try:
+            requested = int(params.get("max_workers", PARALLEL_DEFAULT_WORKERS) or PARALLEL_DEFAULT_WORKERS)
+        except (TypeError, ValueError):
+            requested = PARALLEL_DEFAULT_WORKERS
+        max_workers = min(PARALLEL_MAX_WORKERS_CAP, max(1, requested), max(1, len(children)))
+        prev_ok_before = ctx.prev_ok
+        results: list[tuple[bool, str]] = []
+        pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="ws-parallel")
+        try:
+            futures = [
+                pool.submit(self._exec_parallel_child, child, project, ctx, set(subflow_stack))
+                for child in children
+            ]
+            for future in futures:
+                try:
+                    failed, err = future.result()
+                    results.append((not failed, err))
+                except _ExitLoopSignal:
+                    results.append((True, ""))
+                except BaseException as exc:  # noqa: BLE001 - 子线程异常必须转成节点失败
+                    results.append((False, str(exc) or exc.__class__.__name__))
+        finally:
+            pool.shutdown(wait=True)
+
+        failures = [(index, err) for index, (ok, err) in enumerate(results) if not ok]
+        outputs.update(
+            {
+                "branches": len(children),
+                "completed": len(children) - len(failures),
+                "failed": len(failures),
+            }
+        )
+        ctx.prev_ok = not failures and prev_ok_before
+        if failures:
+            first_index, first_err = failures[0]
+            name = children[first_index].name or children[first_index].id
+            ctx.log(f"并发分支 {node.name or node.id}：{len(failures)} 个分支失败，首个为 {name}")
+            return False, first_err or f"并发分支失败: {name}"
+        ctx.log(f"并发分支 {node.name or node.id}：{len(children)} 个分支全部完成（max_workers={max_workers}）")
+        return True, ""
+
+    def _exec_parallel_child(
+        self,
+        child: FlowNodeSpec,
+        project: ProjectSpec,
+        ctx: RunContext,
+        subflow_stack: set[str],
+    ) -> tuple[bool, str]:
+        """Run one direct ``flow.parallel`` child as an independent single-node sequence."""
+        return self._exec_node_list([child], project, ctx, subflow_stack)
+
     def _exec_script(self, project: ProjectSpec, script_id: str, ctx: RunContext, params: dict[str, Any]) -> dict[str, Any]:
         scr = next((s for s in project.scripts if s.id == script_id), None)
         if scr is None:
@@ -189,7 +460,7 @@ class RunnerEngine:
         fn = ns.get(scr.entry)
         if not callable(fn):
             raise RuntimeError(f"脚本 {scr.path} 缺少可调用入口 {scr.entry}()")
-        res = fn(ctx, deepcopy(ctx.vars), params)
+        res = fn(ctx, ctx.snapshot_vars(), params)
         return dict(res) if isinstance(res, dict) else {"result": res}
 
     def _exec_node_list(
@@ -208,9 +479,9 @@ class RunnerEngine:
                 self.state = RunnerState.CANCELLING
 
             if not self._should_run(node, ctx):
-                ctx.trace.append(
+                ctx.append_trace(
                     ExecutionTraceItem(
-                        ordinal=len(ctx.trace) + 1,
+                        ordinal=0,
                         node_id=node.id,
                         module_id=node.module_id,
                         name=node.name,
@@ -231,16 +502,28 @@ class RunnerEngine:
             attempt_id = f"att_{uuid4().hex[:8]}"
             ctx.active_attempt_id = attempt_id
             t0 = time.perf_counter()
-            vars_before = deepcopy(ctx.vars)
+            vars_before = ctx.snapshot_vars()
+            self._mark_step_start(ctx, node)
             params = self._resolve_params(node.params, ctx)
             trace_params = deepcopy(params)
             outputs: dict[str, Any] = {}
             err_msg = ""
             raw_ok = True
             gate_status = ""
+            exit_signal: _ExitLoopSignal | None = None
             stopped_before_dispatch = ctx.is_stopped()
             cleanup_mode = stopped_at_gate and node.execution == "always"
             cancelled_before_dispatch = stopped_before_dispatch and not cleanup_mode
+            if self.debug_controller is not None and not cancelled_before_dispatch:
+                proceed = self.debug_controller.on_before_node(
+                    self._active_flow_id,
+                    node.id,
+                    node.name or node.id,
+                    ctx.snapshot_vars(),
+                )
+                if not proceed:
+                    ctx.request_cancel()
+                    cancelled_before_dispatch = True
 
             try:
                 if cancelled_before_dispatch:
@@ -266,33 +549,48 @@ class RunnerEngine:
                             raw_ok = False
                             err_msg = child_err
                     else:
-                        for item in seq:
-                            if ctx.is_stopped():
-                                break
-                            ctx.vars[var_name] = item
-                            child_fail, child_err = self._exec_node_list(node.children, project, ctx, subflow_stack)
-                            if child_fail:
-                                raw_ok = False
-                                if not err_msg:
-                                    err_msg = child_err
+                        self._push_loop()
+                        try:
+                            for item in seq:
+                                if ctx.is_stopped():
+                                    break
+                                ctx.set_var(var_name, item)
+                                try:
+                                    child_fail, child_err = self._exec_node_list(
+                                        node.children, project, ctx, subflow_stack
+                                    )
+                                except _ExitLoopSignal as signal:
+                                    # ``flow.exit_loop``: clean early exit of *this* loop only.
+                                    outputs["exited_early"] = True
+                                    outputs["exit_node"] = signal.node_id
+                                    ctx.log(f"循环 {node.name or node.id}：由 {signal.node_name or signal.node_id} 提前结束")
+                                    child_fail, child_err = False, ""
+                                    break
+                                if child_fail:
+                                    raw_ok = False
+                                    if not err_msg:
+                                        err_msg = child_err
+                        finally:
+                            self._pop_loop()
                 elif not cancelled_before_dispatch and node.module_id == "flow.branch":
-                    cond_str = str(params.get("condition") or "True")
-                    env = {**ctx.vars, "prev_ok": ctx.prev_ok}
-                    matched = eval_condition_expr(cond_str, env)
-                    outputs["branch_taken"] = "then" if matched else "else"
-                    target_slot = "flow.branch.then" if matched else "flow.branch.else"
-                    slot_node = next((c for c in node.children if c.module_id == target_slot), None)
-                    if slot_node is not None:
-                        child_fail, child_err = self._exec_node_list(slot_node.children, project, ctx, subflow_stack)
-                        if child_fail:
-                            raw_ok = False
-                            err_msg = child_err
-                    elif matched:
-                        non_slots = [c for c in node.children if c.module_id not in ("flow.branch.then", "flow.branch.else")]
-                        child_fail, child_err = self._exec_node_list(non_slots, project, ctx, subflow_stack)
-                        if child_fail:
-                            raw_ok = False
-                            err_msg = child_err
+                    outputs["branch_taken"] = (
+                        "then" if self._eval_condition(params.get("condition"), ctx) else "else"
+                    )
+                    targets = self._branch_selected_children(node, ctx, params)
+                    child_fail, child_err = self._exec_node_list(targets, project, ctx, subflow_stack)
+                    if child_fail:
+                        raw_ok = False
+                        err_msg = child_err
+                elif not cancelled_before_dispatch and node.module_id == "flow.gateway":
+                    raw_ok, err_msg = self._exec_gateway(node, project, ctx, subflow_stack, outputs)
+                elif not cancelled_before_dispatch and node.module_id == "flow.parallel":
+                    raw_ok, err_msg = self._exec_parallel(node, project, ctx, subflow_stack, params, outputs)
+                elif not cancelled_before_dispatch and node.module_id == "flow.exit_loop":
+                    # Outside any loop this is a documented clean no-op.
+                    exits = self._loop_depth > 0 and self._should_exit_loop(params, ctx)
+                    outputs["exited"] = bool(exits)
+                    if exits:
+                        exit_signal = _ExitLoopSignal(node.id, node.name)
                 elif not cancelled_before_dispatch and node.module_id in ("flow.branch.then", "flow.branch.else"):
                     child_fail, child_err = self._exec_node_list(node.children, project, ctx, subflow_stack)
                     if child_fail:
@@ -333,12 +631,10 @@ class RunnerEngine:
             if cancelled_during_node and node.module_id != "flow.manual_gate":
                 outputs = {}
                 if node.module_id == "script.python" or node.module_id in self.handlers:
-                    ctx.vars.clear()
-                    ctx.vars.update(vars_before)
+                    ctx.replace_vars(vars_before)
 
             trace_outputs = deepcopy(outputs)
-            for k, v in outputs.items():
-                ctx.vars[k] = deepcopy(v)
+            ctx.update_vars({k: deepcopy(v) for k, v in outputs.items()})
 
             if node.result == "force_pass":
                 effective_ok = True
@@ -348,6 +644,7 @@ class RunnerEngine:
                 effective_ok = raw_ok
 
             ctx.prev_ok = effective_ok
+            self._mark_step_end(ctx, bool(effective_ok))
             if not effective_ok:
                 unabsorbed_failure = True
                 if not first_err:
@@ -356,9 +653,9 @@ class RunnerEngine:
             status = gate_status or (
                 "CANCELLED" if cancelled_during_node else ("COMPLETED" if raw_ok else "FAILED")
             )
-            ctx.trace.append(
+            ctx.append_trace(
                 ExecutionTraceItem(
-                    ordinal=len(ctx.trace) + 1,
+                    ordinal=0,
                     node_id=node.id,
                     module_id=node.module_id,
                     name=node.name,
@@ -370,6 +667,21 @@ class RunnerEngine:
                     duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 )
             )
+            if self.debug_controller is not None:
+                dbg_state = (
+                    "成功"
+                    if status == "COMPLETED"
+                    else ("失败" if status == "FAILED" else "不执行")
+                )
+                self.debug_controller.on_after_node(
+                    self._active_flow_id,
+                    node.id,
+                    dbg_state,
+                    ctx.snapshot_vars(),
+                )
+            if exit_signal is not None:
+                # Raised *after* the trace entry so ``flow.exit_loop`` is fully auditable.
+                raise exit_signal
         return unabsorbed_failure, first_err
 
     def run(
@@ -399,6 +711,8 @@ class RunnerEngine:
             self.state = RunnerState.FAILED
             return RunReport(run_id="", flow_id=flow_id or "", state=RunnerState.FAILED, trace=[], vars={}, error="未找到目标流程")
 
+        self._active_flow_id = flow.id
+
         if ctx is not None and ctx.is_finalized:
             self.state = RunnerState.FAILED
             return RunReport(
@@ -406,16 +720,33 @@ class RunnerEngine:
                 flow_id=flow.id,
                 state=RunnerState.FAILED,
                 trace=[],
-                vars=deepcopy(ctx.vars),
+                vars=ctx.user_vars(),
                 error="运行上下文已经终结，不能复用",
+                system_vars=ctx.system_vars(),
             )
 
         if ctx is None:
             init_vars = {p.name: p.default for p in project.parameters}
             ctx = RunContext(initial_vars=init_vars)
 
+        # WS-1000 ``ProcessVarFuncCfgWidget`` system built-in variables (live in ``ctx.vars``).
+        self._run_start_mono = time.monotonic()
+        ctx.update_vars(
+            {
+                SYSTEM_VAR_START_TIME: format_start_time(),
+                SYSTEM_VAR_ELAPSED_S: 0.0,
+                SYSTEM_VAR_STEP_NAME: "",
+                SYSTEM_VAR_STEP_OK: True,
+            }
+        )
         self.state = RunnerState.RUNNING
-        unabsorbed_failure, first_err = self._exec_node_list(flow.nodes, project, ctx, set())
+        try:
+            unabsorbed_failure, first_err = self._exec_node_list(flow.nodes, project, ctx, set())
+        except _ExitLoopSignal:
+            # ``flow.exit_loop`` outside any loop is a no-op; never let it fail the run.
+            unabsorbed_failure, first_err = False, ""
+        finally:
+            ctx.update_vars({SYSTEM_VAR_ELAPSED_S: self._elapsed_s()})
         ctx.finalize()
 
         if ctx.is_stopped():
@@ -430,6 +761,9 @@ class RunnerEngine:
             flow_id=flow.id,
             state=self.state,
             trace=deepcopy(ctx.trace),
-            vars=deepcopy(ctx.vars),
+            # ``vars`` stays user data only (backward compatible); ``$`` system variables
+            # travel in ``system_vars`` / stay available on ``ctx.vars``.
+            vars=ctx.user_vars(),
             error=first_err,
+            system_vars=ctx.system_vars(),
         )

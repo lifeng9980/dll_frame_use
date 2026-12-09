@@ -9,6 +9,13 @@
 对话框只通过 ``session`` 的鸭子类型接口与硬件交互：没有真实传输通道（仿真模式，或
 session 未提供 ``send_raw_command`` 一类的原始通道方法）时，发送指令仍会在日志中留下
 一条明确的 ``[接收]`` 仿真/诊断回执，绝不因为没有硬件而抛异常。
+
+此外还包含 ``SelectProjDlg`` / ``LoginDlg``，以及从 ``shared.dll`` ``ProcessDebugDlg``
+反编译结果重新实现的流程调试面板 :class:`ProcessDebugDlg`（``流程调试``，上下文菜单
+``添加断点`` / ``删除断点``，``单步调试模式`` / ``下一步`` / ``继续运行``，节点状态
+``执行中`` / ``成功`` / ``失败`` / ``不执行``，变量表 ``变量`` / ``类型`` / ``值``）。
+调试面板本身不执行流程：它只是 :class:`ir_test_runner.debug_controller.DebugController`
+的 Qt 视图，后者的回调在 worker 线程触发，因此全部经 Qt Signal 排队回到 GUI 主线程。
 """
 from __future__ import annotations
 
@@ -18,7 +25,8 @@ import re
 import time
 from typing import Any
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -30,24 +38,47 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMenu,
     QPlainTextEdit,
     QPushButton,
+    QSplitter,
     QTableWidget,
     QTableWidgetItem,
+    QTabWidget,
+    QTreeWidget,
+    QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
+)
+
+from ir_test_designer.core.project import FlowNodeSpec, ProjectSpec
+from ir_test_runner.debug_controller import (
+    EVENT_PAUSED,
+    EVENT_STATE,
+    EVENT_VARS,
+    STATE_FAILED,
+    STATE_PENDING,
+    DebugController,
+    normalize_state,
 )
 
 __all__ = [
     "AboutDlg",
     "CmdDebugDlg",
+    "DEBUG_BREAKPOINT_PREFIX",
+    "DEBUG_MENU_ADD_BREAKPOINT",
+    "DEBUG_MENU_REMOVE_BREAKPOINT",
+    "DEBUG_STEP_HEADERS",
+    "DEBUG_VAR_HEADERS",
     "DIRECTION_RECV",
     "DIRECTION_SEND",
     "LOG_HEADERS",
     "LoginDlg",
     "PROTOCOL_ITEMS",
+    "ProcessDebugDlg",
     "SelectProjDlg",
     "discover_example_projects",
+    "format_debug_value",
 ]
 
 #: ``SelectProjDlg`` 缺省工程的发现根目录（仓库内 ``examples/`` 示例工程）。
@@ -92,6 +123,25 @@ _RAW_SEND_ATTRS: tuple[str, ...] = (
     "transact",
     "query",
 )
+
+#: ``ProcessDebugDlg`` 步骤树两列（``wsrunner_zh.qm``：步骤 / 状态）。
+DEBUG_STEP_HEADERS: tuple[str, str] = ("步骤", "状态")
+
+#: ``ProcessDebugDlg`` 变量表三列（``wsrunner_zh.qm``：变量 / 类型 / 值）。
+DEBUG_VAR_HEADERS: tuple[str, str, str] = ("变量", "类型", "值")
+
+#: 断点节点在步骤树的视觉前缀（“● ”）。
+DEBUG_BREAKPOINT_PREFIX = "● "
+
+#: 步骤树右键菜单文案。
+DEBUG_MENU_ADD_BREAKPOINT = "添加断点"
+DEBUG_MENU_REMOVE_BREAKPOINT = "删除断点"
+
+#: 变量表中字符串/集合类值的最大展示长度。
+_DEBUG_VALUE_LIMIT = 120
+
+#: 失败状态在变量表/步骤树中的提示色（红）。
+_DEBUG_FAILED_COLOR = "#c62828"
 
 
 class CmdDebugDlg(QDialog):
@@ -319,6 +369,404 @@ class CmdDebugDlg(QDialog):
             self.export_log(path)
         except Exception as exc:
             self._set_hint(f"保存文件失败。{exc}")
+
+
+def _truncate_debug_value(text: str) -> str:
+    """Shorten a long textual value for the variable table (the tooltip keeps the rest)."""
+    if len(text) <= _DEBUG_VALUE_LIMIT:
+        return text
+    return text[: _DEBUG_VALUE_LIMIT - 1] + "…"
+
+
+def format_debug_value(value: Any) -> tuple[str, str]:
+    """Return ``(类型, 值)`` for one runtime variable of the debug variable table.
+
+    ``int`` / ``float`` / ``string`` / ``bool`` keep the ``wsrunner_zh.qm`` names, NumPy
+    arrays are summarised as ``shape=(…) dtype=…`` so a 64×80 frame never gets stringified
+    into the table, and NumPy scalars are unwrapped to their Python twin.  NumPy itself is
+    never imported: arrays/scalars are recognised by duck typing.
+    """
+    if value is None:
+        return "none", "None"
+    if isinstance(value, bool):
+        return "bool", "True" if value else "False"
+    shape = getattr(value, "shape", None)
+    dtype = getattr(value, "dtype", None)
+    if shape is not None and dtype is not None and type(value).__name__ == "ndarray":
+        dims = tuple(int(size) for size in shape)
+        return "ndarray", f"shape={dims} dtype={dtype}"
+    item = getattr(value, "item", None)
+    if type(value).__module__.split(".", 1)[0] == "numpy" and callable(item):
+        try:  # NumPy scalar (np.int64 / np.float32 / np.bool_ …) -> Python scalar
+            return format_debug_value(item())
+        except Exception:  # pragma: no cover - defensive only
+            pass
+    if isinstance(value, int):
+        return "int", str(value)
+    if isinstance(value, float):
+        return "float", f"{value:.6g}"
+    if isinstance(value, str):
+        return "string", _truncate_debug_value(value)
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return type(value).__name__, _truncate_debug_value(repr(value))
+    if isinstance(value, dict):
+        return "dict", _truncate_debug_value(repr(value))
+    return (type(value).__name__ or "object"), _truncate_debug_value(str(value))
+
+
+class ProcessDebugDlg(QDialog):
+    """1:1 WS-1000 ``ProcessDebugDlg``（``流程调试``）：交互式断点 / 单步调试面板。
+
+    对话框自己不执行流程：:class:`ir_test_runner.debug_controller.DebugController` 由
+    运行器 worker 线程驱动，本类只是它的 Qt 视图：
+
+    * 左侧：``project.flows`` 每个流程一个 Tab，内部 ``QTreeWidget`` 展示嵌套
+      :class:`~ir_test_designer.core.project.FlowNodeSpec` 层级，列为 ``步骤`` / ``状态``，
+      默认状态 ``待执行``；右键菜单 ``添加断点`` / ``删除断点``，断点节点带 ``● `` 前缀；
+    * 顶部：``单步调试模式`` / ``下一步`` / ``继续运行`` 直接调用 controller，
+      ``status_label`` 显示当前暂停/运行状态；
+    * 右侧：``变量`` / ``类型`` / ``值`` 只读表，实时展示 worker 上报的变量快照。
+
+    controller 的回调运行在 worker 线程，因此一律通过 Qt Signal 排队回 GUI 主线程，
+    绝不在工作线程上直接操作任何 QWidget。
+    """
+
+    #: worker 线程 -> GUI 主线程：``flow_id, node_id, node_name, state``。
+    _node_state_sig = Signal(str, str, str, str)
+    #: worker 线程 -> GUI 主线程：变量快照 ``dict``。
+    _vars_sig = Signal(object)
+    #: worker 线程 -> GUI 主线程：``paused, reason``。
+    _paused_sig = Signal(bool, str)
+
+    def __init__(
+        self,
+        project: ProjectSpec,
+        controller: DebugController,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("ProcessDebugDlg")
+        self.setWindowTitle("流程调试")
+        self.setMinimumSize(760, 480)
+        self.resize(760, 480)
+        self.project = project
+        self.controller = controller
+        #: ``flow_id -> QTreeWidget``（每个流程一棵步骤树）。
+        self.flow_trees: dict[str, QTreeWidget] = {}
+        #: ``node_id -> [QTreeWidgetItem, …]``（同一个节点可能出现在多棵树上）。
+        self._tree_items: dict[str, list[QTreeWidgetItem]] = {}
+        #: 最近一次刷新的变量表行 ``(变量, 类型, 值)``。
+        self.var_rows: list[tuple[str, str, str]] = []
+        self._listener_attached = False
+        self._build_ui()
+        self._wire_signals()
+        self.attach_controller()
+        self.refresh_breakpoints()
+        self.update_vars({})
+
+    # -- construction ------------------------------------------------------
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(12, 12, 12, 12)
+        root.setSpacing(8)
+
+        top_row = QHBoxLayout()
+        top_row.setSpacing(8)
+        self.single_step_check = QCheckBox("单步调试模式", self)
+        self.single_step_check.setObjectName("debugSingleStepCheck")
+        self.single_step_check.setToolTip("勾选后每个节点执行前都会暂停")
+        self.next_step_btn = QPushButton("下一步", self)
+        self.next_step_btn.setObjectName("debugNextStepBtn")
+        self.next_step_btn.setToolTip("释放当前暂停，执行完一个节点后再次暂停")
+        self.continue_btn = QPushButton("继续运行", self)
+        self.continue_btn.setObjectName("debugContinueBtn")
+        self.continue_btn.setToolTip("关闭单步模式并继续运行到下一个断点")
+        self.status_label = QLabel(STATE_PENDING, self)
+        self.status_label.setObjectName("debugStatusLabel")
+        top_row.addWidget(self.single_step_check)
+        top_row.addWidget(self.next_step_btn)
+        top_row.addWidget(self.continue_btn)
+        top_row.addWidget(self.status_label, 1)
+        root.addLayout(top_row)
+
+        self.splitter = QSplitter(Qt.Orientation.Horizontal, self)
+        self.splitter.setObjectName("debugSplitter")
+
+        self.flow_tabs = QTabWidget(self)
+        self.flow_tabs.setObjectName("debugFlowTabs")
+        self._build_flow_trees()
+        self.splitter.addWidget(self.flow_tabs)
+
+        self.var_table = QTableWidget(0, len(DEBUG_VAR_HEADERS), self)
+        self.var_table.setObjectName("debugVarTable")
+        self.var_table.setHorizontalHeaderLabels(list(DEBUG_VAR_HEADERS))
+        self.var_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.var_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.var_table.setAlternatingRowColors(True)
+        self.var_table.verticalHeader().setVisible(False)
+        self.var_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.splitter.addWidget(self.var_table)
+        self.splitter.setStretchFactor(0, 3)
+        self.splitter.setStretchFactor(1, 2)
+        root.addWidget(self.splitter, 1)
+
+    def _build_flow_trees(self) -> None:
+        """Create one step tree tab per ``project.flows`` entry (nested node hierarchy)."""
+        for flow in getattr(self.project, "flows", []) or []:
+            tree = QTreeWidget(self.flow_tabs)
+            tree.setObjectName(f"debugFlowTree_{flow.id}")
+            tree.setColumnCount(len(DEBUG_STEP_HEADERS))
+            tree.setHeaderLabels(list(DEBUG_STEP_HEADERS))
+            tree.setAlternatingRowColors(True)
+            tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            tree.customContextMenuRequested.connect(
+                lambda pos, target=tree: self._on_tree_context_menu(target, pos)
+            )
+            self._populate_tree(tree, getattr(flow, "nodes", []) or [], None)
+            tree.expandAll()
+            self.flow_tabs.addTab(tree, str(getattr(flow, "name", "") or flow.id))
+            self.flow_trees[str(flow.id)] = tree
+
+    def _populate_tree(
+        self,
+        tree: QTreeWidget,
+        nodes: list[FlowNodeSpec],
+        parent_item: QTreeWidgetItem | None,
+    ) -> None:
+        for node in nodes:
+            item = QTreeWidgetItem([str(getattr(node, "name", "") or node.module_id), STATE_PENDING])
+            if parent_item is None:
+                tree.addTopLevelItem(item)
+            else:
+                parent_item.addChild(item)
+            item.setData(0, Qt.ItemDataRole.UserRole, str(node.id))
+            item.setToolTip(0, f"{node.id} · {node.module_id}")
+            self._tree_items.setdefault(str(node.id), []).append(item)
+            self._populate_tree(tree, list(getattr(node, "children", []) or []), item)
+
+    def _wire_signals(self) -> None:
+        """Connect UI actions to the controller and bridge signals onto the GUI thread."""
+        self.single_step_check.toggled.connect(self._on_single_step_toggled)
+        self.next_step_btn.clicked.connect(self._on_next_step_clicked)
+        self.continue_btn.clicked.connect(self._on_continue_clicked)
+        self._node_state_sig.connect(self._apply_node_state)
+        self._vars_sig.connect(self._apply_vars)
+        self._paused_sig.connect(self._apply_paused)
+
+    # -- controller bridge -------------------------------------------------
+    def attach_controller(self) -> None:
+        """Subscribe to ``controller`` events (idempotent)."""
+        if self._listener_attached:
+            return
+        self.controller.add_listener(self._on_debug_event)
+        self._listener_attached = True
+
+    def detach_controller(self) -> None:
+        """Unsubscribe from ``controller`` events (idempotent, safe after close)."""
+        if not self._listener_attached:
+            return
+        self.controller.remove_listener(self._on_debug_event)
+        self._listener_attached = False
+
+    def _on_debug_event(self, kind: str, payload: dict[str, Any]) -> None:
+        """Worker-thread entry point: only emit signals (Qt queues them to the GUI thread)."""
+        if kind == EVENT_STATE:
+            self._node_state_sig.emit(
+                str(payload.get("flow_id") or ""),
+                str(payload.get("node_id") or ""),
+                str(payload.get("node_name") or ""),
+                str(payload.get("state") or ""),
+            )
+        elif kind == EVENT_VARS:
+            self._vars_sig.emit(dict(payload.get("vars") or {}))
+        elif kind == EVENT_PAUSED:
+            self._paused_sig.emit(bool(payload.get("paused")), str(payload.get("reason") or ""))
+
+    # -- GUI-thread slots --------------------------------------------------
+    def _apply_node_state(self, flow_id: str, node_id: str, node_name: str, state: str) -> None:
+        """Reflect one node state from the worker onto the step tree."""
+        self.set_node_state(node_id, state)
+        label = node_name or node_id
+        self._set_status(f"{label}：{normalize_state(state)}")
+
+    def _apply_vars(self, vars_snapshot: object) -> None:
+        """Refill the ``变量 | 类型 | 值`` table from a worker variable snapshot."""
+        self.update_vars(vars_snapshot if isinstance(vars_snapshot, dict) else {})
+
+    def _apply_paused(self, paused: bool, reason: str) -> None:
+        """Show the pause/resume state in the status line."""
+        self._set_status(reason if paused else "运行中")
+
+    # -- operator actions --------------------------------------------------
+    def _on_single_step_toggled(self, checked: bool) -> None:
+        self.controller.set_single_step(bool(checked))
+        self._set_status("单步调试模式" if checked else "连续运行")
+
+    def _on_next_step_clicked(self) -> None:
+        self.controller.step_next()
+
+    def _on_continue_clicked(self) -> None:
+        self.controller.continue_run()
+        if self.single_step_check.isChecked():
+            # ``continue_run`` disables single-step inside the controller: mirror it here.
+            self.single_step_check.blockSignals(True)
+            self.single_step_check.setChecked(False)
+            self.single_step_check.blockSignals(False)
+
+    # -- breakpoints -------------------------------------------------------
+    def node_ids(self) -> list[str]:
+        """Return every node id shown in the step trees (stable order)."""
+        return list(self._tree_items)
+
+    def flow_tree_for(self, flow_id: str) -> QTreeWidget | None:
+        """Return the step tree of ``flow_id`` (``None`` when the flow is not shown)."""
+        return self.flow_trees.get(str(flow_id or ""))
+
+    def item_for(self, node_id: str) -> QTreeWidgetItem | None:
+        """Return the first tree item of ``node_id`` (``None`` when unknown)."""
+        items = self._tree_items.get(str(node_id or "").strip()) or []
+        return items[0] if items else None
+
+    def node_state(self, node_id: str) -> str:
+        """Return the current ``状态`` column text of ``node_id`` (empty when unknown)."""
+        item = self.item_for(node_id)
+        return item.text(1) if item is not None else ""
+
+    def set_node_state(self, node_id: str, state: str) -> bool:
+        """Set the ``状态`` column of ``node_id`` on every tree item; ``False`` if absent."""
+        key = str(node_id or "").strip()
+        items = self._tree_items.get(key) or []
+        if not items:
+            return False
+        text = normalize_state(state)
+        for item in items:
+            item.setText(1, text)
+            if text == STATE_FAILED:
+                item.setForeground(1, QBrush(QColor(_DEBUG_FAILED_COLOR)))
+            else:
+                item.setData(1, Qt.ItemDataRole.ForegroundRole, None)
+        return True
+
+    def is_breakpoint_marked(self, node_id: str) -> bool:
+        """Return whether the tree visually marks ``node_id`` as a breakpoint."""
+        item = self.item_for(node_id)
+        return bool(item is not None and item.text(0).startswith(DEBUG_BREAKPOINT_PREFIX))
+
+    def _apply_breakpoint_marker(self, item: QTreeWidgetItem, enabled: bool) -> None:
+        base = item.text(0)
+        if base.startswith(DEBUG_BREAKPOINT_PREFIX):
+            base = base[len(DEBUG_BREAKPOINT_PREFIX) :]
+        item.setText(0, f"{DEBUG_BREAKPOINT_PREFIX}{base}" if enabled else base)
+        if enabled:
+            item.setForeground(0, QBrush(QColor(_DEBUG_FAILED_COLOR)))
+        else:
+            item.setData(0, Qt.ItemDataRole.ForegroundRole, None)
+
+    def refresh_breakpoints(self) -> None:
+        """Re-sync every tree marker with ``controller.list_breakpoints()``."""
+        breakpoints = self.controller.list_breakpoints() if self.controller is not None else set()
+        for node_id, items in self._tree_items.items():
+            for item in items:
+                self._apply_breakpoint_marker(item, node_id in breakpoints)
+
+    def toggle_breakpoint(self, node_id: str) -> bool:
+        """Flip a breakpoint through the controller and refresh the markers.
+
+        Unknown node ids (not present in any step tree) are ignored so a stray id can
+        never arm a breakpoint the operator cannot see.
+        """
+        key = str(node_id or "").strip()
+        if not key or key not in self._tree_items:
+            return False
+        enabled = self.controller.toggle_breakpoint(key)
+        self.refresh_breakpoints()
+        self._set_status(f"{'已添加' if enabled else '已删除'}断点：{key}")
+        return enabled
+
+    def set_breakpoint(self, node_id: str, enabled: bool) -> None:
+        """Add or remove one breakpoint and refresh the tree markers (unknown ids ignored)."""
+        key = str(node_id or "").strip()
+        if not key or key not in self._tree_items:
+            return
+        if enabled:
+            self.controller.add_breakpoint(key)
+        else:
+            self.controller.remove_breakpoint(key)
+        self.refresh_breakpoints()
+        self._set_status(f"{'已添加' if enabled else '已删除'}断点：{key}")
+
+    def build_context_menu(self, node_id: str, parent: QWidget | None = None) -> QMenu:
+        """Build the ``添加断点`` / ``删除断点`` context menu for ``node_id``.
+
+        Exposed separately from the popup handler so tests (and future shortcuts) can drive
+        the actions without opening a modal menu on an offscreen desktop.
+        """
+        key = str(node_id or "").strip()
+        known = bool(key) and key in self._tree_items
+        menu = QMenu(parent if parent is not None else self)
+        menu.setObjectName("debugBreakpointMenu")
+        add_action = menu.addAction(DEBUG_MENU_ADD_BREAKPOINT)
+        add_action.setObjectName("debugAddBreakpointAction")
+        add_action.triggered.connect(lambda _checked=False, target=key: self.set_breakpoint(target, True))
+        remove_action = menu.addAction(DEBUG_MENU_REMOVE_BREAKPOINT)
+        remove_action.setObjectName("debugRemoveBreakpointAction")
+        remove_action.triggered.connect(
+            lambda _checked=False, target=key: self.set_breakpoint(target, False)
+        )
+        has_breakpoint = known and self.controller.has_breakpoint(key)
+        add_action.setEnabled(known and not has_breakpoint)
+        remove_action.setEnabled(has_breakpoint)
+        return menu
+
+    def _on_tree_context_menu(self, tree: QTreeWidget, pos) -> None:
+        """Show the breakpoint menu for the item under ``pos`` (right-click)."""
+        item = tree.itemAt(pos)
+        if item is None:
+            return
+        node_id = str(item.data(0, Qt.ItemDataRole.UserRole) or "")
+        if not node_id:
+            return
+        menu = self.build_context_menu(node_id, tree)
+        menu.exec(tree.viewport().mapToGlobal(pos))
+
+    # -- variable table ----------------------------------------------------
+    def update_vars(self, vars_snapshot: dict[str, Any] | None) -> list[tuple[str, str, str]]:
+        """Refill the ``变量 | 类型 | 值`` table and return the rendered rows."""
+        snapshot = vars_snapshot if isinstance(vars_snapshot, dict) else {}
+        rows: list[tuple[str, str, str]] = []
+        for name in sorted(snapshot, key=lambda key: str(key).lower()):
+            type_text, value_text = format_debug_value(snapshot[name])
+            rows.append((str(name), type_text, value_text))
+        self.var_rows = rows
+        self.var_table.setRowCount(len(rows))
+        for row, (name, type_text, value_text) in enumerate(rows):
+            for column, text in enumerate((name, type_text, value_text)):
+                item = QTableWidgetItem(text)
+                item.setToolTip(text)
+                self.var_table.setItem(row, column, item)
+        return rows
+
+    def var_row_for(self, name: str) -> tuple[str, str, str] | None:
+        """Return the rendered ``(变量, 类型, 值)`` row of ``name`` (``None`` when absent)."""
+        key = str(name)
+        return next((row for row in self.var_rows if row[0] == key), None)
+
+    # -- housekeeping ------------------------------------------------------
+    def _set_status(self, text: str) -> None:
+        self.status_label.setText(text)
+        self.status_label.setToolTip(text)
+
+    def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        """Stop receiving worker callbacks, and never leave the worker parked.
+
+        Closing the panel while the worker sits on a breakpoint releases it via
+        :meth:`DebugController.continue_run` (the run finishes instead of hanging); an
+        explicit abort stays the caller's job through :meth:`DebugController.cancel`.
+        """
+        self.detach_controller()
+        if self.controller.is_paused:
+            self.controller.continue_run()
+        super().closeEvent(event)
 
 
 class AboutDlg(QDialog):

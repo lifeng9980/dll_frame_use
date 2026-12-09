@@ -1,11 +1,16 @@
 """Execution context, cancellation, late-callback guard, and simulated node handlers."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from copy import deepcopy
+from dataclasses import dataclass, field, replace
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 from uuid import uuid4
+
+
+#: Prefix reserved for WS-1000 ``ProcessVarFuncCfgWidget`` system built-in variables.
+SYSTEM_VAR_PREFIX = "$"
 
 
 @dataclass(frozen=True)
@@ -160,7 +165,16 @@ class ManualGateController:
 
 
 class RunContext:
-    """Runtime execution context shared across flow nodes (zero Qt)."""
+    """Runtime execution context shared across flow nodes (zero Qt).
+
+    ``vars`` stays a plain ``dict`` for full backward compatibility, but every access made
+    through the helpers below (and every ``log``/``trace`` append) is serialized by a
+    re-entrant lock, so concurrent ``flow.parallel`` branches cannot corrupt the shared
+    state or duplicate trace ordinals.
+    """
+
+    #: WS-1000 system built-in variables (``$start_time`` / ``$elapsed_s`` / ...).
+    SYSTEM_VAR_PREFIX = "$"
 
     def __init__(self, initial_vars: dict[str, Any] | None = None, *, run_id: str | None = None) -> None:
         self.run_id: str = run_id or f"run_{uuid4().hex[:8]}"
@@ -171,10 +185,70 @@ class RunContext:
         self.active_attempt_id: str = ""
         self._finalized: bool = False
         self._cancel_event = threading.Event()
+        #: Re-entrant: guarded helpers may be called from inside another guarded block.
+        self._lock = threading.RLock()
         self.manual_gate = ManualGateController()
 
+    # ------------------------------------------------------------------ 线程安全变量
+    @property
+    def lock(self) -> threading.RLock:
+        """Re-entrant lock guarding ``vars`` / ``logs`` / ``trace``."""
+        return self._lock
+
+    @staticmethod
+    def is_system_var(name: str) -> bool:
+        """Return ``True`` for reserved WS-1000 system variables (``$``-prefixed)."""
+        return str(name).startswith(SYSTEM_VAR_PREFIX)
+
+    def set_var(self, name: str, value: Any) -> None:
+        """Thread-safe single variable write."""
+        with self._lock:
+            self.vars[str(name)] = value
+
+    def get_var(self, name: str, default: Any = None) -> Any:
+        """Thread-safe single variable read."""
+        with self._lock:
+            return self.vars.get(str(name), default)
+
+    def update_vars(self, mapping: Mapping[str, Any]) -> None:
+        """Thread-safe bulk write (no clear); values are stored as given."""
+        with self._lock:
+            for key, value in dict(mapping).items():
+                self.vars[str(key)] = value
+
+    def replace_vars(self, mapping: Mapping[str, Any]) -> None:
+        """Thread-safe full replacement of ``vars`` (used by cancel rollback)."""
+        with self._lock:
+            self.vars.clear()
+            for key, value in dict(mapping).items():
+                self.vars[str(key)] = value
+
+    def snapshot_vars(self) -> dict[str, Any]:
+        """Deep, thread-safe copy of ``vars`` (for rollback snapshots and scripts)."""
+        with self._lock:
+            return deepcopy(self.vars)
+
+    def system_vars(self) -> dict[str, Any]:
+        """Reserved ``$``-prefixed system variables only (deep copy)."""
+        with self._lock:
+            return {k: deepcopy(v) for k, v in self.vars.items() if self.is_system_var(k)}
+
+    def user_vars(self) -> dict[str, Any]:
+        """User data variables only, excluding the reserved system namespace."""
+        with self._lock:
+            return {k: deepcopy(v) for k, v in self.vars.items() if not self.is_system_var(k)}
+
+    # ------------------------------------------------------------------ 日志/轨迹
     def log(self, msg: str) -> None:
-        self.logs.append(msg)
+        with self._lock:
+            self.logs.append(msg)
+
+    def append_trace(self, item: ExecutionTraceItem) -> ExecutionTraceItem:
+        """Append a trace item under the lock, assigning a unique 1-based ordinal."""
+        with self._lock:
+            ordered = replace(item, ordinal=len(self.trace) + 1)
+            self.trace.append(ordered)
+            return ordered
 
     def request_cancel(self) -> None:
         self._cancel_event.set()

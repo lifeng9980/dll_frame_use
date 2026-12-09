@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from collections.abc import Mapping
 from typing import Any, Callable
 
 from PySide6.QtCore import Qt, Signal
@@ -29,6 +30,7 @@ MIXED_TEXT = "<混合>"
 FPA_METADATA_GROUP = "FPA 工程元数据"
 SOURCE_SUMMARY_GROUP = "数据源解析"
 SOURCE_SUMMARY_KEY = "source_summary"
+LINKAGE_GROUP = "联动配置"
 
 #: WS-1000 §2.6 ``QPropertyView`` metrics: pane minimum size and first column width.
 PROPERTY_VIEW_MIN_SIZE = (300, 200)
@@ -48,6 +50,7 @@ GROUP_ORDER: tuple[str, ...] = (
     GROUP_BINDING,
     FPA_METADATA_GROUP,
     SOURCE_SUMMARY_GROUP,
+    LINKAGE_GROUP,
 )
 
 #: Widget-registry group name -> WS-1000 属性编辑器 group name.
@@ -60,12 +63,32 @@ GROUP_ALIASES: dict[str, str] = {
     GROUP_APPEARANCE: GROUP_APPEARANCE,
     GROUP_BINDING: GROUP_BINDING,
     FPA_METADATA_GROUP: FPA_METADATA_GROUP,
+    LINKAGE_GROUP: LINKAGE_GROUP,
 }
 
 
 def group_label(name: str) -> str:
     """Map a property-definition group onto the WS-1000 属性编辑器 group title."""
     return GROUP_ALIASES.get(name, name)
+
+
+def _nested_prop(props: Mapping[str, Any], key: str) -> Any:
+    """Read a dotted ``props`` path such as ``linkage.when_true_enable``."""
+    node: Any = props
+    for part in key.split("."):
+        if not isinstance(node, Mapping):
+            return None
+        node = node.get(part)
+    return node
+
+
+def _linkage_text(value: Any) -> str:
+    """Render a linkage target rule as the comma-separated text the editor shows."""
+    if value is None:
+        return ""
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return ",".join(str(item).strip() for item in value if str(item).strip())
+    return str(value)
 
 
 #: DMM mode -> (resolved mode, unit). Mirrors ``ir_test_runner.project_tools.DMM_MODE_UNITS``
@@ -96,6 +119,31 @@ _FPA_METADATA_DEFS: tuple[tuple[WidgetPropDef, frozenset[str]], ...] = (
             ("", "pass", "retry", "skip", "fail", "toggle_pause", "cancel"),
         ),
         frozenset({"button"}),
+    ),
+)
+
+#: WS-1000 ``LinkageEditorDlg`` rules exposed on boolean/selection widgets. The keys are
+#: dotted so they land under ``props.linkage`` while the inspector keeps one flat row each.
+_LINKAGE_DEFS: tuple[tuple[WidgetPropDef, frozenset[str]], ...] = (
+    (
+        WidgetPropDef(
+            "linkage.when_true_enable",
+            "开时启用控件",
+            LINKAGE_GROUP,
+            "str",
+            "",
+        ),
+        frozenset({"checkbox", "radio", "combo"}),
+    ),
+    (
+        WidgetPropDef(
+            "linkage.when_true_disable",
+            "开时禁用控件",
+            LINKAGE_GROUP,
+            "str",
+            "",
+        ),
+        frozenset({"checkbox", "radio", "combo"}),
     ),
 )
 
@@ -156,6 +204,8 @@ class PropertyTreeView(QTreeWidget):
             return getattr(spec, key)
         if key in ("flow_id", "command", "param_id", "source"):
             return (spec.bind or {}).get(key, "")
+        if key.startswith("linkage."):
+            return _linkage_text(_nested_prop(spec.props or {}, key))
         return (spec.props or {}).get(key)
 
     def _set_prop_snapshot(self, spec: WidgetSpec, key: str, val: Any) -> dict[str, Any]:
@@ -168,6 +218,20 @@ class PropertyTreeView(QTreeWidget):
             else:
                 nb.pop(key, None)
             return {"bind": nb}
+        if key.startswith("linkage."):
+            np = deepcopy(spec.props or {})
+            raw_linkage = np.get("linkage")
+            linkage = deepcopy(raw_linkage) if isinstance(raw_linkage, dict) else {}
+            sub_key = key.split(".", 1)[1]
+            if val in (None, "", [], (), {}):
+                linkage.pop(sub_key, None)
+            else:
+                linkage[sub_key] = val
+            if linkage:
+                np["linkage"] = linkage
+            else:
+                np.pop("linkage", None)
+            return {"props": np}
         np = deepcopy(spec.props or {})
         np[key] = val
         return {"props": np}
@@ -203,6 +267,7 @@ class PropertyTreeView(QTreeWidget):
         extra = [sets[0][k] for k in common_keys]
         kinds = {t.kind for t in self._targets}
         extra.extend(pdef for pdef, owners in _FPA_METADATA_DEFS if kinds <= owners)
+        extra.extend(pdef for pdef, owners in _LINKAGE_DEFS if kinds <= owners)
         return base + extra
 
     def _make_group(self, name: str) -> QTreeWidgetItem:

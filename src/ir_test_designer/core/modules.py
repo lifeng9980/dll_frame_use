@@ -238,6 +238,53 @@ def create_default_registry() -> ModuleRegistry:
             allow_manual=False,
         ),
         ModuleSpec(
+            module_id="flow.gateway",
+            name="多路条件网关",
+            category="控制流",
+            description="按顺序评估各 flow.branch 子节点，执行第一个命中的分支；default 或空条件分支作为兜底",
+            is_container=True,
+            allow_manual=False,
+        ),
+        ModuleSpec(
+            module_id="flow.exit_loop",
+            name="跳出循环",
+            category="控制流",
+            description="提前结束最近一层循环（可带条件）；不在循环内时为空操作",
+            is_container=False,
+            allow_manual=False,
+            params=(
+                ParamDef("condition", "str", "", description="跳出条件（空 = 无条件跳出）"),
+            ),
+            outputs=(OutputPortDef("exited", "bool"),),
+        ),
+        ModuleSpec(
+            module_id="flow.parallel",
+            name="并发分支",
+            category="控制流",
+            description="并行执行全部直接子节点（线程池），任一分支失败则整个并发节点失败",
+            is_container=True,
+            allow_manual=False,
+            params=(
+                ParamDef("max_workers", "int", 8, description="最大并发线程数（上限 8）"),
+            ),
+            outputs=(
+                OutputPortDef("branches", "int"),
+                OutputPortDef("completed", "int"),
+                OutputPortDef("failed", "int"),
+            ),
+        ),
+        ModuleSpec(
+            module_id="flow.subflow",
+            name="子流程",
+            category="控制流",
+            description="调用工程内另一个子流程（递归调用被静态校验拦截）",
+            is_container=True,
+            allow_manual=False,
+            params=(
+                ParamDef("subflow_id", "str", "", description="子流程 ID"),
+            ),
+        ),
+        ModuleSpec(
             module_id="script.python",
             name="Python 脚本节点",
             category="扩展",
