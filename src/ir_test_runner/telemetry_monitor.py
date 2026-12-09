@@ -13,12 +13,25 @@ invoked *outside* the monitor lock so they may call :meth:`snapshot` or stop a p
 deadlocking. Transient hardware errors are recorded in ``power_error`` / ``dmm_error`` and
 never escape a monitor thread.
 
-This module must stay importable without Qt (no Qt binding, no GUI package); it is used
-by the headless runner.
+The power thread always schedules one *mode*:
+
+* single channel (``start_power_poll``) — the legacy detector-supply snapshot;
+* multi channel (``start_multi_power_poll``) — several supplies polled **sequentially** on
+  the same thread, each one isolated so a transient fault on one channel never kills the
+  others; the payload stays flat (``<prefix>_output_enabled`` / ``<prefix>_voltage_v`` /
+  ``<prefix>_current_a`` / ``<prefix>_power_w``) and keeps the legacy ``detector_on`` /
+  ``detector_voltage`` keys whenever the prefix is ``det`` / ``detector``.
+
+Both modes share the same stop event, so ``stop_power_poll()`` / ``stop()`` / ``close()``
+disable callback delivery immediately, even for a read that is still blocked in hardware.
+
+This module must stay importable without a GUI toolkit (no Qt binding, no GUI package); it
+is used by the headless runner.
 """
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Sequence
 import math
 import threading
 import time
@@ -33,6 +46,59 @@ _JOIN_TIMEOUT_S = 2.0
 #: Thread name prefix used by the tests to detect leaks.
 _THREAD_PREFIX = "ir-telemetry"
 _MIN_INTERVAL_S = 0.001
+
+#: Channel prefixes that also feed the legacy single-detector snapshot keys.
+_DETECTOR_PREFIXES = frozenset({"det", "detector"})
+
+
+class _RunningFlag(int):
+    """Bool-valued poll status that remains callable for the legacy method syntax.
+
+    ``monitor.is_power_running`` and ``monitor.is_dmm_running`` used to be plain methods
+    (``monitor.is_dmm_running()``). Exposing them as boolean properties would have broken
+    every existing caller, so they resolve to this int flag instead: truth testing
+    (``if monitor.is_power_running``), equality (``== True``) and the old call form
+    (``monitor.is_dmm_running() is True``) all keep working.
+    """
+
+    __slots__ = ()
+
+    def __new__(cls, value: Any) -> "_RunningFlag":
+        return super().__new__(cls, 1 if value else 0)
+
+    def __call__(self) -> bool:
+        return bool(int(self))
+
+    def __bool__(self) -> bool:
+        return bool(int(self))
+
+    def __repr__(self) -> str:
+        return repr(bool(self))
+
+
+def _coerce_channels(channels: Any) -> tuple[tuple[str, str], ...]:
+    """Normalize ``[(prefix, resource_id), ...]`` into a de-duplicated ordered tuple."""
+    normalized: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    if channels is None:
+        return ()
+    if isinstance(channels, (str, bytes)):
+        return ()
+    if isinstance(channels, Sequence) or hasattr(channels, "__iter__"):
+        for item in channels:
+            if isinstance(item, (str, bytes)):
+                continue
+            try:
+                prefix, resource_id = item
+            except (TypeError, ValueError):
+                continue
+            text_prefix = str(prefix or "").strip()
+            text_resource = str(resource_id or "").strip()
+            if not text_prefix or not text_resource or text_prefix in seen:
+                continue
+            seen.add(text_prefix)
+            normalized.append((text_prefix, text_resource))
+    return tuple(normalized)
 
 
 def _coerce_interval(value: Any, default: float) -> float:
@@ -128,6 +194,12 @@ class StationTelemetryMonitor:
         self._lock = threading.Lock()
         self._closed = False
 
+        # -- multi-channel power telemetry ----------------------------------
+        self._multi_mode = False
+        self._channels: tuple[tuple[str, str], ...] = ()
+        self._channel_state: dict[str, dict[str, Any]] = {}
+        self._channel_errors: dict[str, str] = {}
+
         # -- power telemetry ------------------------------------------------
         self.detector_on = False
         self.detector_voltage = 0.0
@@ -169,12 +241,73 @@ class StationTelemetryMonitor:
             self._power_stop = stop_event
             self._power_interval = interval
             self._power_on_update = on_update
+            self._multi_mode = False
             # Last-good stamp resets so ``power_stale`` is True until the first reply.
             self.power_updated_at = 0.0
             self.power_error = ""
             thread = threading.Thread(
                 target=self._power_loop,
-                args=(stop_event, interval, on_update),
+                args=(stop_event, interval),
+                name=f"{_THREAD_PREFIX}-power",
+                daemon=True,
+            )
+            self._power_thread = thread
+        thread.start()
+
+    def start_multi_power_poll(
+        self,
+        channels: Sequence[tuple[str, str]],
+        interval_s: float = 0.5,
+        on_update: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
+        """Start (or keep) the power poll in multi-channel mode.
+
+        ``channels`` is an ordered list of ``(prefix, resource_id)`` pairs, e.g.
+        ``[("cooler", "res_cooler_pwr"), ("det", "res_det_pwr")]``. Every channel is read
+        sequentially on the single power thread with the ``stop_event`` checked between
+        channels and before ``on_update`` runs; a transient error on one channel is
+        recorded in ``power_error`` / ``<prefix>_error`` and never stops the loop.
+        """
+        normalized = _coerce_channels(channels)
+        interval = _coerce_interval(interval_s, 0.5)
+        if not normalized:
+            # Nothing to poll: behave like a stop request instead of spinning.
+            self.stop_power_poll()
+            return
+        with self._lock:
+            thread = self._power_thread
+            already_running = thread is not None and thread.is_alive()
+            if (
+                already_running
+                and self._multi_mode
+                and self._channels == normalized
+                and self._power_interval == interval
+            ):
+                # Same plan: keep the live thread, just point it at the newest callback.
+                if on_update is not None:
+                    self._power_on_update = on_update
+                return
+        if already_running:
+            self.stop_power_poll()
+        with self._lock:
+            stop_event = threading.Event()
+            self._power_stop = stop_event
+            self._power_interval = interval
+            self._power_on_update = on_update
+            self._multi_mode = True
+            self._channels = normalized
+            keep = {prefix for prefix, _resource in normalized}
+            self._channel_state = {
+                prefix: state for prefix, state in self._channel_state.items() if prefix in keep
+            }
+            self._channel_errors = {
+                prefix: error for prefix, error in self._channel_errors.items() if prefix in keep
+            }
+            self.power_updated_at = 0.0
+            self.power_error = ""
+            thread = threading.Thread(
+                target=self._power_loop,
+                args=(stop_event, interval),
                 name=f"{_THREAD_PREFIX}-power",
                 daemon=True,
             )
@@ -192,6 +325,17 @@ class StationTelemetryMonitor:
         return thread is not None and thread.is_alive()
 
     @property
+    def is_power_running(self) -> _RunningFlag:
+        """Boolean (and still callable) status of the background power poll."""
+        return _RunningFlag(self.is_power_polling())
+
+    @property
+    def has_multi_power_channels(self) -> bool:
+        """True while the power thread is scheduled in multi-channel mode."""
+        with self._lock:
+            return self._multi_mode
+
+    @property
     def power_stale(self) -> bool:
         """True when no successful power read happened within ``stale_ms``."""
         with self._lock:
@@ -202,48 +346,157 @@ class StationTelemetryMonitor:
             return True
         return (now - self.power_updated_at) * 1000.0 > self.stale_ms
 
-    def _power_loop(
-        self,
-        stop_event: threading.Event,
-        interval: float,
-        on_update: Callable[[dict[str, Any]], None] | None,
-    ) -> None:
-        params = {"resource_id": self.power_resource_id}
+    def _power_loop(self, stop_event: threading.Event, interval: float) -> None:
         while not stop_event.is_set():
-            try:
-                result = self.session.power_read(RunContext(), dict(params))
-                enabled_raw = _first_value(result, ("output_enabled", "enabled", "output", "on"))
-                voltage = _finite_float(
-                    _first_value(result, ("voltage_v", "measured_v", "voltage", "v"))
-                )
-                current = _finite_float(
-                    _first_value(result, ("current_a", "measured_a", "current", "i"))
-                )
-                with self._lock:
-                    previous_enabled = self.detector_on
-                    previous_voltage = self.detector_voltage
-                    previous_current = self.detector_current
-                    self.detector_on = (
-                        bool(enabled_raw) if enabled_raw is not None else previous_enabled
-                    )
-                    self.detector_voltage = (
-                        voltage if voltage is not None else previous_voltage
-                    )
-                    self.detector_current = (
-                        current if current is not None else previous_current
-                    )
-                    self.power_updated_at = time.monotonic()
-                    self.power_error = ""
-            except Exception as exc:  # transient hardware fault: record, never crash
-                with self._lock:
-                    self.power_error = f"{type(exc).__name__}: {exc}"
+            with self._lock:
+                multi = self._multi_mode
+            if multi:
+                payload = self._poll_channels_once(stop_event)
+            else:
+                payload = self._poll_single_channel_once()
             # A stop() that timed out while this read was blocked must win: the late
             # reply is dropped before the old project callback can touch the session.
             if stop_event.is_set():
                 break
-            if on_update is not None:
-                self._invoke(on_update, self.snapshot())
+            if payload is not None:
+                self._deliver_power(payload)
             stop_event.wait(interval)
+
+    def _poll_single_channel_once(self) -> dict[str, Any]:
+        """One legacy detector-supply read; always returns the snapshot to deliver."""
+        params = {"resource_id": self.power_resource_id}
+        try:
+            result = self.session.power_read(RunContext(), dict(params))
+            enabled_raw = _first_value(result, ("output_enabled", "enabled", "output", "on"))
+            voltage = _finite_float(
+                _first_value(result, ("voltage_v", "measured_v", "voltage", "v"))
+            )
+            current = _finite_float(
+                _first_value(result, ("current_a", "measured_a", "current", "i"))
+            )
+            with self._lock:
+                previous_enabled = self.detector_on
+                previous_voltage = self.detector_voltage
+                previous_current = self.detector_current
+                self.detector_on = (
+                    bool(enabled_raw) if enabled_raw is not None else previous_enabled
+                )
+                self.detector_voltage = voltage if voltage is not None else previous_voltage
+                self.detector_current = current if current is not None else previous_current
+                self.power_updated_at = time.monotonic()
+                self.power_error = ""
+        except Exception as exc:  # transient hardware fault: record, never crash
+            with self._lock:
+                self.power_error = f"{type(exc).__name__}: {exc}"
+        return self.snapshot()
+
+    def _poll_channels_once(self, stop_event: threading.Event) -> dict[str, Any] | None:
+        """Read every multi-channel supply sequentially, isolating per-channel faults."""
+        with self._lock:
+            channels = self._channels
+        for prefix, resource_id in channels:
+            if stop_event.is_set() or self._is_closed():
+                return None
+            try:
+                result = self.session.power_read(RunContext(), {"resource_id": resource_id})
+            except Exception as exc:  # one dead channel must never kill the others
+                with self._lock:
+                    self._channel_errors[prefix] = f"{type(exc).__name__}: {exc}"
+                    self._refresh_power_error_unlocked()
+                continue
+            self._store_channel_reading(prefix, result)
+        if stop_event.is_set():
+            return None
+        with self._lock:
+            return self._multi_payload_unlocked()
+
+    def _store_channel_reading(self, prefix: str, result: Any) -> None:
+        """Merge one ``power_read`` reply into the per-channel state cache."""
+        enabled_raw = _first_value(result, ("output_enabled", "enabled", "output", "on"))
+        voltage = _finite_float(
+            _first_value(result, ("voltage_v", "measured_v", "voltage", "v"))
+        )
+        current = _finite_float(
+            _first_value(result, ("current_a", "measured_a", "current", "i"))
+        )
+        power = _finite_float(_first_value(result, ("power_w", "power", "w")))
+        with self._lock:
+            state = dict(self._channel_state.get(prefix) or {})
+            if enabled_raw is not None:
+                state["output_enabled"] = bool(enabled_raw)
+            else:
+                state.setdefault("output_enabled", False)
+            if voltage is not None:
+                state["voltage_v"] = voltage
+            else:
+                state.setdefault("voltage_v", 0.0)
+            if current is not None:
+                state["current_a"] = current
+            else:
+                state.setdefault("current_a", 0.0)
+            if power is not None:
+                # A driver that already reports power_w wins over the derived value.
+                state["power_w"] = power
+            else:
+                state["power_w"] = round(
+                    float(state["voltage_v"]) * float(state["current_a"]), 4
+                )
+            self._channel_state[prefix] = state
+            self._channel_errors.pop(prefix, None)
+            self.power_updated_at = time.monotonic()
+            if prefix in _DETECTOR_PREFIXES:
+                # Legacy single-detector view keeps tracking the ``det`` / ``detector`` channel.
+                self.detector_on = bool(state["output_enabled"])
+                self.detector_voltage = float(state["voltage_v"])
+                self.detector_current = float(state["current_a"])
+            self._refresh_power_error_unlocked()
+
+    def _refresh_power_error_unlocked(self) -> None:
+        if self._channel_errors:
+            self.power_error = "; ".join(
+                f"{prefix}: {error}" for prefix, error in sorted(self._channel_errors.items())
+            )
+        else:
+            self.power_error = ""
+
+    def _multi_payload_unlocked(self) -> dict[str, Any]:
+        """Flat per-channel payload (+ legacy detector keys) built from the state cache."""
+        payload: dict[str, Any] = {}
+        for prefix, _resource_id in self._channels:
+            state = self._channel_state.get(prefix) or {}
+            enabled = bool(state.get("output_enabled", False))
+            voltage = _finite_float(state.get("voltage_v"))
+            current = _finite_float(state.get("current_a"))
+            voltage = 0.0 if voltage is None else voltage
+            current = 0.0 if current is None else current
+            power = _finite_float(state.get("power_w"))
+            if power is None:
+                power = round(voltage * current, 4)
+            payload[f"{prefix}_output_enabled"] = enabled
+            payload[f"{prefix}_voltage_v"] = voltage
+            payload[f"{prefix}_current_a"] = current
+            payload[f"{prefix}_power_w"] = power
+            error = self._channel_errors.get(prefix)
+            if error:
+                payload[f"{prefix}_error"] = error
+            if prefix in _DETECTOR_PREFIXES:
+                payload["detector_on"] = enabled
+                payload["detector_voltage"] = voltage
+                payload["detector_current"] = current
+        payload["power_stale"] = self._power_stale_unlocked(time.monotonic())
+        payload["power_error"] = self.power_error
+        return payload
+
+    def _deliver_power(self, payload: dict[str, Any]) -> None:
+        """Hand a payload to the *current* callback; ``None`` means delivery is disabled."""
+        with self._lock:
+            callback = self._power_on_update
+        if callback is not None:
+            self._invoke(callback, payload)
+
+    def _is_closed(self) -> bool:
+        with self._lock:
+            return self._closed
 
     # -------------------------------------------------------------- dmm trend
     def start_dmm_trend(
@@ -266,7 +519,7 @@ class StationTelemetryMonitor:
             self.dmm_error = ""
             thread = threading.Thread(
                 target=self._dmm_loop,
-                args=(stop_event, requested_mode, interval, on_sample),
+                args=(stop_event, requested_mode, interval),
                 name=f"{_THREAD_PREFIX}-dmm",
                 daemon=True,
             )
@@ -277,11 +530,25 @@ class StationTelemetryMonitor:
         """Stop the DMM trend promptly and join it with a bounded timeout."""
         self._stop_thread("_dmm_stop", "_dmm_thread")
 
-    def is_dmm_running(self) -> bool:
-        """True while the DMM trend thread is alive."""
+    def start_dmm_poll(
+        self,
+        interval_s: float = 0.5,
+        mode: str = "diode",
+        on_sample: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
+        """Start (or keep) the background DMM poll (alias of :meth:`start_dmm_trend`)."""
+        self.start_dmm_trend(mode=mode, interval_s=interval_s, on_sample=on_sample)
+
+    def stop_dmm_poll(self) -> None:
+        """Stop the background DMM poll (alias of :meth:`stop_dmm_trend`)."""
+        self.stop_dmm_trend()
+
+    @property
+    def is_dmm_running(self) -> _RunningFlag:
+        """Boolean (and still callable) status of the background DMM poll."""
         with self._lock:
             thread = self._dmm_thread
-        return thread is not None and thread.is_alive()
+        return _RunningFlag(thread is not None and thread.is_alive())
 
     def clear_dmm_history(self) -> None:
         """Drop the recorded curve and reset its sample counter (latest value kept)."""
@@ -294,7 +561,6 @@ class StationTelemetryMonitor:
         stop_event: threading.Event,
         mode: str,
         interval: float,
-        on_sample: Callable[[dict[str, Any]], None] | None,
     ) -> None:
         params = {"resource_id": self.dmm_resource_id, "mode": mode}
         while not stop_event.is_set():
@@ -321,6 +587,7 @@ class StationTelemetryMonitor:
                         stored_unit = self.dmm_unit
                         stored_mode = self.dmm_mode
                     sample = {
+                        "dmm_voltage": value,
                         "value": value,
                         "voltage": value,
                         "unit": stored_unit,
@@ -334,9 +601,16 @@ class StationTelemetryMonitor:
             # Same rule as the power loop: a late reply after stop() is never delivered.
             if stop_event.is_set():
                 break
-            if sample is not None and on_sample is not None:
-                self._invoke(on_sample, sample)
+            if sample is not None:
+                self._deliver_dmm(sample)
             stop_event.wait(interval)
+
+    def _deliver_dmm(self, sample: dict[str, Any]) -> None:
+        """Hand a sample to the *current* callback; ``None`` disables delivery after stop."""
+        with self._lock:
+            callback = self._dmm_on_sample
+        if callback is not None:
+            self._invoke(callback, sample)
 
     # ------------------------------------------------------- snapshot / close
     def snapshot(self) -> dict[str, Any]:
@@ -362,6 +636,37 @@ class StationTelemetryMonitor:
                 "dmm_running": dmm_thread is not None and dmm_thread.is_alive(),
                 "dmm_interval_s": self._dmm_interval,
                 "dmm_history": list(self.dmm_history),
+                "power_multi": self._multi_mode,
+                "power_channels": {
+                    prefix: dict(state) for prefix, state in self._channel_state.items()
+                },
+                "channel_errors": dict(self._channel_errors),
+            }
+
+    def latest_power(self) -> dict[str, Any]:
+        """Thread-safe copy of the newest power telemetry payload (single or multi mode)."""
+        with self._lock:
+            if self._multi_mode:
+                return self._multi_payload_unlocked()
+            return {
+                "detector_on": self.detector_on,
+                "detector_voltage": self.detector_voltage,
+                "detector_current": self.detector_current,
+                "power_updated_at": self.power_updated_at,
+                "power_error": self.power_error,
+                "power_stale": self._power_stale_unlocked(time.monotonic()),
+            }
+
+    def latest_dmm(self) -> dict[str, Any]:
+        """Thread-safe copy of the newest DMM sample in the callback payload shape."""
+        with self._lock:
+            return {
+                "dmm_voltage": self.dmm_voltage,
+                "value": self.dmm_voltage,
+                "mode": self.dmm_mode,
+                "unit": self.dmm_unit,
+                "dmm_sample_count": self.dmm_sample_count,
+                "dmm_error": self.dmm_error,
             }
 
     def close(self) -> None:

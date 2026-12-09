@@ -70,8 +70,8 @@ WINDOW_HEIGHT = 796
 TITLE_BAR_HEIGHT = 40
 TAB_MIN_WIDTH = 960
 TAB_MIN_HEIGHT = 600
-POLL_INTERVAL_MS = 40
-FRAME_POLL_INTERVAL_MS = 12
+POLL_INTERVAL_MS = 100
+FRAME_POLL_INTERVAL_MS = 60
 PLOT_HISTORY_LIMIT = 1200
 HISTOGRAM_BINS = 64
 TABLE_ROW_LIMIT = 500
@@ -88,6 +88,28 @@ INPUT_KINDS: tuple[str, ...] = (
 
 #: Edited input kinds whose value may drive declarative ``props.linkage`` targets.
 LINKAGE_KINDS: tuple[str, ...] = ("checkbox", "radio", "combo", "slider", "number_input")
+
+#: Declarative ``props.telemetry_action`` background-monitoring actions (no flow queue).
+TELEMETRY_ACTIONS: tuple[str, ...] = (
+    "toggle_all",
+    "toggle_power",
+    "toggle_dmm",
+    "start_all",
+    "stop_all",
+)
+
+#: Power resource roles that resolve to a runtime variable prefix.
+TELEMETRY_POWER_ROLES: dict[str, str] = {
+    "cooler_power": "cooler",
+    "detector_power": "det",
+}
+
+#: Fallback resource ids when an example project omits the declarative role.
+TELEMETRY_POWER_IDS: dict[str, str] = {"cooler": "res_cooler_pwr", "det": "res_det_pwr"}
+
+#: Background telemetry period: ``monitor_interval_ms`` parameter, never below 100 ms.
+TELEMETRY_DEFAULT_INTERVAL_MS = 500
+TELEMETRY_MIN_INTERVAL_MS = 100
 
 #: Title-bar ``moreBtn`` menu texts, in WS-1000 order (§5.4).
 MORE_MENU_SELECT_PROJ = "工程选择…"
@@ -596,7 +618,11 @@ class WsRunnerWindow(QWidget):
         #: Breakpoint / single-step flow debugger controller (WS-1000 ProcessDebugDlg).
         self.debug_controller = DebugController()
         self.process_debug_dialog: ProcessDebugDlg | None = None
+        #: Legacy single-monitor handle (kept for the hardware LED bootstrap + tests).
         self.telemetry: StationTelemetryMonitor | None = None
+        #: Background monitors per channel key: ``power`` (multi-channel), ``power:<prefix>``
+        #: (older single-channel fallback) and ``dmm``.
+        self._telemetry_monitors: dict[str, StationTelemetryMonitor] = {}
         self._running = False
         self._thread: QThread | None = None
         self._worker: FlowWorker | None = None
@@ -640,9 +666,9 @@ class WsRunnerWindow(QWidget):
         self.process_debug_shortcut.activated.connect(self.open_process_debug_dialog)
         self._apply_values(self._initial_values())
         self._apply_all_linkages()
-        # Separate 12 ms PreciseTimer for live FX3 frames (50+ FPS) and 40 ms timer for scalar/DMM UI.
-        self._poll_timer.start()
-        self._frame_timer.start()
+        # Event-driven timers: nothing runs while the window is idle (0% CPU).  ``_poll_timer``
+        # starts with a foreground flow, ``_frame_timer`` with an open FX3 stream, and live
+        # frames are primarily driven by the session callback through ``_live_frame_ready``.
         self._sync_initial_hardware_state()
 
     # -- construction ------------------------------------------------------
@@ -809,6 +835,15 @@ class WsRunnerWindow(QWidget):
         theme_action = getattr(self, "theme_action", None)
         if theme_action is not None:
             theme_action.setToolTip("当前：深色主题" if self._dark_theme else "当前：浅色主题")
+        # Modern canvas widgets that paint their own chrome re-tint themselves.
+        for record in self.bound_widgets:
+            setter = getattr(record.widget, "set_dark_theme", None)
+            if not callable(setter):
+                continue
+            try:
+                setter(bool(self._dark_theme))
+            except Exception:
+                pass
         self._refresh_status_label()
         return self._dark_theme
 
@@ -889,6 +924,9 @@ class WsRunnerWindow(QWidget):
         # stale now, so a blocked read that wakes up after commit can never pollute B.
         self._project_generation += 1
         self._stop_telemetry()
+        # Idle timers belong to the old project's canvas: never keep ticking during a swap.
+        self._poll_timer.stop()
+        self._stop_frame_timer()
         # Re-tag the session callback with the new generation immediately, so even a
         # failed build keeps receiving frames tagged for the *current* project.
         self._bind_session_frame_callback()
@@ -1185,13 +1223,40 @@ class WsRunnerWindow(QWidget):
         self._sync_initial_hardware_state()
 
     def _stop_telemetry(self) -> None:
-        monitor = self.telemetry
+        """Stop every background telemetry monitor (project switch / close / stop action)."""
+        monitors = list(self._telemetry_monitors.values())
+        self._telemetry_monitors.clear()
+        legacy = self.telemetry
         self.telemetry = None
-        if monitor is not None:
+        if legacy is not None and not any(legacy is monitor for monitor in monitors):
+            monitors.append(legacy)
+        for monitor in monitors:
             try:
                 monitor.close()
             except Exception:
                 pass
+
+    def _close_telemetry_channel(self, key: str) -> None:
+        """Stop one channel monitor (``power:cooler`` / ``power:det`` / ``dmm``)."""
+        monitor = self._telemetry_monitors.pop(key, None)
+        if monitor is None:
+            return
+        if self.telemetry is monitor:
+            self.telemetry = next(iter(self._telemetry_monitors.values()), None)
+        try:
+            monitor.close()
+        except Exception:
+            pass
+
+    def _start_frame_timer(self) -> None:
+        """60 ms fallback frame pump: only while an FX3 stream is actually open."""
+        if not self._frame_timer.isActive():
+            self._frame_timer.start(FRAME_POLL_INTERVAL_MS)
+
+    def _stop_frame_timer(self) -> None:
+        """Stop the fallback frame pump (capture stopped / project switched / closing)."""
+        if self._frame_timer.isActive():
+            self._frame_timer.stop()
 
     def _on_live_frame_ready(self, generation: int | None = None) -> None:
         """Queued live-frame slot: ignore signals queued before the current project."""
@@ -1241,22 +1306,387 @@ class WsRunnerWindow(QWidget):
 
         monitor.start_power_poll(interval_s=1.0, on_update=_on_power_update)
         self.telemetry = monitor
+        self._telemetry_monitors["power:det"] = monitor
 
     def _on_telemetry_snapshot_ready(
         self, generation: int, session: object, payload: object
     ) -> None:
-        """Apply a power-telemetry snapshot on the Qt main thread if generation matches."""
+        """Apply a telemetry snapshot on the Qt main thread if generation matches.
+
+        The background monitor threads only ever emit a queued signal, so the generation
+        check, the ``runtime_vars`` write and the canvas render happen atomically relative
+        to :meth:`set_project` (which bumps the generation on the GUI thread).
+        """
         if generation != self._project_generation or session is not self.session:
             return
-        if isinstance(payload, dict):
-            self.session.runtime_vars.update(payload)
+        if not isinstance(payload, dict) or not payload:
+            return
+        self.session.runtime_vars.update(payload)
+        # KPI / label / LED widgets mirror the snapshot; ``plot1d`` history is appended below.
+        self._apply_values(payload, skip_live_plot1d=True)
+        self._append_telemetry_scalars(payload)
+
+    def _append_telemetry_scalars(self, payload: dict[str, Any]) -> None:
+        """Append one scalar sample per bound ``plot1d`` driven by a background monitor."""
+        for record in self.bound_widgets:
+            if record.spec.kind != "plot1d":
+                continue
+            if not callable(getattr(record.widget, "addCurve", None)):
+                continue
+            bind = record.spec.bind or {}
+            source = str(bind.get("source") or "").strip()
+            if not source:
+                param_id = str(bind.get("param_id") or "").strip()
+                if param_id:
+                    source = self._param_names.get(param_id, param_id)
+            if not source:
+                continue
+            value = self._resolve_source(source, payload)
+            if value is _MISSING:
+                continue
+            sample = scalar_value(value)
+            if sample is _MISSING or isinstance(sample, bool):
+                continue
+            try:
+                number = float(sample)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(number):
+                continue
+            record.history.append(number)
+            self._render_plot(record, list(record.history), append_scalar=False)
+
+    # -- declarative background telemetry (props.telemetry_action) ---------
+    def _telemetry_interval_ms(self, props: dict[str, Any] | None = None) -> int:
+        """Polling period from ``monitor_interval_ms`` (prop, runtime var or parameter)."""
+        candidates: list[Any] = [
+            (props or {}).get("monitor_interval_ms"),
+            self.session.runtime_vars.get("monitor_interval_ms"),
+        ]
+        for param in self.project.parameters:
+            if param.name == "monitor_interval_ms":
+                candidates.append(param.default)
+        for candidate in candidates:
+            if candidate is None:
+                continue
+            try:
+                number = float(candidate)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(number):
+                continue
+            return max(TELEMETRY_MIN_INTERVAL_MS, int(round(number)))
+        return TELEMETRY_DEFAULT_INTERVAL_MS
+
+    def _telemetry_power_resources(self) -> dict[str, Any]:
+        """Map ``cooler`` / ``det`` prefixes to the declared power resources."""
+        resolved: dict[str, Any] = {}
+        for resource in self.project.resources:
+            prefix = TELEMETRY_POWER_ROLES.get(str(getattr(resource, "role", "") or ""))
+            if prefix and prefix not in resolved:
+                resolved[prefix] = resource
+        for prefix, resource_id in TELEMETRY_POWER_IDS.items():
+            if prefix in resolved:
+                continue
+            match = next((r for r in self.project.resources if r.id == resource_id), None)
+            if match is not None:
+                resolved[prefix] = match
+        return resolved
+
+    def _telemetry_dmm_resource(self) -> Any:
+        """The station DMM declared by the project (``kind == "dmm"``)."""
+        return next(
+            (r for r in self.project.resources if str(getattr(r, "kind", "")) == "dmm"),
+            None,
+        )
+
+    def _handle_telemetry_action(
+        self, action: str, title: str, props: dict[str, Any] | None = None
+    ) -> None:
+        """Route ``props.telemetry_action`` into non-blocking background monitoring.
+
+        The foreground flow queue is never touched: clicking ``detector.init`` or
+        ``capture.open`` executes immediately while these daemon polls keep streaming.
+        """
+        if action not in TELEMETRY_ACTIONS:
+            self._set_status(f"未知后台监测动作：{action}（{title}）", error=True)
+            return
+        power_keys = self._power_telemetry_keys()
+        dmm_active = "dmm" in self._telemetry_monitors
+
+        if action == "stop_all":
+            self._stop_telemetry()
+            self._set_status(f"已停止后台监测：{title}")
+            return
+        if action == "start_all":
+            self._start_background_telemetry(("cooler", "det"), with_dmm=True, props=props)
+            self._set_status(f"后台监测已启动：{title}")
+            return
+        if action == "toggle_all":
+            if power_keys or dmm_active:
+                self._stop_telemetry()
+                self._set_status(f"已停止后台监测：{title}")
+                return
+            self._start_background_telemetry(("cooler", "det"), with_dmm=True, props=props)
+            self._set_status(f"后台监测已启动：{title}")
+            return
+        if action == "toggle_power":
+            if power_keys:
+                self._stop_telemetry_channels(power_keys)
+                self._set_status(f"已停止后台功耗监测：{title}")
+            else:
+                self._start_background_telemetry(("cooler", "det"), with_dmm=False, props=props)
+                self._set_status(f"后台功耗监测已启动：{title}")
+            return
+        # action == "toggle_dmm"
+        if dmm_active:
+            self._close_telemetry_channel("dmm")
+            self._set_status(f"已停止后台 DMM 监测：{title}")
+        else:
+            self._start_background_telemetry((), with_dmm=True, props=props)
+            self._set_status(f"后台 DMM 监测已启动：{title}")
+
+    def _power_telemetry_keys(self) -> list[str]:
+        """Channel keys of every live power monitor (multi ``power`` or per-prefix)."""
+        return [
+            key
+            for key in self._telemetry_monitors
+            if key == "power" or key.startswith("power:")
+        ]
+
+    def _stop_telemetry_channels(self, keys: list[str]) -> None:
+        """Close exactly the given channel monitors, leaving the others streaming."""
+        for key in keys:
+            self._close_telemetry_channel(key)
+
+    def _start_background_telemetry(
+        self,
+        power_prefixes: tuple[str, ...],
+        *,
+        with_dmm: bool,
+        props: dict[str, Any] | None = None,
+    ) -> None:
+        """Start daemon polls for the requested channels (replacing those channels)."""
+        interval_ms = self._telemetry_interval_ms(props)
+        interval_s = interval_ms / 1000.0
+        session = self.session
+        generation = self._project_generation
+        power_resources = self._telemetry_power_resources()
+        dmm_resource = self._telemetry_dmm_resource()
+        dmm_id = dmm_resource.id if dmm_resource is not None else "res_dmm"
+        power_id = next(iter(power_resources.values()), None)
+        default_power_id = power_id.id if power_id is not None else "res_detector_power"
+
+        channels = [
+            (prefix, power_resources[prefix].id)
+            for prefix in power_prefixes
+            if prefix in power_resources
+        ]
+        if channels:
+            self._stop_telemetry_channels(self._power_telemetry_keys())
+            prefixes = tuple(prefix for prefix, _resource_id in channels)
+            monitor = StationTelemetryMonitor(
+                session,
+                power_resource_id=channels[0][1],
+                dmm_resource_id=dmm_id,
+                stale_ms=max(1000, interval_ms * 4),
+            )
+            on_update = self._telemetry_multi_power_callback(generation, session, prefixes)
+            if self._start_multi_power_poll(monitor, channels, interval_s, on_update):
+                self._telemetry_monitors["power"] = monitor
+                if self.telemetry is None:
+                    self.telemetry = monitor
+            else:
+                # Older monitor without multi-channel support: one poll thread per prefix.
+                for prefix, resource_id in channels:
+                    single = StationTelemetryMonitor(
+                        session,
+                        power_resource_id=resource_id,
+                        dmm_resource_id=dmm_id,
+                        stale_ms=max(1000, interval_ms * 4),
+                    )
+                    single.start_power_poll(
+                        interval_s=interval_s,
+                        on_update=self._telemetry_power_callback(generation, session, prefix),
+                    )
+                    self._telemetry_monitors[f"power:{prefix}"] = single
+                    if self.telemetry is None:
+                        self.telemetry = single
+
+        if with_dmm:
+            self._close_telemetry_channel("dmm")
+            monitor = StationTelemetryMonitor(
+                session,
+                power_resource_id=default_power_id,
+                dmm_resource_id=dmm_id,
+                stale_ms=max(1000, interval_ms * 4),
+            )
+            mode = str((props or {}).get("dmm_mode") or "diode").strip() or "diode"
+            self._start_dmm_poll(
+                monitor,
+                mode,
+                interval_s,
+                self._telemetry_dmm_callback(generation, session),
+            )
+            self._telemetry_monitors["dmm"] = monitor
+            if self.telemetry is None:
+                self.telemetry = monitor
+
+    @staticmethod
+    def _start_multi_power_poll(
+        monitor: Any,
+        channels: list[tuple[str, str]],
+        interval_s: float,
+        on_update: Any,
+    ) -> bool:
+        """Start the multi-channel power poll when supported; report success."""
+        starter = getattr(monitor, "start_multi_power_poll", None)
+        if not callable(starter):
+            return False
+        try:
+            starter(list(channels), interval_s=interval_s, on_update=on_update)
+            return True
+        except TypeError:
+            pass
+        except Exception:
+            return False
+        try:
+            starter(list(channels), interval_s, on_update)
+            return True
+        except Exception:
+            return False
+
+    @staticmethod
+    def _start_dmm_poll(monitor: Any, mode: str, interval_s: float, on_sample: Any) -> None:
+        """Use ``start_dmm_poll`` when available, else the ``start_dmm_trend`` channel."""
+        starter = getattr(monitor, "start_dmm_poll", None)
+        if callable(starter):
+            try:
+                starter(interval_s=interval_s, mode=mode, on_sample=on_sample)
+                return
+            except TypeError:
+                pass
+            except Exception:
+                pass
+        monitor.start_dmm_trend(mode=mode, interval_s=interval_s, on_sample=on_sample)
+
+    def _telemetry_multi_power_callback(
+        self, generation: int, session: object, prefixes: tuple[str, ...]
+    ) -> Any:
+        """Build a callback forwarding only the requested channel keys to the GUI thread."""
+        allowed = set(prefixes)
+
+        def _on_update(payload: Any) -> None:
+            if generation != self._project_generation or session is not self.session:
+                return
+            if not isinstance(payload, dict):
+                return
+            filtered: dict[str, Any] = {}
+            for key, value in payload.items():
+                if not isinstance(key, str) or key in ("power_stale", "power_error"):
+                    continue
+                if key.startswith("detector_"):
+                    if "det" not in allowed:
+                        continue
+                elif key.split("_", 1)[0] not in allowed:
+                    continue
+                filtered[key] = value
+            if filtered:
+                self._telemetry_snapshot_ready.emit(generation, session, filtered)
+
+        return _on_update
+
+    def _telemetry_power_callback(
+        self, generation: int, session: object, prefix: str
+    ) -> Any:
+        """Build a thread-safe power callback that marshals samples onto the GUI thread."""
+
+        def _on_update(snap: Any) -> None:
+            if generation != self._project_generation or session is not self.session:
+                return
+            if not isinstance(snap, dict):
+                return
+            payload = self._telemetry_power_payload(prefix, snap)
+            if payload:
+                self._telemetry_snapshot_ready.emit(generation, session, payload)
+
+        return _on_update
+
+    def _telemetry_dmm_callback(self, generation: int, session: object) -> Any:
+        """Build a thread-safe DMM callback that marshals one sample onto the GUI thread."""
+
+        def _on_sample(sample: Any) -> None:
+            if generation != self._project_generation or session is not self.session:
+                return
+            if not isinstance(sample, dict):
+                return
+            value = scalar_value(sample.get("value", sample.get("voltage")))
+            if value is _MISSING or isinstance(value, bool):
+                return
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                return
+            if not math.isfinite(number):
+                return
+            payload: dict[str, Any] = {"dmm_voltage": number}
+            unit = str(sample.get("unit") or "").strip()
+            if unit:
+                payload["dmm_unit"] = unit
+            mode = str(sample.get("mode") or "").strip()
+            if mode:
+                payload["dmm_mode"] = mode
+            self._telemetry_snapshot_ready.emit(generation, session, payload)
+
+        return _on_sample
+
+    @staticmethod
+    def _telemetry_power_payload(prefix: str, snap: dict[str, Any]) -> dict[str, Any]:
+        """Map one power snapshot onto ``<prefix>_power_w`` / ``_voltage_v`` / ``_current_a``."""
+
+        def _finite(value: Any) -> float | None:
+            if isinstance(value, bool) or value is None:
+                return None
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                return None
+            return number if math.isfinite(number) else None
+
+        voltage = _finite(snap.get("detector_voltage"))
+        current = _finite(snap.get("detector_current"))
+        power = _finite(snap.get("power_w"))
+        if power is None and voltage is not None and current is not None:
+            power = voltage * current
+        payload: dict[str, Any] = {}
+        enabled = snap.get("detector_on")
+        if enabled is not None:
+            payload[f"{prefix}_output_enabled"] = bool(enabled)
+        if voltage is not None:
+            payload[f"{prefix}_voltage_v"] = voltage
+        if current is not None:
+            payload[f"{prefix}_current_a"] = current
+        if power is not None:
+            payload[f"{prefix}_power_w"] = round(power, 6)
+        if prefix == "det":
+            # Keep the historical detector aliases the LED/KPI manifest already uses.
+            if enabled is not None:
+                payload["detector_on"] = bool(enabled)
+            if voltage is not None:
+                payload["detector_voltage"] = voltage
+        return payload
 
     # -- flow dispatch -----------------------------------------------------
     def _on_canvas_button(self, spec: WidgetSpec) -> None:
         title = spec.title or spec.id
-        gate_action = str((spec.props or {}).get("gate_action") or "").strip().lower()
+        props = spec.props or {}
+        gate_action = str(props.get("gate_action") or "").strip().lower()
         if gate_action:
             self._handle_manual_gate_action(gate_action, title)
+            return
+        telemetry_action = str(props.get("telemetry_action") or "").strip().lower()
+        if telemetry_action:
+            self._handle_telemetry_action(telemetry_action, title, props)
             return
         flow_id = str((spec.bind or {}).get("flow_id") or "").strip()
         if not flow_id:
@@ -1339,6 +1769,8 @@ class WsRunnerWindow(QWidget):
             return
         flow_id = self.presenter.pop_next_flow()
         if flow_id is None:
+            # Nothing queued: the 100 ms scalar/status pump must not keep ticking.
+            self._poll_timer.stop()
             self._set_status("就绪")
             self.stop_btn.setEnabled(False)
             return
@@ -1360,7 +1792,7 @@ class WsRunnerWindow(QWidget):
         self._running_flow_name = flow.name
         self.stop_btn.setEnabled(True)
         self._set_status(f"执行中：{flow.name}…")
-        self._poll_timer.start()
+        self._poll_timer.start(POLL_INTERVAL_MS)
 
         self._thread = QThread(self)
         self._worker = FlowWorker(engine, self.project, flow_id, self._ctx)
@@ -1394,6 +1826,8 @@ class WsRunnerWindow(QWidget):
             elif "capture.open" in executed_modules:
                 state = self.presenter.on_stream_opened()
                 self._set_plot2d_titles(state.plot2d_title)
+                # The stream is open: enable the 60 ms fallback pump for missed callbacks.
+                self._start_frame_timer()
             elif "detector.init" in executed_modules or (
                 "power.set_output" in executed_modules
                 and any(
@@ -1444,6 +1878,9 @@ class WsRunnerWindow(QWidget):
         self.flow_finished.emit(report)
         if self.presenter.queue_snapshot():
             self._start_next_run()
+        else:
+            # Idle: stop the 100 ms pump so the runner window costs 0% CPU while unattended.
+            self._poll_timer.stop()
 
     def stop_run(self) -> None:
         """Request cooperative cancellation of the active flow."""
@@ -1546,6 +1983,8 @@ class WsRunnerWindow(QWidget):
                     pass
 
     def _clear_live_plots(self, title: str = "FX3 实时图像（已停止）") -> None:
+        # No stream can deliver frames any more: stop the fallback pump before repainting.
+        self._stop_frame_timer()
         state = self.presenter.on_stream_stopped(title)
         self._live_frame_count = state.frame_count
         for record in self.bound_widgets:

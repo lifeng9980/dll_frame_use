@@ -120,6 +120,17 @@ _FPA_METADATA_DEFS: tuple[tuple[WidgetPropDef, frozenset[str]], ...] = (
         ),
         frozenset({"button"}),
     ),
+    (
+        WidgetPropDef(
+            "telemetry_action",
+            "后台遥测动作",
+            FPA_METADATA_GROUP,
+            "enum",
+            "",
+            ("", "toggle_all", "toggle_power", "toggle_dmm", "start_all", "stop_all"),
+        ),
+        frozenset({"button"}),
+    ),
 )
 
 #: WS-1000 ``LinkageEditorDlg`` rules exposed on boolean/selection widgets. The keys are

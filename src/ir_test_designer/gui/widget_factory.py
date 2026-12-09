@@ -656,9 +656,9 @@ def create_widget_instance(spec: WidgetSpec, parent: QWidget, *, design_mode: bo
         return te
     if kind == "histogram":
         if not design_mode:
-            plot = _try_create_silx_plot(kind, parent)
-            if plot is not None:
-                return plot
+            from ir_test_designer.gui.live_curve_canvas import LiveCurveCanvas
+
+            return LiveCurveCanvas(parent, title=title, mode="histogram")
         return _ChartPreview(
             "直方图 Histogram",
             title,
@@ -674,51 +674,11 @@ def create_widget_instance(spec: WidgetSpec, parent: QWidget, *, design_mode: bo
         return _ChartPreview("二维图像 Plot2D", title, str(bind.get("source") or "未绑定数据源"), parent)
     if kind == "plot1d":
         if not design_mode:
-            plot = _try_create_silx_plot(kind, parent)
-            if plot is not None:
-                return plot
+            from ir_test_designer.gui.live_curve_canvas import LiveCurveCanvas
+
+            return LiveCurveCanvas(parent, title=title, unit=str(props.get("unit") or ""), mode="curve")
         return _ChartPreview("一维曲线 Plot1D", title, str(bind.get("source") or "未绑定数据源"), parent)
     return QLabel(title, parent)
-
-
-def _try_create_silx_plot(kind: str, parent: QWidget) -> QWidget | None:
-    """Create the real silx plot for run mode; ``None`` when silx is unavailable.
-
-    For ``plot2d``, prefer the GPU-accelerated OpenGL backend (``backend="gl"``) on real
-    desktop sessions so live 50+ FPS infrared frames keep the full silx toolbar (zoom,
-    colormap, profile, mask, save); fall back to matplotlib only when OpenGL is unavailable.
-    """
-    try:
-        import os
-
-        use_gl = os.environ.get("QT_QPA_PLATFORM", "").strip().lower() != "offscreen"
-        if kind == "plot1d":
-            from silx.gui.plot import Plot1D
-
-            if use_gl:
-                try:
-                    return Plot1D(parent, backend="gl")
-                except Exception:
-                    pass
-            return Plot1D(parent, backend="matplotlib")
-        if kind == "plot2d":
-            from silx.gui.plot import Plot2D
-
-            if use_gl:
-                try:
-                    return Plot2D(parent, backend="gl")
-                except Exception:
-                    pass
-            return Plot2D(parent, backend="matplotlib")
-        if kind == "histogram":
-            # silx ships no Histogram widget class: a Plot1D is the histogram host
-            # (``addHistogram``/``getHistogram`` are Plot1D APIs).
-            from silx.gui.plot import Plot1D
-
-            return Plot1D(parent, backend="matplotlib")
-    except Exception:
-        return None
-    return None
 
 
 def _create_table(spec: WidgetSpec, parent: QWidget, title: str, *, design_mode: bool) -> QTableWidget:

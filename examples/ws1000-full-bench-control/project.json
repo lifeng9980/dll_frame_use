@@ -170,8 +170,8 @@
           "y": 60,
           "w": 243,
           "h": 36,
-          "props": { "variant": "success" },
-          "bind": { "flow_id": "flow_monitor_power_dmm" }
+          "props": { "variant": "success", "telemetry_action": "toggle_all" },
+          "bind": {}
         },
         {
           "id": "w_btn_dmm_only",
@@ -181,8 +181,8 @@
           "y": 60,
           "w": 192,
           "h": 36,
-          "props": { "variant": "primary" },
-          "bind": { "flow_id": "flow_dmm_curve" }
+          "props": { "variant": "primary", "telemetry_action": "toggle_dmm" },
+          "bind": {}
         },
         {
           "id": "w_spin_mon_n",
