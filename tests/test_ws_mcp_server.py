@@ -298,6 +298,138 @@ def test_render_ws_preview_streams_large_sample_vars_without_argv_limit(tmp_path
         Path(result["png_path"]).unlink(missing_ok=True)
 
 
+def _project_with_external_script(tmp_path: Path, *, inline_content: bool = False) -> tuple[Path, Path]:
+    """Copy the FPA example and declare an external ``scripts/step.py`` in its manifest."""
+    proj_copy = tmp_path / "proj"
+    shutil.copytree(FPA_EXAMPLE, proj_copy)
+    scripts_dir = proj_copy / "scripts"
+    scripts_dir.mkdir(exist_ok=True)
+    step_script = scripts_dir / "step.py"
+    step_script.write_text(
+        '"""外部脚本"""\n\n\ndef run(ctx, inputs, params):\n    return {"step": "ok"}\n',
+        encoding="utf-8",
+    )
+    entry: dict = {"id": "scr_step", "name": "步骤脚本", "path": "scripts/step.py", "entry": "run"}
+    if inline_content:
+        entry["content"] = 'def run(ctx, inputs, params):\n    return {"inline": True}\n'
+    manifest_path = proj_copy / "project.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["scripts"] = [entry]
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    return proj_copy, step_script
+
+
+def test_apply_ws_project_edits_rejects_inline_script_content(tmp_path: Path) -> None:
+    """P2-5: an on-disk manifest with inline script ``content`` is rejected, not honoured."""
+    proj_copy, step_script = _project_with_external_script(tmp_path, inline_content=True)
+    script_before = step_script.read_bytes()
+    manifest_before = (proj_copy / "project.json").read_bytes()
+
+    with pytest.raises(ValueError, match="内联 content"):
+        ws_mcp_server.inspect_ws_project(str(proj_copy))
+    with pytest.raises(ValueError, match="内联 content"):
+        ws_mcp_server.apply_ws_project_edits(
+            str(proj_copy),
+            json.dumps([{"op": "update_widget", "widget_id": "w_btn_room_check", "patch": {"title": "内联脚本"}}]),
+        )
+    assert step_script.read_bytes() == script_before
+    assert (proj_copy / "project.json").read_bytes() == manifest_before
+
+
+def test_external_script_change_bumps_revision_and_blocks_stale_edit(tmp_path: Path) -> None:
+    """Script edits move the shared revision: a stale ``expected_revision`` must conflict."""
+    proj_copy, step_script = _project_with_external_script(tmp_path)
+    rev0 = ws_mcp_server.inspect_ws_project(str(proj_copy))["revision"]
+    manifest_before = (proj_copy / "project.json").read_bytes()
+
+    changed_script = '"""外部脚本"""\n\n\ndef run(ctx, inputs, params):\n    return {"step": "changed"}\n'
+    step_script.write_text(changed_script, encoding="utf-8")
+
+    rev1 = ws_mcp_server.inspect_ws_project(str(proj_copy))["revision"]
+    assert rev1 != rev0, "外部脚本变更必须立即改变修订号"
+    assert (proj_copy / "project.json").read_bytes() == manifest_before
+
+    stale = ws_mcp_server.apply_ws_project_edits(
+        str(proj_copy),
+        json.dumps([{"op": "update_widget", "widget_id": "w_btn_room_check", "patch": {"title": "旧修订编辑"}}]),
+        expected_revision=rev0,
+    )
+    assert stale["saved"] is False
+    assert stale["conflict"] is True
+    assert stale["current_revision"] == rev1
+    assert step_script.read_text(encoding="utf-8") == changed_script
+
+    refreshed = ws_mcp_server.apply_ws_project_edits(
+        str(proj_copy),
+        json.dumps([{"op": "update_widget", "widget_id": "w_btn_room_check", "patch": {"title": "新修订编辑"}}]),
+        expected_revision=rev1,
+    )
+    assert refreshed["saved"] is True, refreshed
+    assert refreshed["previous_revision"] == rev1
+    assert step_script.read_text(encoding="utf-8") == changed_script
+
+
+def test_render_ws_preview_with_plot2d_at_45th_widget(tmp_path: Path) -> None:
+    """P2-4: synthetic frames still render when a ``plot2d`` sits at widget 45."""
+    from ir_test_designer.core.project import PageSpec, ProjectSpec, WidgetSpec, save_project
+
+    widgets = [
+        WidgetSpec(id=f"w_label_{index}", kind="label", title=f"标签{index}", x=20, y=20 + index * 18, w=120, h=16)
+        for index in range(44)
+    ]
+    widgets.append(
+        WidgetSpec(id="w_frame_45", kind="plot2d", title="第45个控件", x=320, y=20, w=360, h=260, bind={"source": "live"})
+    )
+    project_dir = tmp_path / "widget_45"
+    save_project(
+        ProjectSpec(
+            project_id="proj_widget_45",
+            name="第45个控件工程",
+            pages=[PageSpec(id="page_main", title="主页", widgets=widgets)],
+        ),
+        project_dir,
+    )
+
+    result = ws_mcp_server.render_ws_preview(str(project_dir), page_index=0, include_synthetic_frames=True)
+    try:
+        assert result["rendered_plot2d"] == ["w_frame_45"]
+        assert Path(result["png_path"]).is_file()
+    finally:
+        Path(result["png_path"]).unlink(missing_ok=True)
+
+
+def test_mcp_edit_lock_serialises_with_the_designer_lock(tmp_path: Path) -> None:
+    """The MCP tools must take the Designer's lock, not a second disjoint one."""
+    import threading
+    import time
+
+    from ir_test_designer.core.project import project_write_lock as designer_lock
+    from ir_test_runner.project_tools import _project_write_lock as mcp_lock
+
+    proj_copy, _step_script = _project_with_external_script(tmp_path)
+    holding = threading.Event()
+    released = threading.Event()
+
+    def _hold_designer_lock() -> None:
+        with designer_lock(proj_copy):
+            holding.set()
+            time.sleep(0.5)
+        released.set()
+
+    holder = threading.Thread(target=_hold_designer_lock, daemon=True)
+    holder.start()
+    try:
+        assert holding.wait(10), "Designer 锁未能获取"
+        start = time.monotonic()
+        with mcp_lock(proj_copy):
+            waited = time.monotonic() - start
+    finally:
+        holder.join(10)
+
+    assert released.is_set()
+    assert waited >= 0.25, f"MCP 锁未与 Designer 锁互斥（仅等待 {waited:.3f}s）"
+
+
 def test_mcp_stdio_handshake_lists_and_calls_tools() -> None:
     """Real stdio JSON-RPC handshake against ``python -m ir_test_runner.ws_mcp_server``."""
     proc = subprocess.Popen(

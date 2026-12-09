@@ -986,6 +986,14 @@ class DirectHardwareSession:
             self._last_batch_ref = ""
             self._dmm_last = None
             self._capture_info = {}
+            has_capture = self._fx3 is not None
+        if has_capture:
+            # Drop the frame cached by the previous project's stream so an already
+            # queued ``_live_frame_ready`` can never paint Project A's image into B.
+            try:
+                self.pop_latest_display_frame()
+            except Exception:
+                pass
 
     def close(self) -> None:
         """Release every driver (FX3 streaming, DMM, detector, power); safe to call twice."""

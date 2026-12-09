@@ -17,12 +17,14 @@ from ir_test_designer.core.project import (
     FlowSpec,
     PageSpec,
     ProjectSpec,
+    ScriptSpec,
     WidgetSpec,
     save_project,
 )
 from ir_test_runner.project_tools import (
     GATE_ACTIONS,
     inspect_ws_project,
+    project_revision,
     render_project_preview,
     validate_ws_project,
 )
@@ -248,7 +250,6 @@ def test_validate_reports_unreadable_project(tmp_path: Path) -> None:
 
 def test_validate_resolves_script_paths_against_project_root(tmp_path: Path) -> None:
     """Model validation checks declared scripts under the real root (used by atomic edits)."""
-    from ir_test_designer.core.project import ScriptSpec
     from ir_test_runner.project_tools import _validate_project_model
 
     project_dir = tmp_path / "missing_script"
@@ -279,6 +280,141 @@ def test_validate_resolves_script_paths_against_project_root(tmp_path: Path) -> 
     assert _validate_project_model(project, project_dir)["ok"] is True
     # The public entry point now agrees: the declared script exists on disk.
     assert validate_ws_project(project_dir)["ok"] is True
+
+
+def _project_with_script(project_dir: Path) -> ProjectSpec:
+    """Project whose manifest references one external ``scripts/step.py`` file."""
+    project = ProjectSpec(
+        project_id="proj_external_script",
+        name="外部脚本工程",
+        pages=[
+            PageSpec(
+                id="page_main",
+                title="主页",
+                widgets=[
+                    WidgetSpec(id="w_kpi", kind="kpi", title="数值", x=20, y=20, w=200, h=80, bind={"source": "value"}),
+                ],
+            )
+        ],
+        flows=[FlowSpec(id="flow_main", name="主流程", nodes=[])],
+        scripts=[
+            ScriptSpec(
+                id="scr_step",
+                name="步骤脚本",
+                path="scripts/step.py",
+                content='def run(ctx, inputs, params):\n    return {"step": "ok"}\n',
+            )
+        ],
+    )
+    save_project(project, project_dir)
+    return project
+
+
+def test_project_revision_tracks_external_script_changes(tmp_path: Path) -> None:
+    """The MCP revision must be the Designer revision: it hashes external ``scripts/*.py``."""
+    from ir_test_designer.core.project import project_revision as core_project_revision
+
+    project_dir = tmp_path / "script_revision"
+    project = _project_with_script(project_dir)
+    script_path = project_dir / "scripts" / "step.py"
+    assert script_path.is_file()
+
+    rev0 = project_revision(project_dir)
+    assert rev0 == core_project_revision(project_dir)
+    manifest_before = (project_dir / "project.json").read_bytes()
+
+    script_path.write_text('def run(ctx, inputs, params):\n    return {"step": "changed"}\n', encoding="utf-8")
+
+    rev1 = project_revision(project_dir)
+    assert rev1 != rev0, "修改外部脚本必须立即改变修订号"
+    assert rev1 == core_project_revision(project_dir)
+    assert (project_dir / "project.json").read_bytes() == manifest_before
+    assert inspect_ws_project(project_dir)["revision"] == rev1
+    # A script that only moves its bytes never rewrites the manifest or the file itself.
+    assert script_path.read_text(encoding="utf-8").endswith('{"step": "changed"}\n')
+
+
+def test_inspect_rejects_inline_script_content_in_manifest(tmp_path: Path) -> None:
+    """An on-disk manifest carrying inline ``content`` next to ``path`` must be rejected."""
+    from ir_test_runner.project_tools import _read_project_snapshot
+
+    project_dir = tmp_path / "inline_script"
+    project = _project_with_script(project_dir)
+    script_path = project_dir / "scripts" / "step.py"
+    script_before = script_path.read_bytes()
+
+    manifest_path = project_dir / "project.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["scripts"][0]["content"] = 'def run(ctx, inputs, params):\n    return {"inline": True}\n'
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="内联 content"):
+        inspect_ws_project(project_dir)
+    with pytest.raises(ValueError, match="内联 content"):
+        _read_project_snapshot(project_dir)
+    # The real external script is never shadowed or rewritten by the inline body.
+    assert script_path.read_bytes() == script_before
+    assert project.scripts[0].path == "scripts/step.py"
+
+
+def _many_widgets_project(project_dir: Path, *, plot2d_count: int = 1, label_count: int = 44) -> Path:
+    """Page with ``label_count`` labels followed by ``plot2d_count`` 图像控件."""
+    widgets = [
+        WidgetSpec(id=f"w_label_{index}", kind="label", title=f"标签{index}", x=20, y=20 + index * 18, w=120, h=16)
+        for index in range(label_count)
+    ]
+    widgets.extend(
+        WidgetSpec(
+            id=f"w_frame_{index}",
+            kind="plot2d",
+            title=f"图像{index}",
+            x=320,
+            y=20 + index * 40,
+            w=360,
+            h=32,
+            bind={"source": "live"},
+        )
+        for index in range(plot2d_count)
+    )
+    save_project(
+        ProjectSpec(
+            project_id="proj_many_widgets",
+            name="多控件工程",
+            pages=[PageSpec(id="page_main", title="主页", widgets=widgets)],
+        ),
+        project_dir,
+    )
+    return project_dir
+
+
+def test_build_synthetic_frames_clips_uint16_for_45th_widget(tmp_path: Path) -> None:
+    """P2-4: a ``plot2d`` at position 45 must not overflow ``uint16`` (OverflowError)."""
+    from ir_test_runner.project_tools_cli import _build_synthetic_frames
+
+    project_dir = _many_widgets_project(tmp_path / "forty_five_widgets")
+    frames = _build_synthetic_frames(project_dir, 0)
+
+    assert frames is not None
+    assert set(frames) == {"w_frame_0"}
+    frame = frames["w_frame_0"]
+    assert frame.dtype == np.uint16
+    assert int(frame.min()) >= 0
+    assert int(frame.max()) <= 65535
+
+
+def test_build_synthetic_frames_survives_many_plot2d_widgets(tmp_path: Path) -> None:
+    """P2-4: the frame offset is bounded (``plot_idx % 8``) for any widget count."""
+    from ir_test_runner.project_tools_cli import _build_synthetic_frames
+
+    project_dir = _many_widgets_project(tmp_path / "many_plot2d", plot2d_count=40, label_count=3)
+    frames = _build_synthetic_frames(project_dir, 0)
+
+    assert frames is not None
+    assert len(frames) == 40
+    for frame in frames.values():
+        assert frame.dtype == np.uint16
+        assert int(frame.max()) <= 65535
+        assert int(frame.min()) >= 0
 
 
 # --------------------------------------------------------------------------- preview

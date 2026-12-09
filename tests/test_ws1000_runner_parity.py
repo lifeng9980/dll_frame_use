@@ -18,6 +18,8 @@ import json
 import os
 from pathlib import Path
 import re
+import threading
+import time
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -35,6 +37,7 @@ from ir_test_designer.core.project import (
     load_project,
 )
 from ir_test_designer.gui.ws_theme import ws_icon
+from ir_test_runner import telemetry_monitor as telemetry_monitor_module
 from ir_test_runner import ws_runner_dialogs as ws_runner_dialogs_module
 from ir_test_runner.context import RunContext
 from ir_test_runner.engine import RunReport, RunnerState
@@ -139,6 +142,35 @@ def _parity_project(
         ],
         parameters=[ParamSpec(id="prm_mean_dn", name="mean_dn", default=mean_dn_default)],
         pages=[page or _mean_dn_page(f"page_{name}", f"{name}页面")],
+    )
+
+
+def _plot2d_page(page_id: str, title: str) -> PageSpec:
+    return PageSpec(
+        id=page_id,
+        title=title,
+        widgets=[
+            WidgetSpec(
+                id="w_live",
+                kind="plot2d",
+                title="实时图像",
+                x=24,
+                y=24,
+                w=320,
+                h=240,
+                bind={"source": "live"},
+            )
+        ],
+    )
+
+
+def _clean_project(name: str, page: PageSpec | None = None) -> ProjectSpec:
+    """Project with no station resources (telemetry cannot restart for it)."""
+    return ProjectSpec(
+        project_id=f"proj_{name}",
+        name=name,
+        pages=[page or _mean_dn_page(f"page_{name}", f"{name}页面")],
+        parameters=[ParamSpec(id="prm_mean_dn", name="mean_dn", default=3.0)],
     )
 
 
@@ -629,6 +661,140 @@ def test_failed_project_build_keeps_previous_project_and_widgets(tmp_path: Path)
         assert window.session.resource_channels == old_mappings
         assert window.session.runtime_vars["mean_dn"] == 123.0
         assert "工程加载失败" in window.status_label.toolTip()
+    finally:
+        window.close()
+        QApplication.processEvents()
+
+
+def test_late_power_telemetry_after_project_switch_never_pollutes_b(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-4: a blocked Project A ``power_read`` waking after A -> B must be dropped."""
+    _app()
+    station = _write_parity_station(tmp_path)
+    project_a = _parity_project("工程A", role="detector_power", mean_dn_default=1.0)
+    # No resources at all: B never restarts the power telemetry monitor.
+    project_b = _clean_project("工程B")
+
+    window = WsRunnerWindow(project_a, station_path=station, simulation=True)
+    window.show()
+    QApplication.processEvents()
+    telemetry_threads_before = {
+        thread.ident for thread in threading.enumerate() if thread.name.startswith("ir-telemetry")
+    }
+    started = threading.Event()
+    release = threading.Event()
+
+    def blocked_power_read(ctx, params):
+        started.set()
+        release.wait(5.0)
+        return {"output_enabled": True, "voltage_v": 7.25, "current_a": 0.5}
+
+    monitor = None
+    try:
+        monkeypatch.setattr(window.session, "power_read", blocked_power_read)
+        # Simulate the bounded join timing out while the hardware read is still blocked.
+        monkeypatch.setattr(telemetry_monitor_module, "_JOIN_TIMEOUT_S", 0.05)
+        # Only the offscreen guard string is read here; the test app stays offscreen.
+        monkeypatch.setenv("QT_QPA_PLATFORM", "xcb")
+        window.session.mode = "hardware"
+
+        window._sync_initial_hardware_state()
+        monitor = window.telemetry
+        assert monitor is not None and monitor.is_power_polling()
+        assert started.wait(2.0), "the power poll never reached the blocked read"
+
+        assert window.set_project(project_b) is True
+        assert window.project is project_b
+        assert window.telemetry is None
+
+        # The old read wakes up after ``set_project(B)`` already returned ``True``.
+        release.set()
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            QApplication.processEvents()
+            late_threads = [
+                thread
+                for thread in threading.enumerate()
+                if thread.name.startswith("ir-telemetry")
+                and thread.ident not in telemetry_threads_before
+            ]
+            if not late_threads:
+                break
+            time.sleep(0.01)
+        QApplication.processEvents()
+        assert not [
+            thread
+            for thread in threading.enumerate()
+            if thread.name.startswith("ir-telemetry")
+            and thread.ident not in telemetry_threads_before
+        ], "the late telemetry thread outlived the switch"
+
+        runtime = window.session.runtime_vars
+        assert "detector_on" not in runtime, "A's late detector_on leaked into B"
+        assert "detector_voltage" not in runtime, "A's late detector voltage leaked into B"
+        assert not any(
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and float(value) == 7.25
+            for value in runtime.values()
+        )
+        assert "7.25" not in _kpi_value(window)
+    finally:
+        release.set()
+        if monitor is not None:
+            monitor.close()
+        window.close()
+        QApplication.processEvents()
+
+
+def test_queued_live_frame_from_project_a_never_paints_project_b() -> None:
+    """P2-1: a ``_live_frame_ready`` queued on A must not paint a frame into B."""
+    np = pytest.importorskip("numpy")
+    _app()
+    project_a = _parity_project("工程A", role="detector_power", mean_dn_default=1.0)
+    project_b = _clean_project("工程B", page=_plot2d_page("page_b_live", "B实时页"))
+
+    window = WsRunnerWindow(project_a, simulation=True)
+    window.show()
+    QApplication.processEvents()
+    # Timer-driven polling would legitimately consume a new frame; isolate the queued signal.
+    window._poll_timer.stop()
+    window._frame_timer.stop()
+
+    class _CachedCapture:
+        """One cached A frame plus a would-be late frame for the stale queued signal."""
+
+        def __init__(self) -> None:
+            self.frames = [
+                np.zeros((8, 8), dtype=np.uint16),
+                np.ones((8, 8), dtype=np.uint16),
+            ]
+            self.pops = 0
+
+        def pop_latest_display_frame(self):
+            self.pops += 1
+            return self.frames.pop(0) if self.frames else None
+
+        def stop(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    capture = _CachedCapture()
+    window.session._fx3 = capture
+    try:
+        # Queued while Project A is active; delivered only after the switch.
+        window._live_frame_ready.emit(window._project_generation)
+
+        assert window.set_project(project_b) is True
+        QApplication.processEvents()
+
+        assert capture.pops == 1, "reset_runtime_state must drain A's cached frame"
+        live_plot = next(record for record in window.bound_widgets if record.spec.kind == "plot2d")
+        assert live_plot.image_ready is False
+        assert window._live_frame_count == 0
     finally:
         window.close()
         QApplication.processEvents()

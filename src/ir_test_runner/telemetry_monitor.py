@@ -237,6 +237,10 @@ class StationTelemetryMonitor:
             except Exception as exc:  # transient hardware fault: record, never crash
                 with self._lock:
                     self.power_error = f"{type(exc).__name__}: {exc}"
+            # A stop() that timed out while this read was blocked must win: the late
+            # reply is dropped before the old project callback can touch the session.
+            if stop_event.is_set():
+                break
             if on_update is not None:
                 self._invoke(on_update, self.snapshot())
             stop_event.wait(interval)
@@ -327,6 +331,9 @@ class StationTelemetryMonitor:
             except Exception as exc:  # transient hardware fault: record, keep trending
                 with self._lock:
                     self.dmm_error = f"{type(exc).__name__}: {exc}"
+            # Same rule as the power loop: a late reply after stop() is never delivered.
+            if stop_event.is_set():
+                break
             if sample is not None and on_sample is not None:
                 self._invoke(on_sample, sample)
             stop_event.wait(interval)
@@ -370,14 +377,24 @@ class StationTelemetryMonitor:
         self.stop_power_poll()
         self.stop_dmm_trend()
 
+    def stop(self) -> None:
+        """Stop every poll and permanently disable callback delivery (alias of close)."""
+        self.close()
+
     # ---------------------------------------------------------------- helpers
     def _stop_thread(self, event_attr: str, thread_attr: str) -> None:
-        """Set the private stop event, drop the handle, and join with a bounded timeout."""
+        """Set the private stop event, drop callbacks/handle, and join with a bounded timeout."""
         with self._lock:
             event = getattr(self, event_attr)
             thread = getattr(self, thread_attr)
             setattr(self, event_attr, None)
             setattr(self, thread_attr, None)
+            # Detach the callback immediately: even a read that wakes up after the join
+            # timeout below can no longer deliver into the next project's session.
+            if event_attr == "_power_stop":
+                self._power_on_update = None
+            elif event_attr == "_dmm_stop":
+                self._dmm_on_sample = None
         if event is not None:
             event.set()
         if thread is not None and thread is not threading.current_thread():

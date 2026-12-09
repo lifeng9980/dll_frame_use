@@ -81,6 +81,11 @@ def _build_synthetic_frames(project_dir: Path, page_index: int) -> dict[str, Any
     Keying by widget id (not by ``bind.source``) keeps two pages that bind the same
     source (e.g. ``live``) from sharing one frame dict entry, so the preview always
     paints the requested page's own widget.
+
+    ``plot_idx`` counts only ``plot2d`` widgets and is taken modulo 8, and the arithmetic
+    runs in ``int32`` before being clipped to ``uint16``; a page with any number of
+    widgets (e.g. 44 labels before the 45th widget) therefore can never raise
+    ``OverflowError`` while building the synthetic frames.
     """
     import numpy as np
 
@@ -90,14 +95,17 @@ def _build_synthetic_frames(project_dir: Path, page_index: int) -> dict[str, Any
         return None
     frames: dict[str, Any] = {}
     yy, xx = np.mgrid[0:64, 0:80]
-    base = (12000 + yy * 25 + xx * 15).astype(np.uint16)
-    for idx, widget in enumerate(pages[page_index].get("widgets") or []):
+    base = (12000 + yy * 25 + xx * 15).astype(np.int32)
+    plot_idx = 0
+    for widget in pages[page_index].get("widgets") or []:
         if widget.get("kind") != "plot2d":
             continue
         widget_id = str(widget.get("id") or "").strip()
         if not widget_id:
             continue
-        frames[widget_id] = (base + idx * 1500).astype(np.uint16)
+        offset = (plot_idx % 8) * 1500
+        frames[widget_id] = np.clip(base + offset, 0, 65535).astype(np.uint16)
+        plot_idx += 1
     return frames or None
 
 

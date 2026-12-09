@@ -238,6 +238,11 @@ class PageCanvasView(_BasePageCanvas):
         super().set_page(page)
 
     # ------------------------------------------------------------------ 设计/预览模式
+    @property
+    def design_mode(self) -> bool:
+        """``True`` when the canvas accepts edits; ``False`` = read-only preview/publish."""
+        return self._design_mode
+
     def set_design_mode(self, enabled: bool) -> None:
         """Toggle design mode: leaving it cancels in-place edits and locks edit shortcuts."""
         if not enabled:

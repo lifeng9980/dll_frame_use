@@ -1,11 +1,16 @@
 """Pure-Python project document model and atomic persistence for WS-Designer."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
+import hashlib
 import json
 import os
 from pathlib import Path
-from typing import Any
+import tempfile
+import threading
+import time
+from typing import Any, Iterator
 from uuid import uuid4
 
 
@@ -433,3 +438,142 @@ def load_project(project_dir: Path | str) -> ProjectSpec:
         raise FileNotFoundError(f"未找到工程清单: {manifest_path}")
     data = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
     return ProjectSpec.from_dict(data, base_dir=root)
+
+
+_INPROC_LOCKS_GUARD = threading.Lock()
+_INPROC_LOCKS: dict[str, threading.RLock] = {}
+
+
+def _get_inproc_lock(key: str) -> threading.RLock:
+    with _INPROC_LOCKS_GUARD:
+        lock = _INPROC_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _INPROC_LOCKS[key] = lock
+        return lock
+
+
+@contextmanager
+def project_write_lock(project_dir: Path | str, timeout_s: float = 10.0) -> Iterator[None]:
+    """Cross-thread and cross-process exclusive lock for reading/writing a project.
+
+    The lock file is placed under ``%TEMP%/ws1000-project-locks/`` so read-only
+    inspection never mutates the project directory.
+    """
+    root = Path(project_dir).resolve()
+    key = os.path.normcase(str(root))
+    inproc = _get_inproc_lock(key)
+    lock_dir = Path(tempfile.gettempdir()) / "ws1000-project-locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_name = hashlib.sha256(key.encode("utf-8")).hexdigest()[:32] + ".lock"
+    lock_path = lock_dir / lock_name
+
+    with inproc:
+        fh = open(lock_path, "a+b")
+        try:
+            deadline = time.monotonic() + max(0.1, float(timeout_s))
+            if os.name == "nt":
+                import msvcrt
+
+                fh.seek(0)
+                if fh.tell() == 0 and lock_path.stat().st_size == 0:
+                    fh.write(b"0")
+                    fh.flush()
+                while True:
+                    try:
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(f"等待工程写入锁超时: {root}")
+                        time.sleep(0.02)
+                try:
+                    yield
+                finally:
+                    try:
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    except OSError:
+                        pass
+            else:
+                import fcntl
+
+                while True:
+                    try:
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(f"等待工程写入锁超时: {root}")
+                        time.sleep(0.02)
+                try:
+                    yield
+                finally:
+                    try:
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+        finally:
+            fh.close()
+
+
+def project_revision(project_dir: Path | str, *, manifest_bytes: bytes | None = None) -> str:
+    """Compute a deterministic SHA-256 revision covering project.json and external scripts."""
+    root = Path(project_dir).resolve()
+    manifest_path = root / "project.json"
+    if manifest_bytes is None:
+        if not manifest_path.is_file():
+            return ""
+        manifest_bytes = manifest_path.read_bytes()
+
+    h = hashlib.sha256()
+    h.update(b"manifest\0")
+    h.update(manifest_bytes)
+
+    try:
+        data = json.loads(manifest_bytes.decode("utf-8-sig"))
+    except Exception:
+        data = {}
+
+    raw_scripts = data.get("scripts") if isinstance(data, dict) else None
+    if isinstance(raw_scripts, list):
+        rel_paths: list[str] = []
+        for entry in raw_scripts:
+            if isinstance(entry, dict) and entry.get("path"):
+                rel_paths.append(str(entry["path"]).replace("\\", "/").strip())
+        for rel in sorted(set(rel_paths)):
+            h.update(b"\0script\0")
+            h.update(rel.encode("utf-8"))
+            h.update(b"\0")
+            try:
+                target = _resolve_script_path(root, rel)
+                if target.is_file():
+                    h.update(b"file\0")
+                    h.update(target.read_bytes())
+                else:
+                    h.update(b"missing\0")
+            except Exception:
+                h.update(b"invalid\0")
+
+    return h.hexdigest()
+
+
+def load_project_snapshot(project_dir: Path | str) -> tuple[ProjectSpec, str]:
+    """Atomically load a ProjectSpec and its matching revision under the project lock."""
+    root = Path(project_dir).resolve()
+    manifest_path = root / "project.json"
+    with project_write_lock(root):
+        if not manifest_path.is_file():
+            raise FileNotFoundError(f"未找到工程清单: {manifest_path}")
+        raw = manifest_path.read_bytes()
+        data = json.loads(raw.decode("utf-8-sig"))
+        if isinstance(data, dict) and isinstance(data.get("scripts"), list):
+            for entry in data["scripts"]:
+                if isinstance(entry, dict) and "content" in entry and entry.get("path"):
+                    raise ValueError(
+                        f"工程清单脚本项不应包含内联 content（请写入外部文件）: {entry.get('path')}"
+                    )
+        project = ProjectSpec.from_dict(data, base_dir=root)
+        rev = project_revision(root, manifest_bytes=raw)
+        return project, rev

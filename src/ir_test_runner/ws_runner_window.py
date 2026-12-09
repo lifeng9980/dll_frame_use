@@ -552,7 +552,8 @@ class WsRunnerWindow(QWidget):
     """Pure-canvas operator runner: title bar + ``#tabBar`` pages + live KPIs/plots."""
 
     flow_finished = Signal(object)
-    _live_frame_ready = Signal()
+    #: Carries the project generation captured when the frame callback was bound.
+    _live_frame_ready = Signal(int)
 
     def __init__(
         self,
@@ -590,6 +591,9 @@ class WsRunnerWindow(QWidget):
         self.last_reports: list[RunReport] = []
         self._running_flow_name = ""
         self._live_frame_count = 0
+        #: Bumped on every project/station switch so late telemetry callbacks and queued
+        #: live-frame signals from the previous project are dropped instead of leaking.
+        self._project_generation = 0
         self._dark_theme = False
         #: WS-1000 title-bar drag bookkeeping (press/move/release + double-click maximize).
         self._drag_offset: QPoint | None = None
@@ -605,7 +609,9 @@ class WsRunnerWindow(QWidget):
         self._frame_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._frame_timer.setInterval(FRAME_POLL_INTERVAL_MS)
         self._frame_timer.timeout.connect(self._poll_live_frame)
-        self._live_frame_ready.connect(self._poll_live_frame, Qt.ConnectionType.QueuedConnection)
+        self._live_frame_ready.connect(
+            self._on_live_frame_ready, Qt.ConnectionType.QueuedConnection
+        )
         self._bind_session_frame_callback()
 
         self.setStyleSheet(load_runner_theme(dark=False))
@@ -848,7 +854,13 @@ class WsRunnerWindow(QWidget):
         if self._running:
             self._set_status("正在执行，停止后再切换工程", error=True)
             return False
+        # Start switching: every telemetry/frame epoch captured for Project A becomes
+        # stale now, so a blocked read that wakes up after commit can never pollute B.
+        self._project_generation += 1
         self._stop_telemetry()
+        # Re-tag the session callback with the new generation immediately, so even a
+        # failed build keeps receiving frames tagged for the *current* project.
+        self._bind_session_frame_callback()
         try:
             candidate = self._build_content(project)
         except Exception as exc:
@@ -1087,6 +1099,8 @@ class WsRunnerWindow(QWidget):
         if self._running:
             self._set_status("正在执行，停止后再切换工位")
             return
+        # A new session invalidates every callback/epoch of the previous station.
+        self._project_generation += 1
         self._stop_telemetry()
         self.session.close()
         self._clear_live_plots("FX3 实时图像（未取流）")
@@ -1110,6 +1124,12 @@ class WsRunnerWindow(QWidget):
             except Exception:
                 pass
 
+    def _on_live_frame_ready(self, generation: int | None = None) -> None:
+        """Queued live-frame slot: ignore signals queued before the current project."""
+        if generation is not None and generation != self._project_generation:
+            return
+        self._poll_live_frame()
+
     def _sync_initial_hardware_state(self) -> None:
         """Start background 1 Hz power telemetry so the LED tracks physical DP100 continuously."""
         import os
@@ -1128,6 +1148,7 @@ class WsRunnerWindow(QWidget):
         if det_res is None:
             return
         session = self.session
+        generation = self._project_generation
         monitor = StationTelemetryMonitor(
             session,
             power_resource_id=det_res.id,
@@ -1136,6 +1157,10 @@ class WsRunnerWindow(QWidget):
         )
 
         def _on_power_update(snap: dict[str, Any]) -> None:
+            # A blocked power_read may wake after set_project(B) already committed:
+            # its late snapshot belongs to Project A and must be dropped entirely.
+            if generation != self._project_generation or session is not self.session:
+                return
             if snap.get("detector_on") is not None:
                 session.runtime_vars["detector_on"] = bool(snap["detector_on"])
             if snap.get("detector_voltage") is not None:
@@ -2139,9 +2164,17 @@ class WsRunnerWindow(QWidget):
 
     # -- lifecycle ---------------------------------------------------------
     def _bind_session_frame_callback(self) -> None:
+        """Tag the session frame callback with the current project generation."""
         setter = getattr(self.session, "set_frame_callback", None)
-        if callable(setter):
-            setter(self._live_frame_ready.emit)
+        if not callable(setter):
+            return
+        generation = self._project_generation
+
+        def _on_frame() -> None:
+            # Emitted from the capture thread; the queued slot re-checks the generation.
+            self._live_frame_ready.emit(generation)
+
+        setter(_on_frame)
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
         self._stop_telemetry()

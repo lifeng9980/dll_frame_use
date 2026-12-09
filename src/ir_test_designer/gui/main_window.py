@@ -16,7 +16,6 @@ Blueprint evidence (``tmp/ws1000-ui-blueprint.md`` §1、§2、§6.1、§6.2):
 from __future__ import annotations
 
 from copy import deepcopy
-import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -50,8 +49,10 @@ from PySide6.QtWidgets import (
 from ir_test_designer.core.project import (
     PageSpec,
     ProjectSpec,
+    load_project_snapshot,
     new_id,
-    load_project,
+    project_revision,
+    project_write_lock,
     save_project,
 )
 from ir_test_designer.core.solution import SolutionSpec
@@ -130,19 +131,9 @@ WIDGET_BOX_MIN_SIZE = (200, 200)
 PROPERTY_VIEW_MIN_SIZE = (300, 200)
 
 
-def project_revision(project_dir: Path | str | None) -> str:
-    """SHA-256 of ``project_dir/project.json`` (``""`` when the file is absent).
-
-    Kept local to the GUI layer so ``ir_test_designer.core`` stays zero-Qt and this module
-    does not import ``ir_test_runner``: the digest is byte-identical to
-    ``ir_test_runner.project_tools.project_revision``.
-    """
-    if project_dir is None:
-        return ""
-    manifest = Path(project_dir).resolve() / "project.json"
-    if not manifest.is_file():
-        return ""
-    return hashlib.sha256(manifest.read_bytes()).hexdigest()
+# ``project_revision`` / ``project_write_lock`` / ``load_project_snapshot`` are imported from
+# ``ir_test_designer.core.project`` (single source of truth: the revision also covers every
+# referenced external ``scripts/*.py``) and re-exported here for the GUI/test surface.
 
 
 def _ws_theme_icon(name: str, *, fallback: str = "", size: int = 24) -> QIcon:
@@ -517,6 +508,8 @@ class IrTestDesignerWindow(QMainWindow):
         self._last_preview_dialog: PreviewDialog | None = None
         #: 磁盘上 ``project.json`` 的 SHA-256 基线：保存前对比以检测外部（如 MCP）改动。
         self._loaded_revision: str | None = None
+        #: 每个工程（``project.project_id``）的磁盘基线：切回已打开工程时绝不重新哈希磁盘。
+        self._project_revisions: dict[str, str] = {}
 
         self.setObjectName("UcsDesignerClass")
         self.resize(1280, 720)
@@ -569,12 +562,20 @@ class IrTestDesignerWindow(QMainWindow):
         self.act_close = QAction(load_ws_icon("close", 18, chip=False), "关闭", self)
 
         # 撤销/重做：Ctrl+Z / Ctrl+Y（§2.4 ``FormManager.Undo`` / ``FormManager.Redo``）
-        self.act_undo = self.undo_stack.createUndoAction(self, "撤销")
-        self.act_undo.setIcon(ws_toolbar_icon("undo"))
+        # 不用 ``QUndoStack.createUndoAction``：它直接连到 ``stack.undo``，无法在预览
+        # （``design_mode=False``）下拦截；改为显式槽位，由 :meth:`_sync_undo_actions` 维护
+        # 文本/可用状态，保持原版行为（图标 + Ctrl+Z/Ctrl+Y + “撤销 <命令>”）。
+        self.act_undo = QAction(ws_toolbar_icon("undo"), "撤销", self)
         self.act_undo.setShortcuts([QKeySequence(QKeySequence.StandardKey.Undo), QKeySequence("Ctrl+Z")])
-        self.act_redo = self.undo_stack.createRedoAction(self, "重做")
-        self.act_redo.setIcon(ws_toolbar_icon("redo"))
+        self.act_undo.triggered.connect(self.undo)
+        self.act_redo = QAction(ws_toolbar_icon("redo"), "重做", self)
         self.act_redo.setShortcuts([QKeySequence(QKeySequence.StandardKey.Redo), QKeySequence("Ctrl+Y")])
+        self.act_redo.triggered.connect(self.redo)
+        self.undo_stack.canUndoChanged.connect(self._on_undo_stack_state_changed)
+        self.undo_stack.canRedoChanged.connect(self._on_undo_stack_state_changed)
+        self.undo_stack.undoTextChanged.connect(self._on_undo_stack_state_changed)
+        self.undo_stack.redoTextChanged.connect(self._on_undo_stack_state_changed)
+        self._sync_undo_actions()
 
         self.act_run = QAction(load_ws_icon("run", 18, chip=False), "运行 (WsRunner)", self)
         self.act_run.setToolTip("直接打开 Runner 窗口；不做发布/预检阻塞")
@@ -612,6 +613,42 @@ class IrTestDesignerWindow(QMainWindow):
         # 选中态驱动：切回画布页方可对齐/撤销
         for act in (self.act_undo, self.act_redo):
             act.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+
+    # ------------------------------------------------------------------ 撤销/重做槽位
+    def _on_undo_stack_state_changed(self, *_args: Any) -> None:
+        self._sync_undo_actions()
+
+    def _sync_undo_actions(self) -> None:
+        """Mirror ``QUndoStack`` state onto the undo/redo actions (gated by design mode)."""
+        editable = self._canvas_editable()
+        undo_text = self.undo_stack.undoText()
+        redo_text = self.undo_stack.redoText()
+        self.act_undo.setText(f"撤销 {undo_text}" if undo_text else "撤销")
+        self.act_redo.setText(f"重做 {redo_text}" if redo_text else "重做")
+        self.act_undo.setEnabled(editable and self.undo_stack.canUndo())
+        self.act_redo.setEnabled(editable and self.undo_stack.canRedo())
+
+    def _canvas_editable(self) -> bool:
+        """``True`` when the active page canvas accepts edits (``design_mode`` on)."""
+        tabs = getattr(self, "page_tabs", None)
+        if tabs is None:
+            fallback = getattr(self, "_fallback_canvas", None)
+            return True if fallback is None else fallback.design_mode
+        return self.canvas.design_mode
+
+    def undo(self) -> bool:
+        """Window-level undo slot: blocked while the canvas is in preview (read-only) mode."""
+        if not self._canvas_editable() or not self.undo_stack.canUndo():
+            return False
+        self.undo_stack.undo()
+        return True
+
+    def redo(self) -> bool:
+        """Window-level redo slot: blocked while the canvas is in preview (read-only) mode."""
+        if not self._canvas_editable() or not self.undo_stack.canRedo():
+            return False
+        self.undo_stack.redo()
+        return True
 
     def _build_menus(self) -> None:
         bar = self.menuBar()
@@ -951,6 +988,9 @@ class IrTestDesignerWindow(QMainWindow):
         if page is None:
             return
         canvas = self._find_canvas(page_id)
+        if canvas is not None and not getattr(canvas, "design_mode", True):
+            # 预览/发布模式只读：即使是撤销栈回放也不得插入控件。
+            return
         if canvas is not None:
             canvas._local_insert(page_id, spec, index)
         else:
@@ -965,6 +1005,9 @@ class IrTestDesignerWindow(QMainWindow):
         if page is None:
             return
         canvas = self._find_canvas(page_id)
+        if canvas is not None and not getattr(canvas, "design_mode", True):
+            # 预览/发布模式只读：即使是撤销栈回放也不得删除控件。
+            return
         if canvas is not None:
             canvas._local_remove(page_id, widget_id)
         else:
@@ -1053,6 +1096,8 @@ class IrTestDesignerWindow(QMainWindow):
         canvas = self.canvas
         selections = [w for w in (canvas._page.widgets if canvas._page else []) if w.id in canvas.selected_ids]
         self.inspector.inspect_widgets(selections, page_id=canvas.page_id)
+        # 页面自己的 design_mode 决定撤销/重做与编辑槽位是否可用。
+        self._sync_undo_actions()
 
     def _tab_page(self, index: int) -> PageSpec | None:
         if not (0 <= index < self.page_tabs.count()):
@@ -1168,6 +1213,9 @@ class IrTestDesignerWindow(QMainWindow):
 
     # ------------------------------------------------------------------ 控件编辑
     def _on_palette_add(self, kind: str, title: str, width: int, height: int) -> None:
+        # 预览（design_mode=False）下控件箱只读，双击/激活不得插入控件。
+        if not self._canvas_editable():
+            return
         self.canvas.add_widget(kind, title, w=width, h=height)
 
     def _is_text_editing_focused(self) -> bool:
@@ -1186,14 +1234,19 @@ class IrTestDesignerWindow(QMainWindow):
                 self._clipboard_widgets = data
 
     def _cut_selected_widgets(self) -> None:
-        if self._designer_active() and not self._is_text_editing_focused():
+        if self._designer_active() and self._canvas_editable() and not self._is_text_editing_focused():
             data = self.canvas.copy_selected()
             if data:
                 self._clipboard_widgets = data
                 self.canvas.delete_selected()
 
     def _paste_widgets(self) -> None:
-        if self._designer_active() and not self._is_text_editing_focused() and self._clipboard_widgets:
+        if (
+            self._designer_active()
+            and self._canvas_editable()
+            and not self._is_text_editing_focused()
+            and self._clipboard_widgets
+        ):
             self.canvas.paste_widgets(self._clipboard_widgets)
 
     def _select_all_widgets(self) -> None:
@@ -1201,7 +1254,7 @@ class IrTestDesignerWindow(QMainWindow):
             self.canvas.select_all()
 
     def _delete_selected_widget(self) -> None:
-        if self._designer_active() and not self._is_text_editing_focused():
+        if self._designer_active() and self._canvas_editable() and not self._is_text_editing_focused():
             self.canvas.delete_selected()
 
     # ------------------------------------------------------------------ 工程生命周期
@@ -1243,7 +1296,10 @@ class IrTestDesignerWindow(QMainWindow):
             self.undo_stack.setClean()
         finally:
             self._loading_project = False
-        self._loaded_revision = project_revision(self.project_dir)
+        # 切回已打开工程时只能恢复它自己的基线，绝不重新哈希磁盘。
+        # （否则 A→B→A 会把 A 的基线偷偷重置成磁盘上的新版本，丢失外部修改检测。）
+        self._loaded_revision = self._project_revisions.get(self.project.project_id, "")
+        self._sync_undo_actions()
         self._refresh_title()
         self.run_validation()
 
@@ -1346,8 +1402,10 @@ class IrTestDesignerWindow(QMainWindow):
                 self._load_project_into_ui()
             self.append_log(f"[PROJECT] 已切换到已打开工程: {root}")
             return already
-        project = load_project(root)
+        # 清单与基线 revision 来自同一把锁的同一快照，避免“读清单后、算哈希前”被改。
+        project, revision = load_project_snapshot(root)
         self.solution.add_project(project, root)
+        self._project_revisions[project.project_id] = revision
         self._load_project_into_ui()
         self.append_log(f"[PROJECT] 已打开工程: {root}")
         return project
@@ -1363,7 +1421,8 @@ class IrTestDesignerWindow(QMainWindow):
         answer = QMessageBox.question(
             self,
             "工程已被外部修改",
-            "磁盘上的工程清单（project.json）已被外部修改，可能由 MCP 工具或其他进程写入。\n"
+            "磁盘上的工程清单/脚本已被外部修改（例如 MCP 工具或其他进程写入），"
+            "或目标目录已存在同名工程。\n"
             f"目录：{self.project_dir}\n"
             f"磁盘 revision：{(disk_revision or '-')[:12]}\n\n"
             "继续保存将覆盖磁盘上的这些更改。是否仍然保存？",
@@ -1372,43 +1431,112 @@ class IrTestDesignerWindow(QMainWindow):
         )
         return answer == QMessageBox.StandardButton.Yes
 
-    def save_current_project(self) -> None:
+    def _save_project_locked(self, target_dir: Path) -> tuple[str, Exception | None]:
+        """Write the project while ``project_write_lock(target_dir)`` is already held.
+
+        Returns ``(written_revision, error)`` and never opens a modal dialog: the caller
+        handles UI after the lock has been released (a modal dialog would otherwise stall
+        every MCP/CLI writer while a human thinks).
+        """
+        try:
+            save_project(self.project, target_dir)
+            return project_revision(target_dir), None
+        except Exception as exc:  # noqa: BLE001 - 由调用方统一提示
+            return "", exc
+
+    def _apply_saved_state(self, target_dir: Path, revision: str) -> None:
+        """Refresh both revision baselines after a successful write."""
+        self._loaded_revision = revision
+        self._project_revisions[self.project.project_id] = revision
+        self.undo_stack.setClean()
+        self.dirty = False
+        self._sync_undo_actions()
+        self._refresh_title()
+        self.append_log(f"[PROJECT] 已保存: {target_dir}")
+
+    def save_current_project(self) -> bool:
+        """Save the active project; ``True`` only when the file was actually written.
+
+        ``[check revision -> write]`` happens inside ``project_write_lock`` so a concurrent
+        MCP/CLI writer cannot slip between the check and the write (TOCTOU). The conflict
+        dialog is shown *outside* the lock; after user confirmation the lock is re-acquired
+        and the write is forced.
+        """
         # 输入框未失焦时 Ctrl+S 也要先提交就地编辑，否则新标题写不进去。
         self._commit_pending_inline_edits()
         if self.project_dir is None:
-            self.save_project_as_dialog()
-            return
-        disk_revision = project_revision(self.project_dir)
-        loaded_revision = self._loaded_revision or ""
-        if disk_revision and disk_revision != loaded_revision:
-            if not self._confirm_overwrite_on_conflict(disk_revision):
-                self.append_log(f"[PROJECT] 磁盘上的工程已被外部修改，已取消保存: {self.project_dir}")
-                return
-        try:
-            save_project(self.project, self.project_dir)
-        except Exception as exc:
-            self.append_log(f"[ERROR] 保存工程失败: {exc}")
-            QMessageBox.warning(self, "保存工程失败", f"无法保存工程:\n{self.project_dir}\n\n原因: {exc}")
-            return
-        self._loaded_revision = project_revision(self.project_dir)
-        self.undo_stack.setClean()
-        self.dirty = False
-        self._refresh_title()
-        self.append_log(f"[PROJECT] 已保存: {self.project_dir}")
+            return self.save_project_as_dialog()
 
-    def save_project_as_dialog(self) -> None:
+        target_dir = Path(self.project_dir).resolve()
+        expected_revision = self._loaded_revision or ""
+        conflict_revision = ""
+        revision = ""
+        error: Exception | None = None
+        with project_write_lock(target_dir):
+            disk_revision = project_revision(target_dir)
+            if expected_revision and disk_revision and disk_revision != expected_revision:
+                conflict_revision = disk_revision
+            else:
+                revision, error = self._save_project_locked(target_dir)
+
+        if conflict_revision:
+            # 锁已释放（不要在持有文件锁时弹模态框）。
+            if not self._confirm_overwrite_on_conflict(conflict_revision):
+                self.append_log(f"[PROJECT] 磁盘上的工程已被外部修改，已取消保存: {target_dir}")
+                return False
+            with project_write_lock(target_dir):
+                revision, error = self._save_project_locked(target_dir)
+
+        if error is not None:
+            self.append_log(f"[ERROR] 保存工程失败: {error}")
+            QMessageBox.warning(self, "保存工程失败", f"无法保存工程:\n{target_dir}\n\n原因: {error}")
+            return False
+        if not revision:
+            return False
+        self._apply_saved_state(target_dir, revision)
+        return True
+
+    def save_project_as_dialog(self) -> bool:
+        """Save the active project into another directory (``True`` on success).
+
+        目录与基线**只在写入成功后**才切换；拒绝覆盖已有工程或写入失败时，
+        ``project_dir`` 仍然指向原来的目录。
+        """
         self._commit_pending_inline_edits()
         folder = QFileDialog.getExistingDirectory(self, "选择工程保存目录")
         if not folder:
-            return
-        self.project_dir = Path(folder).resolve()
-        # 另一个目录里的旧基线不再适用：只有目标目录已有 project.json 时才需要冲突确认。
-        self._loaded_revision = ""
-        self.config_page.set_project_dir(self.project_dir)
-        self.save_current_project()
+            return False
+        target_dir = Path(folder).resolve()
+        old_dir = self.project_dir
+        old_revision = self._loaded_revision
+        old_project_revision = self._project_revisions.get(self.project.project_id)
+        same_dir = old_dir is not None and Path(old_dir).resolve() == target_dir
+        if not same_dir and (target_dir / "project.json").is_file():
+            # 目标目录已存在工程：必须显式确认覆盖，否则完全不碰它。
+            if not self._confirm_overwrite_on_conflict(project_revision(target_dir)):
+                self.append_log(f"[PROJECT] 已取消另存为（目标目录已存在工程）: {target_dir}")
+                return False
 
-    def quick_save(self) -> None:
-        self.save_current_project()
+        if not same_dir:
+            self.project_dir = target_dir
+            # 目标目录作为新基线：上面已为此目录的旧工程做过覆盖确认。
+            self._loaded_revision = ""
+            self.config_page.set_project_dir(target_dir)
+        if self.save_current_project():
+            return True
+
+        # 失败/再次取消 → 回滚目录绑定与基线，避免“另存为”把工程指向被拒绝的目录。
+        self.project_dir = old_dir
+        self._loaded_revision = old_revision
+        if old_project_revision is None:
+            self._project_revisions.pop(self.project.project_id, None)
+        else:
+            self._project_revisions[self.project.project_id] = old_project_revision
+        self.config_page.set_project_dir(old_dir)
+        return False
+
+    def quick_save(self) -> bool:
+        return self.save_current_project()
 
     def _on_undo_clean_changed(self, clean: bool) -> None:
         if self._loading_project:

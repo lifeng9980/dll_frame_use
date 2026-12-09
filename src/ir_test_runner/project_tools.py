@@ -12,6 +12,12 @@ Three callable entry points, shaped so a thin stdio MCP wrapper can expose them 
     (dangling ``flow_id`` / ``props.on_flow_id`` / ``props.off_flow_id`` references,
     overlapping sibling widgets, negative coordinates, non-positive widget sizes).
 
+Revision and locking are the Designer's own: :func:`project_revision` delegates to
+``ir_test_designer.core.project.project_revision`` (hashing ``project.json`` **and** every
+external ``scripts/*.py``) and :func:`edit_ws_project` commits under
+``ir_test_designer.core.project.project_write_lock``, so MCP, CLI, Designer and any other
+editor serialise on one lock and one revision number.
+
 ``render_project_preview(project_dir, output_png, ...)``
     Offscreen PNG snapshot of the *published* runner UI (``WsRunnerWindow``) with
     synthetic sample variables / 2D frames so a headless agent can "see" a project.
@@ -28,14 +34,10 @@ Design rules
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import AbstractContextManager
 from copy import deepcopy
-import hashlib
-import json
 import os
 from pathlib import Path
-import tempfile
-import time
 import uuid
 from typing import Any, Iterable, Iterator
 
@@ -45,6 +47,9 @@ from ir_test_designer.core.project import (
     ProjectSpec,
     WidgetSpec,
     load_project,
+    load_project_snapshot,
+    project_revision as _core_project_revision,
+    project_write_lock as _core_project_write_lock,
     save_project,
 )
 from ir_test_designer.core.validation import ValidationIssue, validate_project
@@ -248,34 +253,29 @@ def _rect_overlaps(a: WidgetSpec, b: WidgetSpec) -> bool:
 
 # --------------------------------------------------------------------------- inspect
 def _read_project_snapshot(root: Path) -> tuple[str, ProjectSpec]:
-    """Return ``(revision, project)`` read from exactly one ``project.json`` snapshot.
+    """Return ``(revision, project)`` from one atomic ``load_project_snapshot`` call.
 
-    Reading the bytes once means the reported revision hash and the returned model can
-    never describe two different manifest states, even if a writer replaces the file
-    between the hash and the parse.
+    Delegating to :func:`ir_test_designer.core.project.load_project_snapshot` makes the
+    MCP tools see exactly what the Designer sees:
+
+    * the revision hashes **both** ``project.json`` and every external ``scripts/*.py``
+      file the manifest references, so touching a script bumps the revision immediately;
+    * an on-disk manifest that still carries inline script ``content`` is rejected with
+      ``ValueError`` instead of silently shadowing the real ``scripts/*.py`` file;
+    * hash and model come from the same bytes, so they can never describe two states.
     """
-    manifest = root / "project.json"
-    if not manifest.is_file():
-        raise FileNotFoundError(f"未找到工程清单: {manifest}")
-    raw = manifest.read_bytes()
-    revision = hashlib.sha256(raw).hexdigest()
-    data = json.loads(raw.decode("utf-8-sig"))
-    return revision, ProjectSpec.from_dict(data, base_dir=root)
+    project, revision = load_project_snapshot(root)
+    return revision, project
 
 
 def _locked_project_snapshot(root: Path) -> tuple[str, ProjectSpec]:
-    """Read the manifest snapshot under the shared project write lock.
+    """Read a consistent ``(revision, project)`` snapshot under the shared project lock.
 
-    Taking the same cross-process lock used by :func:`edit_ws_project` guarantees no
-    writer is mid-``os.replace`` while the snapshot is read.  Read-only project locations
-    (or a lock timeout) degrade to a plain snapshot read, which is still internally
-    consistent because it hashes and parses the same bytes.
+    ``load_project_snapshot`` acquires the same cross-process lock the Designer and
+    :func:`edit_ws_project` use, so a writer can never be mid-``os.replace`` while the
+    snapshot is taken.
     """
-    try:
-        with _project_write_lock(root):
-            return _read_project_snapshot(root)
-    except OSError:
-        return _read_project_snapshot(root)
+    return _read_project_snapshot(root)
 
 
 def inspect_ws_project(project_dir: Path | str) -> dict[str, Any]:
@@ -791,12 +791,15 @@ _BUILTIN_RUNTIME_VARS: frozenset[str] = frozenset(
 )
 
 
-def project_revision(project_dir: Path | str) -> str:
-    """Return a deterministic SHA-256 revision string for ``project.json``."""
-    manifest = Path(project_dir).resolve() / "project.json"
-    if not manifest.is_file():
-        return ""
-    return hashlib.sha256(manifest.read_bytes()).hexdigest()
+def project_revision(project_dir: Path | str, *, manifest_bytes: bytes | None = None) -> str:
+    """Return the Designer-compatible SHA-256 revision of a project directory.
+
+    Delegates to :func:`ir_test_designer.core.project.project_revision`, so MCP and the
+    Designer report byte-identical revisions: the hash covers ``project.json`` **and**
+    every external ``scripts/*.py`` file it references.  Editing a script therefore
+    changes the revision immediately, even when ``project.json`` itself is unchanged.
+    """
+    return _core_project_revision(project_dir, manifest_bytes=manifest_bytes)
 
 
 def _strip_source_prefix(source: str) -> str:
@@ -831,70 +834,17 @@ def _declared_variables(project: ProjectSpec) -> set[str]:
     return declared
 
 
-def _project_lock_path(project_root: Path) -> Path:
-    """Return the machine-local lock file guarding one project directory.
+def _project_write_lock(
+    project_dir: Path | str, timeout_s: float = 10.0
+) -> AbstractContextManager[None]:
+    """Return the Designer's shared cross-process project lock.
 
-    The lock handle lives in the OS temp directory instead of inside the project folder
-    so that inspecting a project stays strictly read-only (it never creates
-    ``.project.lock`` next to ``project.json``) while every reader/writer of the same
-    resolved project path still serialises on the identical handle.
+    Delegating to :func:`ir_test_designer.core.project.project_write_lock` guarantees the
+    Designer, this module, the MCP server and any external editor serialise on the *same*
+    lock handle (same in-process RLock and same lock file) instead of two disjoint locks
+    that could each believe they own the project.
     """
-    key = os.path.normcase(str(project_root.resolve())).encode("utf-8", "surrogatepass")
-    digest = hashlib.sha256(key).hexdigest()[:32]
-    lock_dir = Path(tempfile.gettempdir()) / "ws1000-project-locks"
-    lock_dir.mkdir(parents=True, exist_ok=True)
-    return lock_dir / f"{digest}.lock"
-
-
-@contextmanager
-def _project_write_lock(project_root: Path, timeout_s: float = 5.0) -> Iterator[None]:
-    """Cross-process exclusive lock guarding project read-modify-write."""
-    lock_path = _project_lock_path(project_root)
-    handle = open(lock_path, "a+b")
-    locked = False
-    deadline = time.monotonic() + max(0.2, float(timeout_s))
-    try:
-        if os.name == "nt":
-            import msvcrt
-
-            while True:
-                try:
-                    handle.seek(0)
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                    locked = True
-                    break
-                except OSError:
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError(f"等待工程写入锁超时: {lock_path}")
-                    time.sleep(0.02)
-        else:
-            import fcntl
-
-            while True:
-                try:
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    locked = True
-                    break
-                except OSError:
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError(f"等待工程写入锁超时: {lock_path}")
-                    time.sleep(0.02)
-        yield
-    finally:
-        if locked:
-            try:
-                if os.name == "nt":
-                    import msvcrt
-
-                    handle.seek(0)
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-                else:
-                    import fcntl
-
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-            except OSError:
-                pass
-        handle.close()
+    return _core_project_write_lock(project_dir, timeout_s=timeout_s)
 
 
 def edit_ws_project(
@@ -907,24 +857,46 @@ def edit_ws_project(
 
     Shared by MCP, CLI, and external tools so concurrent editors (e.g. Codex + Pi) never
     silently overwrite each other or rewrite untouched ``scripts/*.py`` files.
+
+    The baseline ``(revision, model)`` comes from the Designer's own atomic snapshot, so the
+    revision hashes ``project.json`` **and** external scripts.  Mutation + validation + save
+    run under the Designer's shared cross-process lock, and the revision is re-checked right
+    before ``save_project``: any write that landed in between yields ``conflict=True`` with
+    nothing written, and the caller simply re-inspects and retries.
     """
     if not isinstance(operations, list) or not operations:
         raise ValueError("operations 必须是非空列表")
 
     root = Path(project_dir).resolve()
+    # The baseline revision + model come from one core snapshot (which locks internally),
+    # so they always describe the same manifest *and* external script state.
+    base_rev, project = _read_project_snapshot(root)
+    if expected_revision is not None and str(expected_revision).strip():
+        expected = str(expected_revision).strip()
+        if base_rev != expected:
+            return {
+                "saved": False,
+                "conflict": True,
+                "expected_revision": expected,
+                "current_revision": base_rev,
+                "applied": [],
+                "reason": "工程在读取后已被其他写入方修改，请重新 inspect 后基于最新修订号重试",
+            }
+
+    # The cross-process lock is not reentrant, so it is taken only for the commit phase
+    # (mutation + validation + save).  Re-checking the revision here turns any write that
+    # landed between the snapshot and this commit into a conflict instead of a lost edit.
     with _project_write_lock(root):
-        current_rev, project = _read_project_snapshot(root)
-        if expected_revision is not None and str(expected_revision).strip():
-            expected = str(expected_revision).strip()
-            if current_rev != expected:
-                return {
-                    "saved": False,
-                    "conflict": True,
-                    "expected_revision": expected,
-                    "current_revision": current_rev,
-                    "applied": [],
-                    "reason": "工程在读取后已被其他写入方修改，请重新 inspect 后基于最新修订号重试",
-                }
+        current_rev = project_revision(root)
+        if current_rev != base_rev:
+            return {
+                "saved": False,
+                "conflict": True,
+                "expected_revision": base_rev,
+                "current_revision": current_rev,
+                "applied": [],
+                "reason": "工程在读取后已被其他写入方修改，请重新 inspect 后基于最新修订号重试",
+            }
 
         candidate = deepcopy(project)
         applied: list[str] = []

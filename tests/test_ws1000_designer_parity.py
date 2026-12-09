@@ -13,6 +13,7 @@ Covers ``tmp/ws1000-ui-blueprint.md``:
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import os
 from pathlib import Path
 
@@ -25,7 +26,15 @@ from PySide6.QtGui import QMouseEvent
 from PySide6.QtWidgets import QApplication, QFrame, QLineEdit, QToolButton, QWidget
 
 from ir_test_designer.core.modules import create_default_registry
-from ir_test_designer.core.project import WidgetSpec, load_project, save_project
+from ir_test_designer.core.project import (
+    ScriptSpec,
+    WidgetSpec,
+    load_project,
+    new_default_project,
+    save_project,
+)
+from ir_test_designer.core.project import project_revision as core_project_revision
+from ir_test_designer.core.project import project_write_lock as core_project_write_lock
 from ir_test_designer.gui import ws_theme
 from ir_test_designer.gui.canvas_view import (
     INLINE_EDITOR_QSS,
@@ -720,3 +729,313 @@ def test_design_mode_false_disables_shortcuts_and_blocks_edits() -> None:
     assert all(action.isEnabled() is True for action in canvas._shortcut_actions)
     assert canvas.nudge_selected(1, 0) is True
     assert canvas.undo_stack.count() == 1
+
+
+# ------------------------------------------- 回归：多工程基线 / 锁内校验 / 另存为 / 预览模式
+
+
+def _write_project(project_dir: Path, name: str, widget_title: str) -> object:
+    """Create a real on-disk project (distinct ``project_id``) for multi-project tests."""
+    project_dir.mkdir(parents=True, exist_ok=True)
+    project = new_default_project(name)
+    project.pages[0].widgets[0].title = widget_title
+    save_project(project, project_dir)
+    return project
+
+
+def test_gui_reuses_core_revision_and_lock_apis() -> None:
+    """GUI 不得自带 revision 实现：必须直接用 core 的（revision 覆盖外部脚本）。"""
+    from ir_test_designer.gui import main_window as mw
+
+    assert mw.project_revision is core_project_revision
+    assert mw.project_write_lock is core_project_write_lock
+
+
+def test_switching_back_to_an_open_project_keeps_its_own_revision(tmp_path: Path) -> None:
+    """P1-1: A→B→A 不得把 A 的基线重新哈希成磁盘上的最新版本。"""
+    _app()
+    dir_a = tmp_path / "proj_a"
+    dir_b = tmp_path / "proj_b"
+    _write_project(dir_a, "工程A", "A0")
+    _write_project(dir_b, "工程B", "B0")
+
+    win = IrTestDesignerWindow()
+    try:
+        project_a = win.open_project(dir_a)
+        a_id = project_a.project_id
+        base_a = win._project_revisions[a_id]
+        assert base_a and win._loaded_revision == base_a
+
+        win.open_project(dir_b)
+        assert win.project.project_id != a_id
+
+        # 外部（MCP）改写 A 的清单：a0 -> a1
+        external = load_project(dir_a)
+        external.pages[0].widgets[0].title = "A1 外部标题"
+        save_project(external, dir_a)
+        a1 = project_revision(dir_a)
+        assert a1 != base_a
+
+        # 切回 A：只恢复内存里记录的 a0（绝不重新哈希磁盘）
+        win.switch_active_project(a_id)
+        assert win.project.project_id == a_id
+        assert win._project_revisions[a_id] == base_a
+        assert win._loaded_revision == base_a
+
+        win.project.pages[0].widgets[0].title = "A 设计器标题"
+        prompts: list[str] = []
+
+        def _refuse(rev: str) -> bool:
+            prompts.append(rev)
+            return False
+
+        win._confirm_overwrite_on_conflict = _refuse  # type: ignore[method-assign]
+        assert win.save_current_project() is False
+
+        assert prompts == [a1]
+        assert project_revision(dir_a) == a1
+        assert load_project(dir_a).pages[0].widgets[0].title == "A1 外部标题"
+    finally:
+        win.dirty = False
+        win.close()
+
+
+def test_save_holds_project_write_lock_across_check_and_write(tmp_path: Path, monkeypatch) -> None:
+    """P1-2: [读磁盘 revision → 写入] 必须整体位于 ``project_write_lock`` 内。"""
+    from ir_test_designer.gui import main_window as mw
+
+    _app()
+    win = IrTestDesignerWindow()
+    try:
+        win.project_dir = tmp_path
+        assert win.save_current_project() is True
+
+        events: list[tuple[str, Path]] = []
+
+        @contextmanager
+        def probe_lock(target, *args, **kwargs):
+            events.append(("lock_enter", Path(target)))
+            with core_project_write_lock(target, *args, **kwargs):
+                yield
+            events.append(("lock_exit", Path(target)))
+
+        def probe_revision(target, **kwargs):
+            events.append(("revision", Path(target)))
+            return core_project_revision(target, **kwargs)
+
+        def probe_save(project, target, **kwargs):
+            events.append(("save", Path(target)))
+            return save_project(project, target, **kwargs)
+
+        monkeypatch.setattr(mw, "project_write_lock", probe_lock)
+        monkeypatch.setattr(mw, "project_revision", probe_revision)
+        monkeypatch.setattr(mw, "save_project", probe_save)
+
+        win.project.pages[0].widgets[0].title = "锁内校验并写入"
+        assert win.save_current_project() is True
+
+        kinds = [kind for kind, _path in events]
+        # 恰好一把锁；读 revision 与 save_project（含写后重取 revision）都在锁内
+        assert kinds == ["lock_enter", "revision", "save", "revision", "lock_exit"]
+        assert {path for _kind, path in events} == {tmp_path.resolve()}
+        assert load_project(tmp_path).pages[0].widgets[0].title == "锁内校验并写入"
+    finally:
+        win.dirty = False
+        win.close()
+
+
+def test_external_script_edit_is_detected_even_when_manifest_is_unchanged(tmp_path: Path) -> None:
+    """P1-3: 只改外部 ``scripts/*.py``（project.json 字节不变）也必须触发冲突。"""
+    _app()
+    project_dir = tmp_path / "proj_script"
+    script_content = "def run(ctx, inputs, params):\n    return {'value': 1}\n"
+    project = new_default_project("脚本工程")
+    project.scripts = [
+        ScriptSpec(id="scr_calc", name="自定义计算", path="scripts/custom_calc.py", content=script_content)
+    ]
+    save_project(project, project_dir)
+    script_path = project_dir / "scripts" / "custom_calc.py"
+    assert script_path.read_text(encoding="utf-8") == script_content
+
+    win = IrTestDesignerWindow()
+    try:
+        win.open_project(project_dir)
+        baseline = win._loaded_revision
+        assert baseline
+        manifest_before = (project_dir / "project.json").read_bytes()
+
+        # 只改 .py：清单字节完全不变
+        script_path.write_text(
+            "def run(ctx, inputs, params):\n    # 外部 MCP 修改\n    return {'value': 2}\n",
+            encoding="utf-8",
+        )
+        assert (project_dir / "project.json").read_bytes() == manifest_before
+        external_revision = core_project_revision(project_dir)
+        assert external_revision != baseline
+
+        win.project.pages[0].widgets[0].title = "设计器内标题"
+        win._mark_dirty()
+        prompts: list[str] = []
+
+        def _refuse(rev: str) -> bool:
+            prompts.append(rev)
+            return False
+
+        win._confirm_overwrite_on_conflict = _refuse  # type: ignore[method-assign]
+        assert win.save_current_project() is False
+
+        assert prompts == [external_revision]
+        assert "外部 MCP 修改" in script_path.read_text(encoding="utf-8")
+        assert (project_dir / "project.json").read_bytes() == manifest_before
+        assert win.dirty is True
+    finally:
+        win.dirty = False
+        win.close()
+
+
+def test_save_as_rejection_keeps_original_project_dir(tmp_path: Path, monkeypatch) -> None:
+    """P2-2: 另存为到已存在的工程并拒绝覆盖 → 目录与磁盘内容都不变。"""
+    from ir_test_designer.gui import main_window as mw
+
+    _app()
+    dir_a = tmp_path / "proj_a"
+    dir_b = tmp_path / "proj_b"
+    _write_project(dir_a, "工程A", "A0")
+    _write_project(dir_b, "工程B", "B0")
+    resolved_a = dir_a.resolve()
+    resolved_b = dir_b.resolve()
+    manifest_b_before = (resolved_b / "project.json").read_bytes()
+
+    win = IrTestDesignerWindow()
+    try:
+        win.open_project(dir_a)
+        assert win.project_dir == resolved_a
+        monkeypatch.setattr(
+            mw.QFileDialog,
+            "getExistingDirectory",
+            staticmethod(lambda *args, **kwargs: str(resolved_b)),
+        )
+
+        prompts: list[str] = []
+
+        def _refuse(rev: str) -> bool:
+            prompts.append(rev)
+            return False
+
+        win._confirm_overwrite_on_conflict = _refuse  # type: ignore[method-assign]
+        win.project.pages[0].widgets[0].title = "A 新标题"
+        win._mark_dirty()
+
+        assert win.save_project_as_dialog() is False
+        assert len(prompts) == 1
+        assert win.project_dir == resolved_a
+        assert win.config_page._project_dir == resolved_a
+        assert (resolved_b / "project.json").read_bytes() == manifest_b_before
+        assert load_project(resolved_b).pages[0].widgets[0].title == "B0"
+        assert win.dirty is True
+
+        # 确认覆盖后才真正切换目录并写入
+        win._confirm_overwrite_on_conflict = lambda _rev: True  # type: ignore[method-assign]
+        assert win.save_project_as_dialog() is True
+        assert win.project_dir == resolved_b
+        assert win.config_page._project_dir == resolved_b
+        assert load_project(resolved_b).pages[0].widgets[0].title == "A 新标题"
+        assert win._loaded_revision == core_project_revision(resolved_b)
+        assert win.dirty is False
+    finally:
+        win.dirty = False
+        win.close()
+
+
+def test_save_as_into_the_same_dir_still_checks_the_revision(tmp_path: Path, monkeypatch) -> None:
+    """另存为选回当前目录时不得绕过冲突检查（旧实现会重置基线后静默覆盖）。"""
+    from ir_test_designer.gui import main_window as mw
+
+    _app()
+    project_dir = tmp_path / "proj_same"
+    _write_project(project_dir, "同目录工程", "T0")
+    resolved = project_dir.resolve()
+
+    win = IrTestDesignerWindow()
+    try:
+        win.open_project(project_dir)
+        base = win._loaded_revision
+        assert base
+
+        external = load_project(project_dir)
+        external.pages[0].widgets[0].title = "T1 外部"
+        save_project(external, project_dir)
+        external_revision = core_project_revision(project_dir)
+        assert external_revision != base
+
+        monkeypatch.setattr(
+            mw.QFileDialog,
+            "getExistingDirectory",
+            staticmethod(lambda *args, **kwargs: str(resolved)),
+        )
+        win.project.pages[0].widgets[0].title = "T2 设计器"
+        win._mark_dirty()
+
+        prompts: list[str] = []
+
+        def _refuse(rev: str) -> bool:
+            prompts.append(rev)
+            return False
+
+        win._confirm_overwrite_on_conflict = _refuse  # type: ignore[method-assign]
+        assert win.save_project_as_dialog() is False
+        assert prompts == [external_revision]
+        assert win.project_dir == resolved
+        assert load_project(project_dir).pages[0].widgets[0].title == "T1 外部"
+
+        win._confirm_overwrite_on_conflict = lambda _rev: True  # type: ignore[method-assign]
+        assert win.save_project_as_dialog() is True
+        assert load_project(project_dir).pages[0].widgets[0].title == "T2 设计器"
+    finally:
+        win.dirty = False
+        win.close()
+
+
+def test_preview_mode_blocks_palette_insert_and_undo() -> None:
+    """P2-3: ``design_mode=False`` 时控件箱激活与 ``Ctrl+Z`` 都不得改动工程。"""
+    _app()
+    win = IrTestDesignerWindow()
+    try:
+        win.show()
+        _app().processEvents()
+        canvas = win.canvas
+        win.undo_stack.clear()
+
+        # 设计模式下先做一笔可撤销操作
+        assert canvas.add_widget("button", "可撤销控件") is not None
+        count = len(win.project.pages[0].widgets)
+        assert win.undo_stack.canUndo() is True
+        win._sync_undo_actions()
+        assert win.act_undo.isEnabled() is True
+
+        canvas.set_design_mode(False)
+        assert canvas.design_mode is False
+        win._sync_undo_actions()
+        assert win.act_undo.isEnabled() is False
+        assert win.act_redo.isEnabled() is False
+
+        # 控件箱双击/激活：不得插入控件
+        win.widget_box.widget_activated.emit("button", "预览插入", 120, 40)
+        assert len(win.project.pages[0].widgets) == count
+
+        # 撤销动作：不得回退（既未删掉刚加的控件，也未推进 undo 栈）
+        win.act_undo.trigger()
+        assert len(win.project.pages[0].widgets) == count
+        assert win.undo() is False
+        assert win.undo_stack.index() == 1
+
+        # 恢复设计模式后可正常撤销
+        canvas.set_design_mode(True)
+        win._sync_undo_actions()
+        assert win.act_undo.isEnabled() is True
+        win.act_undo.trigger()
+        assert len(win.project.pages[0].widgets) == count - 1
+        assert win.undo_stack.index() == 0
+    finally:
+        win.dirty = False
+        win.close()
