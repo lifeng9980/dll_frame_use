@@ -297,7 +297,67 @@ def test_stale_batch_reference_is_never_recollected() -> None:
     assert batch["batch_ref"] in session._batches
 
 
-# ------------------------------------------------------------------------ long countdown
+# --------------------------------------------------------------------------- drift wiring
+
+
+def test_instrument_modules_refuse_fake_real_hardware(tmp_path: Path) -> None:
+    """blackbody.command / chamber.command / detector CC must not fake a real device."""
+    session = direct_hardware.DirectHardwareSession(_write_station(tmp_path))
+    ctx = RunContext()
+    handlers = session.handlers()
+
+    with pytest.raises(RuntimeError, match="真实模式禁止仿真降级"):
+        handlers["blackbody.command"](ctx, {"operation": "set_abs_temp", "target_c": 33.0})
+    with pytest.raises(RuntimeError, match="真实模式禁止仿真降级"):
+        handlers["blackbody.command"](ctx, {"operation": "read_abs_temp"})
+    with pytest.raises(RuntimeError, match="真实模式禁止仿真降级"):
+        handlers["chamber.command"](ctx, {"operation": "set_temp", "target_c": 20.0})
+
+    # A hardware session whose DetectorDriver could not load must refuse CC writes
+    # instead of writing the shadow profile and reporting a fake ACK.
+    session._detector_checked = True
+    session._detector_driver = None
+    with pytest.raises(RuntimeError, match="真实模式禁止仿真降级"):
+        handlers["detector.set_integration_time"](ctx, {"integration_us": 5000, "frame_hz": 50})
+    with pytest.raises(RuntimeError, match="真实模式禁止仿真降级"):
+        handlers["detector.set_config_field"](ctx, {"field_id": "ITR", "value": "1"})
+    assert session.detector_shadow_state()["last_cc_cmd"] == ""
+
+
+def test_unknown_power_kind_never_receives_a_voltage_or_current_setpoint(tmp_path: Path) -> None:
+    """A broken/unreadable device_kind must fail closed (switch only, no V/I write)."""
+
+    class BrokenKindDriver:
+        device_kind = staticmethod(
+            lambda _cfg: (_ for _ in ()).throw(ValueError("kind unreadable"))
+        )
+
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        def set_output(self, _cfg: dict, _channel: int, **kwargs: Any) -> dict:
+            self.calls.append(dict(kwargs))
+            return {
+                "output_enabled": True,
+                "voltage_v": 5.0,
+                "current_a": 0.4,
+                "setpoint_v": 5.0,
+                "current_limit_a": 0.8,
+            }
+
+        def read(self, _cfg: dict, _channel: int) -> dict:  # pragma: no cover - unused
+            return {}
+
+    session = direct_hardware.DirectHardwareSession(_write_station(tmp_path))
+    driver = BrokenKindDriver()
+    session._power_driver = driver
+    session._power_driver_checked = True
+    session._power_legacy = False
+    session.power_set_output(
+        RunContext(), {"enabled": True, "voltage_v": 15.0, "current_limit_a": 3.0}
+    )
+    assert driver.calls
+    assert "voltage_v" not in driver.calls[0] and "current_limit_a" not in driver.calls[0]
 
 
 def test_flow_countdown_has_no_60s_truncation_and_uses_the_injected_clock() -> None:
@@ -321,6 +381,54 @@ def test_flow_countdown_has_no_60s_truncation_and_uses_the_injected_clock() -> N
     assert result["waited_ms"] == duration_ms
     assert result["elapsed_ms"] == duration_ms
     assert result["cancelled"] is False
+
+
+def test_flow_countdown_parks_on_pause_and_resumes_to_the_same_deadline() -> None:
+    session = direct_hardware.DirectHardwareSession(None)
+    clock = ManualClock()
+    ctx = RunContext(clock=clock)
+    result: dict = {}
+
+    def _run() -> None:
+        result.update(session.flow_countdown(ctx, {"duration_ms": 600000}))
+
+    worker = threading.Thread(target=_run)
+    worker.start()
+    time.sleep(0.05)
+    ctx.request_pause("operator")
+    _wait_until(lambda: ctx.is_paused)
+    assert worker.is_alive() and result == {}  # truly parked, not completed early
+
+    # Resume after 203 ms of physical (virtual) time: the deadline is NOT restarted.
+    clock.value = 0.203
+    ctx.resume()
+    time.sleep(0.05)
+    assert worker.is_alive() and result == {}
+
+    clock.value = 600.0
+    ctx.wake()
+    worker.join(2)
+    assert result["cancelled"] is False
+    assert result["paused"] is True
+    assert result["waited_ms"] == 600000
+    assert result["elapsed_ms"] == 600000
+
+
+def test_flow_countdown_cancel_while_paused_wins() -> None:
+    session = direct_hardware.DirectHardwareSession(None)
+    ctx = RunContext()
+    result: dict = {}
+    worker = threading.Thread(
+        target=lambda: result.update(session.flow_countdown(ctx, {"duration_ms": 600000}))
+    )
+    worker.start()
+    time.sleep(0.05)
+    ctx.request_pause("operator")
+    _wait_until(lambda: ctx.is_paused)
+    ctx.request_cancel()
+    worker.join(2)
+    assert result["cancelled"] is True
+    assert result["waited_ms"] < 600000  # honest elapsed, no fake full duration
 
 
 def test_flow_countdown_wakes_on_cancel() -> None:

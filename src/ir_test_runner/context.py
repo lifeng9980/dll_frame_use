@@ -528,8 +528,35 @@ def default_simulated_handlers() -> dict[str, NodeHandler]:
 
     def _countdown(ctx: RunContext, params: dict[str, Any]) -> dict[str, Any]:
         ms = max(0, int(params.get("duration_ms", 0)))
-        cancelled = ms > 0 and not ctx.wait_ms(ms)
-        return {"waited_ms": ms, "cancelled": bool(cancelled)}
+        started = ctx.now()
+        deadline = started + ms / 1000.0
+        cancelled = False
+        paused = False
+        while True:
+            if ctx.is_stopped():
+                cancelled = True
+                break
+            if ctx.is_pause_requested:
+                paused = True
+                if not ctx.wait_while_paused():
+                    cancelled = True
+                    break
+                continue
+            remaining = deadline - ctx.now()
+            if remaining <= 0.0:
+                break
+            if not ctx.wait_ms(remaining * 1000.0, pause_interrupt=True):
+                cancelled = True
+                break
+        elapsed_ms = max(0, int(round((ctx.now() - started) * 1000.0)))
+        return {
+            "waited_ms": min(ms, elapsed_ms) if cancelled else ms,
+            "requested_ms": ms,
+            "elapsed_ms": elapsed_ms,
+            "cancelled": bool(cancelled),
+            "paused": bool(paused),
+            "interrupted_by_pause": bool(paused),
+        }
 
     return {
         "comm.connect": _comm,

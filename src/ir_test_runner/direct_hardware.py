@@ -95,6 +95,9 @@ _SDK_DEVICE_KINDS = {
 _POWER_KINDS = frozenset({"it6332a", "udp6730", "external-power", "dp100"})
 #: Power kinds that only toggle their output; the driver rejects setpoint writes for them.
 _OUTPUT_ONLY_POWER_KINDS = frozenset({"dp100", "external-power", "udp6730"})
+#: Power kinds that explicitly accept a V/I setpoint. Anything else (including an
+#: unreadable/missing ``device_kind``) is switched without writing setpoints.
+_SETPOINT_POWER_KINDS = frozenset({"it6332a"})
 _BLACKBODY_KINDS = frozenset({"pcn7-lt", "dcn1000"})
 _DMM_KINDS = frozenset({"dmm6500"})
 _ERROR_BYTES = 2048
@@ -1308,6 +1311,7 @@ class DirectHardwareSession:
         self._dmm_last: dict[str, Any] | None = None
         self._sdk: _IrStationSdk | None = None
         self._sdk_checked = False
+        self._sdk_error = ""
         self._sdk_dll = Path(sdk_dll) if sdk_dll is not None else None
         self._dll_path: Path | None = None
         self._dll_checked = False
@@ -1405,13 +1409,16 @@ class DirectHardwareSession:
         if self._sdk is not None:
             return self._sdk
         if self._sdk_checked:
+            if self._sdk_error:
+                raise RuntimeError(self._sdk_error)
             return None
         self._sdk_checked = True
         dll = self._hardware_dll()
         if dll is None:
             if self.strict_hardware:
                 self.load_error = f"真实模式禁止仿真降级：未找到 {SDK_DLL_NAME}"
-                return None
+                self._sdk_error = self.load_error
+                raise RuntimeError(self.load_error)
             self.load_error = f"未找到 {SDK_DLL_NAME}，已回退仿真模式"
             self.mode = "simulation"
             return None
@@ -1420,7 +1427,8 @@ class DirectHardwareSession:
         except Exception as exc:
             if self.strict_hardware:
                 self.load_error = f"真实模式禁止仿真降级：载入 {dll.name} 失败: {exc}"
-                return None
+                self._sdk_error = self.load_error
+                raise RuntimeError(self.load_error) from exc
             self.load_error = f"载入 {dll.name} 失败: {exc}，已回退仿真模式"
             self.mode = "simulation"
             return None
@@ -1589,6 +1597,7 @@ class DirectHardwareSession:
             self._power_legacy = False
             self._sdk = None
             self._sdk_checked = False
+            self._sdk_error = ""
             self._capture_info = {}
             self._capture.update({"opened": False})
         for driver in drivers:
@@ -2117,7 +2126,9 @@ class DirectHardwareSession:
                     config = self._power_device_cfg(params, channel)
                     kind = self._power_kind(driver, config)
                     command: dict[str, Any] = {"enabled": enabled}
-                    if enabled and kind not in _OUTPUT_ONLY_POWER_KINDS:
+                    # Fail-closed: only an explicitly settable model receives V/I. An
+                    # unknown/unreadable kind is switched without writing setpoints.
+                    if enabled and kind in _SETPOINT_POWER_KINDS:
                         command["voltage_v"] = voltage
                         command["current_limit_a"] = limit
                     try:
@@ -2321,6 +2332,16 @@ class DirectHardwareSession:
             )
         return outputs
 
+    def chamber_command(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Bridge hook used by ``instrument_modules`` for chamber operations.
+
+        This session has no real chamber controller. In a real run it must refuse instead
+        of silently mutating the simulated ``_ws_chamber`` cache; simulation returns an
+        empty reply so the in-memory chamber state keeps working.
+        """
+        self._require_real_hardware("温箱")
+        return {}
+
     def dmm_read(self, ctx: RunContext, params: dict[str, Any]) -> dict[str, Any]:
         """Read a DMM through ``VisaDmmDriver`` (simulation only when the session simulates)."""
         mode = str(params.get("mode") or "dcv")
@@ -2347,7 +2368,12 @@ class DirectHardwareSession:
         self, params: dict[str, Any], mode: str, dmm_section: dict[str, Any]
     ) -> dict[str, Any]:
         """Legacy frozen-SDK / pyvisa path used when ``hardware_drivers`` is unavailable."""
-        sdk = self._ensure_sdk()
+        try:
+            sdk = self._ensure_sdk()
+        except RuntimeError:
+            # A missing SDK is fatal for SDK-only devices but a VISA DMM is still a real
+            # (non-simulated) measurement path.
+            sdk = None
         if sdk is not None and dmm_section:
             try:
                 return sdk.dmm_read(mode)
@@ -2487,7 +2513,11 @@ class DirectHardwareSession:
         """Driver that owns the CC writes; ``None`` selects the simulation shadow path."""
         if not self.has_hardware or not self._section("detector"):
             return None
-        return self._ensure_detector_driver()
+        driver = self._ensure_detector_driver()
+        if driver is None:
+            # Real mode: never fake a register ACK through the shadow profile.
+            self._require_real_hardware("探测器驱动")
+        return driver
 
     def _resolved_detector_cfg(self) -> dict[str, Any]:
         """Station ``detector`` block with its supply interlock binding attached.
@@ -3220,25 +3250,47 @@ class DirectHardwareSession:
 
     # -- misc --------------------------------------------------------------
     def flow_countdown(self, ctx: RunContext, params: dict[str, Any]) -> dict[str, Any]:
-        """Wait for the full configured duration while honouring cancellation.
+        """Wait until a monotonic deadline; pause parks and resumes with the same deadline.
 
-        The historical 60 s cap is gone: a long test may legitimately count down for hours.
-        Cancellation (and :meth:`RunContext.wake`) releases the wait immediately.
+        * The historical 60 s cap is gone: a long test may count down for hours.
+        * Pausing an idle countdown **parks** the node at this safe boundary; the monotonic
+          clock keeps running, so resuming re-checks the original deadline instead of
+          restarting/freezing the duration.
+        * Cancellation always wins and releases both the wait and the pause immediately.
+        * ``waited_ms`` is the configured duration only for a completed countdown; a
+          cancelled countdown reports the actual elapsed time instead of a fake value.
         """
         duration_ms = max(0, int(_as_float(params.get("duration_ms"), 0)))
         started = ctx.now()
+        deadline = started + duration_ms / 1000.0
         cancelled = False
-        if duration_ms > 0:
-            cancelled = not ctx.wait_ms(duration_ms, pause_interrupt=True)
+        paused = False
+        while True:
+            if ctx.is_stopped():
+                cancelled = True
+                break
+            if ctx.is_pause_requested:
+                paused = True
+                if not ctx.wait_while_paused():
+                    cancelled = True
+                    break
+                continue
+            remaining = deadline - ctx.now()
+            if remaining <= 0.0:
+                break
+            if not ctx.wait_ms(remaining * 1000.0, pause_interrupt=True):
+                cancelled = True
+                break
         elapsed_ms = max(0, int(round((ctx.now() - started) * 1000.0)))
-        interrupted_by_pause = bool(
-            not cancelled and duration_ms > 0 and elapsed_ms < duration_ms and ctx.is_pause_requested
-        )
+        waited_ms = min(duration_ms, elapsed_ms) if cancelled else duration_ms
         return {
-            "waited_ms": duration_ms,
+            "waited_ms": waited_ms,
+            "requested_ms": duration_ms,
             "elapsed_ms": elapsed_ms,
             "cancelled": bool(cancelled),
-            "interrupted_by_pause": interrupted_by_pause,
+            "paused": bool(paused),
+            # Kept for older probes/dashboards: a pause was observed before completion.
+            "interrupted_by_pause": bool(paused),
         }
 
     # -- handler plumbing --------------------------------------------------

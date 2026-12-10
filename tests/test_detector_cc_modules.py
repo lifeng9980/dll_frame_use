@@ -598,11 +598,11 @@ def test_get_detector_profile_degrades_when_the_profile_model_is_missing(
 ) -> None:
     monkeypatch.setattr(direct_hardware, "_detector_profile_class", lambda: None)
     monkeypatch.setattr(direct_hardware, "_driver_module", lambda: None)
-    session = DirectHardwareSession(_write_station(tmp_path))
-    assert session.has_hardware is True
+    session = DirectHardwareSession(_write_station(tmp_path), simulation=True)
+    assert session.has_hardware is False
     assert session.get_detector_profile() is None
     assert session.list_detector_fields() == []
-    # The shadow state still works without the profile model.
+    # The shadow state still works without the profile model in an explicit simulation.
     output = session.handlers()["detector.set_config_field"](
         RunContext(), {"field_id": "ITR", "value": "7"}
     )
@@ -894,10 +894,10 @@ def test_real_detector_config_profile_shadow_is_reused_by_the_cc_nodes(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     profile_module = pytest.importorskip("ir_test_runner.detector_profile")
-    # No driver module: the CC nodes take the deterministic shadow path, but the *real*
-    # profile object still owns the ``0x52`` shadow blob.
+    # No driver module: an explicit simulation still takes the deterministic shadow path,
+    # while the *real* profile object owns the ``0x52`` shadow blob.
     monkeypatch.setattr(direct_hardware, "_driver_module", lambda: None)
-    session = DirectHardwareSession(_write_real_profile_station(tmp_path))
+    session = DirectHardwareSession(_write_real_profile_station(tmp_path), simulation=True)
 
     profile = session.get_detector_profile()
     assert isinstance(profile, profile_module.DetectorConfigProfile)
@@ -1327,7 +1327,7 @@ def test_simulation_config_field_validates_against_the_loaded_profile(
     pytest.importorskip("ir_test_runner.detector_profile")
     # No driver module: the nodes take the deterministic shadow path with the real profile.
     monkeypatch.setattr(direct_hardware, "_driver_module", lambda: None)
-    session = DirectHardwareSession(_write_hms10_station(tmp_path))
+    session = DirectHardwareSession(_write_hms10_station(tmp_path), simulation=True)
     profile = session.get_detector_profile()
     assert profile is not None
     pristine = session.detector_shadow_state()
@@ -1359,7 +1359,7 @@ def test_simulation_integration_time_updates_the_profile_bitmap(
 ) -> None:
     pytest.importorskip("ir_test_runner.detector_profile")
     monkeypatch.setattr(direct_hardware, "_driver_module", lambda: None)
-    session = DirectHardwareSession(_write_hms10_station(tmp_path))
+    session = DirectHardwareSession(_write_hms10_station(tmp_path), simulation=True)
     profile = session.get_detector_profile()
     assert profile is not None
     before = profile.config_bytes()
@@ -1390,7 +1390,7 @@ def test_simulated_raw_0x52_payload_syncs_the_profile_and_keeps_its_bits(
 ) -> None:
     pytest.importorskip("ir_test_runner.detector_profile")
     monkeypatch.setattr(direct_hardware, "_driver_module", lambda: None)
-    session = DirectHardwareSession(_write_real_profile_station(tmp_path))
+    session = DirectHardwareSession(_write_real_profile_station(tmp_path), simulation=True)
     profile = session.get_detector_profile()
     assert profile is not None
     assert profile.byte_length == 2
@@ -1439,7 +1439,7 @@ def test_non_config_raw_command_never_touches_the_profile(
 ) -> None:
     pytest.importorskip("ir_test_runner.detector_profile")
     monkeypatch.setattr(direct_hardware, "_driver_module", lambda: None)
-    session = DirectHardwareSession(_write_real_profile_station(tmp_path))
+    session = DirectHardwareSession(_write_real_profile_station(tmp_path), simulation=True)
     profile = session.get_detector_profile()
     assert profile is not None
     before = profile.config_bytes()
