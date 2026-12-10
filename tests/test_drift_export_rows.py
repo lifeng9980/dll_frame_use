@@ -68,7 +68,8 @@ def test_csv_has_real_per_point_rows_and_explicit_run_summary(tmp_path: Path) ->
         "noise3d_nuc_J", "netd_mk", "blind_total_bad_count", "blind_valid_ratio",
         "flicker_org_pixels", "flicker_org_ratio_percent", "flicker_nuc_pixels",
         "flicker_nuc_ratio_percent", "well_fill_ratio", "saturation_gap",
-        "saturation_guard_ratio", "verdict", "note",
+        "saturation_guard_ratio", "bn_hold_s", "bn_hold_interval_s",
+        "verdict", "note",
     ):
         assert column in header, column
     assert list(header)[1:] == list(UI_ROW_FIELDS), "CSV columns must follow UI_ROW_FIELDS"
@@ -86,6 +87,27 @@ def test_csv_has_real_per_point_rows_and_explicit_run_summary(tmp_path: Path) ->
     assert len(sample_rows) == len(disk_rows), "CSV 必须逐条导出磁盘 journal 采样行"
     assert len(sample_rows) >= 6, "3 槽 × 2 hold 点不得折叠"
     assert len({(row["slot_index"], row["point_id"]) for row in sample_rows}) == len(sample_rows)
+    for sample in sample_rows:
+        assert sample["bn_hold_s"] == str(service.plan.bn_hold_s)
+        assert sample["bn_hold_interval_s"] == ""  # only the Bn calibration row has it
+
+    disk_calibrations = json.loads(
+        Path(service.journal.path).read_text(encoding="utf-8")
+    )["calibration_rows"]
+    calibration_rows = [row for row in rows if row["record_type"] == "calibration"]
+    bn_rows = [row for row in calibration_rows if row["group"] == "bn"]
+    assert bn_rows, "缺少独立 Bn 标定行"
+    for row in calibration_rows:
+        assert row["bn_hold_s"] == str(service.plan.bn_hold_s)
+    for row in bn_rows:
+        assert row["bn_hold_interval_s"] != ""
+        assert float(row["bn_hold_interval_s"]) >= 0.0
+        reference = next(
+            item for item in disk_calibrations
+            if str(item.get("point_id")) == row["point_id"]
+            and str(item.get("group")) == "bn"
+        )
+        assert row["bn_hold_interval_s"] == str(reference.get("bn_hold_interval_s"))
     for journal_row in disk_rows:
         match = [
             row for row in sample_rows
