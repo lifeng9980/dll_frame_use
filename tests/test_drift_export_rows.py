@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import re
 from dataclasses import replace
 from pathlib import Path
@@ -21,7 +22,7 @@ from ir_test_runner.drift_service import DriftPlan, DriftService, UI_ROW_FIELDS
 
 def _plan(**overrides: object) -> DriftPlan:
     plan = DriftPlan.create(
-        duration_s=300.0,
+        duration_s=900.0,
         slot_s=300.0,
         gpol_values=(0.0, 1.5),
         frames=6,
@@ -55,7 +56,10 @@ def test_csv_has_real_per_point_rows_and_explicit_run_summary(tmp_path: Path) ->
     assert result.state == "finished"
     assert service._metrics_source == "drift_metrics"
 
-    header, rows = _read_csv(Path(result.exports["csv"]))
+    assert service.journal.data["state"] == "finished"
+    # explicit state is authoritative; the finalize call site passes its target
+    # state so the artifact written during finalize is also correct
+    header, rows = _read_csv(Path(service.export_csv(state=result.state)))
     for column in (
         "record_type", "slot_index", "status", "run_state", "sampled_at", "elapsed_s",
         "mean_dn", "rms_dn", "bn_dn", "bn_reference_dn", "bn_residual_dn",
@@ -72,8 +76,38 @@ def test_csv_has_real_per_point_rows_and_explicit_run_summary(tmp_path: Path) ->
     summary = [row for row in rows if row["record_type"] == "run_summary"]
     assert len(summary) == 1
     assert summary[0]["status"] == "finished" and summary[0]["run_state"] == "finished"
-    assert int(summary[0]["frames"]) == 1  # slot_count
+    assert int(summary[0]["frames"]) == 3  # slot_count
     assert int(summary[0]["samples"]) >= 1  # committed points
+
+    # compare against the journal persisted on disk, not only the in-memory list
+    disk_journal = json.loads(Path(service.journal.path).read_text(encoding="utf-8"))
+    disk_rows = disk_journal["rows"]
+    sample_rows = [row for row in rows if row["record_type"] == "sample"]
+    assert len(sample_rows) == len(disk_rows), "CSV 必须逐条导出磁盘 journal 采样行"
+    assert len(sample_rows) >= 6, "3 槽 × 2 hold 点不得折叠"
+    assert len({(row["slot_index"], row["point_id"]) for row in sample_rows}) == len(sample_rows)
+    for journal_row in disk_rows:
+        match = [
+            row for row in sample_rows
+            if row["slot_index"] == str(journal_row.get("slot_index"))
+            and row["point_id"] == str(journal_row.get("point_id"))
+        ]
+        assert len(match) == 1
+        exported = match[0]
+        for journal_key, export_key in (
+            ("status", "status"), ("mean_dn", "mean_dn"), ("rms_dn", "rms_dn"),
+            ("bn_dn", "bn_dn"), ("vn_dn", "vn_dn"),
+            ("diff_noise_dn", "diff_noise_dn"), ("sampled_at", "sampled_at"),
+            ("calibration_id", "calibration_id"),
+            ("metrics_noise3d_org_sigma_t_dn", "noise3d_org_T"),
+            ("metrics_noise3d_org_sigma_tvh_dn", "noise3d_org_TIJ"),
+            ("metrics_noise3d_nuc_sigma_vh_dn", "noise3d_nuc_IJ"),
+            ("metrics_blind_total_bad_count", "blind_total_bad_count"),
+            ("metrics_flicker_org_pre_spatial_flicker_count", "flicker_org_pixels"),
+        ):
+            assert exported[export_key] == str(journal_row.get(journal_key)), (
+                journal_key, exported[export_key], journal_row.get(journal_key)
+            )
 
     point_rows = [row for row in rows if row["record_type"] == "point"]
     assert point_rows, "逐点行不能只有组汇总"
@@ -111,7 +145,7 @@ def test_csv_has_real_per_point_rows_and_explicit_run_summary(tmp_path: Path) ->
 def test_html_has_detail_units_and_fixed_bn_wording(tmp_path: Path) -> None:
     service = _service(tmp_path)
     result = service.run()
-    html_text = Path(result.exports["html"]).read_text(encoding="utf-8")
+    html_text = Path(service.export_html(state=result.state)).read_text(encoding="utf-8")
 
     assert "<script" not in html_text.lower()
     assert not re.search(r"https?://", html_text, re.IGNORECASE)
@@ -129,6 +163,10 @@ def test_html_has_detail_units_and_fixed_bn_wording(tmp_path: Path) -> None:
     assert "hold 27.5 °C 长测序列" in html_text
     assert "20 °C 独立 Bn 参考序列" in html_text
     assert "指标来源：drift_metrics" in html_text
+    assert "逐槽采样明细（journal 全量" in html_text
+    assert f"journal 全量：{len(service.journal.rows)} 行" in html_text
+    for point_id in {str(row.get("point_id")) for row in service.journal.rows}:
+        assert html_text.count(point_id) >= 3  # comparison + sample + point detail
     # stopped/failed banners never claim a finished run
     assert "finished" in html_text  # summary shows the real state
 
@@ -143,13 +181,23 @@ def test_unfinished_and_non_drift_metrics_are_explicit(tmp_path: Path) -> None:
     assert "指标来源：drift_metrics（" not in html_text
 
     service._metrics_source = "drift_metrics"
-    service._state = "running"  # simulate the real stop path before _finalize
-    service._finalize("stopped", error="操作员停止（导出测试）")
-    _, rows = _read_csv(Path(service._export_paths["csv"]))
+    # explicit state is authoritative (finalize caller passes its target state)
+    explicit_csv = Path(service.export_csv(state="stopped"))
+    _, rows = _read_csv(explicit_csv)
     summary = [row for row in rows if row["record_type"] == "run_summary"]
     assert summary and summary[-1]["status"] == "stopped"
     assert summary[-1]["run_state"] == "stopped"
-    stopped_html = Path(service._export_paths["html"]).read_text(encoding="utf-8")
+    explicit_html = Path(service.export_html(state="stopped")).read_text(encoding="utf-8")
+    assert "未完成长测（stopped）" in explicit_html
+
+    # journal state is the fallback when no explicit state is supplied
+    service._state = "running"
+    service._finalize("stopped", error="操作员停止（导出测试）")
+    assert service.journal.data["state"] == "stopped"
+    _, rows = _read_csv(Path(service.export_csv()))
+    summary = [row for row in rows if row["record_type"] == "run_summary"]
+    assert summary[-1]["status"] == "stopped"
+    stopped_html = Path(service.export_html()).read_text(encoding="utf-8")
     assert "未完成长测（stopped）" in stopped_html
     assert "accepted" not in stopped_html
 
