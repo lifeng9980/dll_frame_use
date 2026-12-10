@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLineEdit,
     QMenu,
     QPlainTextEdit,
     QPushButton,
@@ -109,6 +110,37 @@ TELEMETRY_ACTIONS: tuple[str, ...] = (
     "toggle_dmm",
     "start_all",
     "stop_all",
+)
+
+#: Declarative ``props.drift_action`` long-run controls (tri-state pause/resume/stop + note).
+#: These act on the *active* ``RunContext``/orchestration service instead of queueing a flow,
+#: because a queued pause flow could only run after the long-run flow had already finished.
+DRIFT_ACTIONS: tuple[str, ...] = ("pause", "resume", "stop", "note")
+
+#: Recipe polarity tokens accepted from ``recipe_polarity`` (recipe-locked, no mid-run flip).
+RECIPE_POLARITY_INVERTED: tuple[str, ...] = (
+    "inverted",
+    "invert",
+    "reverse",
+    "reversed",
+    "反转",
+    "反相",
+    "1",
+    "true",
+    "yes",
+    "on",
+)
+RECIPE_POLARITY_NORMAL: tuple[str, ...] = (
+    "normal",
+    "raw",
+    "original",
+    "正相",
+    "正常",
+    "不反转",
+    "0",
+    "false",
+    "no",
+    "off",
 )
 
 #: Power resource roles that resolve to a runtime variable prefix.
@@ -381,6 +413,24 @@ def led_preset(value: Any) -> str:
     if on is _MISSING:
         return "idle"
     return "ok" if on else "off"
+
+
+def recipe_polarity(value: Any) -> bool | None:
+    """Decode a recipe polarity token into ``True`` (inverted) / ``False`` (raw) / ``None``.
+
+    ``None`` means the token is missing or unrecognised: the UI must keep the polarity switch
+    locked (fail-safe) instead of guessing a polarity that would silently mix frames.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    token = str(value or "").strip().lower()
+    if token in RECIPE_POLARITY_INVERTED:
+        return True
+    if token in RECIPE_POLARITY_NORMAL:
+        return False
+    return None
 
 
 def numeric_sequence(value: Any) -> list[float] | None:
@@ -665,6 +715,16 @@ class WsRunnerWindow(QWidget):
         #: per-widget commit dirty keys (see :mod:`ir_test_runner.input_commit_guard`).
         self._commit_guard = InputCommitGuard()
         self._dark_theme = False
+        #: Recipe-driven polarity lock (``recipe_polarity_locked`` + ``recipe_polarity``).
+        #: Independent of the run lock: it survives run end until the recipe is cleared.
+        self._recipe_polarity_locked = False
+        self._recipe_polarity_inverted: bool | None = None
+        #: Deferred close: a close requested while a worker thread still runs is ignored and
+        #: finalized from ``_on_run_finished`` after the thread is joined.  Closing the
+        #: hardware session under a live SDK/serial call (or destroying a running QThread)
+        #: crashes the process with 0xC0000409, so the window deliberately stays open.
+        self._close_requested = False
+        self._session_closed = False
         #: WS-1000 title-bar drag bookkeeping (press/move/release + double-click maximize).
         self._drag_offset: QPoint | None = None
         self._status_text = "就绪"
@@ -1077,6 +1137,8 @@ class WsRunnerWindow(QWidget):
         self.last_reports = []
         self._running_flow_name = ""
         self._live_frame_count = 0
+        self._recipe_polarity_locked = False
+        self._recipe_polarity_inverted = None
         for record in self.bound_widgets:
             record.history.clear()
             record.last_render = ""
@@ -1418,16 +1480,27 @@ class WsRunnerWindow(QWidget):
             self.set_station_path(Path(path))
 
     def set_station_path(self, station_path: Path | str | None) -> None:
-        """Reload device bindings from a station profile (or return to simulation)."""
+        """Reload device bindings from a station profile (or return to simulation).
+
+        The new session is constructed **before** the old one is touched: the strict real-mode
+        contract rejects a missing/broken station profile, and a rejected load must keep the
+        currently working session (and its live stream) alive instead of leaving the window
+        with a dead session.
+        """
         if self._running:
             self._set_status("正在执行，停止后再切换工位")
+            return
+        try:
+            new_session = DirectHardwareSession(station_path)
+        except Exception as exc:  # strict real mode: no silent simulation fallback
+            self._set_status(f"工位配置加载失败，已保留当前会话：{exc}", error=True, hold_s=6.0)
             return
         # A new session invalidates every callback/epoch of the previous station.
         self._project_generation += 1
         self._stop_telemetry()
-        self.session.close()
+        old_session = self.session
         self._clear_live_plots("FX3 实时图像（未取流）")
-        self.session = DirectHardwareSession(station_path)
+        self.session = new_session
         self.session.map_project_resources(self.project)
         self.session.runtime_vars["live_view_on"] = False
         self._bind_session_frame_callback()
@@ -1440,6 +1513,10 @@ class WsRunnerWindow(QWidget):
         self._apply_values(self._initial_values())
         self._apply_all_linkages()
         self._sync_initial_hardware_state()
+        try:  # close the replaced session only after the new one is fully live
+            old_session.close()
+        except Exception:  # pragma: no cover - a driver close error must not break the switch
+            pass
 
     def _stop_telemetry(self, *, blocking: bool = False) -> None:
         """Stop every background telemetry monitor (project switch / close / stop action).
@@ -1501,6 +1578,10 @@ class WsRunnerWindow(QWidget):
         check = getattr(self, "pixel_invert_check", None)
         if check is None:
             return
+        # A recipe lock owns the polarity: re-apply it after a station switch so the
+        # session can never drift away from the recipe while the switch stays disabled.
+        if self._recipe_polarity_locked and self._recipe_polarity_inverted is not None:
+            self._apply_session_polarity(self._recipe_polarity_inverted)
         desired = bool(getattr(self.session, "pixels_inverted", True))
         if bool(check.isChecked()) == desired:
             return
@@ -1511,12 +1592,61 @@ class WsRunnerWindow(QWidget):
             check.blockSignals(previous)
         self._reset_plot2d_levels()
 
+    def _apply_session_polarity(self, inverted: bool) -> None:
+        """Write the single session polarity owner without re-entering the checkbox."""
+        setter = getattr(self.session, "set_pixels_inverted", None)
+        try:
+            if callable(setter):
+                setter(bool(inverted))
+            else:
+                self.session.runtime_vars["pixel_inverted"] = bool(inverted)
+        except Exception:  # pragma: no cover - a session without polarity support
+            self.session.runtime_vars["pixel_inverted"] = bool(inverted)
+
+    def _sync_recipe_polarity(self, values: dict[str, Any]) -> None:
+        """Lock the polarity switch to the imported recipe (never guess on bad tokens).
+
+        ``recipe_polarity_locked`` false/absent releases a previous recipe lock; a true lock
+        with a recognised token pins the session polarity.  An unrecognised token keeps the
+        switch **locked** and surfaces the reason instead of silently using a different
+        polarity.  While a flow runs the lock is already held by :meth:`_set_pixel_invert_locked`,
+        so a mid-run recipe import may never flip polarity underneath the acquisition.
+        """
+        check = getattr(self, "pixel_invert_check", None)
+        if check is None:
+            return
+        locked = bool_value(values.get("recipe_polarity_locked")) is True
+        if not locked:
+            if self._recipe_polarity_locked:
+                self._recipe_polarity_locked = False
+                self._recipe_polarity_inverted = None
+                check.setToolTip(
+                    "开启后按 65535-x 统一反转实时图、批采统计与导出，运行期间锁定"
+                )
+                self._set_pixel_invert_locked(self._running)
+            return
+        raw = values.get("recipe_polarity")
+        inverted = recipe_polarity(raw)
+        self._recipe_polarity_locked = True
+        self._set_pixel_invert_locked(True)
+        if inverted is None:
+            self._recipe_polarity_inverted = None
+            check.setToolTip(f"配方极性值无法解析（{raw!r}）：开关已锁定，请修正配方后重新导入")
+            return
+        self._recipe_polarity_inverted = inverted
+        if not self._running:
+            # Idle: follow the recipe exactly (normal -> raw, inverted -> 65535-x).
+            self._apply_session_polarity(inverted)
+            self._sync_pixel_invert_check()
+        label = "反转 65535-x" if inverted else "原始极性别反转"
+        check.setToolTip(f"配方已锁定极性：{label}；运行内外均不可手动切换，导入新配方才可变更")
+
     def _set_pixel_invert_locked(self, locked: bool) -> None:
         """Lock the polarity switch while a flow runs (no mid-acquisition flip)."""
         check = getattr(self, "pixel_invert_check", None)
         if check is None:
             return
-        check.setEnabled(not locked)
+        check.setEnabled(not (locked or self._recipe_polarity_locked))
 
     def _reset_plot2d_levels(self) -> None:
         """Force the next frame to re-seed the 2%–98% auto contrast on every ``plot2d``."""
@@ -1966,6 +2096,10 @@ class WsRunnerWindow(QWidget):
         if telemetry_action:
             self._handle_telemetry_action(telemetry_action, title, props)
             return
+        drift_action = str(props.get("drift_action") or "").strip().lower()
+        if drift_action:
+            self._handle_drift_action(drift_action, title, props)
+            return
         flow_id = canonical_bind_flow(spec.bind)
         if not flow_id:
             self._set_status(f"按钮「{title}」未绑定流程", error=True)
@@ -1993,6 +2127,92 @@ class WsRunnerWindow(QWidget):
         if accepted:
             labels = {"pass": "通过并继续", "retry": "重新采集", "skip": "跳过步骤", "fail": "判定失败"}
             self._set_status(f"人工判定：{labels.get(action, action)}")
+
+    def _handle_drift_action(
+        self, action: str, title: str, props: dict[str, Any] | None = None
+    ) -> None:
+        """Route ``props.drift_action`` buttons into the active long-run orchestration.
+
+        ``pause`` / ``resume`` / ``stop`` act on the live :class:`RunContext` (the same
+        cooperative pause the drift sampling nodes honour with ``ctx.wait_while_paused()``)
+        instead of queueing a flow: a queued pause flow would only start after the long-run
+        flow had already ended.  ``note`` appends an operator note to ``drift_notes`` so the
+        CSV/HTML export can explain an anomaly without editing the recipe mid-run.
+        """
+        if action not in DRIFT_ACTIONS:
+            self._set_status(f"未知长测控制动作：{action}（{title}）", error=True)
+            return
+        ctx = self._ctx
+        if action == "stop":
+            if ctx is None or not self._running:
+                self._set_status(f"长测当前未在运行（{title}）")
+                return
+            self.stop_run()
+            self._set_status(f"长测已请求停止，将在当前安全边界收尾：{title}")
+            return
+        if ctx is None or not self._running:
+            self._set_status(f"长测未在运行，无法执行「{title}」")
+            return
+        if action == "pause":
+            if ctx.pause_state().requested:
+                self._set_status("长测已处于暂停请求状态，将在下一安全边界停住")
+                return
+            ctx.request_pause("操作员暂停长测")
+            ctx.log("[长测] 操作员请求暂停（下一安全边界生效）")
+            self._set_status("已请求暂停长测：当前采集批次完成后停住，已提交行不丢")
+            return
+        if action == "resume":
+            was_paused = ctx.resume()
+            if was_paused:
+                ctx.log("[长测] 操作员继续长测")
+                self._set_status("长测已继续运行")
+            else:
+                self._set_status("长测当前未暂停，无需继续")
+            return
+        # action == "note"
+        text = self._drift_note_text(props)
+        if not text:
+            self._set_status("备注为空：请先在备注框输入内容再提交", error=True)
+            return
+        elapsed = ctx.get_var("drift_elapsed_s")
+        if elapsed is None:
+            elapsed = ctx.get_var("$elapsed_s")
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        note = {
+            "elapsed_s": None if elapsed is None else float(elapsed),
+            "at": stamp,
+            "text": text,
+        }
+        # ``drift_note_requests`` is the zero-Qt hand-off: the drift service drains it at the
+        # next safe boundary, appends a journal note (CSV/HTML export input) and clears the
+        # queue.  ``drift_notes`` itself is service-owned, so appending there would be lost.
+        with ctx.lock:
+            requests = list(ctx.vars.get("drift_note_requests") or [])
+            requests.append(note)
+            ctx.vars["drift_note_requests"] = requests
+        ctx.log(f"[长测备注] {text}")
+        self._set_status(f"长测备注已排队（{stamp}），将于下一安全边界落盘：{text}")
+
+    def _drift_note_text(self, props: dict[str, Any] | None) -> str:
+        """Read the operator note from a declared text box (never from a fabricated value)."""
+        props = props or {}
+        source = str(props.get("drift_note_source") or props.get("note_widget") or "").strip()
+        candidates = self.bound_widgets
+        if source:
+            candidates = [record for record in candidates if record.spec.id == source]
+        else:
+            candidates = [
+                record
+                for record in candidates
+                if bool((record.spec.props or {}).get("drift_note_input"))
+            ]
+        for record in candidates:
+            widget = record.widget
+            if isinstance(widget, QLineEdit):
+                return widget.text().strip()
+            if isinstance(widget, QPlainTextEdit):
+                return widget.toPlainText().strip()
+        return ""
 
     def _on_canvas_switch(self, spec: WidgetSpec, checked: bool) -> None:
         """Run the ON/OFF flow bound to a canvas ``ModernToggleSwitch`` click."""
@@ -2146,6 +2366,24 @@ class WsRunnerWindow(QWidget):
                         record.image_ready = False
 
         thread = self._thread
+        joined = True
+        if thread is not None:
+            thread.quit()
+            joined = bool(thread.wait(3000))
+        if not joined:
+            # Never orphan/destroy a QThread while it still runs: keep the reference (and the
+            # window) alive instead of tripping the Qt fatal "Destroyed while thread is still
+            # running" path.  The operator can inspect the stuck node via the debug dialog.
+            self._running = False
+            self._running_flow_name = ""
+            self.stop_btn.setEnabled(False)
+            self._close_requested = False
+            self._set_status(
+                "后台线程未在 3s 内收尾，窗口保持打开以避免进程崩溃（请检查卡住的设备调用）",
+                error=True,
+                hold_s=0.0,
+            )
+            return
         self._thread = None
         self._worker = None
         self._ctx = None
@@ -2154,10 +2392,16 @@ class WsRunnerWindow(QWidget):
         self.stop_btn.setEnabled(False)
         # Idle again: the operator may flip the polarity for the next measurement.
         self._set_pixel_invert_locked(False)
-        if thread is not None:
-            thread.quit()
-            thread.wait(3000)
         self.flow_finished.emit(report)
+        if self._close_requested:
+            # The close was deferred until the worker really exited; now it is safe to
+            # close the session and accept the pending window close.
+            self.presenter.clear_queue()
+            self._poll_timer.stop()
+            self._teardown_session()
+            self._close_requested = False
+            self.close()
+            return
         if self.presenter.queue_snapshot():
             self._start_next_run()
         else:
@@ -2254,7 +2498,47 @@ class WsRunnerWindow(QWidget):
         self._stream_live_scalars(values)
         self._poll_live_frame()
         self._check_live_stream_watchdog()
+        self._poll_drift_status()
         self._poll_manual_gate_status()
+
+    def _poll_drift_status(self) -> None:
+        """Surface long-run tri-state progress (point/slot/budget/paused) in the title bar."""
+        ctx = self._ctx
+        if ctx is None:
+            return
+        state = str(ctx.get_var("drift_state") or "").strip().lower()
+        pause = ctx.pause_state()
+        if state not in ("running", "paused", "stopping") and not (
+            pause.requested or pause.active
+        ):
+            return
+        parts: list[str] = []
+        index = ctx.get_var("drift_point_index")
+        total = ctx.get_var("drift_point_total")
+        if index is not None and total is not None:
+            parts.append(f"工作点 {index}/{total}")
+        point_id = str(ctx.get_var("drift_point_id") or "").strip()
+        if point_id:
+            parts.append(point_id)
+        elapsed = ctx.get_var("drift_elapsed_s")
+        budget = ctx.get_var("drift_budget_s")
+        if isinstance(elapsed, (int, float)):
+            if isinstance(budget, (int, float)) and budget > 0:
+                parts.append(f"{float(elapsed):.0f}/{float(budget):.0f}s")
+            else:
+                parts.append(f"{float(elapsed):.0f}s")
+        progress = "（" + " · ".join(parts) + "）" if parts else ""
+        missed = ctx.get_var("drift_missed_slots")
+        if isinstance(missed, (int, float)) and missed > 0:
+            progress += f" 漏槽 {int(missed)}"
+        message = str(ctx.get_var("drift_message") or "").strip()
+        if pause.active or pause.requested:
+            detail = message or "将在下一安全边界继续"
+            self._set_status(f"长测已暂停{progress}：{detail}")
+        elif state == "stopping":
+            self._set_status(f"长测正在停止{progress}…")
+        else:
+            self._set_status(f"长测运行中{progress}：{message or '采样中'}")
 
     def _poll_manual_gate_status(self) -> None:
         """Surface active ``flow.manual_gate`` countdown in the title bar status."""
@@ -2571,6 +2855,9 @@ class WsRunnerWindow(QWidget):
                     self._mark_widget_clean(record.widget)
                 if record.spec.kind in LINKAGE_KINDS and self._linkage_config(record):
                     self._apply_linkage(record, value)
+            # Recipe polarity is a project-level lock, applied after every widget mirror so a
+            # station switch/import can never leave the switch and the session disagreeing.
+            self._sync_recipe_polarity(values)
 
     def _value_for(self, spec: WidgetSpec, values: dict[str, Any]) -> Any:
         bind = spec.bind or {}
@@ -3200,6 +3487,27 @@ class WsRunnerWindow(QWidget):
         setter(_on_frame)
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        """Close safely: never close the hardware session under a live worker thread.
+
+        A close requested while a flow is still running (or its QThread is finishing) is
+        *deferred*: the run is cancelled, the event is ignored and the window stays open.
+        ``_on_run_finished`` joins the thread, closes the session and re-issues the close.
+        This avoids both concurrent ``session.close()`` during an SDK/serial call and the Qt
+        fatal "QThread: Destroyed while thread is still running" (0xC0000409) on app exit.
+        """
+        if self._running or self._thread is not None:
+            self._close_requested = True
+            if hasattr(self, "close_btn"):
+                self.close_btn.setEnabled(False)
+            self.stop_run()
+            self._set_status("正在停止并收尾，完成后自动关闭；已提交结果不丢", hold_s=0.0)
+            event.ignore()
+            return
+        self._finish_teardown()
+        super().closeEvent(event)
+
+    def _finish_teardown(self) -> None:
+        """Idle-only teardown: detach widgets, stop telemetry, close the session once."""
         # Window close tears the canvas down: a focused spin box losing focus here must not
         # look like an operator commit.  ``set_closing()`` keeps teardown active forever.
         self._commit_guard.set_closing()
@@ -3207,8 +3515,7 @@ class WsRunnerWindow(QWidget):
         # Invalidate any already-queued telemetry or live-frame signals before closing.
         self._project_generation += 1
         self.debug_controller.cancel()
-        # Process shutdown keeps the proven synchronous bounded join (no thread may
-        # outlive the window), unlike the non-blocking switches during normal operation.
+        # Accepted close: the process must not leave a telemetry poll thread behind.
         self._stop_telemetry(blocking=True)
         setter = getattr(self.session, "set_frame_callback", None)
         if callable(setter):
@@ -3216,16 +3523,19 @@ class WsRunnerWindow(QWidget):
         self._frame_timer.stop()
         self._poll_timer.stop()
         self.presenter.clear_queue()
-        if self._running or self._thread is not None:
-            self.stop_run()
-            self.wait_for_idle(5000)
+        self._teardown_session()
+
+    def _teardown_session(self) -> None:
+        """Close the hardware session exactly once, only when no worker thread runs."""
+        if self._session_closed:
+            return
+        self._session_closed = True
         close_session = getattr(self.session, "close", None)
         if callable(close_session):
             try:
                 close_session()
             except Exception:
                 pass
-        super().closeEvent(event)
 
 
 def _iter_nodes(nodes):

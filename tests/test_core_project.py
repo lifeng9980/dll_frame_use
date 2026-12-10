@@ -41,11 +41,12 @@ def test_core_has_no_qt_import() -> None:
         assert "silx" not in text
 
 
-def test_widget_registry_has_12_kinds_and_parent_id_roundtrip(tmp_path: Path) -> None:
+def test_widget_registry_has_17_kinds_and_parent_id_roundtrip(tmp_path: Path) -> None:
     from ir_test_designer.core.widgets import create_default_widget_registry
 
     wreg = create_default_widget_registry()
-    assert len(wreg.list_all()) == 12
+    # 13 基础控件（含 status_led）+ 4 高级控件（plot1d/plot2d/histogram/kpi）。
+    assert len(wreg.list_all()) == 17
     assert wreg.get("group_box").is_container is True
 
     proj = new_default_project("容器往返")
