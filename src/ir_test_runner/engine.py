@@ -20,7 +20,7 @@ import ast
 from pathlib import Path
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 from uuid import uuid4
 
 from ir_test_designer.core.conditions import (
@@ -32,7 +32,14 @@ from ir_test_designer.core.conditions import (
 from ir_test_designer.core.modules import ModuleRegistry, create_default_registry
 from ir_test_designer.core.project import FlowNodeSpec, FlowSpec, ProjectSpec
 from ir_test_designer.core.validation import validate_project
-from ir_test_runner.context import ExecutionTraceItem, NodeHandler, RunContext, default_simulated_handlers
+from ir_test_runner.context import (
+    CriticalFaultError,
+    ExecutionTraceItem,
+    NodeHandler,
+    PauseState,
+    RunContext,
+    default_simulated_handlers,
+)
 from ir_test_runner.snapshot import RunSnapshot, snapshot_from_project
 
 
@@ -221,6 +228,7 @@ class RunnerEngine:
         handlers: dict[str, NodeHandler] | None = None,
         debug_controller: Any | None = None,
         project_dir: Path | str | None = None,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         self.registry = registry or create_default_registry()
         self.handlers = dict(default_simulated_handlers())
@@ -228,12 +236,45 @@ class RunnerEngine:
             self.handlers.update(handlers)
         self.debug_controller = debug_controller
         self.project_dir: Path | None = Path(project_dir).resolve() if project_dir else None
+        #: Injectable monotonic clock (elapsed variables, waits); ``time.monotonic`` default.
+        self.clock: Callable[[], float] = clock or time.monotonic
         self._active_flow_id: str = ""
         self.state = RunnerState.IDLE
-        #: ``time.monotonic()`` at flow start (``$elapsed_s`` source); ``None`` before a run.
+        #: Context of the active/last run (pause/cancel API delegates to it).
+        self._ctx: RunContext | None = None
+        #: Clock value at flow start (``$elapsed_s`` source); ``None`` before a run.
         self._run_start_mono: float | None = None
+        #: Clock of the active run (the caller's ``ctx.clock`` wins over ``engine.clock``).
+        self._run_clock: Callable[[], float] = self.clock
         #: Per-thread ``flow.loop`` nesting depth (``flow.exit_loop`` only breaks its own loop).
         self._local = threading.local()
+
+    # ------------------------------------------------------------------ 暂停/取消 API
+    @property
+    def context(self) -> RunContext | None:
+        """Context of the active/last run (``None`` before the first run)."""
+        return self._ctx
+
+    def request_pause(self, reason: str = "") -> bool:
+        """Ask the active run to pause at the next safe node/iteration boundary."""
+        ctx = self._ctx
+        return bool(ctx is not None and ctx.request_pause(reason))
+
+    def resume(self) -> bool:
+        """Release a pending/active cooperative pause on the active run."""
+        ctx = self._ctx
+        return bool(ctx is not None and ctx.resume())
+
+    def pause_state(self) -> PauseState:
+        """Thread-safe pause snapshot (``requested=False`` when there is no run)."""
+        ctx = self._ctx
+        return ctx.pause_state() if ctx is not None else PauseState()
+
+    def request_cancel(self) -> None:
+        """Cancel the active run; cancellation always wins over a pending pause."""
+        ctx = self._ctx
+        if ctx is not None:
+            ctx.request_cancel()
 
     # ------------------------------------------------------------------ 系统变量
     def _elapsed_s(self) -> float:
@@ -241,7 +282,7 @@ class RunnerEngine:
         start = self._run_start_mono
         if start is None:
             return 0.0
-        return round(max(0.0, time.monotonic() - start), 4)
+        return round(max(0.0, self._run_clock() - start), 4)
 
     def _mark_step_start(self, ctx: RunContext, node: FlowNodeSpec) -> None:
         """Publish ``$step_name`` / ``$elapsed_s`` before a node dispatches."""
@@ -653,6 +694,9 @@ class RunnerEngine:
                 branch_ctx = RunContext(
                     initial_vars=deepcopy(base_vars),
                     run_id=ctx.run_id,
+                    clock=ctx.clock,
+                    control_owner=ctx,
+                    pause_enabled=False,
                 )
                 branch_ctx._lock = ctx._lock
                 branch_ctx._cancel_event = ctx._cancel_event
@@ -752,6 +796,9 @@ class RunnerEngine:
         unabsorbed_failure = False
         first_err = ""
         for node in nodes:
+            # Safe boundary: cooperative pause parks here, never in the middle of a node.
+            # A cancel request releases the pause immediately (cancel wins).
+            ctx.wait_while_paused()
             stopped_at_gate = ctx.is_stopped()
             if stopped_at_gate and self.state == RunnerState.RUNNING:
                 self.state = RunnerState.CANCELLING
@@ -779,6 +826,7 @@ class RunnerEngine:
 
             attempt_id = f"att_{uuid4().hex[:8]}"
             ctx.active_attempt_id = attempt_id
+            ctx.clear_commit_marker()
             t0 = time.perf_counter()
             vars_before = ctx.snapshot_vars()
             self._mark_step_start(ctx, node)
@@ -830,7 +878,7 @@ class RunnerEngine:
                         self._push_loop()
                         try:
                             for item in seq:
-                                if ctx.is_stopped():
+                                if not ctx.wait_while_paused() or ctx.is_stopped():
                                     break
                                 ctx.set_var(var_name, item)
                                 try:
@@ -899,14 +947,24 @@ class RunnerEngine:
                     outputs = self.handlers[node.module_id](ctx, params)
                 elif not cancelled_before_dispatch:
                     raise KeyError(f"未注册执行器: {node.module_id}")
+            except CriticalFaultError as exc:
+                # Safety-critical fault: record it, stop the run, keep ``always`` cleanup.
+                raw_ok = False
+                err_msg = str(exc) or "关键故障"
+                ctx.stop_critical(err_msg)
             except Exception as exc:
                 raw_ok = False
                 err_msg = str(exc)
             finally:
                 ctx.active_attempt_id = ""
 
-            cancelled_during_node = not stopped_at_gate and ctx.is_stopped()
-            if cancelled_during_node and node.module_id != "flow.manual_gate":
+            critical_fault = ctx.is_critical_fault
+            cancelled_during_node = not stopped_at_gate and ctx.is_stopped() and not critical_fault
+            if (
+                cancelled_during_node
+                and node.module_id != "flow.manual_gate"
+                and not ctx.has_committed
+            ):
                 outputs = {}
                 if node.module_id == "script.python" or node.module_id in self.handlers:
                     ctx.replace_vars(vars_before)
@@ -1018,10 +1076,12 @@ class RunnerEngine:
 
         if ctx is None:
             init_vars = {p.name: p.default for p in project.parameters}
-            ctx = RunContext(initial_vars=init_vars)
+            ctx = RunContext(initial_vars=init_vars, clock=self.clock)
+        self._ctx = ctx
 
         # WS-1000 ``ProcessVarFuncCfgWidget`` system built-in variables (live in ``ctx.vars``).
-        self._run_start_mono = time.monotonic()
+        self._run_clock = ctx.clock
+        self._run_start_mono = self._run_clock()
         ctx.update_vars(
             {
                 SYSTEM_VAR_START_TIME: format_start_time(),
@@ -1040,7 +1100,10 @@ class RunnerEngine:
             ctx.update_vars({SYSTEM_VAR_ELAPSED_S: self._elapsed_s()})
         ctx.finalize()
 
-        if ctx.is_stopped():
+        if ctx.is_critical_fault:
+            # A critical fault is a FAILED run even though it also stopped dispatching.
+            self.state = RunnerState.FAILED
+        elif ctx.is_stopped():
             self.state = RunnerState.CANCELLED
         elif unabsorbed_failure:
             self.state = RunnerState.FAILED
@@ -1055,6 +1118,6 @@ class RunnerEngine:
             # ``vars`` stays user data only (backward compatible); ``$`` system variables
             # travel in ``system_vars`` / stay available on ``ctx.vars``.
             vars=ctx.user_vars(),
-            error=first_err,
+            error=ctx.critical_fault or first_err,
             system_vars=ctx.system_vars(),
         )

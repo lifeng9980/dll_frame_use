@@ -9,6 +9,32 @@ from typing import Any, Callable, Mapping
 from uuid import uuid4
 
 
+#: Monotonic clock callable (``time.monotonic`` by default; injectable in tests).
+Clock = Callable[[], float]
+
+
+def _default_clock() -> float:
+    return time.monotonic()
+
+
+class CriticalFaultError(RuntimeError):
+    """关键故障：必须停止派发后续普通节点（``always`` 安全清理仍可执行）。
+
+    Handlers raise this for safety-critical failures (e.g. a failed detector power-off
+    fence) where continuing the flow would be unsafe. The engine records a ``FAILED``
+    trace, marks the run as a critical fault and skips every remaining normal node.
+    """
+
+
+@dataclass(frozen=True)
+class PauseState:
+    """Point-in-time snapshot of cooperative pause (polled by the operator UI)."""
+
+    requested: bool = False
+    active: bool = False
+    reason: str = ""
+
+
 #: Prefix reserved for WS-1000 ``ProcessVarFuncCfgWidget`` system built-in variables.
 SYSTEM_VAR_PREFIX = "$"
 
@@ -54,7 +80,8 @@ class ManualGateController:
     DECISIONS = MANUAL_GATE_DECISIONS
     POLL_INTERVAL_S = 0.02
 
-    def __init__(self) -> None:
+    def __init__(self, clock: Clock | None = None) -> None:
+        self._clock: Clock = clock or _default_clock
         self._lock = threading.Lock()
         self._wake = threading.Event()
         self._active = False
@@ -128,7 +155,7 @@ class ManualGateController:
             self._decision = ""
             self._wake.clear()
         remaining = timeout
-        last_tick = time.monotonic()
+        last_tick = self._clock()
         try:
             while True:
                 with self._lock:
@@ -139,7 +166,7 @@ class ManualGateController:
                     return decision
                 if cancel_event is not None and cancel_event.is_set():
                     return "cancel"
-                now = time.monotonic()
+                now = self._clock()
                 if not paused and timeout > 0.0:
                     remaining = max(0.0, remaining - (now - last_tick))
                 last_tick = now
@@ -176,7 +203,19 @@ class RunContext:
     #: WS-1000 system built-in variables (``$start_time`` / ``$elapsed_s`` / ...).
     SYSTEM_VAR_PREFIX = "$"
 
-    def __init__(self, initial_vars: dict[str, Any] | None = None, *, run_id: str | None = None) -> None:
+    #: Real-time poll interval for cooperative waits (only a safety net: cancel/resume/
+    #: :meth:`wake` release every wait immediately).
+    WAIT_POLL_INTERVAL_S = 0.05
+
+    def __init__(
+        self,
+        initial_vars: dict[str, Any] | None = None,
+        *,
+        run_id: str | None = None,
+        clock: Clock | None = None,
+        control_owner: "RunContext | None" = None,
+        pause_enabled: bool = True,
+    ) -> None:
         self.run_id: str = run_id or f"run_{uuid4().hex[:8]}"
         self.vars: dict[str, Any] = dict(initial_vars or {})
         self.trace: list[ExecutionTraceItem] = []
@@ -185,9 +224,25 @@ class RunContext:
         self.active_attempt_id: str = ""
         self._finalized: bool = False
         self._cancel_event = threading.Event()
+        #: Injectable monotonic clock: every timeout/elapsed calculation goes through it.
+        self._clock: Clock = clock or _default_clock
+        #: Wakes every cooperative wait (cancel, pause, resume, explicit :meth:`wake`).
+        self._control_wake = threading.Event()
+        self._pause_requested = False
+        self._pause_active = False
+        self._pause_reason = ""
+        self._critical_fault = ""
+        #: ``flow.parallel`` branch contexts share the parent's pause/critical state.
+        self._control_owner: RunContext | None = control_owner
+        #: Cooperative pause is serial-only: parallel branch contexts never park (the
+        #: parent acknowledges the pause after the whole parallel node joins).
+        self._pause_enabled = bool(pause_enabled)
+        #: Set by a handler after it durably committed its rows; a cancel then keeps the
+        #: already-committed outputs instead of rolling them back.
+        self._commit_marker = False
         #: Re-entrant: guarded helpers may be called from inside another guarded block.
         self._lock = threading.RLock()
-        self.manual_gate = ManualGateController()
+        self.manual_gate = ManualGateController(self._clock)
 
     # ------------------------------------------------------------------ 线程安全变量
     @property
@@ -250,11 +305,171 @@ class RunContext:
             self.trace.append(ordered)
             return ordered
 
+    # ------------------------------------------------------------------ 时钟/协作等待
+    @property
+    def clock(self) -> Clock:
+        """Injected monotonic clock callable (``time.monotonic`` by default)."""
+        return self._clock
+
+    def now(self) -> float:
+        """Current monotonic time from the injected clock."""
+        return self._clock()
+
+    def wake(self) -> None:
+        """Release any cooperative wait so it re-checks cancel/pause/clock immediately."""
+        self._control_wake.set()
+
+    def wait_ms(self, duration_ms: float, *, pause_interrupt: bool = False) -> bool:
+        """Cooperative wait on the injected clock; ``False`` when the run was cancelled.
+
+        Cancel and :meth:`wake` release the wait instantly, so a long countdown never has
+        to poll the wall clock. With ``pause_interrupt=True`` an idle wait (next sampling
+        slot / warm-up) returns immediately on a pause request so the caller can park at
+        the next safe boundary; the monotonic clock itself is never frozen.
+        """
+        duration = max(0.0, float(duration_ms)) / 1000.0
+        if duration <= 0.0:
+            return not self.is_stopped()
+        deadline = self._clock() + duration
+        while True:
+            if self.is_stopped():
+                return False
+            if pause_interrupt and self.is_pause_requested:
+                return True
+            remaining = deadline - self._clock()
+            if remaining <= 0.0:
+                return True
+            self._control_wake.wait(min(remaining, self.WAIT_POLL_INTERVAL_S))
+            self._control_wake.clear()
+
+    # ------------------------------------------------------------------ 已提交行标记
+    def mark_committed(self) -> None:
+        """Mark that this node durably committed its rows (cancel-safe outputs)."""
+        self._commit_marker = True
+
+    def clear_commit_marker(self) -> None:
+        """Reset the per-node commit marker (engine calls it before each dispatch)."""
+        self._commit_marker = False
+
+    @property
+    def has_committed(self) -> bool:
+        """``True`` when the current node already committed durable rows."""
+        return bool(self._commit_marker)
+
+    # ------------------------------------------------------------------ 协作暂停
+    def request_pause(self, reason: str = "") -> bool:
+        """Request a cooperative pause; honoured at the next safe boundary only."""
+        owner = self._control_owner
+        if owner is not None:
+            return owner.request_pause(reason)
+        with self._lock:
+            if self._finalized or self.is_stopped():
+                return False
+            self._pause_requested = True
+            if reason:
+                self._pause_reason = str(reason)
+        self._control_wake.set()
+        return True
+
+    def resume(self) -> bool:
+        """Release a pending/active pause; returns ``True`` when something was paused."""
+        owner = self._control_owner
+        if owner is not None:
+            return owner.resume()
+        with self._lock:
+            was_paused = self._pause_requested or self._pause_active
+            self._pause_requested = False
+            self._pause_active = False
+            self._pause_reason = ""
+        self._control_wake.set()
+        return was_paused
+
+    @property
+    def is_pause_requested(self) -> bool:
+        owner = self._control_owner
+        if owner is not None:
+            return owner.is_pause_requested
+        with self._lock:
+            return self._pause_requested
+
+    @property
+    def is_paused(self) -> bool:
+        owner = self._control_owner
+        if owner is not None:
+            return owner.is_paused
+        with self._lock:
+            return self._pause_active
+
+    def pause_state(self) -> PauseState:
+        """Thread-safe pause snapshot for the operator UI."""
+        owner = self._control_owner
+        if owner is not None:
+            return owner.pause_state()
+        with self._lock:
+            return PauseState(
+                requested=self._pause_requested,
+                active=self._pause_active,
+                reason=self._pause_reason,
+            )
+
+    def wait_while_paused(self) -> bool:
+        """Block at a **safe boundary** until resumed; ``False`` means cancelled.
+
+        Cancellation always wins: a cancel request releases the pause immediately and
+        returns ``False``. Handlers must call this only between device operations (never
+        in the middle of a write/acquisition) so a pause can never leave hardware in an
+        inconsistent state.
+        """
+        owner = self._control_owner
+        if not self._pause_enabled:
+            # Parallel branch: finish the device operation and let the parent acknowledge
+            # the pause only after the whole parallel node has joined.
+            return not self.is_stopped()
+        if owner is not None:
+            return owner.wait_while_paused()
+        while True:
+            with self._lock:
+                if self.is_stopped():
+                    self._pause_active = False
+                    return False
+                if not self._pause_requested:
+                    self._pause_active = False
+                    return True
+                self._pause_active = True
+                self._control_wake.clear()
+            self._control_wake.wait(self.WAIT_POLL_INTERVAL_S)
+
+    # ------------------------------------------------------------------ 取消/关键故障
     def request_cancel(self) -> None:
+        """Cooperative cancel; always wins over a pending/active pause."""
         self._cancel_event.set()
+        self._control_wake.set()
 
     def is_stopped(self) -> bool:
         return self._cancel_event.is_set()
+
+    def stop_critical(self, reason: str) -> None:
+        """Stop the run for a safety-critical fault (run ends ``FAILED``, not cancelled)."""
+        owner = self._control_owner
+        if owner is not None:
+            owner.stop_critical(reason)
+            return
+        with self._lock:
+            self._critical_fault = str(reason or "关键故障")
+        self.request_cancel()
+
+    @property
+    def critical_fault(self) -> str:
+        """Non-empty reason when a critical fault stopped the run."""
+        owner = self._control_owner
+        if owner is not None:
+            return owner.critical_fault
+        with self._lock:
+            return self._critical_fault
+
+    @property
+    def is_critical_fault(self) -> bool:
+        return bool(self.critical_fault)
 
     @property
     def cancel_event(self) -> threading.Event:
@@ -268,6 +483,10 @@ class RunContext:
     def finalize(self) -> None:
         self._finalized = True
         self.active_attempt_id = ""
+        self._pause_requested = False
+        self._pause_active = False
+        self._pause_reason = ""
+        self._control_wake.set()
 
     def accept_callback(self, run_id: str, attempt_id: str) -> bool:
         """Reject stale/late callbacks from previous runs, cancelled runs, or finalized contexts."""
@@ -309,9 +528,8 @@ def default_simulated_handlers() -> dict[str, NodeHandler]:
 
     def _countdown(ctx: RunContext, params: dict[str, Any]) -> dict[str, Any]:
         ms = max(0, int(params.get("duration_ms", 0)))
-        if ms > 0 and not ctx.is_stopped():
-            time.sleep(min(ms, 50) / 1000.0)
-        return {"waited_ms": ms}
+        cancelled = ms > 0 and not ctx.wait_ms(ms)
+        return {"waited_ms": ms, "cancelled": bool(cancelled)}
 
     return {
         "comm.connect": _comm,

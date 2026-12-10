@@ -1,0 +1,337 @@
+"""Direct-hardware foundation regressions (mocked drivers, no real hardware).
+
+Locks the safety contract of ``DirectHardwareSession``:
+
+* real mode **never** degrades to simulation (stand-alone simulation still works);
+* the legacy frozen bridge never writes V/I for DP100 / UDP6730 switch-only kinds;
+* a failed detector power-off fence is a ``CriticalFaultError`` and the fence counter is
+  always released (断电栅栏不泄漏);
+* ``power_status`` is read-only and never powers a channel on;
+* a stale ``batch_ref`` is never re-collected by ``analysis.noise3d``;
+* ``flow.countdown`` has no 60 s truncation and honours the injectable clock;
+* warning: no test here opens a serial port, VISA resource or the SDK DLL.
+"""
+from __future__ import annotations
+
+import json
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from ir_test_runner import direct_hardware
+from ir_test_runner.context import CriticalFaultError, RunContext
+
+
+def _write_station(root: Path, **extra: Any) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    document: dict[str, Any] = {
+        "station_id": "strict-demo",
+        "sdk_prefix": "missing/IR_station.dll",
+        "power": {"device": "it6332a", "channel": 1, "voltage_v": 5.0},
+        "blackbody": {"kind": "pcn7-lt"},
+        "capture": {"name": "FX3", "backend": "fx3", "prefix": "fx3"},
+        "detector": {"kind": "tc002a"},
+    }
+    document.update(extra)
+    path = root / "station.local.json"
+    path.write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
+    return path
+
+
+def _wait_until(predicate, timeout: float = 2.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.01)
+    raise AssertionError("condition not reached in time")
+
+
+class ManualClock:
+    def __init__(self) -> None:
+        self.value = 0.0
+
+    def __call__(self) -> float:
+        return self.value
+
+
+# --------------------------------------------------------------------------- strict mode
+
+
+def test_explicit_real_station_aborts_instead_of_simulation(tmp_path: Path) -> None:
+    missing = tmp_path / "missing.json"
+    with pytest.raises(RuntimeError, match="真实模式禁止仿真降级"):
+        direct_hardware.DirectHardwareSession(missing, simulation=False)
+
+    broken = tmp_path / "broken.local.json"
+    broken.write_text("{not json", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="真实模式禁止仿真降级"):
+        direct_hardware.DirectHardwareSession(broken)
+
+    invalid = tmp_path / "invalid.local.json"
+    invalid.write_text("{}", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="真实模式禁止仿真降级"):
+        direct_hardware.DirectHardwareSession(invalid)
+
+    # Explicit simulation is still honoured (and keeps the diagnostic).
+    forced = direct_hardware.DirectHardwareSession(broken, simulation=True)
+    assert forced.mode == "simulation" and forced.strict_hardware is False
+    assert "broken.local.json" in forced.load_error
+
+
+def test_real_mode_refuses_power_simulation_fallback_and_keeps_mode(tmp_path: Path) -> None:
+    station = _write_station(tmp_path)
+    session = direct_hardware.DirectHardwareSession(station)
+    assert session.mode == "hardware" and session.strict_hardware is True
+
+    with pytest.raises(RuntimeError, match="真实模式禁止仿真降级"):
+        session.handlers()["power.set_output"](RunContext(), {"enabled": True, "voltage_v": 5.0})
+    # A refused real run must not silently become a simulation session.
+    assert session.mode == "hardware"
+    assert "真实模式禁止仿真降级" in session.load_error
+
+
+def test_real_mode_refuses_capture_and_blackbody_fallbacks(tmp_path: Path) -> None:
+    session = direct_hardware.DirectHardwareSession(_write_station(tmp_path))
+    with pytest.raises(RuntimeError):
+        session.capture_acquire_batch(RunContext(), {"frames": 2, "discard": 0})
+    assert session.mode == "hardware"  # no silent simulation fallback
+    with pytest.raises(RuntimeError):
+        session.capture_open(RunContext(), {})
+    assert session.mode == "hardware"
+    with pytest.raises(RuntimeError, match="真实模式禁止仿真降级"):
+        session.blackbody_wait_stable(RunContext(), {"target_c": 30.0})
+    with pytest.raises(RuntimeError):
+        session.detector_init(RunContext(), {})
+    assert session.mode == "hardware"
+
+
+def test_standalone_simulation_is_still_fully_simulated() -> None:
+    session = direct_hardware.DirectHardwareSession(None)
+    assert session.mode == "simulation" and session.strict_hardware is False
+    ctx = RunContext()
+
+    assert session.handlers()["power.set_output"](ctx, {"enabled": True, "voltage_v": 5.0})[
+        "output_enabled"
+    ] is True
+    batch = session.capture_acquire_batch(ctx, {"frames": 4, "discard": 0})
+    assert batch["shape"] == [4, 48, 64]
+    noise = session.analysis_noise3d(ctx, {"batch_ref": batch["batch_ref"]})
+    assert noise["batch_ref"] == batch["batch_ref"]
+    assert session.dmm_read(ctx, {"mode": "dcv"})["valid"] is True
+    assert session.blackbody_wait_stable(ctx, {"target_c": 33.0})["stable"] is True
+
+
+# ------------------------------------------------------------------ legacy output-only bridge
+
+
+class _FakePowerAbi:
+    def __init__(self) -> None:
+        self.setpoints: list[tuple[int, float, float]] = []
+        self.outputs: list[tuple[int, int]] = []
+
+    def _fill(self, reading: Any) -> None:
+        reading.output_enabled = 1
+        reading.measured_v = 4.98
+        reading.measured_a = 0.42
+
+    def IR_SetPowerChannel(self, _handle, channel, voltage, current, reading, _err, _size):
+        self.setpoints.append((int(channel), float(voltage), float(current)))
+        self._fill(reading._obj)
+        return 0
+
+    def IR_SetPowerOutput(self, _handle, channel, enabled, reading, _err, _size):
+        self.outputs.append((int(channel), int(enabled)))
+        self._fill(reading._obj)
+        return 0
+
+
+def _legacy_bridge(kind: str) -> tuple[Any, _FakePowerAbi]:
+    sdk = object.__new__(direct_hardware._IrStationSdk)
+    sdk.abi = _FakePowerAbi()
+    sdk.station = {"power": {"device": kind, "connection": {}}}
+    sdk._enabled = {}
+    sdk._run_opened = lambda _section, _default, action: action(0x77)  # type: ignore[method-assign]
+    return sdk, sdk.abi
+
+
+@pytest.mark.parametrize("kind", ["udp6730", "external-power"])
+def test_legacy_bridge_never_writes_setpoints_for_output_only_kinds(kind: str) -> None:
+    sdk, abi = _legacy_bridge(kind)
+    result = sdk.power_set_output(1, True, 5.0, 1.0)
+    assert abi.setpoints == []  # DP100/UDP6730-style bridge: switch only
+    assert abi.outputs == [(1, 1)]
+    assert result["output_enabled"] is True
+
+
+def test_legacy_bridge_writes_it6332a_setpoints_and_reads_without_setpoints() -> None:
+    sdk, abi = _legacy_bridge("it6332a")
+    sdk.power_set_output(2, True, 12.0, 2.0)
+    assert abi.setpoints == [(2, 12.0, 2.0)]
+
+    abi.setpoints.clear()
+    sdk.power_read(2)
+    assert abi.setpoints == []  # a read must never re-send V/I
+
+
+# ---------------------------------------------------------------------- power status / fence
+
+
+class _ReadOnlyDriver:
+    device_kind = staticmethod(lambda _cfg: "it6332a")
+
+    def __init__(self) -> None:
+        self.reads: list[tuple[dict, int]] = []
+        self.set_outputs: list[dict] = []
+
+    def read(self, _config: dict, channel: int) -> SimpleNamespace:
+        self.reads.append(({}, channel))
+        return SimpleNamespace(voltage_v=5.01, current_a=0.4, output_enabled=False)
+
+    def set_output(self, _config: dict, _channel: int, **kwargs: Any) -> dict:
+        self.set_outputs.append(dict(kwargs))
+        return {"voltage_v": 5.0, "current_a": 0.4, "output_enabled": bool(kwargs.get("enabled"))}
+
+
+def test_power_status_is_read_only_and_never_powers_on(tmp_path: Path) -> None:
+    session = direct_hardware.DirectHardwareSession(_write_station(tmp_path))
+    driver = _ReadOnlyDriver()
+    session._ensure_power_driver = lambda: driver  # type: ignore[method-assign]
+
+    status = session.power_status({"channel": 1})
+    assert status["source"] == "driver"
+    assert status["output_enabled"] is False and status["enabled"] is False
+    assert status["voltage_v"] == pytest.approx(5.01)
+    assert driver.reads and driver.set_outputs == []  # only a pure read happened
+
+
+def test_power_status_never_touches_the_legacy_bridge(tmp_path: Path) -> None:
+    """Long-test read-only confirmation must not use legacy ``IR_SetPowerOutput``."""
+    session = direct_hardware.DirectHardwareSession(_write_station(tmp_path))
+    session._power_legacy = True
+    calls: list[str] = []
+
+    class _LegacyBridge:
+        def power_read(self, _channel: int) -> dict:
+            calls.append("power_read")
+            return {}
+
+        def power_set_output(self, *_args: Any) -> dict:
+            calls.append("power_set_output")
+            return {}
+
+    session._ensure_power_driver = lambda: _LegacyBridge()  # type: ignore[method-assign]
+    status = session.power_status({"channel": 1})
+    assert status["source"] == "cache"
+    assert calls == []  # no read, no output switch, fake ABI output writes would be 0
+
+
+def test_power_status_simulation_uses_cache_without_writes() -> None:
+    session = direct_hardware.DirectHardwareSession(None)
+    ctx = RunContext()
+    session.power_set_output(ctx, {"enabled": False})
+    status = session.power_status({"channel": 1})
+    assert status["source"] == "cache"
+    assert status["enabled"] is False
+    # No incidental state change: a later status stays off.
+    assert session.power_status({"channel": 1})["enabled"] is False
+
+
+class _FailingPowerDriver:
+    device_kind = staticmethod(lambda _cfg: "it6332a")
+
+    def set_output(self, _config: dict, _channel: int, **_kwargs: Any) -> dict:
+        raise RuntimeError("bridge refused the power-off")
+
+    def read(self, _config: dict, _channel: int) -> Any:  # pragma: no cover - unused
+        raise AssertionError("read must not be reached")
+
+
+class _FenceRaises:
+    def power_off_fence(self) -> Any:
+        raise RuntimeError("serial handle busy")
+
+    def close(self) -> None:
+        pass
+
+
+def test_detector_power_off_failure_is_critical_and_releases_the_fence(tmp_path: Path) -> None:
+    session = direct_hardware.DirectHardwareSession(_write_station(tmp_path))
+    session._ensure_power_driver = lambda: _FailingPowerDriver()  # type: ignore[method-assign]
+    with pytest.raises(CriticalFaultError, match="探测器断电失败"):
+        session.power_set_output(RunContext(), {"enabled": False, "role": "detector"})
+    assert session._detector_power_off_fences == 0
+    assert session._detector_active_ops == 0
+
+
+def test_detector_power_off_fence_setup_failure_is_critical_and_released(tmp_path: Path) -> None:
+    session = direct_hardware.DirectHardwareSession(_write_station(tmp_path))
+    session._detector_driver = _FenceRaises()
+    session._ensure_power_driver = lambda: _FailingPowerDriver()  # type: ignore[method-assign]
+    with pytest.raises(CriticalFaultError, match="探测器断电失败"):
+        session.power_set_output(RunContext(), {"enabled": False, "role": "detector"})
+    assert session._detector_power_off_fences == 0
+
+
+# --------------------------------------------------------------------------- stale batch ref
+
+
+def test_stale_batch_reference_is_never_recollected() -> None:
+    session = direct_hardware.DirectHardwareSession(None)
+    ctx = RunContext()
+    batch = session.capture_acquire_batch(ctx, {"frames": 4, "discard": 0})
+    assert len(session._batches) == 1
+
+    with pytest.raises(RuntimeError, match="旧批引用不重采"):
+        session.analysis_noise3d(ctx, {"batch_ref": "batch_stale0000"})
+    assert len(session._batches) == 1  # no fresh acquisition replaced the old reference
+
+    fresh = direct_hardware.DirectHardwareSession(None)
+    with pytest.raises(RuntimeError, match="尚未采集 RAW 批次"):
+        fresh.analysis_noise3d(RunContext(), {})
+    assert fresh._batches == {}
+    assert batch["batch_ref"] in session._batches
+
+
+# ------------------------------------------------------------------------ long countdown
+
+
+def test_flow_countdown_has_no_60s_truncation_and_uses_the_injected_clock() -> None:
+    session = direct_hardware.DirectHardwareSession(None)
+    clock = ManualClock()
+    ctx = RunContext(clock=clock)
+    duration_ms = 5 * 3600 * 1000  # 5 h: the old implementation silently capped at 60 s
+    result: dict = {}
+
+    def _run() -> None:
+        result.update(session.flow_countdown(ctx, {"duration_ms": duration_ms}))
+
+    worker = threading.Thread(target=_run)
+    worker.start()
+    time.sleep(0.05)
+    assert result == {}  # still waiting: the full duration is honoured
+
+    clock.value = duration_ms / 1000.0
+    ctx.wake()
+    worker.join(2)
+    assert result["waited_ms"] == duration_ms
+    assert result["elapsed_ms"] == duration_ms
+    assert result["cancelled"] is False
+
+
+def test_flow_countdown_wakes_on_cancel() -> None:
+    session = direct_hardware.DirectHardwareSession(None)
+    ctx = RunContext()
+    result: dict = {}
+    worker = threading.Thread(
+        target=lambda: result.update(session.flow_countdown(ctx, {"duration_ms": 600000}))
+    )
+    worker.start()
+    time.sleep(0.05)
+    ctx.request_cancel()
+    worker.join(2)
+    assert result["cancelled"] is True

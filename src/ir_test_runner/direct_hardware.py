@@ -3,9 +3,12 @@
 This module is deliberately free of pre-flight gates: a flow runs as soon as it is
 dispatched. Hardware is used when a local Workbench station profile is present and the
 device drivers from :mod:`ir_test_runner.hardware_drivers` (power / detector / FX3 live
-capture / VISA DMM) or the frozen ``IR_station.dll`` blackbody bridge can be loaded;
-otherwise the session degrades to a deterministic simulation without refusing to
-execute. Station paths are always resolved relative to the station profile folder.
+capture / VISA DMM) or the frozen ``IR_station.dll`` blackbody bridge can be loaded.
+**Real mode never degrades to simulation**: a station-backed, non-simulation session
+raises an explicit Chinese diagnostic when a required driver/binary is unavailable.
+Only a stand-alone simulation session (``DirectHardwareSession(None)`` or
+``simulation=True``) executes simulated nodes. Station paths are always resolved
+relative to the station profile folder.
 """
 from __future__ import annotations
 
@@ -20,7 +23,7 @@ from pathlib import Path
 import sys
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 from uuid import uuid4
 
 from ir_test_designer.core.modules import (
@@ -30,7 +33,7 @@ from ir_test_designer.core.modules import (
     ParamDef,
     create_default_registry,
 )
-from ir_test_runner.context import NodeHandler, RunContext
+from ir_test_runner.context import CriticalFaultError, NodeHandler, RunContext
 
 try:  # numpy is a declared dependency; stay importable without it.
     import numpy as np
@@ -1133,15 +1136,26 @@ class _IrStationSdk:
         return result
 
     # -- operations --------------------------------------------------------
-    def power_set_output(
-        self, channel: int, enabled: bool, voltage: float, current_limit: float
-    ) -> dict[str, Any]:
+    def _power_action(
+        self,
+        channel: int,
+        enabled: bool,
+        setpoint: tuple[float, float] | None,
+        kind: str,
+    ):
+        """One readback-producing output action.
+
+        ``setpoint`` is only written for kinds that actually accept V/I; DP100 /
+        UDP6730 (``_OUTPUT_ONLY_POWER_KINDS``) are switch-only bridges, so the legacy
+        frozen bridge must never send ``IR_SetPowerChannel`` for them.
+        """
+
         def action(handle: int) -> dict[str, Any]:
-            if enabled:
+            if enabled and setpoint is not None and kind not in _OUTPUT_ONLY_POWER_KINDS:
                 configured = _IRPowerReading()
                 err = ctypes.create_string_buffer(_ERROR_BYTES)
                 status = self.abi.IR_SetPowerChannel(
-                    handle, channel, voltage, current_limit, ctypes.byref(configured), err, len(err)
+                    handle, channel, setpoint[0], setpoint[1], ctypes.byref(configured), err, len(err)
                 )
                 self._check("IR_SetPowerChannel", status, err)
             reading = _IRPowerReading()
@@ -1159,13 +1173,31 @@ class _IrStationSdk:
                 "channel": channel,
             }
 
-        result = self._run_opened("power", "it6332a", action)
+        return action
+
+    def power_set_output(
+        self, channel: int, enabled: bool, voltage: float, current_limit: float
+    ) -> dict[str, Any]:
+        kind, _connection = self._kind_and_connection("power", "it6332a")
+        setpoint = (voltage, current_limit) if enabled else None
+        result = self._run_opened(
+            "power", "it6332a", self._power_action(channel, bool(enabled), setpoint, kind)
+        )
         self._enabled[("power", channel)] = int(enabled)
         return result
 
     def power_read(self, channel: int) -> dict[str, Any]:
+        """Read one channel's readback **without writing a setpoint**.
+
+        The frozen bridge has no stand-alone read function: it toggles the output with the
+        current state and returns a readback. That switch call is intentional, but a read
+        must never re-send V/I (a zero setpoint would silently clamp a live channel).
+        """
+        kind, _connection = self._kind_and_connection("power", "it6332a")
         enabled = self._enabled.get(("power", channel), 0)
-        return self.power_set_output(channel, bool(enabled), 0.0, 0.0)
+        return self._run_opened(
+            "power", "it6332a", self._power_action(channel, bool(enabled), None, kind)
+        )
 
     def blackbody_wait_stable(
         self, target_c: float, tolerance_c: float, window_ms: int, timeout_ms: int
@@ -1249,8 +1281,16 @@ class DirectHardwareSession:
         *,
         simulation: bool | None = None,
         sdk_dll: Path | str | None = None,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         self.requested_simulation = simulation is True
+        #: Explicit station path + not simulation => real intent (decoupled from ``mode``).
+        #: A broken/invalid station profile aborts instead of becoming a simulation run.
+        self._real_intent = station_path is not None and not self.requested_simulation
+        #: Injectable monotonic clock: ``"virtual"`` when a clock callable was supplied,
+        #: otherwise ``"wall"`` (``time.monotonic``). Long tests can inject a virtual clock.
+        self._clock: Callable[[], float] = clock or time.monotonic
+        self._clock_injected = clock is not None
         self.station_path: Path | None = None
         self.station: dict[str, Any] = {}
         self.load_error = ""
@@ -1308,11 +1348,48 @@ class DirectHardwareSession:
         self._sync_pixel_inversion_vars()
 
     # -- station lifecycle -------------------------------------------------
+    @property
+    def clock_source(self) -> str:
+        """``"virtual"`` when a clock callable was injected, else ``"wall"``."""
+        return "virtual" if self._clock_injected else "wall"
+
+    def monotonic(self) -> float:
+        """Current monotonic time from the session clock."""
+        return self._clock()
+
+    def now(self) -> float:
+        """Alias of :meth:`monotonic` (duck-typed clock contract for drift nodes)."""
+        return self._clock()
+
+    @property
+    def strict_hardware(self) -> bool:
+        """``True`` when the caller asked for real hardware (simulation is forbidden).
+
+        This is decoupled from the mutable ``mode``: an explicit station path with
+        ``simulation=False`` keeps real intent even before the station document is read,
+        so a broken profile can never be mistaken for a working simulation.
+        """
+        return bool(self._real_intent)
+
+    def _require_real_hardware(self, component: str) -> None:
+        """Raise in a real run instead of silently simulating a missing component."""
+        if not self.strict_hardware:
+            return
+        detail = self.load_error or f"{component}驱动不可用"
+        raise RuntimeError(f"真实模式禁止仿真降级：{component}不可用（{detail}）")
+
     def _load_station(self, path: Path) -> None:
         try:
             document = load_station_document(path)
-        except Exception as exc:  # invalid JSON / missing keys -> simulate with diagnostic
+        except Exception as exc:
             self.load_error = str(exc)
+            if self._real_intent:
+                # An explicit station path is a real-hardware intent: a broken/invalid
+                # profile must abort loudly instead of becoming a simulation session.
+                self.mode = "hardware"
+                raise RuntimeError(
+                    f"真实模式禁止仿真降级：工位配置无效 {path}: {exc}"
+                ) from exc
             self.mode = "simulation"
             return
         self.station = document
@@ -1324,7 +1401,7 @@ class DirectHardwareSession:
         self.mode = "hardware"
 
     def _ensure_sdk(self) -> _IrStationSdk | None:
-        """Lazily load the frozen SDK DLL; return ``None`` after a clean simulation fallback."""
+        """Lazily load the frozen SDK DLL; real mode raises later instead of simulating."""
         if self._sdk is not None:
             return self._sdk
         if self._sdk_checked:
@@ -1332,12 +1409,18 @@ class DirectHardwareSession:
         self._sdk_checked = True
         dll = self._hardware_dll()
         if dll is None:
+            if self.strict_hardware:
+                self.load_error = f"真实模式禁止仿真降级：未找到 {SDK_DLL_NAME}"
+                return None
             self.load_error = f"未找到 {SDK_DLL_NAME}，已回退仿真模式"
             self.mode = "simulation"
             return None
         try:
             self._sdk = _IrStationSdk(dll, self.station)
         except Exception as exc:
+            if self.strict_hardware:
+                self.load_error = f"真实模式禁止仿真降级：载入 {dll.name} 失败: {exc}"
+                return None
             self.load_error = f"载入 {dll.name} 失败: {exc}，已回退仿真模式"
             self.mode = "simulation"
             return None
@@ -2013,21 +2096,21 @@ class DirectHardwareSession:
             limit = state["current_limit_a"] if limit_raw is None else _as_float(limit_raw, state["current_limit_a"])
         fenced_detector_off = not enabled and self._is_detector_power_role(params)
         fence_cm: Any = nullcontext()
-        if fenced_detector_off:
-            # Q2 Option A: atomically block new detector serial ops AND drain any already-
-            # admitted op (including lazy first driver creation / detector.init) to 0
-            # BEFORE reading _detector_driver, closing handles, and cutting power.
-            with self._detector_fence_cond:
-                self._detector_power_off_fences += 1
-                while self._detector_active_ops > 0:
-                    self._detector_fence_cond.wait()
-                det_driver = self._detector_driver
-            fence_factory = getattr(det_driver, "power_off_fence", None) if det_driver is not None else None
-            if callable(fence_factory):
-                fence_cm = fence_factory()
-            else:
-                self._release_detector_session()
         try:
+            if fenced_detector_off:
+                # Q2 Option A: atomically block new detector serial ops AND drain any already-
+                # admitted op (including lazy first driver creation / detector.init) to 0
+                # BEFORE reading _detector_driver, closing handles, and cutting power.
+                with self._detector_fence_cond:
+                    self._detector_power_off_fences += 1
+                    while self._detector_active_ops > 0:
+                        self._detector_fence_cond.wait()
+                    det_driver = self._detector_driver
+                fence_factory = getattr(det_driver, "power_off_fence", None) if det_driver is not None else None
+                if callable(fence_factory):
+                    fence_cm = fence_factory()
+                else:
+                    self._release_detector_session()
             with fence_cm:
                 driver = self._ensure_power_driver() if self.mode == "hardware" else None
                 if driver is not None and not self._power_legacy:
@@ -2053,10 +2136,14 @@ class DirectHardwareSession:
                     )
                 elif driver is not None:
                     try:
+                        # Legacy frozen bridge: it decides the device kind itself and never
+                        # writes V/I for DP100/UDP6730 (switch-only bridges).
                         outputs = driver.power_set_output(channel, enabled, voltage, limit)
                     except Exception as exc:
                         raise RuntimeError(f"电源输出控制失败 (通道 {channel}): {exc}") from exc
                 else:
+                    # A station-backed real run must never fake a power transition.
+                    self._require_real_hardware("电源")
                     measured_a = min(limit, self._load_current(params)) if enabled else 0.0
                     outputs = {
                         "output_enabled": enabled,
@@ -2066,10 +2153,17 @@ class DirectHardwareSession:
                         "current_limit_a": limit,
                         "channel": channel,
                     }
-        except RuntimeError:
+        except CriticalFaultError:
+            raise
+        except RuntimeError as exc:
+            if fenced_detector_off:
+                # Safety-critical: the detector supply could not be cut.
+                raise CriticalFaultError(f"探测器断电失败，已中止后续流程: {exc}") from exc
             raise
         except Exception as exc:
-            raise RuntimeError(f"关闭探测器串口句柄失败，已中止断电: {exc}") from exc
+            if fenced_detector_off:
+                raise CriticalFaultError(f"探测器断电失败，已中止后续流程: {exc}") from exc
+            raise RuntimeError(f"电源输出控制失败 (通道 {channel}): {exc}") from exc
         finally:
             if fenced_detector_off:
                 with self._detector_fence_cond:
@@ -2128,6 +2222,8 @@ class DirectHardwareSession:
                 return driver.power_read(channel)
             except Exception as exc:
                 raise RuntimeError(f"电源读数失败 (通道 {channel}): {exc}") from exc
+        # Real mode: no simulated readback after a missing driver.
+        self._require_real_hardware("电源")
         with self._lock:
             state = self._power_state(channel, params)
             enabled = bool(state.get("enabled"))
@@ -2143,6 +2239,60 @@ class DirectHardwareSession:
                 "channel": channel,
             }
 
+    def power_status(self, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Read-only power confirmation for long tests; **never** powers anything on.
+
+        Uses ``PowerDriver.read`` (a pure readback) when available. The legacy frozen
+        bridge has no stand-alone read call, so it is never touched here: its cached
+        state is reported with ``source="cache"`` instead of issuing an output switch.
+        Returns ``{output_enabled, enabled, voltage_v, current_a, setpoint_v,
+        current_limit_a, channel, source}``.
+        """
+        params = dict(params or {})
+        channel = self._channel(params)
+        driver = self._ensure_power_driver() if self.mode == "hardware" else None
+        if driver is not None and not self._power_legacy:
+            config = self._power_device_cfg(params, channel)
+            try:
+                with self._power_io_lock:
+                    result = driver.read(config, channel)
+            except Exception as exc:
+                raise RuntimeError(f"电源只读确认失败 (通道 {channel}): {exc}") from exc
+            with self._lock:
+                state = self._power_state(channel, params)
+            outputs = _power_outputs(
+                result,
+                enabled=bool(state.get("enabled")),
+                voltage=state["setpoint_v"],
+                limit=state["current_limit_a"],
+                channel=channel,
+                fallback_current=state["current_a"],
+            )
+            with self._lock:
+                state.update(
+                    {"voltage_v": outputs["voltage_v"], "current_a": outputs["current_a"]}
+                )
+            return {
+                **outputs,
+                "output_enabled": bool(outputs.get("output_enabled", state.get("enabled"))),
+                "enabled": bool(outputs.get("output_enabled", state.get("enabled"))),
+                "source": "driver",
+            }
+        # No read-only path exists on the legacy bridge: report the cached state instead of
+        # issuing ``IR_SetPowerOutput`` (and never power the channel on).
+        with self._lock:
+            state = self._power_state(channel, params)
+            enabled = bool(state.get("enabled"))
+            return {
+                "output_enabled": enabled,
+                "enabled": enabled,
+                "voltage_v": state["voltage_v"] if enabled else 0.0,
+                "current_a": state["current_a"] if enabled else 0.0,
+                "setpoint_v": state["setpoint_v"],
+                "current_limit_a": state["current_limit_a"],
+                "channel": channel,
+                "source": "cache",
+            }
     # -- blackbody / dmm ---------------------------------------------------
     def blackbody_wait_stable(self, ctx: RunContext, params: dict[str, Any]) -> dict[str, Any]:
         """Set the blackbody target temperature and wait for a stable window."""
@@ -2158,6 +2308,7 @@ class DirectHardwareSession:
             except Exception as exc:
                 raise RuntimeError(f"黑体控温失败 (目标 {target:g}℃): {exc}") from exc
         else:
+            self._require_real_hardware("黑体")
             outputs = {
                 "actual_c": target,
                 "setpoint_c": target,
@@ -2318,13 +2469,17 @@ class DirectHardwareSession:
                     outputs["mode"] = self.mode
                 else:
                     sdk = self._ensure_sdk()
-                    if sdk is not None and section:
-                        kind = str(section.get("sdk_kind") or section.get("kind") or "").strip().lower()
-                        if kind in _SDK_DEVICE_KINDS:
-                            try:
-                                sdk.ping("detector", kind)
-                            except Exception as exc:
-                                raise RuntimeError(f"探测器初始化失败: {exc}") from exc
+                    kind = str(
+                        section.get("sdk_kind") or section.get("kind") or ""
+                    ).strip().lower()
+                    if sdk is not None and section and kind in _SDK_DEVICE_KINDS:
+                        try:
+                            sdk.ping("detector", kind)
+                        except Exception as exc:
+                            raise RuntimeError(f"探测器初始化失败: {exc}") from exc
+                    else:
+                        # Real mode: never report `ack_ok=True` without a real init path.
+                        self._require_real_hardware("探测器")
         return outputs
 
     # -- detector CC protocol (0x52) ---------------------------------------
@@ -2734,6 +2889,8 @@ class DirectHardwareSession:
         if self.mode == "hardware":
             capture = self._ensure_fx3(params)
             if capture is None:
+                # Station-backed real run: no synthetic "opened" camera.
+                self._require_real_hardware("采集")
                 prefix = str(section.get("prefix") or section.get("backend") or "").strip().lower()
                 if prefix not in ("fx3", "ir_station.acquisition", "acquisition", "simulation"):
                     raise RuntimeError("采集设备未接入：工位 capture 配置缺少受支持的采集接口")
@@ -2857,6 +3014,9 @@ class DirectHardwareSession:
         capture = None
         if self.mode == "hardware":
             capture = self._ensure_fx3(params)
+            if capture is None:
+                # Real mode: never fabricate a RAW batch in place of a dead camera.
+                self._require_real_hardware("采集")
         if capture is not None:
             timeout_ms = int(
                 _as_float(params.get("timeout_ms", section.get("timeout_ms")), 10000)
@@ -3011,19 +3171,25 @@ class DirectHardwareSession:
         return outputs
 
     def analysis_noise3d(self, ctx: RunContext, params: dict[str, Any]) -> dict[str, Any]:
-        """Compute mean and 3D noise over the latest RAW batch with NumPy."""
+        """Compute mean and 3D noise over an **already acquired** RAW batch.
+
+        An explicit ``batch_ref`` that is no longer cached is rejected instead of silently
+        triggering a fresh acquisition: a stale reference must never be re-collected under
+        the old name (the operator would compare two different measurements). Empty
+        ``batch_ref`` falls back to the latest batch only.
+        """
         ref = str(params.get("batch_ref") or "")
+        explicit_ref = bool(ref)
         with self._lock:
             if not ref:
                 ref = self._last_batch_ref
-            batch = self._batches.get(ref)
+            batch = self._batches.get(ref) if ref else None
         if batch is None:
-            acquired = self.capture_acquire_batch(ctx, {"frames": 8, "discard": 0})
-            ref = str(acquired["batch_ref"])
-            with self._lock:
-                batch = self._batches.get(ref)
-        if batch is None:  # pragma: no cover - defensive
-            raise RuntimeError("尚未采集 RAW 批次，无法计算 Noise3D")
+            if explicit_ref:
+                raise RuntimeError(
+                    f"RAW 批次引用 {ref} 已失效，禁止重新采集替代（旧批引用不重采）"
+                )
+            raise RuntimeError("尚未采集 RAW 批次，无法计算 Noise3D（旧批引用不重采）")
         frames_data = _batch_frames(batch)
         if np is not None:
             array = np.asarray(frames_data, dtype="float64")
@@ -3054,15 +3220,26 @@ class DirectHardwareSession:
 
     # -- misc --------------------------------------------------------------
     def flow_countdown(self, ctx: RunContext, params: dict[str, Any]) -> dict[str, Any]:
-        """Wait while honouring cooperative cancellation."""
+        """Wait for the full configured duration while honouring cancellation.
+
+        The historical 60 s cap is gone: a long test may legitimately count down for hours.
+        Cancellation (and :meth:`RunContext.wake`) releases the wait immediately.
+        """
         duration_ms = max(0, int(_as_float(params.get("duration_ms"), 0)))
-        deadline = time.monotonic() + min(duration_ms, 60000) / 1000.0
-        while not ctx.is_stopped():
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            time.sleep(min(0.02, remaining))
-        return {"waited_ms": duration_ms, "cancelled": ctx.is_stopped()}
+        started = ctx.now()
+        cancelled = False
+        if duration_ms > 0:
+            cancelled = not ctx.wait_ms(duration_ms, pause_interrupt=True)
+        elapsed_ms = max(0, int(round((ctx.now() - started) * 1000.0)))
+        interrupted_by_pause = bool(
+            not cancelled and duration_ms > 0 and elapsed_ms < duration_ms and ctx.is_pause_requested
+        )
+        return {
+            "waited_ms": duration_ms,
+            "elapsed_ms": elapsed_ms,
+            "cancelled": bool(cancelled),
+            "interrupted_by_pause": interrupted_by_pause,
+        }
 
     # -- handler plumbing --------------------------------------------------
     def _publish(self, ctx: RunContext, module_id: str, params: dict[str, Any], outputs: dict[str, Any]) -> None:

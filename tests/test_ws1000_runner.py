@@ -396,7 +396,7 @@ def test_station_discovery_walks_up_three_parents_only(tmp_path: Path, monkeypat
     assert discover_local_station() is None
 
 
-def test_invalid_or_missing_sdk_station_falls_back_to_simulation_with_chinese_diagnostic(
+def test_missing_sdk_station_refuses_simulation_fallback_with_chinese_diagnostic(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.chdir(tmp_path)
@@ -415,14 +415,19 @@ def test_invalid_or_missing_sdk_station_falls_back_to_simulation_with_chinese_di
     session = DirectHardwareSession(station)
     assert session.mode == "hardware"
 
-    outputs = session.handlers()["power.set_output"](RunContext(), {"enabled": True, "voltage_v": 5.0})
-    assert outputs["output_enabled"] is True  # ran in simulation instead of refusing
-    assert session.mode == "simulation"
-    assert "IR_station.dll" in session.load_error
+    # Real mode must refuse instead of silently simulating a missing driver.
+    with pytest.raises(RuntimeError, match="真实模式禁止仿真降级"):
+        session.handlers()["power.set_output"](RunContext(), {"enabled": True, "voltage_v": 5.0})
+    assert session.mode == "hardware"
+    assert "真实模式禁止仿真降级" in session.load_error
 
+    # An invalid station document is not a real run: an explicit station path aborts,
+    # while an explicit simulation request keeps the diagnostic simulation path.
     bad = tmp_path / "broken.local.json"
     bad.write_text("{not json", encoding="utf-8")
-    fallback = DirectHardwareSession(bad)
+    with pytest.raises(RuntimeError, match="真实模式禁止仿真降级"):
+        DirectHardwareSession(bad)
+    fallback = DirectHardwareSession(bad, simulation=True)
     assert fallback.is_simulation
     assert "broken.local.json" in fallback.load_error
 
