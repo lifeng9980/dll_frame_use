@@ -138,6 +138,15 @@ _FPA_METADATA_DEFS: tuple[tuple[WidgetPropDef, frozenset[str]], ...] = (
     ),
 )
 
+#: Opt-in XY / PTC curve fields for ``plot1d``: when both are set, the widget draws the
+#: ``list[dict]`` payload 1:1 (real X vs. real Y) instead of a scalar history.
+_PLOT1D_XY_DEFS: tuple[tuple[WidgetPropDef, frozenset[str]], ...] = (
+    (WidgetPropDef("x_field", "X 字段", FPA_METADATA_GROUP, "str", ""), frozenset({"plot1d"})),
+    (WidgetPropDef("y_field", "Y 字段", FPA_METADATA_GROUP, "str", ""), frozenset({"plot1d"})),
+    (WidgetPropDef("x_label", "X 轴标签", FPA_METADATA_GROUP, "str", ""), frozenset({"plot1d"})),
+    (WidgetPropDef("y_label", "Y 轴标签", FPA_METADATA_GROUP, "str", ""), frozenset({"plot1d"})),
+)
+
 #: WS-1000 ``LinkageEditorDlg`` rules exposed on boolean/selection widgets. The keys are
 #: dotted so they land under ``props.linkage`` while the inspector keeps one flat row each.
 _LINKAGE_DEFS: tuple[tuple[WidgetPropDef, frozenset[str]], ...] = (
@@ -284,6 +293,8 @@ class PropertyTreeView(QTreeWidget):
         kinds = {t.kind for t in self._targets}
         extra.extend(pdef for pdef, owners in _FPA_METADATA_DEFS if kinds <= owners)
         extra.extend(pdef for pdef, owners in _LINKAGE_DEFS if kinds <= owners)
+        # Appended last on purpose: the pre-existing property order stays untouched.
+        extra.extend(pdef for pdef, owners in _PLOT1D_XY_DEFS if kinds <= owners)
         return base + extra
 
     def _make_group(self, name: str) -> QTreeWidgetItem:

@@ -397,7 +397,13 @@ class LiveCurveCanvas(QWidget):
         replace: bool = True,
         **_kwargs: Any,
     ) -> None:
-        """Add or replace one 1D trace (``silx.gui.plot.Plot1D.addCurve`` compatible)."""
+        """Add or replace one 1D trace (``silx.gui.plot.Plot1D.addCurve`` compatible).
+
+        ``x`` may be *any* real sequence, not just ``0..n-1`` samples: GPOL sweeps and
+        non-monotonic PTC curves (``mean_dn`` vs ``rms²``) are drawn strictly 1:1 in the
+        given order (never re-sorted), both axes auto-range over the real X data, and the
+        crosshair readout keeps reporting the true ``(X, Y)`` pair under the cursor.
+        """
         xs, ys = _as_xy(x, y)
         if xs is None:
             return
@@ -1060,6 +1066,17 @@ class LiveCurveCanvas(QWidget):
     def latest_value_text(self) -> str:
         """Public readout of the newest sample (used by tests / tooling)."""
         return self._readout_text()
+
+    def x_data_range(self) -> tuple[float, float] | None:
+        """Real X span of the current traces (``None`` when there is no data).
+
+        XY / PTC canvases use this to prove the drawn X axis came from the measured values
+        rather than from the sample index.
+        """
+        bounds = self._data_bounds()
+        if bounds is None:
+            return None
+        return float(bounds[0]), float(bounds[1])
 
     def hover_readout(self) -> tuple[float, float] | None:
         return self._hover_data

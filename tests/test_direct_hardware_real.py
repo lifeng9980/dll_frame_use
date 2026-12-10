@@ -380,7 +380,8 @@ def test_workbench_station_dispatches_every_real_driver(tmp_path: Path, hardware
     batch = handlers["capture.acquire_batch"](ctx, {"frames": 4, "discard": 1})
     acquire_call = hardware.recorder.of("fx3", "acquire_batch")[0]
     assert acquire_call["args"] == (4, 1, 10000)
-    expected = _fake_frames(4)
+    expected = np.subtract(np.uint16(65535), _fake_frames(4), dtype=np.uint16)
+    assert batch["pixel_inverted"] is True
     assert batch["shape"] == [4, 8, 8]
     assert batch["dtype"] == "uint16"
     assert batch["mean_dn"] == pytest.approx(float(expected.astype("float64").mean()))

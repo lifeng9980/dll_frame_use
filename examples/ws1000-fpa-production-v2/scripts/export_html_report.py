@@ -12,27 +12,44 @@
 
     def run(ctx, inputs, params) -> dict
 
+报告内容（全部离线内嵌，零外链、零 ``<script>``）：
+
+* KPI 表 + 明细表；
+* **GPOL3 / Cmax / PTC（``RMS² vs Mean``）三张纯内嵌 SVG 曲线**，含选点标注；
+* 均值图与 RMS 噪声图的 **8-bit 灰度 PNG**（``data:image/png;base64,…``）：纯 ``zlib`` +
+  ``struct`` 手写编码器，2%–98% 自动拉伸，宽度 > 320 px 时 2× 下采样保持单文件轻巧；
+* 抬头与 JSONC 都记录 ``pixel_inverted``（像素反相标记），便于复盘采集口径。
+
 参数（``params``）：
-    output_dir   输出目录（默认 ``output``），**必须严格位于 ``base_dir`` 内**（拒绝 ``..`` 逃逸）
-    base_dir     输出根目录；缺省取 ``inputs["base_dir"]``，再缺省取脚本所在工程目录
-                 （``<project>/scripts/<script>.py`` 的 ``parent.parent``），
-                 仅当 ``__file__`` 不是真实文件时才回落当前工作目录
-    prefix       文件名前缀（默认 ``fpa``）
-    title        报告标题（默认 ``WS-1000 FPA 产测报告``）
+    output_dir       输出根目录（默认 ``output``），**必须严格位于 ``base_dir`` 内**（拒绝 ``..`` 逃逸）
+    base_dir         输出根目录的上层；缺省取 ``inputs["base_dir"]``，再缺省取工程目录
+                     （``<project>/scripts/<script>.py`` 的 ``parent.parent``），
+                     仅当 ``__file__`` 不是真实文件时才回落当前工作目录
+    prefix           文件名前缀（默认 ``fpa``）
+    title            报告标题（默认 ``WS-1000 FPA 产测报告``）
+    timestamp_subdir 默认 ``True``：写 ``<output_dir>/run_YYYYMMDD_HHMMSS/``（同秒冲突加 ``_01``），
+                     永不覆盖历史实验；``False`` 时直接写 ``<output_dir>/``
+    run_output_dir   复用同一次实验目录（缺省读 ``inputs`` 同名变量，所以先导 TIFF 后导 HTML
+                     时两个产物会落在**同一个**时间戳目录里）
+    embed_images     默认 ``True``：把 ``mean_image`` / ``rms_image`` 以 base64 PNG 内嵌
 
 返回：
-    ``html_report_path``、``info_json_path``、``report_ok``
+    ``html_report_path``、``info_json_path``、``report_ok``、``run_output_dir``
+    （另附 ``embedded_images`` 计数，便于验收“真的嵌了图”）
 """
 from __future__ import annotations
 
+import base64
 from datetime import datetime
 import html
 import json
 import math
 import os
 from pathlib import Path
+import struct
 from typing import Any, Mapping, Sequence
 from uuid import uuid4
+import zlib
 
 #: SVG 画布尺寸（与报告正文同宽，离线渲染不依赖任何外部样式）。
 SVG_WIDTH = 720
@@ -114,6 +131,73 @@ def _output_dir(params: Mapping[str, Any], base_dir: Path) -> Path:
     if target != base_dir and not target.is_relative_to(base_dir):
         raise ValueError(f"输出目录必须位于工程输出根目录内: {target}（根目录 {base_dir}）")
     return target
+
+
+def _flag(value: Any, default: bool) -> bool:
+    """Tolerant boolean so a JSON ``"false"`` / ``"0"`` never flips a default on."""
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "on", "是", "真"):
+        return True
+    if text in ("", "0", "false", "no", "off", "否", "假"):
+        return False
+    return default
+
+
+def _confine(raw: str, base_dir: Path, *, what: str) -> Path:
+    """Resolve one caller-supplied directory and prove it stays inside ``base_dir``."""
+    if ".." in Path(raw).parts:
+        raise ValueError(f"{what} 禁止包含 .. 路径逃逸: {raw!r}")
+    candidate = Path(raw).expanduser()
+    target = candidate.resolve() if candidate.is_absolute() else (base_dir / candidate).resolve()
+    if target != base_dir and not target.is_relative_to(base_dir):
+        raise ValueError(f"{what} 必须位于工程输出根目录内: {target}（根目录 {base_dir}）")
+    return target
+
+
+def _unique_run_dir(base_output: Path) -> Path:
+    """Create ``<base_output>/run_YYYYMMDD_HHMMSS``; 同秒冲突加 ``_01``/``_02`` 后缀。"""
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    base_output.mkdir(parents=True, exist_ok=True)
+    names = [f"run_{stamp}"] + [f"run_{stamp}_{index:02d}" for index in range(1, 100)]
+    for name in names:
+        candidate = base_output / name
+        try:
+            candidate.mkdir(exist_ok=False)
+            return candidate
+        except FileExistsError:
+            continue
+    fallback = base_output / f"run_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}"
+    fallback.mkdir(exist_ok=False)
+    return fallback
+
+
+def _run_output_dir(
+    params: Mapping[str, Any],
+    inputs: Mapping[str, Any],
+    base_dir: Path,
+    base_output: Path,
+    ctx: Any,
+) -> Path:
+    """Resolve the per-run archive directory (timestamped unless explicitly disabled)."""
+    explicit = _text(params.get("run_output_dir")) or _text(inputs.get("run_output_dir"))
+    if not explicit and ctx is not None:
+        getter = getattr(ctx, "get_var", None)
+        if callable(getter):
+            try:
+                explicit = _text(getter("run_output_dir"))
+            except Exception:  # pragma: no cover - a hostile ctx must never break export
+                explicit = ""
+    if explicit:
+        return _confine(explicit, base_dir, what="本次实验目录")
+    if not _flag(params.get("timestamp_subdir"), True):
+        return base_output
+    return _unique_run_dir(base_output)
 
 
 def _rows(value: Any) -> list[dict]:
@@ -237,6 +321,87 @@ def _svg_scan(
     return "".join(parts)
 
 
+# --------------------------------------------------------------------------- 内嵌 PNG
+#: 内嵌图最大宽度（> 320 px 时 2× 下采样，保证单文件 HTML 不臃肿）。
+PNG_MAX_WIDTH = 320
+
+
+def _stretch_u8(array: Any) -> Any:
+    """2%–98% 分位自动拉伸到 0–255（``numpy`` 不可用时返回 ``None``）。"""
+    try:  # import locally: the report stays importable without NumPy
+        import numpy as np
+    except Exception:  # pragma: no cover - NumPy is a declared dependency
+        return None
+    values = np.asarray(array, dtype="float64")
+    if values.ndim != 2 or values.size == 0:
+        return None
+    finite = values[np.isfinite(values)]
+    if finite.size == 0:
+        return None
+    low, high = np.percentile(finite, [2.0, 98.0])
+    if not (high > low):
+        low = float(finite.min())
+        high = float(finite.max())
+    if high <= low:
+        return np.zeros(values.shape, dtype=np.uint8)
+    scaled = (np.clip(values, low, high) - low) * (255.0 / (high - low))
+    return np.nan_to_num(scaled, nan=0.0, posinf=255.0, neginf=0.0).astype(np.uint8)
+
+
+def png_gray_bytes(array: Any) -> bytes | None:
+    """Encode a 2-D array as an 8-bit grayscale PNG using only ``zlib`` + ``struct``."""
+    try:
+        import numpy as np
+    except Exception:  # pragma: no cover
+        return None
+    gray = _stretch_u8(array)
+    if gray is None:
+        return None
+    if gray.shape[1] > PNG_MAX_WIDTH:  # 2× 下采样（简单步进，避免重采样依赖）
+        gray = gray[::2, ::2]
+    if gray.size == 0:
+        return None
+    height, width = int(gray.shape[0]), int(gray.shape[1])
+    raw = b"".join(b"\x00" + bytes(row) for row in np.ascontiguousarray(gray).tolist())
+
+    def chunk(tag: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0)  # 8-bit gray, no interlace
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", header)
+        + chunk(b"IDAT", zlib.compress(raw, 9))
+        + chunk(b"IEND", b"")
+    )
+
+
+def _image_data_uri(array: Any) -> str:
+    """``data:image/png;base64,…`` for one frame (empty string when unusable)."""
+    payload = png_gray_bytes(array)
+    if not payload:
+        return ""
+    return "data:image/png;base64," + base64.b64encode(payload).decode("ascii")
+
+
+def _flag_text(value: Any) -> str:
+    """Human readable ``pixel_inverted`` marker (``True`` / ``False`` / ``未声明``)."""
+    if value is None:
+        return "未声明"
+    if isinstance(value, bool):
+        return "已反相（pixel_inverted=true）" if value else "未反相（pixel_inverted=false）"
+    text = str(value).strip()
+    if not text:
+        return "未声明"
+    lowered = text.lower()
+    if lowered in ("1", "true", "yes", "on", "是", "真"):
+        return "已反相（pixel_inverted=true）"
+    if lowered in ("0", "false", "no", "off", "否", "假"):
+        return "未反相（pixel_inverted=false）"
+    return text
+
+
 # --------------------------------------------------------------------------- 报告正文
 def _table(headers: Sequence[str], rows: Sequence[Sequence[str]], *, css: str = "data") -> str:
     head = "".join(f"<th>{html.escape(str(item))}</th>" for item in headers)
@@ -298,6 +463,8 @@ def _build_html(
     scan_points: Sequence[Mapping[str, Any]],
     gpol_points: Sequence[Mapping[str, Any]],
     generated_at: str,
+    embedded_images: Mapping[str, str] | None = None,
+    pixel_inverted: Any = None,
 ) -> str:
     cmax_marker = None
     if cmax.get("cmax_valid"):
@@ -332,7 +499,29 @@ def _build_html(
         marker=gpol_marker,
         unit="DN",
     )
+    ptc_svg = _svg_scan(
+        scan_points,
+        x_key="mean_dn",
+        y_key="rms2_dn2",
+        aria_label="PTC 曲线（RMS² vs 均值）",
+        x_label="均值 / DN",
+        y_label="RMS²",
+        unit="DN²",
+    )
     kpi_table = _table(("指标", "数值"), _kpi_rows(inputs, cmax, gpol3), css="kpi")
+    images = dict(embedded_images or {})
+    image_cards: list[str] = []
+    for label, key in (("均值图（mean_image）", "mean"), ("RMS 噪声图（rms_image）", "rms")):
+        uri = images.get(key) or ""
+        if not uri:
+            image_cards.append(f'<p class="empty">{html.escape(label)}：本批次没有可用图像。</p>')
+            continue
+        image_cards.append(
+            '<div class="card">'
+            f'<div class="img-title">{html.escape(label)}</div>'
+            f'<img alt="{html.escape(label)}" src="{uri}">'
+            "</div>"
+        )
     cmax_detail = _table(
         ("序号", "积分时间", "图像均值", "RMS 均值", "帧频"),
         _detail_rows(scan_points),
@@ -354,6 +543,8 @@ def _build_html(
         ".empty{color:#9ca3af;font-size:13px;}"
         "footer{margin:28px 0 8px;color:#9ca3af;font-size:12px;}"
         "svg{width:100%;height:auto;border:1px solid #e5e7eb;border-radius:8px;background:#fff;}"
+        "img{width:100%;image-rendering:pixelated;border:1px solid #e5e7eb;border-radius:6px;}"
+        ".img-title{font-size:12px;color:#4b5563;margin:0 0 6px;}"
     )
     sections = [
         "<!DOCTYPE html>",
@@ -364,13 +555,18 @@ def _build_html(
         "</head><body>",
         f"<h1>{html.escape(title)}</h1>",
         f'<p class="meta">工程：{html.escape(_text(inputs.get("project_name"), "ws1000-fpa-production-v2"))}'
-        f" ｜ 生成时间：{html.escape(generated_at)} ｜ 选点方法：二阶差分最小均值 / 平滑主下降段 10% 前缘</p>",
+        f" ｜ 生成时间：{html.escape(generated_at)} ｜ 选点方法：二阶差分最小均值 / 平滑主下降段 10% 前缘"
+        f" ｜ 像素口径：{html.escape(_flag_text(pixel_inverted))}</p>",
         "<h2>关键指标</h2>",
         f'<div class="card">{kpi_table}</div>',
         "<h2>Cmax 积分时间扫描</h2>",
         f'<div class="card">{cmax_svg}</div>',
         "<h2>GPOL3 电压扫描</h2>",
         f'<div class="card">{gpol_svg}</div>',
+        "<h2>PTC 曲线（RMS² vs 均值）</h2>",
+        f'<div class="card">{ptc_svg}</div>',
+        "<h2>均值图与 RMS 噪声图（内嵌 PNG）</h2>",
+        "".join(image_cards),
         "<h2>Cmax 扫描点明细</h2>",
         f'<div class="card">{cmax_detail}</div>',
         "<h2>GPOL 扫描点明细</h2>",
@@ -399,9 +595,17 @@ def run(ctx: Any, inputs: Mapping[str, Any] | None, params: Mapping[str, Any] | 
     inputs = inputs if isinstance(inputs, Mapping) else {}
     params = params if isinstance(params, Mapping) else {}
     base_dir = _base_dir(params, inputs)
-    output_dir = _output_dir(params, base_dir)
+    base_output = _output_dir(params, base_dir)
+    output_dir = _run_output_dir(params, inputs, base_dir, base_output, ctx)
     prefix = _safe_prefix(params)
     title = _text(params.get("title"), "WS-1000 FPA 产测报告")
+    pixel_inverted = inputs.get("pixel_inverted")
+    embedded: dict[str, str] = {}
+    if _flag(params.get("embed_images"), True):
+        for key, name in (("mean", "mean_image"), ("rms", "rms_image")):
+            uri = _image_data_uri(inputs.get(name))
+            if uri:
+                embedded[key] = uri
 
     scan_points = _rows(inputs.get("scan_points"))
     gpol_points = _rows(inputs.get("gpol_points"))
@@ -446,6 +650,10 @@ def run(ctx: Any, inputs: Mapping[str, Any] | None, params: Mapping[str, Any] | 
             "offline": True,
             "cmax_method": _text(cmax.get("cmax_method"), "mean_minimum_second_difference"),
             "gpol3_method": _text(gpol3.get("gpol3_method"), "smoothed_main_drop_slope_10_percent"),
+            "pixel_inverted": pixel_inverted,
+            "run_output_dir": str(output_dir),
+            "embedded_images": sorted(embedded),
+            "ptc_curve": {"x": "mean_dn", "y": "rms2_dn2", "unit": "DN^2"},
         },
         "kpi": {
             "cmax_turning_point": cmax.get("cmax_turning_point"),
@@ -476,6 +684,8 @@ def run(ctx: Any, inputs: Mapping[str, Any] | None, params: Mapping[str, Any] | 
         scan_points=scan_points,
         gpol_points=gpol_points,
         generated_at=generated_at,
+        embedded_images=embedded,
+        pixel_inverted=pixel_inverted,
     )
     info_text = (
         "// WS-1000 FPA 产测 2.0 测试信息（本行与下一行为注释，其余为严格 JSON）\n"
@@ -488,8 +698,18 @@ def run(ctx: Any, inputs: Mapping[str, Any] | None, params: Mapping[str, Any] | 
     info_path = output_dir / f"{prefix}_test_information.jsonc"
     _atomic_write(html_path, html_text)
     _atomic_write(info_path, info_text)
+
+    # Remember the run directory so a later TIFF export joins the same experiment folder.
+    setter = getattr(ctx, "set_var", None)
+    if callable(setter):
+        try:
+            setter("run_output_dir", str(output_dir))
+        except Exception:  # pragma: no cover - never break export on a hostile ctx
+            pass
     return {
         "html_report_path": str(html_path),
         "info_json_path": str(info_path),
         "report_ok": True,
+        "run_output_dir": str(output_dir),
+        "embedded_images": len(embedded),
     }

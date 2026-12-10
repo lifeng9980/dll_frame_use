@@ -36,6 +36,7 @@
 | 严格条件人工门 `only_when` | ✅ 已实现 | 条件不成立 `auto_bypass` 不阻塞；成立才等待 5 键 |
 | MCP 原子「脚本 + 流程 + 按钮」提交与离线验通 | ✅ 已实现 | `apply_ws_project_edits` / `test_ws_script` |
 | 后台双路功耗 + DMM 遥测曲线 | ✅ 已实现 | 与前台流程队列解耦，不抢运行线程 |
+| 时间戳归档（`run_YYYYMMDD_HHMMSS/`）+ 内嵌 PNG 离线报告 + PTC 卡片 | ✅ 已实现 | TIFF 与 HTML 共用同一实验目录，历史归档永不覆盖 |
 | DP100 / UDP6730 电源 | ✅ **仅开关 + 读回** | **绝不写入电压/电流设定值**（写入被显式忽略） |
 | IT6332A 电源 | ✅ 开关 + 设定值 | 唯一的设定值电源类型；使能时须同时给电压与限流 |
 | 黑体 PCN7-LT / DCN1000 | ✅ 经冻结 `IR_station.dll` 桥 | 不改 C ABI；`connection` 字段原样传给 SDK |
@@ -49,14 +50,16 @@
 
 ## 1. `examples/ws1000-fpa-production-v2` 实机操作手册
 
-工程结构：4 页签 / 62 控件 / 12 流程 / 5 个零 Qt 脚本 / 5 个逻辑资源 / 12 个工程参数。所有页签共用 1008 px 内容栅格（x=16…1024，12 px 栏距，8 px 行距），窗口默认尺寸下无滚动条。
+工程结构：4 页签 / 67 控件 / 12 流程 / 5 个零 Qt 脚本 / 5 个逻辑资源 / 12 个工程参数。所有页签共用 1008 px 内容栅格（x=16…1024，12 px 栏距，8 px 行距），窗口默认尺寸下无滚动条。
 
 | 页签 | 页面 ID | 控件数 | 职责 |
 |---|---|---|---|
-| 双路电源与初始化 | `page_v2_power` | 18 | 手动上电、探测器初始化、FX3 实时画面、后台功耗/DMM 遥测 |
-| 自动扫描与选点 | `page_v2_scan` | 14 | 积分时间扫描选 Cmax、GPOL 扫描选 Gpol3 |
-| 室温条件门与图像 | `page_v2_room` | 17 | `only_when` 条件人工判定门 + 均值/RMS 双图 |
-| TIFF 与 HTML 报告 | `page_v2_report` | 13 | float32 无损 TIFF + 单文件离线 SVG 报告 |
+| 双路电源与初始化 | `page_v2_power` | 19 | 手动上电、探测器初始化、FX3 实时画面、后台功耗/DMM 遥测 |
+| 自动扫描与选点 | `page_v2_scan` | 16 | **① GPOL 选点 → ② 积分扫描选 Cmax + PTC 曲线** |
+| 室温条件门与图像 | `page_v2_room` | 18 | `only_when` 条件人工判定门 + 均值/RMS 双图 |
+| TIFF 与 HTML 报告 | `page_v2_report` | 14 | float32 无损 TIFF + 单文件离线 HTML（内嵌 PNG + PTC）|
+
+**步骤引导条**：每个页签最顶部都有一条 `label` 横条（`w_v2_guide_power` / `w_v2_guide_scan` / `w_v2_guide_room` / `w_v2_guide_report`，统一 `y=12 / h=28 / x=16 / w=1008`），文本固定包含完整的 4 步链条，并用 `【当前 第 N 步】… ▶ 下一步：…` 高亮本页所处步骤与下一步动作；`props` 里同时记录 `role=step-guide`、`step=N`、`steps=4`，供后续做配色/高亮渲染时无需改结构。引导条是纯提示：**不绑定任何流程/参数/数据源**（`bind={}`）。
 
 ### 1.1 启动与界面骨架
 
@@ -149,36 +152,30 @@ Set-Location <repo-root>
 | `w_v2_in_gpol_tint` | GPOL 积分(us) | 参数 `gpol_tint_us`（默认 5000，上限 19500） |
 | `w_v2_in_cmax_gpol_v` | Cmax GPOL(V) | 参数 `cmax_gpol_v`（默认 3.3，文本输入 → 运行时按数值解析） |
 | `w_v2_kpi_cmax_tint` / `w_v2_kpi_half_well` / `w_v2_kpi_gpol3` / `w_v2_kpi_recommended_hz` | 4 个 KPI | 源：`cmax_turning_integration_us` / `tint_half_well_us` / `gpol3_v` / `recommended_hz` |
-| `w_v2_plot_cmax` / `w_v2_plot_gpol3` | 两条 `LiveCurveCanvas` 曲线 | 源：`cmax_mean_dn` / `gpol_mean_dn`（每个扫描点追加一个采样） |
+| `w_v2_plot_gpol3` / `w_v2_plot_cmax` | 两条 `LiveCurveCanvas` 活曲线 | 源：`gpol_mean_dn` / `cmax_mean_dn`（每个扫描点追加一个采样） |
+| `w_v2_plot_ptc` | PTC 曲线 `RMS² vs Mean`（轻量 `plot1d`，非 2D ROI） | 源：`scan_points`；`props.x_field=mean_dn` / `y_field=rms2_dn2` |
 | `w_v2_table_scan` | 扫描点汇总表 | 源：`scan_points`（列：integration_us / gpol_v / frame_rate_hz / mean_dn / rms_mean_dn） |
 
-**① 积分时间扫描选 Cmax（二阶差分法）**
+**物理顺序（按钮从左到右）**：`w_v2_btn_scan_gpol3`（`x=16`，标题 `① GPOL 电压扫描 → 自动选 Gpol3`）→ `w_v2_btn_scan_cmax`（`x=356`，标题 `② 积分时间扫描 → 选 Cmax + PTC`）→ `w_v2_btn_stop`（`x=696`）。先做 GPOL 选点再扫积分时间，和「先定偏压、再定曝光」的物理流程一致；`flow_id` 未改名，既有脚本/文档/MCP 调用零改动。
 
-流程 `flow_scan_cmax` 的固定结构（不要随意改顺序）：
+**曲线声明式坐标语义**（`props`，由报告与后续消费方直接读取）：
 
-```
-script.python(append_scan_point, reset=true, list_var=scan_points)   ← 清空扫描列表
-└─ flow.loop(mode="items", items=[1000,3000,5000,7000,9000,11000], var_name="cmax_tint")
-   ├─ detector.set_integration_time(integration_us=${cmax_tint}, frame_hz=${cmax_frame_hz})
-   ├─ capture.acquire_batch(resource_id=res_fx3, frames=${scan_frames}, discard=12)
-   ├─ analysis.frame_stats(mean_dn → cmax_mean_dn, rms_mean_dn → cmax_rms_mean_dn, mean_image/rms_image → 同名变量)
-   └─ script.python(append_scan_point, integration_us=${cmax_tint}, gpol_v=${cmax_gpol_v}, …)
-script.python(cmax_knee, points=${scan_points}, frame_rate_hz=${cmax_frame_hz}, fail_on_invalid=true)
-```
+| 曲线 | `x_field` | `y_field` | `x_label` | `y_label` |
+|---|---|---|---|---|
+| `w_v2_plot_gpol3` | `gpol_v` | `mean_dn` | `GPOL (V)` | `均值 (DN)` |
+| `w_v2_plot_cmax` | `integration_us` | `mean_dn` | `积分时间 (μs)` | `均值 (DN)` |
+| `w_v2_plot_ptc` | `mean_dn` | `rms2_dn2` | `均值 (DN)` | `RMS² (DN²)` |
 
-- `1000…11000 μs` 全部小于 50 Hz 的帧周期 20000 μs，故不会触发「积分时间超过帧周期」错误。
-- 选点算法：对**均值序列**取二阶差分 `d2[i] = mean[i] - 2·mean[i-1] + mean[i-2]`，取最小值点（首次最小值获胜）作为 Cmax 转折点；同时投影 `half_well_dn = (min_mean + cmax_dn)/2`、最近实测点 `tint_half_well_us`、`recommended_hz`（>19500 μs 时建议 20 Hz，否则 50 Hz）。
-- 校验顺序与 C++ 完全一致：帧频过滤 → 值域（`tint>0`、`0≤mean≤65535`、`0≤gpol≤3.3`）→ 严格递增且 GPOL 一致 → 等间隔（`|step−first|≤1e-6`）→ 至少 3 点。
-- **失败可见**：节点参数 `fail_on_invalid=true`，任一校验失败都会抛 `RuntimeError(原因)`，流程状态变 `FAILED`，状态栏显示如 `失败：① 积分时间扫描 → 二阶差分选 Cmax（二阶差分要求积分时间等间隔）`，`流程日志` 面板同步记录。**不会出现"显示完成但结果为空"**。
+> 运行器当前把 `plot1d` 的活数据按「采样序号 × 数值」绘制（轴标签由控件自身给出）；`x_field/y_field` 是**声明式契约**，报告与后续渲染器据此把同一份扫描列表画成物理曲线，因此不必为换轴而复制数据。
 
-**② GPOL3 自动选点**
+**① GPOL3 自动选点（先做，定偏压）**
 
-流程 `flow_scan_gpol3`：
+流程 `flow_scan_gpol3`（`flow_id` 未改，兼容旧脚本/文档）：
 
 ```
 script.python(append_scan_point, reset=true, list_var=gpol_points)   ← 清空 GPOL 列表
 detector.set_integration_time(integration_us=${gpol_tint_us}, frame_hz=${cmax_frame_hz})   ← 固定扫描用积分时间
-└─ flow.loop(mode="items", items=[1.0,1.15,…,2.95], var_name="gpol_v")   ← 14 点，0.15 V 等间隔
+└─ flow.loop(mode="items", items=[1.5,1.6,…,3.0], var_name="gpol_v")   ← 16 点，0.1 V 等间隔
    ├─ detector.set_gpol(voltage_v=${gpol_v})
    ├─ capture.acquire_batch(resource_id=res_fx3, frames=${scan_frames}, discard=12)
    ├─ analysis.frame_stats(mean_dn → gpol_mean_dn, …)
@@ -186,12 +183,33 @@ detector.set_integration_time(integration_us=${gpol_tint_us}, frame_hz=${cmax_fr
 script.python(gpol3_select, points=${gpol_points}, fail_on_invalid=true)
 ```
 
+- **扫描窗口 1.50→3.00 V（0.1 V 步进 16 点）**：刻意避开 1.0 V 附近的早期陡降，避免把「低压侧异常下坠」误当成主下降段；16 点同时满足算法「≥12 点 + 均匀步长 + 两端平台」。
 - 算法：5 点滑动平均 → 相邻斜率 → 最陡下降段 → 两端平台与跨度（≥1000 DN）校验 → 从最陡点回溯到「下降速度达到最大值 10%」的前缘，取该实测点电压。
-- **常见"报红"是预期行为**：仿真不建模 GPOL 响应（曲线恒定 → 跨度 0），选点会返回 `GPOL曲线缺少明显的主下降段或两端平台` 并让流程 `FAILED`；实机若 GPOL 扫描范围不对（例如整段都在平坦区）也应报同一原因，此时按第 6 章排查，而不是忽略红灯。
+- **常见"报红"是预期行为**：仿真不建模 GPOL 响应（曲线恒定 → 跨度 0），选点会返回 `GPOL曲线缺少明显的主下降段或两端平台` 并让流程 `FAILED`；实机若扫描范围不对（整段都在平坦区）也应报同一原因，按第 6 章排查，不要忽略红灯。
 
-**串口"秒切"**：`detector.set_*` 系列复用同一持久串口句柄（`DetectorDriver(persistent=True)`），循环里逐点下发不再重开端口，因此 6/14 点扫描的节拍由"积分时间 × 帧数"决定，而不是串口握手；断电后下一次写入自动重开新会话。
+**② 积分时间扫描选 Cmax + PTC（后做，定曝光）**
 
-**运行建议**：长扫描（14 点 × 40 帧）前先「停止 FX3 采集」。实时取流与批量取流共用同一采集 owner，虽由命令队列串行化，但先停止实时流可获得更稳定的帧节拍。
+流程 `flow_scan_cmax` 的固定结构（不要随意改顺序）：
+
+```
+script.python(append_scan_point, reset=true, list_var=scan_points)   ← 清空扫描列表
+└─ flow.loop(mode="items", items=[1000,3000,5000,7000,9000,11000,13000,15000,17000], var_name="cmax_tint")
+   ├─ detector.set_integration_time(integration_us=${cmax_tint}, frame_hz=${cmax_frame_hz})
+   ├─ capture.acquire_batch(resource_id=res_fx3, frames=${scan_frames}, discard=12)
+   ├─ analysis.frame_stats(mean_dn → cmax_mean_dn, rms_mean_dn → cmax_rms_mean_dn, mean_image/rms_image → 同名变量)
+   └─ script.python(append_scan_point, integration_us=${cmax_tint}, gpol_v=${cmax_gpol_v}, …)
+script.python(cmax_knee, points=${scan_points}, frame_rate_hz=${cmax_frame_hz}, fail_on_invalid=true)
+```
+
+- **9 点、2000 μs 严格等间隔（1000…17000 μs）**：二阶差分算法硬性要求等步长（C++ 同口径，`|step−first|≤1e-6`），因此 14000 μs 用 13000/15000 取代、并保留 17000 μs 上界；17000 μs 仍小于 50 Hz 帧周期 20000 μs，不会触发「积分时间超过帧周期」。
+- 选点算法：对**均值序列**取二阶差分 `d2[i] = mean[i] - 2·mean[i-1] + mean[i-2]`，取最小值点（首次最小值获胜）作为 Cmax 转折点；同时投影 `half_well_dn = (min_mean + cmax_dn)/2`、最近实测点 `tint_half_well_us`、`recommended_hz`（>19500 μs 时建议 20 Hz，否则 50 Hz）。
+- 校验顺序与 C++ 完全一致：帧频过滤 → 值域（`tint>0`、`0≤mean≤65535`、`0≤gpol≤3.3`）→ 严格递增且 GPOL 一致 → 等间隔 → 至少 3 点。
+- **PTC 数据同源**：`append_scan_point.py` 为每个点派生 `rms2_dn2 = round(rms_mean_dn², 6)` 与 `pixel_inverted`，`w_v2_plot_ptc` 与报告里的 PTC 卡片都用同一份 `scan_points`，无需二次采集。
+- **失败可见**：节点参数 `fail_on_invalid=true`，任一校验失败都会抛 `RuntimeError(原因)`，流程状态变 `FAILED`，状态栏显示如 `失败：② 积分时间扫描 → 二阶差分选 Cmax + PTC（二阶差分要求积分时间等间隔）`，`流程日志` 面板同步记录。**不会出现"显示完成但结果为空"**。
+
+**串口"秒切"**：`detector.set_*` 系列复用同一持久串口句柄（`DetectorDriver(persistent=True)`），循环里逐点下发不再重开端口，因此 16/9 点扫描的节拍由"积分时间 × 帧数"决定，而不是串口握手；断电后下一次写入自动重开新会话。
+
+**运行建议**：长扫描（GPOL 16 点 × 40 帧）前先「停止 FX3 采集」。实时取流与批量取流共用同一采集 owner，虽由命令队列串行化，但先停止实时流可获得更稳定的帧节拍。
 
 ### 1.4 Tab 3「室温条件门与图像」
 
@@ -255,14 +273,16 @@ script.python(gpol3_select, points=${gpol_points}, fail_on_invalid=true)
 | `w_v2_label_report_path` / `w_v2_label_tiff_path` | HTML 报告 / 均值 TIFF 路径 | 源：`html_report_path` / `mean_tiff_path` |
 | `w_v2_log_report` | 导出日志（未绑定源的 `log`） | 记录每次流程结束的「完成/失败：…」行 |
 
-**产物（4 个文件，均原子写入：临时文件 + `os.replace`）**
+**产物（4 个文件，均原子写入：临时文件 + `os.replace`；默认落在 `<output_dir>/run_YYYYMMDD_HHMMSS/`）**
 
 | 文件 | 内容 | 关键点 |
 |---|---|---|
 | `<prefix>_mean.tiff` | 均值图 | 默认 **float32（SampleFormat=3，0.0 DN 误差）**；`mean_dtype="uint16"` 才是量化存档（会四舍五入到整数 DN） |
 | `<prefix>_rms.tiff` | RMS 图 | 恒为 **float32**，保留亚 DN 精度 |
-| `<prefix>_report.html` | 单文件离线报告 | 纯内嵌 `<svg>` 折线 + 选点标注 + KPI/明细表；**零 `http(s)://` 外链、零 `<script>`、零外部字体**，断网/U 盘直开 |
-| `<prefix>_test_information.jsonc` | 本轮测试信息 | 前两行是 `//` 注释，其余严格 JSON（可直接 `json.loads` 掉注释后解析） |
+| `<prefix>_report.html` | 单文件离线报告 | 内嵌 3 条 `<svg>` 折线（GPOL3 / Cmax / **PTC**）+ 选点标注 + **base64 PNG 均值图与 RMS 图** + KPI/明细表；**零 `http(s)://` 外链、零 `<script>`、零外部字体**，断网/U 盘直开 |
+| `<prefix>_test_information.jsonc` | 本轮测试信息 | 前两行是 `//` 注释，其余严格 JSON（可直接 `json.loads` 掉注释后解析）；`report` 段记录 `pixel_inverted`、`run_output_dir`、`embedded_images`、`ptc_curve` |
+
+**时间戳归档（Track 3）**：两个导出脚本默认 `timestamp_subdir=True`，在同一次实验内先导 TIFF 再导 HTML 时，第二个脚本会复用会话变量 `run_output_dir`，4 个文件因此成组落在**同一个** `run_YYYYMMDD_HHMMSS/` 目录；同一秒内的新实验自动加 `_01`/`_02` 后缀，**永不覆盖历史归档**。需要老行为（直接平铺到 `<output_dir>/`）时显式传 `timestamp_subdir=False`。
 
 TIFF 是标准 **未压缩、单页、小端（`II`+42）** 灰度图：均值图 `BitsPerSample=32 / SampleFormat=3`，RMS 图同；`RowsPerStrip=height`、`SamplesPerPixel=1`、`ResolutionUnit=2`。部分老旧看图软件不支持 float32 TIFF，请用 Python/NumPy 或 ImageJ/Fiji 打开。
 
@@ -302,14 +322,15 @@ TIFF 是标准 **未压缩、单页、小端（`II`+42）** 灰度图：均值�
 |---|---|---|---|
 | 1 | 启动 Runner → `工程选择…` 载入工程 | 4 个页签、无滚动条 | 每页控件不重叠、KPI 显示 `--` |
 | 2 | 勾选解锁 → 开制冷机 → 开探测器 | `完成：开启制冷机电源 (UDP6730)` / `完成：开启探测器电源 (DP100)` | 功耗/电流 KPI 非零、曲线起画 |
+| 2.5 | 每页顶部引导条 | `【当前 第 N 步】… ▶ 下一步：…` | 引导条与后序 4 步链条始终可见 |
 | 3 | 探测器初始化 | `完成：探测器初始化 (TC002A)` | 无 `未配置探测器供电联锁` 报错 |
 | 4 | 开启 FX3 实时画面 | 图像区出图，标题 `FX3 实时图像` | 断电时标题会变 `（探测器已断电 / 无信号）` |
 | 5 | 连续监测 | `后台监测已启动：连续监测：双路功耗+DMM` | 3 条曲线持续增长 |
-| 6 | Tab2「① 积分时间扫描选 Cmax」 | `完成：① 积分时间扫描 → 二阶差分选 Cmax` | 4 个 KPI 有值、Cmax 曲线 6 点、表格 6 行 |
-| 7 | Tab2「② GPOL3 自动选点」 | 实机 `完成`；仿真/平坦曲线 `失败：…（GPOL曲线缺少明显的主下降段或两端平台）` | 红灯必须当原因排查，不得当成通过 |
+| 6 | Tab2「① GPOL 电压扫描 → 自动选 Gpol3」 | 实机 `完成`；仿真/平坦曲线 `失败：…（GPOL曲线缺少明显的主下降段或两端平台）` | 红灯必须当原因排查，不得当成通过；实机 GPOL3 约 2.8 V 档 |
+| 7 | Tab2「② 积分时间扫描 → 选 Cmax + PTC」 | `完成：② 积分时间扫描 → 二阶差分选 Cmax + PTC` | 4 个 KPI 有值、Cmax 曲线 9 点、PTC 曲线与表格同源 |
 | 8 | Tab3「室温测试」 | 合格 → `完成`（无弹窗）；超限 → 阻塞等待 5 键 | 日志出现「条件未触发，自动放行」或倒计时文案 |
-| 9 | Tab4「导出无损 TIFF」 | `完成：④ 导出无损 TIFF…`，`均值 TIFF` 标签显示路径 | 目录内出现 `_mean.tiff` / `_rms.tiff` |
-| 10 | Tab4「生成离线 HTML 报告」 | `完成：⑤ 生成单文件离线 HTML 报告` | `_report.html` 双击可离线打开，含两条 SVG 曲线与 KPI |
+| 9 | Tab4「导出无损 TIFF」 | `完成：④ 导出无损 TIFF…`，`均值 TIFF` 标签显示路径 | `<output>/run_YYYYMMDD_HHMMSS/` 内出现 `_mean.tiff` / `_rms.tiff` |
+| 10 | Tab4「生成离线 HTML 报告」 | `完成：⑤ 生成单文件离线 HTML 报告` | 与 TIFF **同一** `run_*` 目录内出现 `_report.html` + `_test_information.jsonc`；报告含 3 条 SVG 曲线 + 2 张内嵌 PNG |
 | 11 | 停止 FX3 → 关探测器 → 关制冷机 | 三条 `完成：关闭…` | 无串口悬挂报错 |
 
 ### 1.7 已修复项与回归证据（原“已知待对齐项”清零）
@@ -1037,7 +1058,7 @@ def run(ctx, inputs, params):
 `capture.open` 成功（标题变 `FX3 实时图像`）+ 探测器已上电并初始化 + 画面源 `live` 有帧。任一条不满足，标题会显示对应中文状态，`plot2d` 保持占位。若 `capture.open` 报 `采集设备未接入：工位 capture 配置缺少受支持的采集接口`，检查 `capture.backend` 是否为 `fx3`/`ir_station.acquisition`/`acquisition`/`simulation` 之一。
 
 **#4 帧周期硬约束（代码校验）**
-`detector.set_integration_time` 会计算 `period_us = 1_000_000 // frame_hz` 并拒绝 `integration_us > period_us`。50 Hz → 20000 μs、20 Hz → 50000 μs。本工程的 Cmax 扫描上限 11000 μs、GPOL 扫描积分默认 5000 μs 都在安全区。
+`detector.set_integration_time` 会计算 `period_us = 1_000_000 // frame_hz` 并拒绝 `integration_us > period_us`。50 Hz → 20000 μs、20 Hz → 50000 μs。本工程的 Cmax 扫描上限 17000 μs、GPOL 扫描积分默认 5000 μs 都在安全区。
 
 **#5 50 Hz + 15000 μs 积分实测约 33.4 FPS：ITR 物理时序，不是卡顿**
 
@@ -1061,7 +1082,7 @@ def run(ctx, inputs, params):
 
 **#6 GPOL3 报红的排查顺序**
 ① 确认温度：120 ℃ 档的 GPOL 响应才有明显主下降段；室温下曲线本就平坦。
-② 确认扫描范围：本工程用 1.00→2.95 V（0.15 V 等间隔 14 点）；如果响应拐点不在该区间内，会报"缺少主下降段或两端平台"。
+② 确认扫描范围：本工程用 1.50→3.00 V（0.1 V 等间隔 16 点，刻意避开 1.0 V 附近早期陡降）；如果响应拐点不在该区间内，会报"缺少主下降段或两端平台"。验收基线：内联 Golden Vector（1.50–3.00 V / 0.01 V 共 151 点）命中 **2.79 V**。
 ③ 确认积分时间固定（`gpol_tint_us`）且每点帧数足够（`scan_frames`，默认 40）。
 ④ 看报告/日志里的 `gpol3_invalid_reason` 原文，四种原因分别指向：值域/递增、点数不足（<12）、步长不匀、形状不合格。
 ⑤ 曲线本身有问题（不单调、缺两端平台）时，先修扫描设置，不要改算法阈值。
@@ -1093,7 +1114,9 @@ def run(ctx, inputs, params):
 | `half_well_dn` / `tint_half_well_us` / `recommended_hz` | `cmax_knee.py` | 半阱投影与推荐帧频 |
 | `gpol3_valid` / `gpol3_v` / `gpol3_point_index` / `gpol3_mean_dn` / `gpol3_steepest_slope_dn_per_v` / `gpol3_threshold_slope_dn_per_v` / `gpol3_invalid_reason` / `gpol3_result` | `gpol3_select.py` | GPOL3 选点结果 |
 | `mean_image` / `rms_image` / `mean_dn` / `rms_mean_dn` / `img_over_count` / `rms_over_count` | `analysis.frame_stats` | 同批帧统计（TIFF/HTML 的输入） |
+| `rms2_dn2` / `pixel_inverted` | `append_scan_point.py`（每点派生） | PTC 纵轴（RMS²，缺失为 `None`）/ 像素反相口径 |
 | `mean_tiff_path` / `rms_tiff_path` / `tiff_width` / `tiff_height` / `tiff_saved_ok` | `save_tiff.py` | TIFF 产物与尺寸 |
+| `run_output_dir` | `save_tiff.py` / `export_html_report.py` | 本次实验的时间戳目录（第二个导出脚本复用它，4 个文件成组） |
 | `html_report_path` / `info_json_path` / `report_ok` | `export_html_report.py` | 报告产物 |
 | `gate_decision` / `gate_attempts` / `gate_passed` / `gate_triggered` | `flow.manual_gate`（本工程映射） | 人工判定结果 |
 | `$project_dir` | 引擎注入（脚本 `inputs`） | 当前工程目录（绝对路径，仅供脚本内使用） |
@@ -1102,7 +1125,7 @@ def run(ctx, inputs, params):
 |---|---|
 | `<project-dir>/project.json` | 工程清单（**不含**脚本正文，只记 `scripts/*.py` 相对路径与 `entry`） |
 | `<project-dir>/scripts/*.py` | 工程脚本（5 个零 Qt 脚本） |
-| `<project-dir>/output/` | 默认产物目录（工程选择方式下） |
+| `<project-dir>/output/run_YYYYMMDD_HHMMSS/` | 默认归档目录（一次实验一个子目录，TIFF + HTML 同目录） |
 | `station.local.json` | **本机**工位配置（不入库、不提交） |
 
 ## 附录 B：回归与自检命令
@@ -1135,6 +1158,8 @@ $env:QT_QPA_PLATFORM = "offscreen"
 | Cmax | 积分时间扫描下"均值-积分时间"曲线的转折点，对应到饱和前的线性上端 |
 | 半阱 / half_well | `(Cmin + Cmax)/2` 对应的积分时间投影（并有 ±500 DN 的现场窗口口径） |
 | GPOL3 | 120 ℃ 档 GPOL 曲线主下降段 10 % 斜率前缘的工作电压 |
+| PTC | Photon Transfer Curve，本工程用 `RMS²(DN²) vs Mean(DN)` 每条扫描点的派生列 `rms2_dn2` 绘制 |
+| `rms2_dn2` / `pixel_inverted` | 扫描点的派生字段：RMS 平方（PTC 纵轴，缺失为 `None`）/ 像素反相口径 |
 | DN | Digital Number，探测器原始数字量（16 bit，0–65535） |
 | 二阶差分 | `d2[i] = y[i] − 2y[i−1] + y[i−2]`，用于找"增量开始收敛"的拐点 |
 | `only_when` | 人工判定门的触发条件；不成立自动放行，成立才弹窗 |

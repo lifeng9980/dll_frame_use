@@ -711,8 +711,15 @@ def build_ws1000_instrument_handlers(session: Any) -> dict[str, NodeHandler]:
         }
 
     # -- analysis.frame_stats ----------------------------------------------
-    def frame_stats(_ctx: RunContext, params: dict[str, Any]) -> dict[str, Any]:
-        """One acquired batch -> 2D mean image + 2D RMS image + over-threshold pixel counts."""
+    def frame_stats(ctx: RunContext, params: dict[str, Any]) -> dict[str, Any]:
+        """One acquired batch -> 2D mean image + 2D RMS image + over-threshold pixel counts.
+
+        The frames are consumed **as stored by ``capture.acquire_batch``**: the capture layer
+        already normalized them to the station's pixel polarity (``image.pixels_inverted``),
+        so this handler must never apply a second ``65535 - x``.  It only *reports* the
+        polarity the batch was normalized to, which keeps the KPI/scan curves and the live
+        display reconcilable.
+        """
         if np is None:  # pragma: no cover - numpy is a declared dependency
             raise RuntimeError("同批帧均值/RMS 双图需要 NumPy")
         frames, _source = resolve_raw_frames(session, params)
@@ -745,16 +752,20 @@ def build_ws1000_instrument_handlers(session: Any) -> dict[str, NodeHandler]:
         )
         img_over_count = _count_out_of_bounds(mean_image, img_min, img_max)
         rms_over_count = _count_out_of_bounds(rms_image, rms_min, rms_max)
+        rms_mean_dn = float(rms_image.mean())
         return {
             "mean_image": mean_image,
             "rms_image": rms_image,
             "mean_dn": float(mean_image.mean()),
-            "rms_mean_dn": float(rms_image.mean()),
+            "rms_mean_dn": rms_mean_dn,
+            # RMS^2 (variance) is drawn directly by PTC (RMS² vs Mean) without a second pass.
+            "rms2_mean_dn2": float(rms_mean_dn ** 2),
             "img_over_count": img_over_count,
             "rms_over_count": rms_over_count,
             "pass_check": bool(img_over_count == 0 and rms_over_count == 0),
             "frames": int(data.shape[0]),
             "shape": [int(value) for value in data.shape],
+            "pixel_inverted": _batch_pixel_inverted(ctx, session, params),
         }
 
     return {
@@ -765,6 +776,41 @@ def build_ws1000_instrument_handlers(session: Any) -> dict[str, NodeHandler]:
         "analysis.histogram": histogram,
         "analysis.frame_stats": frame_stats,
     }
+
+
+def _batch_pixel_inverted(ctx: RunContext | None, session: Any, params: dict[str, Any]) -> bool:
+    """Pixel polarity the consumed batch was already normalized to (never re-applied here).
+
+    Lookup order keeps the capture layer the single source of truth:
+
+    1. an explicit node param ``pixel_inverted`` (a flow may pin it for a legacy batch);
+    2. the per-batch metadata recorded by ``DirectHardwareSession.batch_pixel_inverted``;
+    3. the ``ctx.vars`` mirror that ``capture.acquire_batch`` publishes every run;
+    4. the session-wide ``pixels_inverted`` property;
+    5. ``False`` for hand-built test doubles with no polarity information.
+    """
+    explicit = params.get("pixel_inverted") if isinstance(params, dict) else None
+    if isinstance(explicit, bool):
+        return explicit
+    ref = _as_text((params or {}).get("batch_ref"))
+    reader = getattr(session, "batch_pixel_inverted", None) if session is not None else None
+    if callable(reader):
+        try:
+            value = reader(ref)
+        except Exception:
+            value = None
+        if isinstance(value, bool):
+            return value
+    if ctx is not None:
+        for key in ("pixel_inverted", "pixels_inverted"):
+            value = ctx.vars.get(key)
+            if isinstance(value, bool):
+                return value
+    if session is not None:
+        value = getattr(session, "pixels_inverted", None)
+        if isinstance(value, bool):
+            return value
+    return False
 
 
 def _count_out_of_bounds(image: Any, lower: float | None, upper: float | None) -> int:

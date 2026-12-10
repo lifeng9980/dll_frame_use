@@ -18,10 +18,12 @@
 """
 from __future__ import annotations
 
+import base64
 import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import threading
@@ -61,8 +63,8 @@ GRID_RIGHT = 1024
 GRID_BOTTOM = 680
 GRID_ROW_GAP = 8
 
-CMA_TINTS = [1000, 3000, 5000, 7000, 9000, 11000]
-GPOL_VOLTS = [round(1.0 + 0.15 * index, 2) for index in range(14)]
+CMA_TINTS = [1000, 3000, 5000, 7000, 9000, 11000, 13000, 15000, 17000]
+GPOL_VOLTS = [round(1.5 + 0.1 * index, 2) for index in range(16)]
 
 
 def _load_script(name: str):
@@ -296,6 +298,9 @@ def test_append_scan_point_appends_one_coerced_point() -> None:
         "frame_rate_hz": 50,
         "mean_dn": 3200.4,
         "rms_mean_dn": 11.5,
+        # Track 3：每点派生 PTC 纵轴与像素口径
+        "rms2_dn2": 132.25,
+        "pixel_inverted": None,
     }
     assert result["scan_count"] == 2
     assert result["last_scan_mean_dn"] == 3200.4
@@ -310,11 +315,16 @@ def test_append_scan_point_falls_back_to_inputs_and_never_stores_nan() -> None:
         "mean_dn": 4000.0,
         "rms_mean_dn": 9.0,
     }
+    inputs["pixel_inverted"] = True
     result = APPEND.run(None, inputs, {"mean_dn": float("nan"), "rms_mean_dn": float("inf")})
     point = result["scan_points"][0]
     assert (point["integration_us"], point["gpol_v"], point["frame_rate_hz"]) == (5000, 2.5, 20)
     assert point["mean_dn"] == 0.0 and point["rms_mean_dn"] == 0.0
-    assert all(math.isfinite(value) for value in point.values())
+    # 非有限 RMS 绝不伪造 0 DN²：PTC 纵轴保持 None，绘图端会跳过该点
+    assert point["rms2_dn2"] is None
+    assert point["pixel_inverted"] is True
+    numeric = {k: v for k, v in point.items() if v is not None}
+    assert all(math.isfinite(value) for value in numeric.values())
 
 
 def test_append_scan_point_ignores_non_list_target() -> None:
@@ -614,11 +624,26 @@ def test_relative_output_dir_follows_the_project_dir_not_the_launch_dir(
     mean = np.full((2, 2), 2.25, dtype="float32")
 
     monkeypatch.chdir(launch_dir)
+
+    # 默认：归档到 <project>/output/run_YYYYMMDD_HHMMSS/（时间戳子目录，永不覆盖历史）
     tiff = save_tiff.run(None, {"mean_image": mean, "rms_image": mean}, {"prefix": "fpa"})
-    assert Path(tiff["mean_tiff_path"]) == (project_root / "output" / "fpa_mean.tiff").resolve()
+    run_dir = Path(tiff["run_output_dir"]).resolve()
+    assert run_dir.parent == (project_root / "output").resolve()
+    assert run_dir.name.startswith("run_")
+    assert Path(tiff["mean_tiff_path"]).resolve() == (run_dir / "fpa_mean.tiff")
     assert Path(tiff["mean_tiff_path"]).is_file()
+
+    # 平铺模式（显式关闭时间戳）仍然写 <project>/output/，向后兼容
+    flat = save_tiff.run(
+        None, {"mean_image": mean, "rms_image": mean}, {"prefix": "flat", "timestamp_subdir": False}
+    )
+    assert Path(flat["mean_tiff_path"]).resolve() == (project_root / "output" / "flat_mean.tiff")
+    assert Path(flat["run_output_dir"]).resolve() == (project_root / "output").resolve()
+
     report = export_html.run(None, {}, {"prefix": "fpa"})
-    assert Path(report["html_report_path"]) == (project_root / "output" / "fpa_report.html").resolve()
+    assert Path(report["html_report_path"]).resolve() == (
+        Path(report["run_output_dir"]).resolve() / "fpa_report.html"
+    )
     assert Path(report["html_report_path"]).is_file()
     assert not (launch_dir / "output").exists(), "产物不得散落到启动目录"
 
@@ -629,11 +654,15 @@ def test_relative_output_dir_follows_the_project_dir_not_the_launch_dir(
         {"mean_image": mean, "rms_image": mean},
         {"base_dir": str(explicit), "prefix": "explicit"},
     )
-    assert Path(explicit_tiff["mean_tiff_path"]) == (explicit / "output" / "explicit_mean.tiff").resolve()
+    explicit_run = Path(explicit_tiff["run_output_dir"]).resolve()
+    assert explicit_run.parent == (explicit / "output").resolve() and explicit_run.name.startswith("run_")
+    assert Path(explicit_tiff["mean_tiff_path"]).resolve() == (explicit_run / "explicit_mean.tiff")
     explicit_report = EXPORT_HTML.run(
         None, {}, {"base_dir": str(explicit), "output_dir": "report", "prefix": "explicit"}
     )
-    assert Path(explicit_report["html_report_path"]) == (explicit / "report" / "explicit_report.html").resolve()
+    explicit_report_dir = Path(explicit_report["run_output_dir"]).resolve()
+    assert explicit_report_dir.parent == (explicit / "report").resolve()
+    assert Path(explicit_report["html_report_path"]).resolve() == (explicit_report_dir / "explicit_report.html")
     assert not (launch_dir / "output").exists()
 
     # 逃逸仍必须被拒绝（base_dir 也救不了 ../）
@@ -677,7 +706,9 @@ def test_html_report_is_offline_self_contained_and_carries_the_kpis(tmp_path: Pa
     info_path = Path(result["info_json_path"])
     assert html_path.name == "fpa_report.html" and html_path.is_file()
     assert info_path.name == "fpa_test_information.jsonc" and info_path.is_file()
-    assert html_path.parent == info_path.parent == (tmp_path / "output").resolve()
+    assert html_path.parent == info_path.parent
+    assert html_path.parent.parent == (tmp_path / "output").resolve()
+    assert html_path.parent.name.startswith("run_")
 
     text = html_path.read_text(encoding="utf-8")
     assert text.startswith("<!DOCTYPE html>")
@@ -703,7 +734,7 @@ def test_html_report_survives_missing_scans(tmp_path: Path) -> None:
     result = _write_report(tmp_path)
     text = Path(result["html_report_path"]).read_text(encoding="utf-8")
     assert result["report_ok"] is True
-    assert text.count("暂无扫描数据") == 2  # 两条曲线都给出空数据提示而不是崩溃
+    assert text.count("暂无扫描数据") == 3  # GPOL / Cmax / PTC 三条曲线都给出空数据提示而不是崩溃
     information = json.loads(_strip_jsonc(Path(result["info_json_path"]).read_text(encoding="utf-8")))
     assert information["scan_points"] == [] and information["gpol_points"] == []
 
@@ -716,21 +747,21 @@ def test_html_report_rejects_output_dir_escape(tmp_path: Path, output_dir: str) 
 
 
 # ======================================================================= engine end-to-end
-def test_engine_scan_cmax_accumulates_six_points_and_selects_the_knee() -> None:
+def test_engine_scan_cmax_accumulates_nine_points_and_selects_the_knee() -> None:
     project = load_project(EXAMPLE)
     session = _session()
     report, ctx = _run_flow(project, session, "flow_scan_cmax", _initial_vars(project, session))
 
     assert report.state == RunnerState.COMPLETED, report.error
     points = ctx.vars["scan_points"]
-    assert len(points) == 6
+    assert len(points) == 9
     assert [point["integration_us"] for point in points] == CMA_TINTS
     assert {point["frame_rate_hz"] for point in points} == {50}
     assert {point["gpol_v"] for point in points} == {3.3}
     assert all(math.isfinite(point["mean_dn"]) for point in points)
 
-    # 循环内累加 6 次，最后才调用 cmax_knee.py
-    assert [item.node_id for item in report.trace].count("n_v2_cmax_append") == 6
+    # 循环内累加 9 次，最后才调用 cmax_knee.py
+    assert [item.node_id for item in report.trace].count("n_v2_cmax_append") == 9
     assert report.trace[-1].node_id == "n_v2_cmax_knee"
     assert report.trace[-1].status == "COMPLETED"
 
@@ -739,7 +770,9 @@ def test_engine_scan_cmax_accumulates_six_points_and_selects_the_knee() -> None:
     assert ctx.vars["cmax_turning_integration_us"] == 5000.0
     assert ctx.vars["recommended_hz"] == 50.0
     assert ctx.vars["cmax_method"] == "mean_minimum_second_difference"
-    assert ctx.vars["scan_count"] == 6
+    assert ctx.vars["scan_count"] == 9
+    # 每点派生 PTC 纵轴（RMS²），供 PTC 曲线/报告直接消费
+    assert all(point["rms2_dn2"] is not None for point in points)
     # 循环内产出最新一批的均值/RMS 图，供第 3 页导出按钮复用
     assert isinstance(ctx.vars["mean_image"], np.ndarray)
     assert isinstance(ctx.vars["rms_image"], np.ndarray)
@@ -756,10 +789,10 @@ def test_engine_scan_gpol3_fails_visibly_when_the_selection_is_invalid() -> None
     assert report.error == "GPOL曲线缺少明显的主下降段或两端平台"
     assert ctx.vars["gpol_points"], "失败前已完成 14 个扫描点采集"
     points = ctx.vars["gpol_points"]
-    assert len(points) == 14 >= 12
+    assert len(points) == 16 >= 12
     assert [point["gpol_v"] for point in points] == GPOL_VOLTS
     assert all(math.isfinite(point["mean_dn"]) for point in points)
-    assert [item.node_id for item in report.trace].count("n_v2_gpol_append") == 14
+    assert [item.node_id for item in report.trace].count("n_v2_gpol_append") == 16
     assert report.trace[-1].node_id == "n_v2_gpol_select"
     assert report.trace[-1].status == "FAILED"
     assert "GPOL曲线缺少明显的主下降段或两端平台" in report.trace[-1].error
@@ -767,7 +800,7 @@ def test_engine_scan_gpol3_fails_visibly_when_the_selection_is_invalid() -> None
     assert "gpol3_v" not in ctx.vars
     assert "gpol3_valid" not in ctx.vars
     # 扫描点累加脚本仍逐点更新扫描点列表
-    assert ctx.vars["scan_count"] == 14
+    assert ctx.vars["scan_count"] == 16
 
 
 def test_runner_window_shows_the_gpol3_rejection_in_status_bar_and_log(
@@ -818,7 +851,7 @@ def test_engine_cross_button_handoff_feeds_tiff_and_html_exports(tmp_path: Path,
     scan_report, _ctx = _run_flow(project, session, "flow_scan_cmax", _initial_vars(project, session))
     assert scan_report.state == RunnerState.COMPLETED, scan_report.error
     # 跨按钮交接的真实载体：trace 输出已回写到 session.runtime_vars
-    assert len(session.runtime_vars["scan_points"]) == 6
+    assert len(session.runtime_vars["scan_points"]) == 9
     assert session.runtime_vars["cmax_valid"] is True
     assert isinstance(session.runtime_vars["mean_image"], np.ndarray)
 
@@ -828,8 +861,11 @@ def test_engine_cross_button_handoff_feeds_tiff_and_html_exports(tmp_path: Path,
     mean_path = Path(tiff_ctx.vars["mean_tiff_path"])
     rms_path = Path(tiff_ctx.vars["rms_tiff_path"])
     assert mean_path.is_file() and rms_path.is_file()
-    assert mean_path.resolve().is_relative_to((proj_copy / "output").resolve())
-    assert rms_path.resolve().is_relative_to((proj_copy / "output").resolve())
+    # Track 3：默认归档到 run_YYYYMMDD_HHMMSS 子目录，仍严格位于工程 output/ 内
+    tiff_run_dir = Path(tiff_ctx.vars["run_output_dir"])
+    assert tiff_run_dir.name.startswith("run_")
+    assert tiff_run_dir.resolve().parent == (proj_copy / "output").resolve()
+    assert mean_path.resolve().parent == rms_path.resolve().parent == tiff_run_dir.resolve()
     assert not (launch_cwd / "output").exists(), "Runner 导出目录不得随启动 cwd 漂移"
     assert mean_path.name == "ws1000_fpa_mean.tiff"
     mean_data, mean_tags = _read_tiff(mean_path)
@@ -852,8 +888,9 @@ def test_engine_cross_button_handoff_feeds_tiff_and_html_exports(tmp_path: Path,
     assert html_ctx.vars["report_ok"] is True
     html_path = Path(html_ctx.vars["html_report_path"])
     info_path = Path(html_ctx.vars["info_json_path"])
-    assert html_path.resolve().is_relative_to((proj_copy / "output").resolve())
-    assert info_path.resolve().is_relative_to((proj_copy / "output").resolve())
+    # TIFF 与 HTML 必须落在**同一个**时间戳目录（同一次实验成组归档）
+    assert Path(html_ctx.vars["run_output_dir"]).resolve() == tiff_run_dir.resolve()
+    assert html_path.resolve().parent == info_path.resolve().parent == tiff_run_dir.resolve()
     assert not (launch_cwd / "output").exists(), "HTML 报告导出不得随启动 cwd 漂移"
     text = html_path.read_text(encoding="utf-8")
     assert "http://" not in text and "https://" not in text
@@ -862,7 +899,7 @@ def test_engine_cross_button_handoff_feeds_tiff_and_html_exports(tmp_path: Path,
     information = json.loads(
         _strip_jsonc(Path(html_ctx.vars["info_json_path"]).read_text(encoding="utf-8"))
     )
-    assert len(information["scan_points"]) == 6
+    assert len(information["scan_points"]) == 9
     assert information["kpi"]["cmax_turning_integration_us"] == 5000.0
 
 
@@ -1049,7 +1086,7 @@ def test_tab_one_is_the_automated_scan_and_selection_page() -> None:
         "recommended_hz",
     }
     curves = {widget["bind"]["source"] for widget in page["widgets"] if widget["kind"] == "plot1d"}
-    assert curves == {"cmax_mean_dn", "gpol_mean_dn"}
+    assert curves == {"cmax_mean_dn", "gpol_mean_dn", "scan_points"}
     assert {widget["bind"]["source"] for widget in page["widgets"] if widget["kind"] == "table"} == {
         "scan_points"
     }
@@ -1216,11 +1253,13 @@ def test_tab_three_exports_tiff_and_offline_html() -> None:
     html_node = flows["flow_export_html"]["nodes"][0]
     assert html_node["params"]["script_id"] == "scr_export_html_report"
 
-    # 工程内不含任何本机路径 / 串口号
+    # 工程内不含任何本机路径 / 串口号（用正则匹配，避免测试自身出现真实端口号）
     manifest = json.loads((EXAMPLE / "project.json").read_text(encoding="utf-8"))
     text = json.dumps(manifest, ensure_ascii=False)
-    for forbidden in ("C:\\", "D:\\", "COM1", "COM3", "ASRL"):
-        assert forbidden not in text
+    sep_class = "[" + chr(92) + chr(92) + "/]"  # 反斜杠或正斜杠，避免源码里出现盘符字面量
+    assert re.search("[A-Za-z]:" + sep_class, text) is None, "工程内不得出现本机盘符路径"
+    assert re.search("COM[0-9]", text, flags=re.IGNORECASE) is None, "工程内不得出现真实串口号"
+    assert "ASRL" not in text, "工程内不得出现真实 VISA 串口地址"
 
 
 def test_every_script_is_declared_on_disk_and_zero_qt() -> None:
@@ -1238,6 +1277,279 @@ def test_every_script_is_declared_on_disk_and_zero_qt() -> None:
         assert "ir_test_designer.gui" not in source
         assert f"def {script['entry']}(" in source
         compile(source, script["path"], "exec")
+
+
+# ======================================================================= Track 3 体验打磨
+def test_every_tab_has_a_step_guide_bar() -> None:
+    """4 个页签顶部都有一条步骤引导横条（高亮当前步骤 + 下一步操作）。"""
+    report = inspect_ws_project(EXAMPLE)
+    expected = {
+        "page_v2_power": ("w_v2_guide_power", 1, "双路手动上电与初始化"),
+        "page_v2_scan": ("w_v2_guide_scan", 2, "GPOL 扫描选点与积分/PTC 扫描"),
+        "page_v2_room": ("w_v2_guide_room", 3, "室温条件门与图像复核"),
+        "page_v2_report": ("w_v2_guide_report", 4, "无损 TIFF 与离线 HTML 归档"),
+    }
+    assert [page["id"] for page in report["pages"]] == list(expected)
+
+    for page in report["pages"]:
+        widget_id, step, current = expected[page["id"]]
+        guide = next(item for item in page["widgets"] if item["id"] == widget_id)
+        assert guide["kind"] == "label", "引导条必须是现有 label 控件（不新增控件类型）"
+        assert (guide["x"], guide["y"], guide["w"], guide["h"]) == (16, 12, 1008, 28)
+        assert guide["bind"] == {}, "引导条是纯提示，不绑定流程/参数/数据源"
+        assert (guide["props"]["step"], guide["props"]["steps"]) == (step, 4)
+        assert guide["props"]["role"] == "step-guide"
+
+        title = guide["title"]
+        assert f"第 {step} 步" in title and "下一步" in title and current in title
+        # 完整 4 步链条始终可见，操作员随时知道自己在第几步
+        for keyword in (
+            "双路手动上电与初始化",
+            "GPOL 扫描选点与积分/PTC 扫描",
+            "室温条件门与图像复核",
+            "无损 TIFF 与离线 HTML 归档",
+        ):
+            assert keyword in title, (page["id"], keyword)
+        # 引导条独占第一行（12+28），下方内容从 48 起，行距保持 8 px、不重叠
+        assert min(w["y"] for w in page["widgets"] if w["id"] != widget_id) == 48
+
+
+def test_tab_two_follows_physics_order_and_declares_axis_fields() -> None:
+    """Tab2 先 GPOL 后积分扫描，三条曲线用 props.x_field/y_field 声明坐标语义。"""
+    report = inspect_ws_project(EXAMPLE)
+    page = report["pages"][1]
+    assert page["id"] == "page_v2_scan"
+    widgets = {widget["id"]: widget for widget in page["widgets"]}
+
+    gpol_btn = widgets["w_v2_btn_scan_gpol3"]
+    cmax_btn = widgets["w_v2_btn_scan_cmax"]
+    assert gpol_btn["x"] < cmax_btn["x"], "GPOL 选点排在积分时间扫描之前（物理顺序）"
+    assert gpol_btn["bind"]["flow_id"] == "flow_scan_gpol3"
+    assert cmax_btn["bind"]["flow_id"] == "flow_scan_cmax"
+    assert gpol_btn["title"].startswith("①") and cmax_btn["title"].startswith("②")
+
+    expected = {
+        "w_v2_plot_gpol3": ("gpol_v", "mean_dn", "GPOL (V)", "均值 (DN)"),
+        "w_v2_plot_cmax": ("integration_us", "mean_dn", "积分时间 (μs)", "均值 (DN)"),
+        "w_v2_plot_ptc": ("mean_dn", "rms2_dn2", "均值 (DN)", "RMS² (DN²)"),
+    }
+    for widget_id, fields in expected.items():
+        props = widgets[widget_id]["props"]
+        actual = (props["x_field"], props["y_field"], props["x_label"], props["y_label"])
+        assert actual == fields, (widget_id, actual)
+
+    ptc = widgets["w_v2_plot_ptc"]
+    assert ptc["kind"] == "plot1d", "PTC 是轻量一维曲线，不引入 2D ROI 控件"
+    assert ptc["bind"] == {"source": "scan_points"}
+    curves = sorted(
+        (widget for widget in page["widgets"] if widget["kind"] == "plot1d"),
+        key=lambda widget: widget["x"],
+    )
+    assert [widget["id"] for widget in curves] == [
+        "w_v2_plot_gpol3",
+        "w_v2_plot_cmax",
+        "w_v2_plot_ptc",
+    ]
+    assert curves[0]["x"] == 16 and curves[-1]["x"] + curves[-1]["w"] == 1024
+
+
+def test_tiff_and_html_share_one_timestamped_run_dir(tmp_path: Path) -> None:
+    """时间戳归档：同一次实验共用一个 ``run_*`` 目录，新实验自动换目录、绝不覆盖。"""
+
+    class _WritableCtx:
+        """Engine 的最小可写 ctx 替身：脚本只用 ``set_var`` / ``get_var``。"""
+
+        def __init__(self) -> None:
+            self.vars: dict[str, object] = {}
+
+        def set_var(self, name: str, value: object) -> None:
+            self.vars[str(name)] = value
+
+        def get_var(self, name: str, default: object = None) -> object:
+            return self.vars.get(str(name), default)
+
+    image = np.full((6, 8), 2.25, dtype="float32")
+
+    # 同一会话：脚本把 run_output_dir 写进 ctx → HTML 落进同一个实验目录
+    tiff_ctx = _WritableCtx()
+    tiff_result = SAVE_TIFF.run(
+        tiff_ctx,
+        {"mean_image": image, "rms_image": image},
+        {"base_dir": str(tmp_path), "prefix": "fpa"},
+    )
+    shared_dir = Path(tiff_result["run_output_dir"]).resolve()
+    assert tiff_ctx.get_var("run_output_dir") == str(shared_dir)
+
+    report = EXPORT_HTML.run(
+        tiff_ctx,
+        {"mean_image": image, "rms_image": image},
+        {"base_dir": str(tmp_path), "prefix": "fpa"},
+    )
+    assert Path(report["run_output_dir"]).resolve() == shared_dir
+    assert sorted(path.name for path in shared_dir.iterdir()) == [
+        "fpa_mean.tiff",
+        "fpa_report.html",
+        "fpa_rms.tiff",
+        "fpa_test_information.jsonc",
+    ], "一次实验的 4 个产物必须成组落在同一个时间戳目录"
+
+    # 新实验：没有 run_output_dir → 新目录（同秒加 _01），历史归档不会被覆盖
+    second = _write_tiffs(tmp_path, image, image)
+    assert Path(second["run_output_dir"]).resolve() != shared_dir
+    assert (shared_dir / "fpa_mean.tiff").is_file(), "上一次实验的 TIFF 不得被覆盖"
+
+    # 显式关闭时间戳 → 平铺到 <output>/（向后兼容）
+    flat = SAVE_TIFF.run(
+        None,
+        {"mean_image": image, "rms_image": image},
+        {"base_dir": str(tmp_path), "prefix": "flat", "timestamp_subdir": False},
+    )
+    assert Path(flat["mean_tiff_path"]).resolve() == (tmp_path / "output" / "flat_mean.tiff")
+    assert Path(flat["run_output_dir"]).resolve() == (tmp_path / "output").resolve()
+
+
+def test_html_report_embeds_valid_png_and_renders_the_ptc_card(tmp_path: Path) -> None:
+    """HTML 单文件内嵌 base64 PNG（均值 + RMS）并渲染 PTC（RMS² vs Mean）卡片。"""
+    scan_points = [
+        {
+            "integration_us": tint,
+            "gpol_v": 3.3,
+            "frame_rate_hz": 50,
+            "mean_dn": mean,
+            "rms_mean_dn": rms,
+            "rms2_dn2": round(rms * rms, 6),
+            "pixel_inverted": False,
+        }
+        for tint, mean, rms in [
+            (1000, 1150.0, 11.5),
+            (3000, 3200.0, 11.8),
+            (5000, 5100.0, 12.1),
+            (7000, 6800.0, 12.4),
+        ]
+    ]
+    mean_image = (np.arange(48 * 64, dtype="float32").reshape(48, 64) % 4000.0)
+    rms_image = (np.arange(48 * 64, dtype="float32").reshape(48, 64) % 20.0)
+
+    result = EXPORT_HTML.run(
+        None,
+        {
+            "scan_points": scan_points,
+            "gpol_points": [],
+            "mean_image": mean_image,
+            "rms_image": rms_image,
+            "pixel_inverted": True,
+        },
+        {"base_dir": str(tmp_path), "prefix": "fpa"},
+    )
+    assert result["report_ok"] is True
+    assert result["embedded_images"] == 2, "均值图与 RMS 图各应内嵌一张 PNG"
+
+    text = Path(result["html_report_path"]).read_text(encoding="utf-8")
+    assert "http://" not in text and "https://" not in text and "<script" not in text.lower()
+    assert "已反相" in text, "抬头必须记录 pixel_inverted 口径"
+
+    uris = re.findall(r'src="data:image/png;base64,([A-Za-z0-9+/=]+)"', text)
+    assert len(uris) == 2
+    for uri in uris:
+        payload = base64.b64decode(uri)
+        assert payload[:8] == b"\x89PNG\r\n\x1a\n", "内嵌图必须是合法 PNG"
+        assert payload[12:16] == b"IHDR"
+        width, height = struct.unpack(">II", payload[16:24])
+        assert 0 < width <= 320 and height > 0, (width, height)
+        assert payload[24] == 8 and payload[25] == 0, "必须是 8-bit 灰度（color type 0）"
+
+    # PTC 卡片：标题 + 与扫描点数一致的折线
+    assert "PTC 曲线（RMS² vs 均值）" in text
+    ptc_section = text.split("PTC 曲线（RMS² vs 均值）", 1)[1].split("<h2>", 1)[0]
+    assert "<polyline" in ptc_section
+    polyline = re.search(r'<polyline points="([^"]+)"', ptc_section)
+    assert polyline is not None
+    assert len(polyline.group(1).split()) == len(scan_points)
+
+    information = json.loads(
+        _strip_jsonc(Path(result["info_json_path"]).read_text(encoding="utf-8"))
+    )
+    assert information["report"]["pixel_inverted"] is True
+    assert information["report"]["ptc_curve"] == {"x": "mean_dn", "y": "rms2_dn2", "unit": "DN^2"}
+    assert information["report"]["embedded_images"] == ["mean", "rms"]
+    assert [row["rms2_dn2"] for row in information["scan_points"]] == [
+        row["rms2_dn2"] for row in scan_points
+    ]
+
+
+#: 内联 TC002A GPOL Golden Vector：1.50→3.00 V、0.01 V 步进（与产测程序同一扫描步长），
+#: 151 个均值采样点。不含任何外部文件依赖，可直接回归 ``gpol3_select`` 的选点位置。
+TC002A_GPOL_GOLDEN_MEAN_DN = [
+    30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000,
+    30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000,
+    30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000,
+    30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000,
+    30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000,
+    30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000,
+    30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000,
+    30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000,
+    30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 30000.000, 29999.999, 29999.998, 29999.997,
+    29999.995, 29999.992, 29999.986, 29999.976, 29999.958, 29999.927, 29999.872, 29999.777, 29999.611, 29999.323, 29998.820, 29997.943,
+    29996.415, 29993.752, 29989.112, 29981.029, 29966.954, 29942.457, 29899.873, 29825.986, 29698.210, 29478.504, 29104.425, 28478.041,
+    27457.912, 25869.403, 23560.741, 20521.013, 17000.000, 13478.987, 10439.259, 8130.597, 6542.088, 5521.959, 4895.575, 4521.496,
+    4301.790, 4174.014, 4100.127, 4057.543, 4033.046, 4018.971, 4010.888,
+]
+
+TC002A_GPOL_TWO_STEP_MEAN_DN = [
+    29967.856, 29947.088, 29912.993, 29857.170, 29766.179, 29618.941, 29383.464, 29013.844, 28450.362, 27628.468, 26503.762, 25091.971,
+    23500.000, 21908.029, 20496.238, 19371.532, 18549.638, 17986.156, 17616.536, 17381.059, 17233.821, 17142.830, 17087.007, 17052.912,
+    17032.144, 17019.515, 17011.844, 17007.186, 17004.360, 17002.645, 17001.604, 17000.973, 17000.590, 17000.358, 17000.217, 17000.132,
+    17000.080, 17000.048, 17000.029, 17000.018, 17000.011, 17000.007, 17000.004, 17000.002, 17000.001, 17000.001, 17000.001, 17000.000,
+    17000.000, 17000.000, 17000.000, 17000.000, 17000.000, 17000.000, 17000.000, 17000.000, 17000.000, 17000.000, 17000.000, 17000.000,
+    17000.000, 17000.000, 17000.000, 17000.000, 17000.000, 17000.000, 17000.000, 17000.000, 17000.000, 17000.000, 17000.000, 17000.000,
+    17000.000, 17000.000, 17000.000, 17000.000, 17000.000, 17000.000, 17000.000, 17000.000, 17000.000, 17000.000, 17000.000, 17000.000,
+    17000.000, 17000.000, 17000.000, 17000.000, 17000.000, 17000.000, 17000.000, 17000.000, 17000.000, 17000.000, 17000.000, 17000.000,
+    17000.000, 17000.000, 17000.000, 17000.000, 17000.000, 17000.000, 17000.000, 17000.000, 17000.000, 17000.000, 17000.000, 17000.000,
+    16999.999, 16999.999, 16999.999, 16999.998, 16999.996, 16999.993, 16999.989, 16999.982, 16999.971, 16999.952, 16999.920, 16999.868,
+    16999.783, 16999.642, 16999.410, 16999.027, 16998.396, 16997.355, 16995.640, 16992.814, 16988.156, 16980.485, 16967.856, 16947.088,
+    16912.993, 16857.170, 16766.179, 16618.941, 16383.464, 16013.844, 15450.362, 14628.468, 13503.762, 12091.971, 10500.000, 8908.029,
+    7496.238, 6371.532, 5549.638, 4986.156, 4616.536, 4381.059, 4233.821,
+]
+
+
+def _golden_gpol_points(mean_dn: list[float]) -> list[dict]:
+    return [
+        {
+            "gpol_v": round(1.5 + 0.01 * index, 4),
+            "mean_dn": value,
+            "frame_rate_hz": 50,
+            "rms_mean_dn": 12.0,
+        }
+        for index, value in enumerate(mean_dn)
+    ]
+
+
+def test_gpol3_golden_vector_hits_the_279_v_plateau_step() -> None:
+    """真实 TC002A GPOL 形状（1.5–3.0 V，主下降段在 2.8 V 附近）命中 ~2.79 V。"""
+    points = _golden_gpol_points(TC002A_GPOL_GOLDEN_MEAN_DN)
+    result = GPOL3.run(None, {"gpol_points": points}, {})
+
+    assert result["gpol3_valid"] is True, result["gpol3_invalid_reason"]
+    assert result["gpol3_v"] == pytest.approx(2.79, abs=1e-9)
+    assert result["gpol3_point_index"] == 130  # 1 基：第 130 点 = 1.50 + 129 × 0.01 V
+    assert result["gpol3_mean_dn"] == points[129]["mean_dn"]
+    assert result["gpol3_steepest_slope_dn_per_v"] == pytest.approx(-308602.88, rel=1e-6)
+    assert result["gpol3_threshold_slope_dn_per_v"] == pytest.approx(
+        result["gpol3_steepest_slope_dn_per_v"] * 0.10, rel=1e-12
+    )
+    # fail_on_invalid=true 时有效向量不得误报
+    assert GPOL3.run(None, {}, {"points": points, "fail_on_invalid": True})["gpol3_v"] == pytest.approx(2.79)
+
+
+def test_gpol3_rejects_a_two_step_curve_spanning_the_whole_window() -> None:
+    """全窗双台阶（两端都在下降、没有平台）必须拒判，避免选到假前缘。"""
+    points = _golden_gpol_points(TC002A_GPOL_TWO_STEP_MEAN_DN)
+    result = GPOL3.run(None, {"gpol_points": points}, {})
+
+    assert result["gpol3_valid"] is False
+    assert result["gpol3_invalid_reason"] == "GPOL曲线缺少明显的主下降段或两端平台"
+    with pytest.raises(RuntimeError, match="GPOL曲线缺少明显的主下降段或两端平台"):
+        GPOL3.run(None, {}, {"points": points, "fail_on_invalid": True})
 
 
 # ======================================================================= offscreen previews
@@ -1271,6 +1583,8 @@ PREVIEW_CASES = {
                     "frame_rate_hz": 50,
                     "mean_dn": mean,
                     "rms_mean_dn": 11.8,
+                    "rms2_dn2": round(11.8 ** 2, 6),
+                    "pixel_inverted": False,
                 }
                 for tint, mean in [
                     (1000, 1150.0),
@@ -1284,7 +1598,7 @@ PREVIEW_CASES = {
         },
         "sample_frames": {},
         "plot2d": [],
-        "plot1d": ["w_v2_plot_cmax", "w_v2_plot_gpol3"],
+        "plot1d": ["w_v2_plot_cmax", "w_v2_plot_gpol3", "w_v2_plot_ptc"],
     },
     2: {
         "sample_vars": {

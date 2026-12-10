@@ -45,6 +45,9 @@ __all__ = ["StationTelemetryMonitor"]
 _JOIN_TIMEOUT_S = 2.0
 #: Thread name prefix used by the tests to detect leaks.
 _THREAD_PREFIX = "ir-telemetry"
+#: Short-lived daemon thread that reaps already-detached monitor threads. It deliberately
+#: avoids the ``ir-telemetry`` prefix so leak detectors keep counting real poll threads.
+_REAPER_THREAD_NAME = "telemetry-reaper"
 _MIN_INTERVAL_S = 0.001
 
 #: Channel prefixes that also feed the legacy single-detector snapshot keys.
@@ -685,6 +688,58 @@ class StationTelemetryMonitor:
     def stop(self) -> None:
         """Stop every poll and permanently disable callback delivery (alias of close)."""
         self.close()
+
+    def close_async(self) -> None:
+        """Disable delivery *now* and reap both threads off the caller's thread.
+
+        The GUI thread must never block on a hardware read: a ``power_read`` that is
+        still stuck inside the driver can hold a monitor thread for seconds, so the slow
+        ``thread.join`` moves onto a short-lived daemon reaper. This call returns in a
+        few microseconds after:
+
+        * ``_closed`` is set (no poll may schedule new work),
+        * both private stop events are set (a blocked read wakes up and drops its reply),
+        * both callbacks are cleared (a late reply can never reach the next project),
+        * both thread handles are detached (``is_power_polling`` / ``snapshot`` are honest
+          immediately and :meth:`close` stays a safe no-op afterwards).
+
+        :meth:`close` keeps its proven synchronous bounded-join semantics for callers that
+        must be certain no monitor thread is left behind (process shutdown, tests).
+        """
+        with self._lock:
+            self._closed = True
+            events = [event for event in (self._power_stop, self._dmm_stop) if event is not None]
+            threads = tuple(
+                thread
+                for thread in (self._power_thread, self._dmm_thread)
+                if thread is not None and thread is not threading.current_thread()
+            )
+            self._power_stop = None
+            self._dmm_stop = None
+            self._power_thread = None
+            self._dmm_thread = None
+            # Detach the callbacks first: delivery is impossible from this point on.
+            self._power_on_update = None
+            self._dmm_on_sample = None
+        for event in events:
+            event.set()
+        if not threads:
+            return
+        threading.Thread(
+            target=self._reap_threads,
+            args=(threads,),
+            name=_REAPER_THREAD_NAME,
+            daemon=True,
+        ).start()
+
+    @staticmethod
+    def _reap_threads(threads: tuple[threading.Thread, ...]) -> None:
+        """Join already-detached monitor threads on the async reaper (never raises)."""
+        for thread in threads:
+            try:
+                thread.join(_JOIN_TIMEOUT_S)
+            except Exception:  # pragma: no cover - join on a dead thread never raises
+                pass
 
     # ---------------------------------------------------------------- helpers
     def _stop_thread(self, event_attr: str, thread_attr: str) -> None:

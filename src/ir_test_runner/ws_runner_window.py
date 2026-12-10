@@ -26,6 +26,7 @@ from PySide6.QtGui import QFontMetrics, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
+    QCheckBox,
     QFileDialog,
     QHBoxLayout,
     QHeaderView,
@@ -81,6 +82,12 @@ FRAME_POLL_INTERVAL_MS = 60
 PLOT_HISTORY_LIMIT = 1200
 HISTOGRAM_BINS = 64
 TABLE_ROW_LIMIT = 500
+
+#: Bounded history of finished run reports (newest last; the oldest is dropped first).
+MAX_LAST_REPORTS = 20
+
+#: Widget kinds whose (expensive) repaint is deferred while their page tab is not visible.
+DEFERRED_RENDER_KINDS: tuple[str, ...] = ("plot2d", "plot1d", "histogram", "table")
 
 #: Canvas widget kinds the operator can edit directly (values flow back into runtime vars).
 INPUT_KINDS: tuple[str, ...] = (
@@ -542,9 +549,12 @@ class BoundWidget:
     widget: QWidget
     value_label: QLabel | None = None
     history: deque[float] = field(default_factory=lambda: deque(maxlen=PLOT_HISTORY_LIMIT))
-    last_render: str = ""
+    last_render: Any = ""
     image_ready: bool = False
     log_count: int = 0
+    #: Newest value skipped because its page tab was hidden (rendered on tab switch).
+    pending_render: bool = False
+    pending_value: Any = None
 
 
 class FlowWorker(QObject):
@@ -745,7 +755,47 @@ class WsRunnerWindow(QWidget):
         # Commit only after every page widget built successfully.
         self.tab_widget = tab_widget
         self.bound_widgets = records
+        # A hidden page tab defers its heavy repaints; switching back flushes them once.
+        tab_widget.current_changed.connect(self._on_page_changed)
         return content
+
+    def _on_page_changed(self, index: int) -> None:
+        """Repaint the deferred controls of the tab that just became visible."""
+        self._flush_pending_renders(index)
+
+    def _flush_pending_renders(self, page_index: int | None = None) -> int:
+        """Render at most one deferred value per dirty widget on the now-visible page."""
+        flushed = 0
+        for record in self.bound_widgets:
+            if not record.pending_render:
+                continue
+            if page_index is not None and record.page_index != page_index:
+                continue
+            if self._page_is_hidden(record):
+                continue
+            value = record.pending_value
+            record.pending_render = False
+            record.pending_value = None
+            record.last_render = self._render_fingerprint(value)
+            self._render_value(record, value)
+            flushed += 1
+        return flushed
+
+    def _page_is_hidden(self, record: BoundWidget) -> bool:
+        """True only when a multi-page project is showing another tab.
+
+        Windows built without a committed tab widget (tests, previews) always render, so
+        the deferral can never silently swallow a single-page update.
+        """
+        tab_widget = getattr(self, "tab_widget", None)
+        if tab_widget is None:
+            return False
+        try:
+            if tab_widget.pages.count() <= 1:
+                return False
+            return record.page_index != tab_widget.current_index()
+        except Exception:  # pragma: no cover - defensive: unknown container shape
+            return False
 
     def _build_title_bar(self) -> QWidget:
         bar = QWidget(self)
@@ -777,6 +827,20 @@ class WsRunnerWindow(QWidget):
         self.switch_station_btn.setObjectName("switchStationBtn")
         self.switch_station_btn.setToolTip("自动查找本机 station.local.json，或手动选择工位配置")
         self.switch_station_btn.clicked.connect(self.switch_station)
+        # Compact 像素反转 switch: the single polarity owner for live view, batch statistics
+        # and every export. Locked while a flow runs so a mid-measurement flip can never
+        # mix polarities inside one acquisition.
+        self.pixel_invert_check = QCheckBox("像素反转", bar)
+        self.pixel_invert_check.setObjectName("pixelInvertCheck")
+        self.pixel_invert_check.setToolTip(
+            "开启后按 65535-x 统一反转实时图、批采统计与导出，运行期间锁定"
+        )
+        # ``setChecked`` would otherwise emit ``toggled`` (and dispatch a polarity write)
+        # while the title bar is still being built.
+        previous_signals = self.pixel_invert_check.blockSignals(True)
+        self.pixel_invert_check.setChecked(bool(getattr(self.session, "pixels_inverted", True)))
+        self.pixel_invert_check.blockSignals(previous_signals)
+        self.pixel_invert_check.toggled.connect(self._on_pixel_invert_toggled)
         self.stop_btn = QPushButton("停止", bar)
         self.stop_btn.setObjectName("stopBtn")
         self.stop_btn.setEnabled(False)
@@ -790,6 +854,7 @@ class WsRunnerWindow(QWidget):
 
         layout.addWidget(self.station_label)
         layout.addWidget(self.switch_station_btn)
+        layout.addWidget(self.pixel_invert_check)
         layout.addWidget(self.stop_btn)
         layout.addWidget(self.status_label)
 
@@ -1285,7 +1350,7 @@ class WsRunnerWindow(QWidget):
         if var_name:
             self.session.runtime_vars[var_name] = value
             self.tag_bus.set(var_name, value)
-            record.last_render = repr(value)
+            record.last_render = self._render_fingerprint(value)
         # Linkage is pure UI enable/disable: never dispatch a flow from here.
         self._apply_linkage(record, value)
         return value
@@ -1366,6 +1431,8 @@ class WsRunnerWindow(QWidget):
         self.session.map_project_resources(self.project)
         self.session.runtime_vars["live_view_on"] = False
         self._bind_session_frame_callback()
+        # The new station may own a different polarity default: mirror it without dispatch.
+        self._sync_pixel_invert_check()
         if hasattr(self, "station_label"):
             self.station_label.setText(self.session.describe())
         notice = self.session.load_error or "工位配置已加载"
@@ -1374,8 +1441,15 @@ class WsRunnerWindow(QWidget):
         self._apply_all_linkages()
         self._sync_initial_hardware_state()
 
-    def _stop_telemetry(self) -> None:
-        """Stop every background telemetry monitor (project switch / close / stop action)."""
+    def _stop_telemetry(self, *, blocking: bool = False) -> None:
+        """Stop every background telemetry monitor (project switch / close / stop action).
+
+        Default is *non-blocking*: ``close_async`` clears callbacks and stop events
+        immediately and reaps the threads off the GUI thread, so a hardware read stuck
+        inside a driver can never freeze the window. ``blocking=True`` keeps the proven
+        synchronous bounded join for ``closeEvent`` where the process must not leave a
+        poll thread behind.
+        """
         monitors = list(self._telemetry_monitors.values())
         self._telemetry_monitors.clear()
         legacy = self.telemetry
@@ -1383,10 +1457,7 @@ class WsRunnerWindow(QWidget):
         if legacy is not None and not any(legacy is monitor for monitor in monitors):
             monitors.append(legacy)
         for monitor in monitors:
-            try:
-                monitor.close()
-            except Exception:
-                pass
+            self._close_monitor(monitor, blocking=blocking)
 
     def _close_telemetry_channel(self, key: str) -> None:
         """Stop one channel monitor (``power:cooler`` / ``power:det`` / ``dmm``)."""
@@ -1395,10 +1466,70 @@ class WsRunnerWindow(QWidget):
             return
         if self.telemetry is monitor:
             self.telemetry = next(iter(self._telemetry_monitors.values()), None)
+        self._close_monitor(monitor)
+
+    @staticmethod
+    def _close_monitor(monitor: Any, *, blocking: bool = False) -> None:
+        """Prefer ``close_async`` (non-blocking) and fall back to the synchronous ``close``."""
         try:
+            if not blocking:
+                close_async = getattr(monitor, "close_async", None)
+                if callable(close_async):
+                    close_async()
+                    return
             monitor.close()
         except Exception:
             pass
+
+    # -- title-bar 像素反转 ------------------------------------------------
+    def _on_pixel_invert_toggled(self, checked: bool) -> None:
+        """Propagate the title-bar switch to the single session polarity owner."""
+        inverted = bool(checked)
+        setter = getattr(self.session, "set_pixels_inverted", None)
+        try:
+            if callable(setter):
+                setter(inverted)
+            else:
+                self.session.runtime_vars["pixel_inverted"] = inverted
+        except Exception:  # pragma: no cover - a session without polarity support
+            pass
+        # Polarity changed: the 2%–98% contrast seed must be rebuilt from the next frame.
+        self._reset_plot2d_levels()
+
+    def _sync_pixel_invert_check(self) -> None:
+        """Mirror ``session.pixels_inverted`` into the title-bar switch (no re-dispatch)."""
+        check = getattr(self, "pixel_invert_check", None)
+        if check is None:
+            return
+        desired = bool(getattr(self.session, "pixels_inverted", True))
+        if bool(check.isChecked()) == desired:
+            return
+        previous = check.blockSignals(True)
+        try:
+            check.setChecked(desired)
+        finally:
+            check.blockSignals(previous)
+        self._reset_plot2d_levels()
+
+    def _set_pixel_invert_locked(self, locked: bool) -> None:
+        """Lock the polarity switch while a flow runs (no mid-acquisition flip)."""
+        check = getattr(self, "pixel_invert_check", None)
+        if check is None:
+            return
+        check.setEnabled(not locked)
+
+    def _reset_plot2d_levels(self) -> None:
+        """Force the next frame to re-seed the 2%–98% auto contrast on every ``plot2d``."""
+        for record in self.bound_widgets:
+            if record.spec.kind != "plot2d":
+                continue
+            record.image_ready = False
+            reset_levels = getattr(record.widget, "_reset_auto_levels", None)
+            if callable(reset_levels):
+                try:
+                    reset_levels()
+                except Exception:
+                    pass
 
     def _start_frame_timer(self) -> None:
         """60 ms fallback frame pump: only while an FX3 stream is actually open."""
@@ -1939,6 +2070,9 @@ class WsRunnerWindow(QWidget):
         self._running = True
         self._running_flow_name = flow.name
         self.stop_btn.setEnabled(True)
+        # Polarity is locked for the whole run: flipping it mid-acquisition would mix
+        # inverted and raw frames inside one measurement.
+        self._set_pixel_invert_locked(True)
         self._set_status(f"执行中：{flow.name}…")
         self._poll_timer.start(POLL_INTERVAL_MS)
 
@@ -1953,6 +2087,9 @@ class WsRunnerWindow(QWidget):
     def _on_run_finished(self, report: RunReport) -> None:
         self.last_report = report
         self.last_reports.append(report)
+        # Bounded history: an unattended station running all day must not grow forever.
+        if len(self.last_reports) > MAX_LAST_REPORTS:
+            del self.last_reports[: len(self.last_reports) - MAX_LAST_REPORTS]
         flow = next((f for f in self.project.flows if f.id == report.flow_id), None)
         flow_name = flow.name if flow is not None else report.flow_id
         if report.state == RunnerState.COMPLETED:
@@ -1984,12 +2121,7 @@ class WsRunnerWindow(QWidget):
                 )
             ):
                 # Re-seed 2%–98% contrast on the next incoming frame after power-on or detector init.
-                for record in self.bound_widgets:
-                    if record.spec.kind == "plot2d":
-                        record.image_ready = False
-                        reset_levels = getattr(record.widget, "_reset_auto_levels", None)
-                        if callable(reset_levels):
-                            reset_levels()
+                self._reset_plot2d_levels()
                 # If live view was active before a power-cycle, automatically reopen FX3 fresh
                 # after detector.init completes so frames immediately resume without manual toggle.
                 if "detector.init" in executed_modules and self.session.runtime_vars.get("live_view_on"):
@@ -2020,6 +2152,8 @@ class WsRunnerWindow(QWidget):
         self._running = False
         self._running_flow_name = ""
         self.stop_btn.setEnabled(False)
+        # Idle again: the operator may flip the polarity for the next measurement.
+        self._set_pixel_invert_locked(False)
         if thread is not None:
             thread.quit()
             thread.wait(3000)
@@ -2274,25 +2408,29 @@ class WsRunnerWindow(QWidget):
             return
 
         height, width = int(array.shape[0]), int(array.shape[1])
+        # One display-ready array per frame: ``pop_latest_display_frame`` already applied the
+        # session polarity (zero copy); a raw fallback frame is normalised exactly once here.
+        if pre_inverted:
+            display_ready: Any = array
+        else:
+            try:
+                display_ready = self._session_display_frame(array)
+            except Exception:
+                return
         rendered = False
-        display_cache: Any = array if pre_inverted else None
         for record in self.bound_widgets:
             if not self._is_live_plot2d(record):
                 continue
             submit_raw = getattr(record.widget, "submit_raw_frame", None)
             if callable(submit_raw):
-                submit_raw(array, invert_uint16=not pre_inverted, legend="live")
+                # ``display_ready`` is already in display polarity: never invert twice.
+                submit_raw(display_ready, invert_uint16=False, legend="live")
                 record.image_ready = True
                 rendered = True
                 continue
             if not callable(getattr(record.widget, "addImage", None)):
                 continue
-            if display_cache is None:
-                try:
-                    display_cache = display_frame(array)
-                except Exception:
-                    continue
-            self._add_live_image(record, display_cache)
+            self._add_live_image(record, display_ready)
             rendered = True
         if rendered:
             state = self.presenter.on_frame_received(
@@ -2306,6 +2444,17 @@ class WsRunnerWindow(QWidget):
                 self._set_plot2d_titles(state.plot2d_title)
             if state.status_text is not None:
                 self._set_status(state.status_text)
+
+    def _session_display_frame(self, frame: Any) -> Any:
+        """Apply the session polarity to a raw frame exactly once (``65535 - x``).
+
+        ``pop_latest_display_frame`` returns display-ready pixels already; this helper is
+        the single place for the raw fallback so no caller hard-codes the inversion and no
+        frame is ever flipped twice.
+        """
+        if bool(getattr(self.session, "pixels_inverted", True)):
+            return display_frame(frame)
+        return frame
 
     def _add_live_image(self, record: BoundWidget, image: Any) -> None:
         """Update the live silx Plot2D image in-place (GPU OpenGL fast path when available).
@@ -2359,6 +2508,36 @@ class WsRunnerWindow(QWidget):
             return
         record.image_ready = True
 
+    @staticmethod
+    def _render_fingerprint(value: Any) -> Any:
+        """Allocation-light change token used to skip redundant canvas repaints.
+
+        ``repr(ndarray)`` was both slow (seconds for a 512×640 float32 frame, freezing the
+        GUI thread) and lossy: NumPy abbreviates the middle of a large array with ``...``,
+        so a single changed centre pixel kept the identical text and the frame was never
+        repainted. Arrays therefore get a numeric fingerprint (identity, shape, dtype,
+        first / middle / last sample and the total sum), while scalars and short
+        containers keep the cheap ``repr`` comparison.
+        """
+        if np is not None and isinstance(value, np.ndarray):
+            shape = tuple(int(size) for size in value.shape)
+            dtype = str(value.dtype)
+            if value.size == 0:
+                return (id(value), shape, dtype, 0)
+            try:
+                return (
+                    id(value),
+                    shape,
+                    dtype,
+                    float(value.flat[0]),
+                    float(value.flat[value.size // 2]),
+                    float(value.flat[-1]),
+                    float(np.nansum(value)),
+                )
+            except (TypeError, ValueError):  # non-numeric dtype: identity is enough
+                return (id(value), shape, dtype, 0)
+        return repr(value)
+
     def _apply_values(self, values: dict[str, Any], *, skip_live_plot1d: bool = False) -> None:
         # A snapshot is never an operator commit: the guard's apply scope suppresses dirty
         # marking for the whole (possibly nested) mirror pass.
@@ -2376,8 +2555,13 @@ class WsRunnerWindow(QWidget):
                     and numeric_sequence(value) is None
                 ):
                     continue
-                rendered = repr(value)
+                rendered = self._render_fingerprint(value)
                 if rendered == record.last_render:
+                    continue
+                if record.spec.kind in DEFERRED_RENDER_KINDS and self._page_is_hidden(record):
+                    # Keep only the newest value: the frame/curve is repainted on tab switch.
+                    record.pending_value = value
+                    record.pending_render = True
                     continue
                 record.last_render = rendered
                 self._render_value(record, value)
@@ -2582,7 +2766,7 @@ class WsRunnerWindow(QWidget):
         widget = record.widget
         title = record.spec.title or "分布"
         data = self._histogram_samples(value)
-        if not data:
+        if len(data) == 0:
             return
         if np is not None:
             counts, edges = np.histogram(np.asarray(data, dtype=float), bins=HISTOGRAM_BINS)
@@ -2664,10 +2848,30 @@ class WsRunnerWindow(QWidget):
             labels[-1].setText(text)  # pragma: no cover - preview card only
 
     @staticmethod
-    def _histogram_samples(value: Any) -> list[float]:
-        """Flatten a 1-D/2-D numeric payload into finite floats for ``np.histogram``."""
+    def _histogram_samples(value: Any) -> Any:
+        """Flatten a 1-D/2-D numeric payload into finite samples for ``np.histogram``.
+
+        A ``np.ndarray`` (the hot path: every live frame is one) is flattened and masked
+        with pure NumPy — no ``tolist()`` and no ``pop(0)`` loop — so a 512×640 float32
+        frame costs a few milliseconds instead of ~75 ms on the GUI thread. Plain Python
+        sequences keep the tolerant element-by-element fallback (``None`` / bools /
+        non-numeric rows are skipped) and return a ``list[float]``.
+        """
         if value is None or isinstance(value, (str, bytes)):
-            return []
+            return np.zeros(0, dtype=np.float64) if np is not None else []
+        if np is not None:
+            try:
+                array = np.asarray(value, dtype=np.float64)
+            except (TypeError, ValueError):
+                array = None
+            # Fast path for real numeric blocks (every live frame is one). Small or mixed
+            # Python sequences keep the tolerant element-by-element fallback below.
+            if array is not None and array.dtype == np.float64:
+                if isinstance(value, np.ndarray) or array.size >= 64:
+                    bool_like = isinstance(value, np.ndarray) and value.dtype == np.bool_
+                    if not bool_like:
+                        flat = array.ravel()
+                        return flat[np.isfinite(flat)]
         payload = value
         if hasattr(payload, "tolist") and not isinstance(payload, (str, bytes)):
             payload = payload.tolist()
@@ -2775,8 +2979,101 @@ class WsRunnerWindow(QWidget):
                         " border-radius:4px; font-weight:600;"
                     )
             return
-        if kind in ("plot1d", "plot2d"):
+        if kind == "plot2d":
             self._render_plot(record, value)
+            return
+        if kind == "plot1d":
+            self._render_plot1d(record, value)
+            return
+
+    # -- plot1d: scalar history vs. XY / PTC curves -------------------------
+    @staticmethod
+    def _xy_field(record: BoundWidget, key: str) -> str:
+        """Read one XY prop from ``props`` (preferred) or ``bind`` (legacy alias)."""
+        props = record.spec.props or {}
+        bind = record.spec.bind or {}
+        return str(props.get(key) or bind.get(key) or "").strip()
+
+    @classmethod
+    def _xy_spec(cls, record: BoundWidget) -> tuple[str, str]:
+        """``(x_field, y_field)`` of an XY / PTC ``plot1d`` (``("", "")`` when unset)."""
+        return cls._xy_field(record, "x_field"), cls._xy_field(record, "y_field")
+
+    @staticmethod
+    def _xy_pairs(value: Any, x_field: str, y_field: str) -> tuple[list[float], list[float]] | None:
+        """Extract finite ``(xs, ys)`` pairs from a ``list[dict]`` payload.
+
+        ``None`` means "the payload is not a row list at all", so the caller falls back to
+        the scalar-history render. A list of rows always returns two parallel lists, which
+        may be empty when no row carries both fields as finite numbers.
+        """
+        rows = value.tolist() if hasattr(value, "tolist") and not isinstance(value, (str, bytes)) else value
+        if not isinstance(rows, (list, tuple)) or not rows:
+            return None
+        if not all(isinstance(row, dict) for row in rows):
+            return None
+        xs: list[float] = []
+        ys: list[float] = []
+        for row in rows:
+            x_value = scalar_value(row.get(x_field))
+            y_value = scalar_value(row.get(y_field))
+            if x_value is _MISSING or y_value is _MISSING:
+                continue
+            if isinstance(x_value, bool) or isinstance(y_value, bool):
+                continue
+            try:
+                x_number, y_number = float(x_value), float(y_value)
+            except (TypeError, ValueError):
+                continue
+            if not (math.isfinite(x_number) and math.isfinite(y_number)):
+                continue
+            xs.append(x_number)
+            ys.append(y_number)
+        return xs, ys
+
+    def _render_plot1d(self, record: BoundWidget, value: Any) -> None:
+        """Render a ``plot1d``: an XY/PTC curve when fields are declared, else history."""
+        x_field, y_field = self._xy_spec(record)
+        if x_field and y_field:
+            pairs = self._xy_pairs(value, x_field, y_field)
+            if pairs is not None:
+                xs, ys = pairs
+                if xs:
+                    self._render_xy_curve(record, xs, ys)
+                return
+        self._render_plot(record, value)
+
+    def _render_xy_curve(self, record: BoundWidget, xs: list[float], ys: list[float]) -> None:
+        """Draw ``(xs, ys)`` 1:1, so non-monotonic X sweeps (PTC) keep their real shape."""
+        widget = record.widget
+        add_curve = getattr(widget, "addCurve", None)
+        if not callable(add_curve):
+            return
+        title = record.spec.title or "曲线"
+        try:
+            add_curve(
+                xs,
+                ys,
+                legend=title,
+                color="#6877D4",
+                symbol=".",
+                replace=True,
+                resetzoom=True,
+            )
+        except TypeError:  # pragma: no cover - older silx signature
+            widget.clear()
+            widget.addCurve(xs, ys, legend=title, color="#6877D4")
+        x_label = self._xy_field(record, "x_label") or self._xy_field(record, "x_field")
+        y_label = self._xy_field(record, "y_label") or self._xy_field(record, "y_field")
+        try:
+            set_x_label = getattr(widget, "setGraphXLabel", None)
+            if callable(set_x_label) and x_label:
+                set_x_label(x_label)
+            set_y_label = getattr(widget, "setGraphYLabel", None)
+            if callable(set_y_label) and y_label:
+                set_y_label(y_label)
+        except Exception:  # pragma: no cover - defensive
+            pass
 
     def _render_plot(self, record: BoundWidget, value: Any, *, append_scalar: bool = True) -> None:
         widget = record.widget
@@ -2910,7 +3207,9 @@ class WsRunnerWindow(QWidget):
         # Invalidate any already-queued telemetry or live-frame signals before closing.
         self._project_generation += 1
         self.debug_controller.cancel()
-        self._stop_telemetry()
+        # Process shutdown keeps the proven synchronous bounded join (no thread may
+        # outlive the window), unlike the non-blocking switches during normal operation.
+        self._stop_telemetry(blocking=True)
         setter = getattr(self.session, "set_frame_callback", None)
         if callable(setter):
             setter(None)

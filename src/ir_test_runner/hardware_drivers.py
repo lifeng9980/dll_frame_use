@@ -1534,7 +1534,7 @@ class Fx3LiveCapture:
     """
 
     def __init__(self, capture_cfg: Mapping[str, Any], sdk_prefix: Path | str,
-                 *, backend: Any = None) -> None:
+                 *, backend: Any = None, pixels_inverted: bool = True) -> None:
         config = _mapping(capture_cfg, "capture_cfg")
         backend_name = config.get("backend", "fx3")
         if (not isinstance(backend_name, str)
@@ -1558,6 +1558,10 @@ class Fx3LiveCapture:
         self._valid_bits = valid_bits
         self._sdk_prefix = sdk_prefix
         self._backend = backend
+        # Station-owned pixel polarity: ``True`` means the RAW stream is inverted
+        # (``65535 - raw`` is the physical DN), so the display pool is pre-inverted.  The
+        # session pushes its single-source-of-truth flag in via ``set_pixels_inverted``.
+        self._pixels_inverted = bool(pixels_inverted)
         self.preview_interval_s = 0.001
         self.close_timeout_s = 15.0
         self._latest: np.ndarray | None = None
@@ -1616,15 +1620,54 @@ class Fx3LiveCapture:
             self._frame_notified = False
         return frame
 
-    def pop_latest_display_frame(self) -> np.ndarray | None:
-        """Return the pre-allocated inverted display buffer, or None if no new frame.
+    @property
+    def pixels_inverted(self) -> bool:
+        """Whether the RAW stream is inverted (``65535 - raw`` is the physical DN)."""
+        return bool(self._pixels_inverted)
+
+    @pixels_inverted.setter
+    def pixels_inverted(self, enabled: bool) -> None:
+        self.set_pixels_inverted(enabled)
+
+    def set_pixels_inverted(self, enabled: bool) -> bool:
+        """Choose whether the producer pre-inverts the display pool (never both ways).
+
+        Dropping the display pool also drops any buffer prepared with the previous
+        polarity, so the consumer can never paint one stale inverted frame after a toggle.
+        """
+        value = bool(enabled)
+        with self._latest_lock:
+            self._pixels_inverted = value
+            self._display_bufs = None
+            self._display_shape = None
+            self._display_free = []
+            self._display_write_idx = None
+            self._display_ready_idx = None
+            self._display_read_idx = None
+            self._display_ready = False
+        return value
+
+    def pop_latest_display_frame(self, invert: bool | None = None) -> np.ndarray | None:
+        """Return the pre-allocated display buffer, or None if no new frame.
 
         Zero allocation and zero copy on the caller thread: the returned ``(H, W)
-        uint16`` array is one of the capture's three display slots and holds
-        ``65535 - raw`` for the newest previewed frame. It stays valid, and is never
-        written again, until the next call to this method, because a slot is only
-        recycled once the consumer has swapped past it.
+        uint16`` array is one of the capture's three display slots and holds the frame in
+        the capture's configured polarity (``65535 - raw`` when ``pixels_inverted``). It
+        stays valid, and is never written again, until the next call to this method,
+        because a slot is only recycled once the consumer has swapped past it.
+
+        ``invert`` lets the caller *request* a polarity explicitly.  When it matches the
+        producer's polarity the zero-copy slot is returned unchanged; when it differs the
+        raw latest frame is converted on the spot (one inversion, never doubled).
         """
+        wanted = self._pixels_inverted if invert is None else bool(invert)
+        if wanted != self._pixels_inverted:
+            raw = self.pop_latest_frame()
+            if raw is None:
+                return None
+            if wanted:
+                return np.subtract(np.uint16(65535), raw, dtype=np.uint16)
+            return np.asarray(raw, dtype=np.uint16)
         with self._latest_lock:
             ready = self._display_ready_idx
             if not self._display_ready or ready is None or self._display_bufs is None:
@@ -1831,7 +1874,10 @@ class Fx3LiveCapture:
         # failure is reported as fatal instead of silently ending the owner thread.
         try:
             write = self._reserve_display_write(frame.shape)
-            np.subtract(np.uint16(65535), frame, out=write)
+            if self._pixels_inverted:
+                np.subtract(np.uint16(65535), frame, out=write)
+            else:
+                np.copyto(write, frame)
         except BaseException as error:  # pragma: no cover - reserve allocates exactly this
             self._fatal = error
             return False, False
@@ -1901,6 +1947,8 @@ class RawReplayLiveCapture:
         self._width = int(width)
         self._height = int(height)
         self._fps = max(1.0, float(fps))
+        # Station-owned pixel polarity (echoed by ``pixels_inverted``); replay frames are
+        # RAW, so the session pushes its flag in via ``set_pixels_inverted``.
         self._invert_display = bool(invert_display)
         self._mmap: np.ndarray | None = None
         self._frame_count = 0
@@ -1982,7 +2030,39 @@ class RawReplayLiveCapture:
             self._frame_notified = False
         return frame
 
-    def pop_latest_display_frame(self) -> np.ndarray | None:
+    @property
+    def pixels_inverted(self) -> bool:
+        """Whether replay frames are pre-inverted for display (``65535 - raw``)."""
+        return bool(self._invert_display)
+
+    @pixels_inverted.setter
+    def pixels_inverted(self, enabled: bool) -> None:
+        self.set_pixels_inverted(enabled)
+
+    def set_pixels_inverted(self, enabled: bool) -> bool:
+        """Set the display polarity and drop any pool prepared with the old one."""
+        value = bool(enabled)
+        with self._latest_lock:
+            self._invert_display = value
+            self._display_pool = []
+            self._display_shape = None
+            self._display_write = None
+            self._display_ready_idx = None
+            self._display_read = None
+            self._display_free = []
+            self._display_ready = False
+        return value
+
+    def pop_latest_display_frame(self, invert: bool | None = None) -> np.ndarray | None:
+        """Return the display slot (zero copy), converting polarity only when it differs."""
+        wanted = self._invert_display if invert is None else bool(invert)
+        if wanted != self._invert_display:
+            raw = self.pop_latest_frame()
+            if raw is None:
+                return None
+            if wanted:
+                return np.subtract(np.uint16(65535), raw, dtype=np.uint16)
+            return np.asarray(raw, dtype=np.uint16)
         with self._latest_lock:
             if not self._display_ready or self._display_ready_idx is None:
                 return None

@@ -2,18 +2,34 @@
   "project_id": "proj_ws1000_fpa_production_v2",
   "name": "WS-1000 FPA 产测 2.0（扫描选点 / 条件门 / 离线报告）",
   "schema_version": 1,
-  "description": "WS-1000 FPA 产测 2.0 样板工程（3 页签，统一 1008 px 内容栅格：x=16..1024，12 px 栏距，8 px 行距）：① 自动扫描与选点——flow_scan_cmax 清空 scan_points 后按 items 模式循环 6 个积分时间（1000/3000/5000/7000/9000/11000 us），每点下发积分时间 → 采集 → 同批均值/RMS → append_scan_point.py 累加，循环结束后由 cmax_knee.py 用二阶差分最小值选 Cmax 并投影半阱积分时间与推荐帧频；flow_scan_gpol3 清空 gpol_points 后循环 14 个 GPOL 电压（1.00→2.95 V，0.15 V 等间隔）并由 gpol3_select.py 按「平滑主下降段 10% 斜率前缘」选 Gpol3；② 室温条件门与图像——flow.manual_gate 显式设置 only_when=rms_over_count > 0、allow_auto_pass=false、result=self，RMS 未超标时自动放行、超标才弹窗等待人工判定（5 个 gate_action 按钮），配套均值/RMS 双图与 4 个 KPI；③ TIFF 与 HTML 报告——导出脚本复用前面按钮留下的会话变量（mean_image/rms_image/scan_points/gpol_points/cmax_result/gpol3_result），原子写出 <prefix>_mean.tiff（默认 float32 全精度，可显式改 uint16 量化存档）与 <prefix>_rms.tiff（float32），并生成单文件离线 HTML 报告（纯内嵌 SVG 折线，无任何外部链接）与 JSONC 测试信息；相对 output_dir 解析到工程目录（<project>/scripts 的上一级）而不是启动目录。全部脚本零 Qt、零新增依赖，工程内不含任何本机路径、串口号或仪器地址；工位连接请在运行器的「切换工位」中加载本机 station.local.json。仿真模式的采集不建模探测器对积分时间/GPOL 的响应，因此仿真扫描曲线为恒定值：Cmax 仍可选出转折点，GPOL3 会如实返回「缺少明显的主下降段」并因 fail_on_invalid=true 让流程以 FAILED 结束（原因写入状态栏与日志，绝不显示「完成」）；实机验收必须按 docs/current-phase.md 的人工门禁流程执行。",
+  "description": "WS-1000 FPA 产测 2.0 样板工程（4 页签，统一 1008 px 内容栅格：x=16..1024，12 px 栏距，8 px 行距）：每个页签顶部有一条步骤引导横条，标出当前步骤与下一步操作；① 双路电源与初始化——解锁联动 → 手动开制冷机/探测器 → 探测器初始化 → FX3 实时画面 → 后台双路功耗+DMM 遥测；② 自动扫描与选点——按物理顺序先 ① GPOL 电压扫描（1.5→3.0 V，0.1 V 等间隔 16 点，避开 1.0 V 附近早期陡降）由 gpol3_select.py 选 Gpol3，再 ② 积分时间扫描（1000…17000 μs 共 9 点，2000 μs 等间隔；二阶差分硬性要求等步长，故用 13000/15000 取代 14000 并保留 17000 上界）由 cmax_knee.py 用二阶差分最小值选 Cmax 并投影半阱/推荐帧频；扫描点由 append_scan_point.py 逐点累加，每点派生 rms2_dn2（RMS²）与 pixel_inverted，供 PTC（RMS² vs Mean）曲线直接消费；三条曲线以 props.x_field/y_field/x_label/y_label 声明坐标语义；③ 室温条件门与图像——flow.manual_gate 设置 only_when=rms_over_count > 0、allow_auto_pass=false、result=self；④ TIFF 与 HTML 报告——默认写 <output_dir>/run_YYYYMMDD_HHMMSS/（同秒冲突加 _01，永不覆盖历史实验；TIFF 与 HTML 共用同一时间戳目录），均值图默认 float32 全精度、RMS 恒 float32；HTML 为单文件离线报告（内嵌 SVG 曲线 + base64 PNG 均值/RMS 图 + PTC 卡片，零外链零脚本）。全部脚本零 Qt、零新增依赖，工程内不含任何本机路径、串口号或仪器地址；工位连接请在运行器的「切换工位」中加载本机 station.local.json。仿真模式的采集不建模探测器对积分时间/GPOL 的响应，因此仿真扫描曲线为恒定值：Cmax 仍可选出转折点，GPOL3 会如实返回「缺少明显的主下降段」并因 fail_on_invalid=true 让流程以 FAILED 结束；实机验收必须按 docs/current-phase.md 的人工门禁流程执行。",
   "pages": [
     {
       "id": "page_v2_power",
       "title": "双路电源与初始化",
       "widgets": [
         {
+          "id": "w_v2_guide_power",
+          "kind": "label",
+          "title": "【当前 第 1 步】双路手动上电与初始化 ▶ 下一步：勾选解锁 → 开制冷机 → 开探测器 → 初始化 → 开启 FX3 实时画面 ｜ 全程 4 步：① 双路手动上电与初始化 → ② GPOL 扫描选点与积分/PTC 扫描 → ③ 室温条件门与图像复核 → ④ 无损 TIFF 与离线 HTML 归档",
+          "x": 16,
+          "y": 12,
+          "w": 1008,
+          "h": 28,
+          "props": {
+            "role": "step-guide",
+            "step": 1,
+            "steps": 4,
+            "current": true
+          },
+          "bind": {}
+        },
+        {
           "id": "w_v2_btn_cooler_on",
           "kind": "button",
           "title": "开启制冷机电源",
           "x": 16,
-          "y": 12,
+          "y": 48,
           "w": 243,
           "h": 40,
           "props": {
@@ -28,7 +44,7 @@
           "kind": "button",
           "title": "关闭制冷机电源",
           "x": 271,
-          "y": 12,
+          "y": 48,
           "w": 243,
           "h": 40,
           "props": {
@@ -43,7 +59,7 @@
           "kind": "button",
           "title": "开启探测器电源",
           "x": 526,
-          "y": 12,
+          "y": 48,
           "w": 243,
           "h": 40,
           "props": {
@@ -58,7 +74,7 @@
           "kind": "button",
           "title": "关闭探测器电源",
           "x": 781,
-          "y": 12,
+          "y": 48,
           "w": 243,
           "h": 40,
           "props": {
@@ -73,7 +89,7 @@
           "kind": "button",
           "title": "探测器初始化",
           "x": 16,
-          "y": 60,
+          "y": 96,
           "w": 192,
           "h": 36,
           "props": {
@@ -88,7 +104,7 @@
           "kind": "button",
           "title": "开启 FX3 实时画面",
           "x": 220,
-          "y": 60,
+          "y": 96,
           "w": 192,
           "h": 36,
           "props": {
@@ -103,7 +119,7 @@
           "kind": "button",
           "title": "停止 FX3 采集",
           "x": 424,
-          "y": 60,
+          "y": 96,
           "w": 192,
           "h": 36,
           "props": {
@@ -118,7 +134,7 @@
           "kind": "button",
           "title": "连续监测：双路功耗+DMM",
           "x": 628,
-          "y": 60,
+          "y": 96,
           "w": 192,
           "h": 36,
           "props": {
@@ -132,7 +148,7 @@
           "kind": "checkbox",
           "title": "解锁开电按钮 (联动)",
           "x": 832,
-          "y": 60,
+          "y": 96,
           "w": 192,
           "h": 36,
           "props": {
@@ -153,7 +169,7 @@
           "kind": "kpi",
           "title": "制冷机功耗 (UDP6730)",
           "x": 16,
-          "y": 104,
+          "y": 140,
           "w": 192,
           "h": 72,
           "props": {
@@ -168,7 +184,7 @@
           "kind": "kpi",
           "title": "制冷机电流",
           "x": 220,
-          "y": 104,
+          "y": 140,
           "w": 192,
           "h": 72,
           "props": {
@@ -183,7 +199,7 @@
           "kind": "kpi",
           "title": "探测器功耗 (DP100)",
           "x": 424,
-          "y": 104,
+          "y": 140,
           "w": 192,
           "h": 72,
           "props": {
@@ -198,7 +214,7 @@
           "kind": "kpi",
           "title": "探测器电流",
           "x": 628,
-          "y": 104,
+          "y": 140,
           "w": 192,
           "h": 72,
           "props": {
@@ -213,7 +229,7 @@
           "kind": "kpi",
           "title": "DMM6500 二极管电压",
           "x": 832,
-          "y": 104,
+          "y": 140,
           "w": 192,
           "h": 72,
           "props": {
@@ -228,9 +244,9 @@
           "kind": "plot1d",
           "title": "制冷机供电功耗曲线 (W)",
           "x": 16,
-          "y": 184,
+          "y": 220,
           "w": 498,
-          "h": 244,
+          "h": 226,
           "props": {
             "unit": "W"
           },
@@ -243,9 +259,9 @@
           "kind": "plot1d",
           "title": "探测器供电功耗曲线 (W)",
           "x": 526,
-          "y": 184,
+          "y": 220,
           "w": 498,
-          "h": 244,
+          "h": 226,
           "props": {
             "unit": "W"
           },
@@ -258,9 +274,9 @@
           "kind": "plot1d",
           "title": "DMM6500 二极管电压曲线 (V)",
           "x": 16,
-          "y": 436,
+          "y": 454,
           "w": 498,
-          "h": 244,
+          "h": 226,
           "props": {
             "unit": "V"
           },
@@ -273,9 +289,9 @@
           "kind": "plot2d",
           "title": "FX3 实时画面 (Live)",
           "x": 526,
-          "y": 436,
+          "y": 454,
           "w": 498,
-          "h": 244,
+          "h": 226,
           "props": {},
           "bind": {
             "source": "live"
@@ -288,11 +304,27 @@
       "title": "自动扫描与选点",
       "widgets": [
         {
-          "id": "w_v2_btn_scan_cmax",
-          "kind": "button",
-          "title": "① 积分时间扫描选 Cmax",
+          "id": "w_v2_guide_scan",
+          "kind": "label",
+          "title": "【当前 第 2 步】GPOL 扫描选点与积分/PTC 扫描 ▶ 下一步：先 ① GPOL 扫描选 Gpol3，再 ② 积分时间扫描选 Cmax + PTC ｜ 全程 4 步：① 双路手动上电与初始化 → ② GPOL 扫描选点与积分/PTC 扫描 → ③ 室温条件门与图像复核 → ④ 无损 TIFF 与离线 HTML 归档",
           "x": 16,
           "y": 12,
+          "w": 1008,
+          "h": 28,
+          "props": {
+            "role": "step-guide",
+            "step": 2,
+            "steps": 4,
+            "current": true
+          },
+          "bind": {}
+        },
+        {
+          "id": "w_v2_btn_scan_cmax",
+          "kind": "button",
+          "title": "② 积分时间扫描 → 选 Cmax + PTC",
+          "x": 356,
+          "y": 48,
           "w": 328,
           "h": 40,
           "props": {
@@ -305,9 +337,9 @@
         {
           "id": "w_v2_btn_scan_gpol3",
           "kind": "button",
-          "title": "② GPOL3 自动选点",
-          "x": 356,
-          "y": 12,
+          "title": "① GPOL 电压扫描 → 自动选 Gpol3",
+          "x": 16,
+          "y": 48,
           "w": 328,
           "h": 40,
           "props": {
@@ -322,7 +354,7 @@
           "kind": "button",
           "title": "停止",
           "x": 696,
-          "y": 12,
+          "y": 48,
           "w": 328,
           "h": 40,
           "props": {
@@ -336,7 +368,7 @@
           "kind": "number_input",
           "title": "帧频(Hz)",
           "x": 16,
-          "y": 60,
+          "y": 96,
           "w": 243,
           "h": 36,
           "props": {
@@ -354,7 +386,7 @@
           "kind": "number_input",
           "title": "每点帧数",
           "x": 271,
-          "y": 60,
+          "y": 96,
           "w": 243,
           "h": 36,
           "props": {
@@ -372,7 +404,7 @@
           "kind": "number_input",
           "title": "GPOL 积分(us)",
           "x": 526,
-          "y": 60,
+          "y": 96,
           "w": 243,
           "h": 36,
           "props": {
@@ -390,7 +422,7 @@
           "kind": "text_input",
           "title": "Cmax GPOL(V)",
           "x": 781,
-          "y": 60,
+          "y": 96,
           "w": 243,
           "h": 36,
           "props": {},
@@ -403,7 +435,7 @@
           "kind": "kpi",
           "title": "Cmax 积分时间",
           "x": 16,
-          "y": 104,
+          "y": 140,
           "w": 243,
           "h": 72,
           "props": {
@@ -418,7 +450,7 @@
           "kind": "kpi",
           "title": "半阱积分时间",
           "x": 271,
-          "y": 104,
+          "y": 140,
           "w": 243,
           "h": 72,
           "props": {
@@ -433,7 +465,7 @@
           "kind": "kpi",
           "title": "GPOL3 电压",
           "x": 526,
-          "y": 104,
+          "y": 140,
           "w": 243,
           "h": 72,
           "props": {
@@ -448,7 +480,7 @@
           "kind": "kpi",
           "title": "推荐帧频",
           "x": 781,
-          "y": 104,
+          "y": 140,
           "w": 243,
           "h": 72,
           "props": {
@@ -462,12 +494,16 @@
           "id": "w_v2_plot_cmax",
           "kind": "plot1d",
           "title": "Cmax 积分时间扫描曲线",
-          "x": 16,
-          "y": 184,
-          "w": 498,
-          "h": 248,
+          "x": 356,
+          "y": 220,
+          "w": 328,
+          "h": 220,
           "props": {
-            "unit": "DN"
+            "unit": "DN",
+            "x_field": "integration_us",
+            "y_field": "mean_dn",
+            "x_label": "积分时间 (μs)",
+            "y_label": "均值 (DN)"
           },
           "bind": {
             "source": "cmax_mean_dn"
@@ -477,12 +513,16 @@
           "id": "w_v2_plot_gpol3",
           "kind": "plot1d",
           "title": "GPOL 电压扫描曲线",
-          "x": 526,
-          "y": 184,
-          "w": 498,
-          "h": 248,
+          "x": 16,
+          "y": 220,
+          "w": 328,
+          "h": 220,
           "props": {
-            "unit": "DN"
+            "unit": "DN",
+            "x_field": "gpol_v",
+            "y_field": "mean_dn",
+            "x_label": "GPOL (V)",
+            "y_label": "均值 (DN)"
           },
           "bind": {
             "source": "gpol_mean_dn"
@@ -493,10 +533,29 @@
           "kind": "table",
           "title": "扫描点汇总（积分时间 / GPOL / 均值 / RMS）",
           "x": 16,
-          "y": 440,
+          "y": 448,
           "w": 1008,
-          "h": 240,
+          "h": 232,
           "props": {},
+          "bind": {
+            "source": "scan_points"
+          }
+        },
+        {
+          "id": "w_v2_plot_ptc",
+          "kind": "plot1d",
+          "title": "PTC 曲线 (RMS² vs Mean)",
+          "x": 696,
+          "y": 220,
+          "w": 328,
+          "h": 220,
+          "props": {
+            "unit": "DN²",
+            "x_field": "mean_dn",
+            "y_field": "rms2_dn2",
+            "x_label": "均值 (DN)",
+            "y_label": "RMS² (DN²)"
+          },
           "bind": {
             "source": "scan_points"
           }
@@ -508,11 +567,27 @@
       "title": "室温条件门与图像",
       "widgets": [
         {
+          "id": "w_v2_guide_room",
+          "kind": "label",
+          "title": "【当前 第 3 步】室温条件门与图像复核 ▶ 下一步：点室温测试；RMS 未超标自动放行，超标才弹窗人工判定 ｜ 全程 4 步：① 双路手动上电与初始化 → ② GPOL 扫描选点与积分/PTC 扫描 → ③ 室温条件门与图像复核 → ④ 无损 TIFF 与离线 HTML 归档",
+          "x": 16,
+          "y": 12,
+          "w": 1008,
+          "h": 28,
+          "props": {
+            "role": "step-guide",
+            "step": 3,
+            "steps": 4,
+            "current": true
+          },
+          "bind": {}
+        },
+        {
           "id": "w_v2_btn_room_gate",
           "kind": "button",
           "title": "室温测试（条件人工判定门）",
           "x": 16,
-          "y": 12,
+          "y": 48,
           "w": 498,
           "h": 40,
           "props": {
@@ -527,7 +602,7 @@
           "kind": "button",
           "title": "停止",
           "x": 526,
-          "y": 12,
+          "y": 48,
           "w": 498,
           "h": 40,
           "props": {
@@ -541,7 +616,7 @@
           "kind": "button",
           "title": "通过并继续",
           "x": 16,
-          "y": 60,
+          "y": 96,
           "w": 192,
           "h": 36,
           "props": {
@@ -555,7 +630,7 @@
           "kind": "button",
           "title": "重新采集",
           "x": 220,
-          "y": 60,
+          "y": 96,
           "w": 192,
           "h": 36,
           "props": {
@@ -569,7 +644,7 @@
           "kind": "button",
           "title": "跳过步骤",
           "x": 424,
-          "y": 60,
+          "y": 96,
           "w": 192,
           "h": 36,
           "props": {
@@ -583,7 +658,7 @@
           "kind": "button",
           "title": "判定失败",
           "x": 628,
-          "y": 60,
+          "y": 96,
           "w": 192,
           "h": 36,
           "props": {
@@ -597,7 +672,7 @@
           "kind": "button",
           "title": "暂停倒计时",
           "x": 832,
-          "y": 60,
+          "y": 96,
           "w": 192,
           "h": 36,
           "props": {
@@ -611,7 +686,7 @@
           "kind": "number_input",
           "title": "人工等待(s)",
           "x": 16,
-          "y": 104,
+          "y": 140,
           "w": 243,
           "h": 36,
           "props": {
@@ -629,7 +704,7 @@
           "kind": "number_input",
           "title": "IMG 上限",
           "x": 271,
-          "y": 104,
+          "y": 140,
           "w": 243,
           "h": 36,
           "props": {
@@ -647,7 +722,7 @@
           "kind": "number_input",
           "title": "RMS 上限",
           "x": 526,
-          "y": 104,
+          "y": 140,
           "w": 243,
           "h": 36,
           "props": {
@@ -665,7 +740,7 @@
           "kind": "number_input",
           "title": "室温帧数",
           "x": 781,
-          "y": 104,
+          "y": 140,
           "w": 243,
           "h": 36,
           "props": {
@@ -683,7 +758,7 @@
           "kind": "kpi",
           "title": "均值 DN",
           "x": 16,
-          "y": 148,
+          "y": 184,
           "w": 243,
           "h": 72,
           "props": {
@@ -698,7 +773,7 @@
           "kind": "kpi",
           "title": "RMS 均值",
           "x": 271,
-          "y": 148,
+          "y": 184,
           "w": 243,
           "h": 72,
           "props": {
@@ -713,7 +788,7 @@
           "kind": "kpi",
           "title": "IMG 超标像元",
           "x": 526,
-          "y": 148,
+          "y": 184,
           "w": 243,
           "h": 72,
           "props": {
@@ -728,7 +803,7 @@
           "kind": "kpi",
           "title": "RMS 超标像元",
           "x": 781,
-          "y": 148,
+          "y": 184,
           "w": 243,
           "h": 72,
           "props": {
@@ -743,9 +818,9 @@
           "kind": "plot2d",
           "title": "同批帧均值图",
           "x": 16,
-          "y": 228,
+          "y": 264,
           "w": 498,
-          "h": 452,
+          "h": 416,
           "props": {},
           "bind": {
             "source": "mean_image"
@@ -756,9 +831,9 @@
           "kind": "plot2d",
           "title": "同批帧 RMS 图",
           "x": 526,
-          "y": 228,
+          "y": 264,
           "w": 498,
-          "h": 452,
+          "h": 416,
           "props": {},
           "bind": {
             "source": "rms_image"
@@ -771,11 +846,27 @@
       "title": "TIFF 与 HTML 报告",
       "widgets": [
         {
+          "id": "w_v2_guide_report",
+          "kind": "label",
+          "title": "【当前 第 4 步】无损 TIFF 与离线 HTML 归档 ▶ 下一步：先导 TIFF 再导 HTML（同一 run_ 时间戳目录，4 个文件成组、永不覆盖） ｜ 全程 4 步：① 双路手动上电与初始化 → ② GPOL 扫描选点与积分/PTC 扫描 → ③ 室温条件门与图像复核 → ④ 无损 TIFF 与离线 HTML 归档",
+          "x": 16,
+          "y": 12,
+          "w": 1008,
+          "h": 28,
+          "props": {
+            "role": "step-guide",
+            "step": 4,
+            "steps": 4,
+            "current": true
+          },
+          "bind": {}
+        },
+        {
           "id": "w_v2_btn_export_tiff",
           "kind": "button",
           "title": "导出无损 TIFF",
           "x": 16,
-          "y": 12,
+          "y": 48,
           "w": 498,
           "h": 40,
           "props": {
@@ -790,7 +881,7 @@
           "kind": "button",
           "title": "生成离线 HTML 报告",
           "x": 526,
-          "y": 12,
+          "y": 48,
           "w": 498,
           "h": 40,
           "props": {
@@ -805,7 +896,7 @@
           "kind": "text_input",
           "title": "输出目录",
           "x": 16,
-          "y": 60,
+          "y": 96,
           "w": 498,
           "h": 36,
           "props": {},
@@ -818,7 +909,7 @@
           "kind": "text_input",
           "title": "文件前缀",
           "x": 526,
-          "y": 60,
+          "y": 96,
           "w": 498,
           "h": 36,
           "props": {},
@@ -831,9 +922,9 @@
           "kind": "kpi",
           "title": "半阱目标",
           "x": 16,
-          "y": 104,
+          "y": 140,
           "w": 243,
-          "h": 72,
+          "h": 64,
           "props": {
             "unit": "DN"
           },
@@ -846,9 +937,9 @@
           "kind": "kpi",
           "title": "推荐帧频",
           "x": 271,
-          "y": 104,
+          "y": 140,
           "w": 243,
-          "h": 72,
+          "h": 64,
           "props": {
             "unit": "Hz"
           },
@@ -861,9 +952,9 @@
           "kind": "kpi",
           "title": "Cmax 积分时间",
           "x": 526,
-          "y": 104,
+          "y": 140,
           "w": 243,
-          "h": 72,
+          "h": 64,
           "props": {
             "unit": "us"
           },
@@ -876,9 +967,9 @@
           "kind": "kpi",
           "title": "GPOL3 电压",
           "x": 781,
-          "y": 104,
+          "y": 140,
           "w": 243,
-          "h": 72,
+          "h": 64,
           "props": {
             "unit": "V"
           },
@@ -891,7 +982,7 @@
           "kind": "table",
           "title": "Cmax 扫描点",
           "x": 16,
-          "y": 184,
+          "y": 212,
           "w": 498,
           "h": 248,
           "props": {},
@@ -904,7 +995,7 @@
           "kind": "table",
           "title": "GPOL 扫描点",
           "x": 526,
-          "y": 184,
+          "y": 212,
           "w": 498,
           "h": 248,
           "props": {},
@@ -917,7 +1008,7 @@
           "kind": "label",
           "title": "HTML 报告",
           "x": 16,
-          "y": 440,
+          "y": 468,
           "w": 498,
           "h": 112,
           "props": {},
@@ -930,7 +1021,7 @@
           "kind": "label",
           "title": "均值 TIFF",
           "x": 526,
-          "y": 440,
+          "y": 468,
           "w": 498,
           "h": 112,
           "props": {},
@@ -943,9 +1034,9 @@
           "kind": "log",
           "title": "导出日志",
           "x": 16,
-          "y": 560,
+          "y": 588,
           "w": 1008,
-          "h": 120,
+          "h": 92,
           "props": {},
           "bind": {}
         }
@@ -1090,7 +1181,7 @@
     },
     {
       "id": "flow_scan_cmax",
-      "name": "① 积分时间扫描 → 二阶差分选 Cmax",
+      "name": "② 积分时间扫描 → 二阶差分选 Cmax + PTC",
       "group": "FPA 产测 2.0 扫描",
       "nodes": [
         {
@@ -1111,7 +1202,7 @@
         {
           "id": "n_v2_cmax_loop",
           "module_id": "flow.loop",
-          "name": "积分时间扫描（6 点，列表累加）",
+          "name": "积分时间扫描（9 点，2000 μs 等间隔，列表累加）",
           "params": {
             "mode": "items",
             "items": [
@@ -1120,7 +1211,10 @@
               5000,
               7000,
               9000,
-              11000
+              11000,
+              13000,
+              15000,
+              17000
             ],
             "var_name": "cmax_tint"
           },
@@ -1215,7 +1309,7 @@
     },
     {
       "id": "flow_scan_gpol3",
-      "name": "② GPOL 电压扫描 → 自动选 Gpol3",
+      "name": "① GPOL 电压扫描 → 自动选 Gpol3",
       "group": "FPA 产测 2.0 扫描",
       "nodes": [
         {
@@ -1245,24 +1339,26 @@
         {
           "id": "n_v2_gpol_loop",
           "module_id": "flow.loop",
-          "name": "GPOL 电压扫描（14 点，列表累加）",
+          "name": "GPOL 电压扫描（16 点，1.5→3.0 V，列表累加）",
           "params": {
             "mode": "items",
             "items": [
-              1.0,
-              1.15,
-              1.3,
-              1.45,
+              1.5,
               1.6,
-              1.75,
+              1.7,
+              1.8,
               1.9,
-              2.05,
+              2.0,
+              2.1,
               2.2,
-              2.35,
+              2.3,
+              2.4,
               2.5,
-              2.65,
+              2.6,
+              2.7,
               2.8,
-              2.95
+              2.9,
+              3.0
             ],
             "var_name": "gpol_v"
           },
@@ -1445,7 +1541,8 @@
               "rms_tiff_path": "rms_tiff_path",
               "width": "tiff_width",
               "height": "tiff_height",
-              "saved_ok": "tiff_saved_ok"
+              "saved_ok": "tiff_saved_ok",
+              "run_output_dir": "run_output_dir"
             }
           }
         }
@@ -1468,7 +1565,8 @@
             "_output_to_vars": {
               "html_report_path": "html_report_path",
               "info_json_path": "info_json_path",
-              "report_ok": "report_ok"
+              "report_ok": "report_ok",
+              "run_output_dir": "run_output_dir"
             }
           }
         }

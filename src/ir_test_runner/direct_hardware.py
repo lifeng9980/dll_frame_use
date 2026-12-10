@@ -143,6 +143,39 @@ def _as_channel(value: Any, default: int = 1) -> int:
     return channel if channel >= 1 else default
 
 
+def _as_bool(value: Any, default: bool) -> bool:
+    """Coerce a station/JSON flag (``bool``, ``0/1``, ``true/false`` text) to ``bool``."""
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = str(value).strip().casefold()
+    if not text:
+        return default
+    if text in ("1", "true", "yes", "on", "invert", "inverted"):
+        return True
+    if text in ("0", "false", "no", "off", "raw", "normal"):
+        return False
+    return default
+
+
+def _station_pixels_inverted(station: dict[str, Any]) -> bool:
+    """Station-wide pixel polarity: ``image.pixels_inverted`` then ``capture.pixels_inverted``.
+
+    When neither is declared the TC002A convention wins: its RAW stream is inverted
+    relative to the physical DN, so the canonical orientation is ``65535 - raw``.
+    """
+    image = _as_dict(station.get("image"))
+    if "pixels_inverted" in image:
+        return _as_bool(image.get("pixels_inverted"), True)
+    capture = _as_dict(station.get("capture"))
+    if "pixels_inverted" in capture:
+        return _as_bool(capture.get("pixels_inverted"), True)
+    return True
+
+
 def _as_int(value: Any, default: int) -> int:
     """Coerce a node parameter (possibly ``"${var}"``-resolved text) to ``int``."""
     if isinstance(value, bool):
@@ -1257,12 +1290,22 @@ class DirectHardwareSession:
         self._detector_state: dict[str, Any] = _default_detector_state()
         self._fx3: Any | None = None
         self._frame_callback: Callable[[], None] | None = None
+        #: Station-owned pixel polarity (single source of truth, optmeas-usb
+        #: ``station.image.pixels_inverted``): ``True`` means the RAW stream is inverted, so
+        #: ``65535 - raw`` is the physical DN for BOTH the live display and every batch the
+        #: statistics modules consume.  ``pixel_inverted`` / ``pixels_inverted`` are mirrored
+        #: into ``runtime_vars`` so scripts and widgets can read the same flag.
+        self._pixels_inverted = True
+        #: ``batch_ref -> polarity`` of the frames stored by ``capture_acquire_batch``.
+        self._batch_polarity: dict[str, bool] = {}
         self._dmm_driver: Any | None = None
         self._dmm_key: tuple[str, int] | None = None
         self.resource_meta: dict[str, dict[str, Any]] = {}
         self.resource_roles: dict[str, str] = {}
         if station_path is not None:
             self._load_station(Path(station_path))
+        self._pixels_inverted = _station_pixels_inverted(self.station)
+        self._sync_pixel_inversion_vars()
 
     # -- station lifecycle -------------------------------------------------
     def _load_station(self, path: Path) -> None:
@@ -1355,6 +1398,67 @@ class DirectHardwareSession:
         """True when the session drives real devices (station loaded, not simulating)."""
         return self.mode == "hardware"
 
+    @property
+    def pixels_inverted(self) -> bool:
+        """Whether RAW pixels are inverted relative to the physical DN (station truth)."""
+        return bool(self._pixels_inverted)
+
+    @pixels_inverted.setter
+    def pixels_inverted(self, enabled: bool) -> None:
+        self.set_pixels_inverted(enabled)
+
+    def _sync_pixel_inversion_vars(self) -> None:
+        """Mirror the *station-scoped* polarity into ``runtime_vars`` (both spellings).
+
+        Only a session that actually loaded a Workbench station profile has station-owned
+        polarity to publish: a pure simulation session (``DirectHardwareSession(None)``) has
+        no station document, so its ``runtime_vars`` stays empty until a node produces a
+        value — which is exactly what a project switch expects.  The effective polarity is
+        always readable through :attr:`pixels_inverted`, and every
+        ``capture.acquire_batch`` additionally publishes it into the run context.
+        """
+        if not self.station:
+            return
+        with self._lock:
+            self.runtime_vars["pixel_inverted"] = bool(self._pixels_inverted)
+            self.runtime_vars["pixels_inverted"] = bool(self._pixels_inverted)
+
+    def set_pixels_inverted(self, enabled: bool) -> bool:
+        """Set the single-source pixel polarity; returns the value actually applied.
+
+        The flag governs **all three** consumers at once — the live display buffer, the
+        batch frames stored for statistics, and the ``runtime_vars`` mirror — so the live
+        image and the KPI/scan curves can never disagree.  The open capture is told about
+        the new polarity and its cached frames of the old polarity are dropped, which is
+        what prevents a stale inverted frame from being painted after a toggle.
+        """
+        value = bool(enabled)
+        with self._lock:
+            changed = value != bool(self._pixels_inverted)
+            self._pixels_inverted = value
+            self.runtime_vars["pixel_inverted"] = value
+            self.runtime_vars["pixels_inverted"] = value
+            capture = self._fx3
+        setter = getattr(capture, "set_pixels_inverted", None) if capture is not None else None
+        if callable(setter):
+            try:
+                setter(value)
+            except Exception:
+                pass
+        elif capture is not None:
+            self._apply_capture_polarity(capture)
+        if changed and capture is not None:
+            # Drop frames produced with the previous polarity so the UI never paints a
+            # stale inverted image right after the switch.
+            for method_name in ("pop_latest_frame", "pop_latest_display_frame"):
+                drain = getattr(capture, method_name, None)
+                if callable(drain):
+                    try:
+                        drain()
+                    except Exception:
+                        pass
+        return value
+
     def reset_runtime_state(self) -> None:
         """Forget project-scoped runtime measurements and live-capture caches.
 
@@ -1367,6 +1471,7 @@ class DirectHardwareSession:
             self.runtime_vars.clear()
             self._batches.clear()
             self._batch_order.clear()
+            self._batch_polarity.clear()
             self._last_batch_ref = ""
             self._dmm_last = None
             self._capture_info = {}
@@ -1376,6 +1481,9 @@ class DirectHardwareSession:
             self._detector_profile_checked = False
             self._detector_state = _default_detector_state()
             has_capture = self._fx3 is not None
+        # The station polarity survives a project switch (it is station-, not project-scoped):
+        # re-publish it so scripts/widgets keep one readable source of truth.
+        self._sync_pixel_inversion_vars()
         if has_capture:
             # Drop the frame cached by the previous project's stream so an already
             # queued ``_live_frame_ready`` can never paint Project A's image into B.
@@ -1734,6 +1842,7 @@ class DirectHardwareSession:
                 except Exception as exc:
                     self._fx3 = None
                     raise RuntimeError(f"打开原始帧回放失败: {exc}") from exc
+                self._apply_capture_polarity(capture)
                 with self._lock:
                     self._fx3 = capture
                     self._capture_info = info
@@ -1777,10 +1886,31 @@ class DirectHardwareSession:
             else:
                 self._fx3 = None
                 raise RuntimeError(f"打开采集设备失败: {exc}") from exc
+        self._apply_capture_polarity(capture)
         with self._lock:
             self._fx3 = capture
             self._capture_info = info
         return capture
+
+    def _apply_capture_polarity(self, capture: Any) -> None:
+        """Push the session's pixel polarity into a freshly opened capture.
+
+        The session owns ``pixels_inverted``; the capture only pre-inverts its display pool
+        accordingly, so no frame is ever inverted twice or left in the wrong orientation.
+        """
+        setter = getattr(capture, "set_pixels_inverted", None)
+        if callable(setter):
+            try:
+                setter(bool(self._pixels_inverted))
+            except Exception:
+                pass
+            return
+        descriptor = getattr(type(capture), "pixels_inverted", None)
+        if isinstance(descriptor, property) and descriptor.fset is not None:
+            try:
+                capture.pixels_inverted = bool(self._pixels_inverted)  # type: ignore[attr-defined]
+            except Exception:
+                pass
 
     def _resolve_visa_resource(self, params: dict[str, Any]) -> str:
         """Explicit param -> project resource address -> station dmm section -> auto-discover."""
@@ -2622,6 +2752,9 @@ class DirectHardwareSession:
             "backend": "fx3" if capture is not None else ("sdk" if self.mode == "hardware" else "simulation"),
             "sdk_prefix": self._sdk_prefix(),
             "mode": self.mode,
+            # Publish the station polarity with the stream so widgets/scripts reading the
+            # open result see the same flag the frames were normalized to.
+            "pixel_inverted": bool(self._pixels_inverted),
         }
         height = _as_channel(section.get("height"), 512)
         width = _as_channel(section.get("width"), 640)
@@ -2659,26 +2792,40 @@ class DirectHardwareSession:
         return self._simulated_frame(section)
 
     def pop_latest_display_frame(self) -> Any | None:
-        """Return the newest display-ready (pre-inverted uint16) frame from the FX3 triple buffer.
+        """Return the newest display frame in the station's canonical polarity.
 
-        Zero-allocation on the UI thread when ``Fx3LiveCapture.pop_latest_display_frame`` is
-        available; falls back to inverting ``pop_latest_frame()`` for simulation or custom mocks.
+        The polarity comes from :attr:`pixels_inverted` — the single source of truth shared
+        with :meth:`capture_acquire_batch` — so the live image can never disagree with the
+        statistics/scan curves:
+
+        * ``pixels_inverted=True`` → the capture's pre-inverted display slot is used
+          (zero-copy on the UI thread); a capture without one gets exactly **one**
+          ``65535 - raw`` conversion here;
+        * ``pixels_inverted=False`` → the raw latest frame is returned untouched (a capture's
+          pre-inverted slot is deliberately bypassed so the image is never double-inverted).
         """
         with self._lock:
             capture = self._fx3
-        pop_display = getattr(capture, "pop_latest_display_frame", None) if capture is not None else None
-        if callable(pop_display):
-            try:
-                return pop_display()
-            except Exception as exc:
-                raise RuntimeError(f"FX3 显示取帧失败: {exc}") from exc
+            inverted = bool(self._pixels_inverted)
+        if capture is not None and inverted:
+            pop_display = getattr(capture, "pop_latest_display_frame", None)
+            if callable(pop_display):
+                try:
+                    return pop_display()
+                except Exception as exc:
+                    raise RuntimeError(f"FX3 显示取帧失败: {exc}") from exc
         raw = self.pop_latest_frame()
         if raw is None or np is None:
             return raw
         arr = np.asarray(raw)
+        if not inverted:
+            return arr.astype("uint16", copy=False) if arr.dtype == np.uint16 else arr
         if arr.dtype == np.uint16:
-            return (np.uint16(65535) - arr).astype(np.uint16, copy=False)
-        return arr
+            return np.subtract(np.uint16(65535), arr, dtype=np.uint16)
+        # Float (simulation / replay) frames: full-scale inversion, clipped to the DN range.
+        return np.clip(
+            65535.0 - np.asarray(arr, dtype="float64"), 0.0, 65535.0
+        ).astype(np.float32, copy=False)
 
     def _simulated_frame(self, section: dict[str, Any]) -> Any | None:
         """Deterministic synthetic raw frame for simulation-mode live plots."""
@@ -2722,7 +2869,7 @@ class DirectHardwareSession:
             if data is None:
                 raise RuntimeError("采集 RAW 批次失败：采集设备未返回任何帧")
             if np is None:  # pragma: no cover - numpy is a declared dependency
-                self._store_batch(batch_ref, data)
+                self._store_batch(batch_ref, data, pixel_inverted=False)
                 return {
                     "batch_ref": batch_ref,
                     "frames": int(data.shape[0]),
@@ -2732,14 +2879,19 @@ class DirectHardwareSession:
                     "mean_dn": 0.0,
                     "preview_curve": [],
                     "source": "fx3",
+                    "pixel_inverted": False,
                 }
+            # One conversion, right here: every downstream consumer (frame_stats, noise3d,
+            # scans, the live display) then sees the same canonical DN orientation.
+            data = self._apply_pixel_polarity(data)
+            applied = bool(self._pixels_inverted)
             preview = data[0].astype("float64").mean(axis=0).tolist()
             stats = {
                 "mean_dn": float(data.astype("float64").mean()),
                 "shape": [int(v) for v in data.shape],
                 "dtype": str(data.dtype),
             }
-            self._store_batch(batch_ref, data)
+            self._store_batch(batch_ref, data, pixel_inverted=applied)
             with self._lock:
                 self._capture.update({"opened": True, "frames": int(data.shape[0])})
             return {
@@ -2751,21 +2903,25 @@ class DirectHardwareSession:
                 "mean_dn": stats["mean_dn"],
                 "preview_curve": [float(v) for v in preview],
                 "source": "fx3",
+                "pixel_inverted": applied,
             }
         if np is not None:
             rng = np.random.default_rng(seed)
             data = rng.normal(loc=mean_dn, scale=sigma, size=(frames + discard, height, width)).astype("float32")
             data = data[discard:]
+            data = self._apply_pixel_polarity(data)
+            applied = bool(self._pixels_inverted)
             preview = data[0].mean(axis=0).tolist()
             stats = {"mean_dn": float(data.mean()), "shape": [int(v) for v in data.shape]}
-            self._store_batch(batch_ref, data)
+            self._store_batch(batch_ref, data, pixel_inverted=applied)
         else:  # pragma: no cover - numpy is a declared dependency
             data = self._fallback_frames(frames + discard, height, width, seed, mean_dn, sigma)
             data = data[discard:]
             preview = [sum(row) / len(row) for row in zip(*data[0])]
             stats = {"mean_dn": sum(sum(sum(f) for f in frame) for frame in data) / (frames * height * width)}
             stats["shape"] = [frames, height, width]
-            self._store_batch(batch_ref, data)
+            applied = False
+            self._store_batch(batch_ref, data, pixel_inverted=applied)
         with self._lock:
             self._capture.update({"opened": True, "frames": frames})
         return {
@@ -2776,7 +2932,26 @@ class DirectHardwareSession:
             "dtype": "float32",
             "mean_dn": stats["mean_dn"],
             "preview_curve": [float(v) for v in preview],
+            "pixel_inverted": applied,
         }
+
+    def _apply_pixel_polarity(self, frames: Any) -> Any:
+        """Convert one RAW batch into the station's canonical DN orientation (once).
+
+        ``pixels_inverted=True`` means the RAW stream is inverted relative to the physical
+        DN, so ``65535 - raw`` is the value every statistic must see.  ``uint16`` batches use
+        exact unsigned subtraction; float (simulation / replay) batches invert at full scale
+        and are clipped back into ``[0, 65535]``.  ``False`` returns the input untouched —
+        this is the only place the batch polarity is ever applied.
+        """
+        if np is None or not self._pixels_inverted:  # pragma: no cover - numpy is required
+            return frames
+        array = np.asarray(frames)
+        if array.dtype == np.uint16:
+            return np.subtract(np.uint16(65535), array, dtype=np.uint16)
+        values = np.clip(65535.0 - array.astype("float64"), 0.0, 65535.0)
+        dtype = array.dtype if array.dtype.kind == "f" else np.dtype("float32")
+        return values.astype(dtype, copy=False)
 
     @staticmethod
     def _fallback_frames(
@@ -2791,13 +2966,29 @@ class DirectHardwareSession:
             data.append(frame)
         return data
 
-    def _store_batch(self, batch_ref: str, data: Any) -> None:
+    def _store_batch(self, batch_ref: str, data: Any, *, pixel_inverted: bool | None = None) -> None:
+        """Cache one canonical batch plus the polarity it was normalized to."""
         with self._lock:
             self._batches[batch_ref] = data
+            self._batch_polarity[batch_ref] = (
+                bool(self._pixels_inverted) if pixel_inverted is None else bool(pixel_inverted)
+            )
             self._batch_order.append(batch_ref)
             while len(self._batch_order) > 8:
-                self._batches.pop(self._batch_order.pop(0), None)
+                stale = self._batch_order.pop(0)
+                self._batches.pop(stale, None)
+                self._batch_polarity.pop(stale, None)
             self._last_batch_ref = batch_ref
+
+    def batch_pixel_inverted(self, batch_ref: str = "") -> bool | None:
+        """Polarity one stored batch was normalized to (``None`` for an unknown ref).
+
+        ``analysis.frame_stats`` reads this (or the ``ctx.vars`` mirror) to *report* the
+        polarity it consumed without ever applying a second inversion.
+        """
+        with self._lock:
+            ref = str(batch_ref or self._last_batch_ref)
+            return self._batch_polarity.get(ref)
 
     def capture_stop(self, ctx: RunContext, params: dict[str, Any]) -> dict[str, Any]:
         """Stop acquisition, release the FX3 streaming handle, and report a safe result."""

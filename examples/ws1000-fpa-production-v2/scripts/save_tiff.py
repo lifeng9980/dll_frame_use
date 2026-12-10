@@ -19,19 +19,26 @@
     def run(ctx, inputs, params) -> dict
 
 参数（``params``）：
-    output_dir    输出目录（默认 ``output``），**必须严格位于 ``base_dir`` 内**（拒绝 ``..`` 逃逸）
-    base_dir      输出根目录；缺省取 ``inputs["base_dir"]``，再缺省取工程目录（见上）
-    prefix        文件名前缀（默认 ``fpa``），只允许纯文件名，不含路径分隔符
-    mean_var      均值图变量名（默认 ``mean_image``）
-    rms_var       RMS 图变量名（默认 ``rms_image``）
-    mean_dtype    均值图位深 ``float32``（默认，全精度）或显式 ``uint16``（量化存档）
+    output_dir      输出根目录（默认 ``output``），**必须严格位于 ``base_dir`` 内**（拒绝 ``..`` 逃逸）
+    base_dir        输出根目录的上层；缺省取 ``inputs["base_dir"]``，再缺省取工程目录（见上）
+    prefix          文件名前缀（默认 ``fpa``），只允许纯文件名，不含路径分隔符
+    mean_var        均值图变量名（默认 ``mean_image``）
+    rms_var         RMS 图变量名（默认 ``rms_image``）
+    mean_dtype      均值图位深 ``float32``（默认，全精度）或显式 ``uint16``（量化存档）
+    timestamp_subdir 默认 ``True``：在 ``<output_dir>/run_YYYYMMDD_HHMMSS/`` 下落盘，
+                    同秒冲突自动加 ``_01``/``_02`` 后缀，**永不覆盖上一次实验**；
+                    显式传 ``False`` 时直接写 ``<output_dir>/``（向后兼容）。
+    run_output_dir  显式指定本次实验子目录（优先于时间戳）；缺省读 ``inputs`` 同名变量，
+                    因此先导 TIFF 后再导 HTML 会复用**同一个**时间戳目录（成组、不覆盖）。
 
 返回：
-    ``mean_tiff_path``、``rms_tiff_path``、``width``、``height``、``saved_ok``
-    （另附 ``mean_sample_format`` / ``rms_sample_format`` / ``mean_bytes`` 便于报告引用）。
+    ``mean_tiff_path``、``rms_tiff_path``、``width``、``height``、``saved_ok``、
+    ``run_output_dir``（本次实验目录，供报告脚本复用）；
+    另附 ``mean_sample_format`` / ``rms_sample_format`` / ``mean_bytes`` 便于报告引用。
 """
 from __future__ import annotations
 
+from datetime import datetime
 import os
 from pathlib import Path
 import struct
@@ -100,6 +107,83 @@ def _output_dir(params: Mapping[str, Any], base_dir: Path) -> Path:
     if target != base_dir and not target.is_relative_to(base_dir):
         raise ValueError(f"输出目录必须位于工程输出根目录内: {target}（根目录 {base_dir}）")
     return target
+
+
+def _flag(value: Any, default: bool) -> bool:
+    """Tolerant boolean so a JSON ``"false"`` / ``"0"`` never flips a default on."""
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "on", "是", "真"):
+        return True
+    if text in ("", "0", "false", "no", "off", "否", "假"):
+        return False
+    return default
+
+
+def _confine(raw: str, base_dir: Path, *, what: str) -> Path:
+    """Resolve one caller-supplied directory and prove it stays inside ``base_dir``."""
+    if ".." in Path(raw).parts:
+        raise ValueError(f"{what} 禁止包含 .. 路径逃逸: {raw!r}")
+    candidate = Path(raw).expanduser()
+    target = candidate.resolve() if candidate.is_absolute() else (base_dir / candidate).resolve()
+    if target != base_dir and not target.is_relative_to(base_dir):
+        raise ValueError(f"{what} 必须位于工程输出根目录内: {target}（根目录 {base_dir}）")
+    return target
+
+
+def _unique_run_dir(base_output: Path) -> Path:
+    """Create ``<base_output>/run_YYYYMMDD_HHMMSS``; 同秒冲突加 ``_01``/``_02`` 后缀。
+
+    ``mkdir(exist_ok=False)`` 让并发导出在同一个秒内也能原子占位——不存在“两个实验写进
+    同一个目录”的窗口，因此历史归档永不被覆盖。
+    """
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    base_output.mkdir(parents=True, exist_ok=True)
+    names = [f"run_{stamp}"] + [f"run_{stamp}_{index:02d}" for index in range(1, 100)]
+    for name in names:
+        candidate = base_output / name
+        try:
+            candidate.mkdir(exist_ok=False)
+            return candidate
+        except FileExistsError:
+            continue
+    # 同一秒内 100 次导出：退化为微秒级后缀，仍然保证不覆盖。
+    fallback = base_output / f"run_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}"
+    fallback.mkdir(exist_ok=False)
+    return fallback
+
+
+def _run_output_dir(
+    params: Mapping[str, Any],
+    inputs: Mapping[str, Any],
+    base_dir: Path,
+    base_output: Path,
+    ctx: Any,
+) -> Path:
+    """Resolve the per-run archive directory (timestamped unless explicitly disabled).
+
+    Reuse order: explicit ``run_output_dir`` → the same key carried by the session
+    (``inputs`` / ``ctx``) → a fresh ``run_YYYYMMDD_HHMMSS`` directory. Reusing the session
+    value is what keeps the TIFF pair and the HTML report of one experiment together.
+    """
+    explicit = _text(params.get("run_output_dir")) or _text(inputs.get("run_output_dir"))
+    if not explicit and ctx is not None:
+        getter = getattr(ctx, "get_var", None)
+        if callable(getter):
+            try:
+                explicit = _text(getter("run_output_dir"))
+            except Exception:  # pragma: no cover - a hostile ctx must never break export
+                explicit = ""
+    if explicit:
+        return _confine(explicit, base_dir, what="本次实验目录")
+    if not _flag(params.get("timestamp_subdir"), True):
+        return base_output
+    return _unique_run_dir(base_output)
 
 
 # --------------------------------------------------------------------------- TIFF 编码
@@ -185,7 +269,8 @@ def run(ctx: Any, inputs: Mapping[str, Any] | None, params: Mapping[str, Any] | 
     inputs = inputs if isinstance(inputs, Mapping) else {}
     params = params if isinstance(params, Mapping) else {}
     base_dir = _base_dir(params, inputs)
-    output_dir = _output_dir(params, base_dir)
+    base_output = _output_dir(params, base_dir)
+    output_dir = _run_output_dir(params, inputs, base_dir, base_output, ctx)
     prefix = _safe_prefix(params)
 
     mean_name = _text(params.get("mean_var"), "mean_image")
@@ -212,12 +297,20 @@ def run(ctx: Any, inputs: Mapping[str, Any] | None, params: Mapping[str, Any] | 
     _atomic_write(rms_path, rms_payload)
 
     height, width = int(mean_array.shape[0]), int(mean_array.shape[1])
+    # Remember the run directory for the sibling HTML export (same experiment = same folder).
+    setter = getattr(ctx, "set_var", None)
+    if callable(setter):
+        try:
+            setter("run_output_dir", str(output_dir))
+        except Exception:  # pragma: no cover - never break export on a hostile ctx
+            pass
     return {
         "mean_tiff_path": str(mean_path),
         "rms_tiff_path": str(rms_path),
         "width": width,
         "height": height,
         "saved_ok": True,
+        "run_output_dir": str(output_dir),
         "mean_sample_format": (
             SAMPLE_FORMAT_IEEE_FLOAT if mean_dtype == "float32" else SAMPLE_FORMAT_UINT
         ),
