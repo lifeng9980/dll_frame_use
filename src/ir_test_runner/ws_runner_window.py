@@ -2287,6 +2287,11 @@ class WsRunnerWindow(QWidget):
             return
 
         self._ctx = RunContext(initial_vars=self._initial_values())
+        if self.project_dir is not None:
+            # Zero-Qt node handlers (drift/analysis/file modules) resolve relative recipe and
+            # export paths through the engine's project anchor.  The engine only exposes it to
+            # ``script.python`` today, so publish the same system var into the run context.
+            self._ctx.set_var("$project_dir", str(self.project_dir))
         self.presenter.reset_trace_cursor()
         self.debug_controller.reset()
         engine = RunnerEngine(
