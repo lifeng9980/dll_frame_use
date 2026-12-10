@@ -981,6 +981,9 @@ def create_runner_registry() -> ModuleRegistry:
 
     register_ws1000_instrument_modules(registry)
     register_fpa_algorithm_modules(registry)
+    from ir_test_runner.drift_modules import register_drift_modules
+
+    register_drift_modules(registry)
     return registry
 
 
@@ -3346,7 +3349,9 @@ class DirectHardwareSession:
         }
         from ir_test_runner.instrument_modules import build_ws1000_instrument_handlers
         from ir_test_runner.fpa_algorithms import build_fpa_algorithm_handlers
+        from ir_test_runner.drift_modules import build_drift_handlers
 
         table.update(build_ws1000_instrument_handlers(self))
         table.update(build_fpa_algorithm_handlers(self))
+        table.update(build_drift_handlers(self))
         return {module_id: self._wrap(module_id, fn) for module_id, fn in table.items()}

@@ -360,6 +360,18 @@ def test_unknown_power_kind_never_receives_a_voltage_or_current_setpoint(tmp_pat
     assert "voltage_v" not in driver.calls[0] and "current_limit_a" not in driver.calls[0]
 
 
+def test_drift_modules_are_registered_and_wired_into_session_handlers() -> None:
+    from ir_test_runner.direct_hardware import create_runner_registry
+    from ir_test_runner.drift_modules import DRIFT_MODULE_IDS
+
+    registry = create_runner_registry()
+    assert all(registry.has(module_id) for module_id in DRIFT_MODULE_IDS)
+
+    session = direct_hardware.DirectHardwareSession(None)
+    handlers = session.handlers()
+    assert all(module_id in handlers for module_id in DRIFT_MODULE_IDS)
+
+
 def test_flow_countdown_has_no_60s_truncation_and_uses_the_injected_clock() -> None:
     session = direct_hardware.DirectHardwareSession(None)
     clock = ManualClock()
