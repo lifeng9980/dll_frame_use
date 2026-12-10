@@ -718,3 +718,65 @@ def test_runner_stop_telemetry_prefers_the_async_close() -> None:
     finally:
         window.close()
         QApplication.processEvents()
+
+
+def test_hidden_tab_revert_a_b_a_does_not_flush_stale_b() -> None:
+    """P1-1 regression: A (visible) -> B (hidden) -> A (hidden) -> tab switch must keep A."""
+    window = _window()
+    try:
+        window.tab_widget.set_current_index(1)
+        hist = _record(window, "w_hist")
+        window._apply_values({"noise_samples": [1.0, 2.0, 3.0]})
+        QApplication.processEvents()
+        _, edges_a, _ = hist.widget.getAllHistograms()[0].getData()
+        assert (float(edges_a[0]), float(edges_a[-1])) == pytest.approx((1.0, 3.0))
+
+        # Switch away: queue B, then revert to A before switching back.
+        window.tab_widget.set_current_index(0)
+        window._apply_values({"noise_samples": [10.0, 20.0, 30.0]})
+        assert hist.pending_render is True
+        window._apply_values({"noise_samples": [1.0, 2.0, 3.0]})
+        assert hist.pending_render is False
+        assert hist.pending_value is None
+
+        window.tab_widget.set_current_index(1)
+        QApplication.processEvents()
+        _, edges_after, _ = hist.widget.getAllHistograms()[0].getData()
+        assert (float(edges_after[0]), float(edges_after[-1])) == pytest.approx((1.0, 3.0))
+    finally:
+        window.close()
+        QApplication.processEvents()
+
+
+def test_fingerprint_catches_balanced_in_place_pixel_edit() -> None:
+    """P2 regression: +7 / -7 balanced edit in the same 512x640 ndarray still repaints."""
+    window = _window()
+    try:
+        frame = np.zeros((512, 640), dtype=np.float32)
+        fp_before = WsRunnerWindow._render_fingerprint(frame)
+        frame[17, 23] = 7.0
+        frame[400, 500] = -7.0
+        fp_after = WsRunnerWindow._render_fingerprint(frame)
+        assert fp_before != fp_after
+
+        window.tab_widget.set_current_index(1)
+        hist = _record(window, "w_hist")
+        renders: list[int] = []
+        orig = window._render_value
+
+        def _spy(rec, val):
+            if rec is hist:
+                renders.append(1)
+            return orig(rec, val)
+
+        window._render_value = _spy  # type: ignore[method-assign]
+        frame_2 = np.zeros((512, 640), dtype=np.float32)
+        window._apply_values({"noise_samples": frame_2})
+        assert len(renders) == 1
+        frame_2[17, 23] = 7.0
+        frame_2[400, 500] = -7.0
+        window._apply_values({"noise_samples": frame_2})
+        assert len(renders) == 2
+    finally:
+        window.close()
+        QApplication.processEvents()

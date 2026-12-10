@@ -2525,16 +2525,12 @@ class WsRunnerWindow(QWidget):
             if value.size == 0:
                 return (id(value), shape, dtype, 0)
             try:
-                return (
-                    id(value),
-                    shape,
-                    dtype,
-                    float(value.flat[0]),
-                    float(value.flat[value.size // 2]),
-                    float(value.flat[-1]),
-                    float(np.nansum(value)),
-                )
-            except (TypeError, ValueError):  # non-numeric dtype: identity is enough
+                import zlib
+
+                contiguous = np.ascontiguousarray(value)
+                checksum = zlib.crc32(contiguous.view(np.uint8)) & 0xFFFFFFFF
+                return (id(value), shape, dtype, checksum)
+            except (TypeError, ValueError):  # non-numeric / object dtype: identity is enough
                 return (id(value), shape, dtype, 0)
         return repr(value)
 
@@ -2557,6 +2553,10 @@ class WsRunnerWindow(QWidget):
                     continue
                 rendered = self._render_fingerprint(value)
                 if rendered == record.last_render:
+                    # Value matches what is already drawn on screen: drop any stale
+                    # deferred update queued while the tab was hidden (A -> B -> A).
+                    record.pending_render = False
+                    record.pending_value = None
                     continue
                 if record.spec.kind in DEFERRED_RENDER_KINDS and self._page_is_hidden(record):
                     # Keep only the newest value: the frame/curve is repainted on tab switch.

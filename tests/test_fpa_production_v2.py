@@ -1700,3 +1700,49 @@ def test_render_each_tab_to_a_non_blank_png(tmp_path: Path, page_index: int) -> 
     distinct, luminance_std = _png_gray_stats(output)
     assert distinct > 32, f"tab {page_index} 预览疑似空白（仅 {distinct} 种取值）"
     assert luminance_std > 8.0, f"tab {page_index} 预览对比度过低（std {luminance_std:.2f}）"
+
+
+def test_second_tiff_export_with_inherited_run_dir_allocates_new_folder(tmp_path: Path) -> None:
+    """P1-2 regression: session-carried run_output_dir must not overwrite previous TIFFs."""
+    save_tiff = _load_script("save_tiff")
+    export_html = _load_script("export_html_report")
+
+    first_mean = np.full((8, 8), 1234.5, dtype=np.float32)
+    first_rms = np.full((8, 8), 11.25, dtype=np.float32)
+    res1 = save_tiff.run(
+        None,
+        {"mean_image": first_mean, "rms_image": first_rms},
+        {"base_dir": str(tmp_path), "output_dir": "output", "prefix": "ws1000_fpa"},
+    )
+    run_dir_1 = Path(res1["run_output_dir"])
+    # Paired HTML export in the same experiment reuses run_dir_1 (report.html not there yet).
+    html1 = export_html.run(
+        None,
+        {"run_output_dir": str(run_dir_1), "mean_image": first_mean, "rms_image": first_rms},
+        {"base_dir": str(tmp_path), "output_dir": "output", "prefix": "ws1000_fpa"},
+    )
+    assert Path(html1["run_output_dir"]) == run_dir_1
+
+    # Second experiment inherits run_dir_1 from session.runtime_vars: must allocate run_dir_2!
+    second_mean = np.full((8, 8), 5678.25, dtype=np.float32)
+    second_rms = np.full((8, 8), 22.5, dtype=np.float32)
+    res2 = save_tiff.run(
+        None,
+        {"run_output_dir": str(run_dir_1), "mean_image": second_mean, "rms_image": second_rms},
+        {"base_dir": str(tmp_path), "output_dir": "output", "prefix": "ws1000_fpa"},
+    )
+    run_dir_2 = Path(res2["run_output_dir"])
+    assert run_dir_2 != run_dir_1
+    # Experiment 1 TIFF bytes are untouched!
+    raw1, tags1 = _read_tiff(Path(res1["mean_tiff_path"]))
+    raw2, tags2 = _read_tiff(Path(res2["mean_tiff_path"]))
+    assert _tiff_pixels(raw1, tags1, "<f4", (8, 8))[0, 0] == pytest.approx(1234.5)
+    assert _tiff_pixels(raw2, tags2, "<f4", (8, 8))[0, 0] == pytest.approx(5678.25)
+
+    # Experiment 2 HTML pairs with run_dir_2.
+    html2 = export_html.run(
+        None,
+        {"run_output_dir": str(run_dir_2), "mean_image": second_mean, "rms_image": second_rms},
+        {"base_dir": str(tmp_path), "output_dir": "output", "prefix": "ws1000_fpa"},
+    )
+    assert Path(html2["run_output_dir"]) == run_dir_2

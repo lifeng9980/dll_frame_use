@@ -183,19 +183,32 @@ def _run_output_dir(
     base_dir: Path,
     base_output: Path,
     ctx: Any,
+    *,
+    target_names: tuple[str, ...] = (),
 ) -> Path:
-    """Resolve the per-run archive directory (timestamped unless explicitly disabled)."""
-    explicit = _text(params.get("run_output_dir")) or _text(inputs.get("run_output_dir"))
-    if not explicit and ctx is not None:
+    """Resolve the per-run archive directory (timestamped unless explicitly disabled).
+
+    Reuses the session-carried ``run_output_dir`` only when none of ``target_names``
+    already exist there, so TIFF + HTML for the same experiment stay paired while a
+    subsequent export automatically allocates a fresh timestamped folder.
+    """
+    explicit_param = _text(params.get("run_output_dir"))
+    if explicit_param:
+        return _confine(explicit_param, base_dir, what="本次实验目录")
+    timestamped = _flag(params.get("timestamp_subdir"), True)
+    inherited = _text(inputs.get("run_output_dir"))
+    if not inherited and ctx is not None:
         getter = getattr(ctx, "get_var", None)
         if callable(getter):
             try:
-                explicit = _text(getter("run_output_dir"))
+                inherited = _text(getter("run_output_dir"))
             except Exception:  # pragma: no cover - a hostile ctx must never break export
-                explicit = ""
-    if explicit:
-        return _confine(explicit, base_dir, what="本次实验目录")
-    if not _flag(params.get("timestamp_subdir"), True):
+                inherited = ""
+    if inherited:
+        candidate = _confine(inherited, base_dir, what="本次实验目录")
+        if not timestamped or not any((candidate / name).exists() for name in target_names):
+            return candidate
+    if not timestamped:
         return base_output
     return _unique_run_dir(base_output)
 
@@ -596,8 +609,15 @@ def run(ctx: Any, inputs: Mapping[str, Any] | None, params: Mapping[str, Any] | 
     params = params if isinstance(params, Mapping) else {}
     base_dir = _base_dir(params, inputs)
     base_output = _output_dir(params, base_dir)
-    output_dir = _run_output_dir(params, inputs, base_dir, base_output, ctx)
     prefix = _safe_prefix(params)
+    output_dir = _run_output_dir(
+        params,
+        inputs,
+        base_dir,
+        base_output,
+        ctx,
+        target_names=(f"{prefix}_report.html", f"{prefix}_test_information.jsonc"),
+    )
     title = _text(params.get("title"), "WS-1000 FPA 产测报告")
     pixel_inverted = inputs.get("pixel_inverted")
     embedded: dict[str, str] = {}
