@@ -1086,7 +1086,7 @@ def test_tab_one_is_the_automated_scan_and_selection_page() -> None:
         "recommended_hz",
     }
     curves = {widget["bind"]["source"] for widget in page["widgets"] if widget["kind"] == "plot1d"}
-    assert curves == {"cmax_mean_dn", "gpol_mean_dn", "scan_points"}
+    assert curves == {"gpol_points", "scan_points"}
     assert {widget["bind"]["source"] for widget in page["widgets"] if widget["kind"] == "table"} == {
         "scan_points"
     }
@@ -1285,7 +1285,7 @@ def test_every_tab_has_a_step_guide_bar() -> None:
     report = inspect_ws_project(EXAMPLE)
     expected = {
         "page_v2_power": ("w_v2_guide_power", 1, "双路手动上电与初始化"),
-        "page_v2_scan": ("w_v2_guide_scan", 2, "GPOL 扫描选点与积分/PTC 扫描"),
+        "page_v2_scan": ("w_v2_guide_scan", 2, "自动扫描与选点"),
         "page_v2_room": ("w_v2_guide_room", 3, "室温条件门与图像复核"),
         "page_v2_report": ("w_v2_guide_report", 4, "无损 TIFF 与离线 HTML 归档"),
     }
@@ -1301,15 +1301,7 @@ def test_every_tab_has_a_step_guide_bar() -> None:
         assert guide["props"]["role"] == "step-guide"
 
         title = guide["title"]
-        assert f"第 {step} 步" in title and "下一步" in title and current in title
-        # 完整 4 步链条始终可见，操作员随时知道自己在第几步
-        for keyword in (
-            "双路手动上电与初始化",
-            "GPOL 扫描选点与积分/PTC 扫描",
-            "室温条件门与图像复核",
-            "无损 TIFF 与离线 HTML 归档",
-        ):
-            assert keyword in title, (page["id"], keyword)
+        assert f"第 {step}/4 步" in title and "▶" in title and current in title
         # 引导条独占第一行（12+28），下方内容从 48 起，行距保持 8 px、不重叠
         assert min(w["y"] for w in page["widgets"] if w["id"] != widget_id) == 48
 
@@ -1576,6 +1568,23 @@ PREVIEW_CASES = {
             "tint_half_well_us": 3000.0,
             "gpol3_v": 2.05,
             "recommended_hz": 50,
+            "gpol_points": [
+                {
+                    "integration_us": 5000,
+                    "gpol_v": voltage,
+                    "frame_rate_hz": 50,
+                    "mean_dn": mean,
+                    "rms_mean_dn": 10.0,
+                }
+                for voltage, mean in [
+                    (1.5, 29800.0),
+                    (2.0, 26000.0),
+                    (2.5, 22800.0),
+                    (2.75, 22030.0),
+                    (2.9, 9000.0),
+                    (3.0, 5317.0),
+                ]
+            ],
             "scan_points": [
                 {
                     "integration_us": tint,
@@ -1622,6 +1631,23 @@ PREVIEW_CASES = {
             "gpol3_v": 2.05,
             "html_report_path": "output/ws1000_fpa_report.html",
             "mean_tiff_path": "output/ws1000_fpa_mean.tiff",
+            "gpol_points": [
+                {
+                    "integration_us": 5000,
+                    "gpol_v": voltage,
+                    "frame_rate_hz": 50,
+                    "mean_dn": mean,
+                    "rms_mean_dn": 10.0,
+                }
+                for voltage, mean in [
+                    (1.5, 29800.0),
+                    (2.0, 26000.0),
+                    (2.5, 22800.0),
+                    (2.75, 22030.0),
+                    (2.9, 9000.0),
+                    (3.0, 5317.0),
+                ]
+            ],
             "scan_points": [
                 {
                     "integration_us": tint,
