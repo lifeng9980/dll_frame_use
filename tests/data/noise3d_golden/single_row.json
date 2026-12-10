@@ -1,0 +1,18 @@
+{
+"case":"single_row",
+"note":"1x6, 3 frames, no mask. DELTA_I has n=1 and must be 0.0.",
+"input":{"frameCount":3,"rows":1,"cols":6,"computeMode":0,"histInterval":5,"invalidFill":0,"threadCount":0,"bAvg":0,
+"frames":[200,203,206,209,212,215,205,208,211,214,217,220,210,213,216,219,222,225],
+"mask":[0,0,0,0,0,0],
+"kMap":null,
+"bMap":null},
+"expected":{"status":0,"err":"",
+"scalars":{"DELTA_T":5,"DELTA_I":0,"DELTA_J":5.6124860801609122,"DELTA_IJ":0,"DELTA_TI":0,"DELTA_TJ":0,"DELTA_TIJ":0,"DELTA_TOTAL":7.5166481891864541,"DELTA_SYS":0,"GLOBAL_MEAN":212.5,"VALID_PIXEL_COUNT":6,"VALID_SAMPLE_COUNT":18,"FRAME_COUNT":3,"ROWS":1,"COLS":6,"RESERVED":0},
+"histMeta":{"T":[-5,5,2],"I":[0,0,1],"J":[-7.5,7.5,3],"TIJ":[0,0,1]},
+"hist":{"T":[1,0,1,0,1],"I":[1,0,0,0,0],"J":[1,1,1,1,2],"TIJ":[18,0,0,0,0]},
+"mapIJ":[0,0,0,0,0,0],
+"mapTI":[0,0,0],
+"mapTJ":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
+"nucFrames":null
+}
+}

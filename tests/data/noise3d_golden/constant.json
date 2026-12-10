@@ -1,0 +1,18 @@
+{
+"case":"constant",
+"note":"3x4, 3 frames, all samples equal. Every component is 0; hist min==max -> width 1.0 and all counts in bin 0.",
+"input":{"frameCount":3,"rows":3,"cols":4,"computeMode":0,"histInterval":9,"invalidFill":0,"threadCount":0,"bAvg":0,
+"frames":[1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234,1234],
+"mask":[0,0,0,0,0,0,0,0,0,0,0,0],
+"kMap":null,
+"bMap":null},
+"expected":{"status":0,"err":"",
+"scalars":{"DELTA_T":0,"DELTA_I":0,"DELTA_J":0,"DELTA_IJ":0,"DELTA_TI":0,"DELTA_TJ":0,"DELTA_TIJ":0,"DELTA_TOTAL":0,"DELTA_SYS":0,"GLOBAL_MEAN":1234,"VALID_PIXEL_COUNT":12,"VALID_SAMPLE_COUNT":36,"FRAME_COUNT":3,"ROWS":3,"COLS":4,"RESERVED":0},
+"histMeta":{"T":[0,0,1],"I":[0,0,1],"J":[0,0,1],"TIJ":[0,0,1]},
+"hist":{"T":[3,0,0,0,0,0,0,0,0],"I":[3,0,0,0,0,0,0,0,0],"J":[4,0,0,0,0,0,0,0,0],"TIJ":[36,0,0,0,0,0,0,0,0]},
+"mapIJ":[0,0,0,0,0,0,0,0,0,0,0,0],
+"mapTI":[0,0,0,0,0,0,0,0,0],
+"mapTJ":[0,0,0,0,0,0,0,0,0,0,0,0],
+"nucFrames":null
+}
+}

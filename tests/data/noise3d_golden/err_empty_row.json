@@ -1,0 +1,12 @@
+{
+"case":"err_empty_row",
+"note":"Every pixel of row 1 blinded: expect status 6 (EMPTY_ROW_OR_COLUMN).",
+"input":{"frameCount":3,"rows":4,"cols":5,"computeMode":0,"histInterval":10,"invalidFill":-1,"threadCount":0,"bAvg":0,
+"frames":[100,109,118,122,131,104,113,117,126,135,108,117,121,130,134,112,116,125,134,138,111,120,124,133,142,115,124,128,137,141,119,123,132,141,145,123,127,136,140,149,122,131,135,144,148,126,130,139,148,152,130,134,143,147,156,129,138,147,151,160],
+"mask":[0,0,0,0,0,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0],
+"kMap":null,
+"bMap":null},
+"expected":{"status":6,"err":"each row must contain at least one valid pixel",
+"scalars":null,"histMeta":null,"hist":null,"mapIJ":null,"mapTI":null,"mapTJ":null,"nucFrames":null
+}
+}
