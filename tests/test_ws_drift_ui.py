@@ -238,6 +238,11 @@ def test_pause_resume_stop_and_note_act_on_the_live_long_run_context() -> None:
         note_edit = _widget_record(window, "w_note").widget
         assert isinstance(note_edit, QLineEdit)
         note_edit.setText("第 3 槽像元闪烁，记录待复核")
+        # Regression: the 100 ms poll must not wipe an operator-edited input with the
+        # stale run-start parameter value.
+        window._poll_live_values()
+        window._poll_live_values()
+        assert note_edit.text() == "第 3 槽像元闪烁，记录待复核"
         _click(window, "w_btn_note")
         notes = ctx.get_var("drift_note_requests")
         assert isinstance(notes, list) and notes, "备注未写入 drift_note_requests"

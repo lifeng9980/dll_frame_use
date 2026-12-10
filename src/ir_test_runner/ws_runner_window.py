@@ -2502,12 +2502,30 @@ class WsRunnerWindow(QWidget):
         values.update(self.session.runtime_vars)
         if self._ctx is not None:
             values.update(self._ctx.vars)
+        if self._running and self._ctx is not None:
+            # A run-wide ctx snapshot still carries the parameter's *start* value; it must
+            # never overwrite what the operator just typed (e.g. the long-run note box is
+            # wiped within 100 ms and "记录备注" then sees an empty string).  While a flow
+            # runs, the on-canvas input is authoritative for its own bound variable.
+            self._preserve_operator_inputs(values)
         self._apply_values(values, skip_live_plot1d=self._running)
         self._stream_live_scalars(values)
         self._poll_live_frame()
         self._check_live_stream_watchdog()
         self._poll_drift_status()
         self._poll_manual_gate_status()
+
+    def _preserve_operator_inputs(self, values: dict[str, Any]) -> None:
+        """Let live canvas inputs win over a stale run-context parameter snapshot."""
+        for record in self.bound_widgets:
+            if record.spec.kind not in INPUT_KINDS:
+                continue
+            value = self._widget_value(record.widget, record.spec.kind)
+            if value is _MISSING:
+                continue
+            var_name = self._binding_var(record.spec)
+            if var_name:
+                values[var_name] = value
 
     def _poll_drift_status(self) -> None:
         """Surface long-run tri-state progress (point/slot/budget/paused) in the title bar."""
