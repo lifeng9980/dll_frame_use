@@ -130,6 +130,8 @@ UI_ROW_FIELDS = (
     "committed_at",
     "clock_source",
     "calibration_id",
+    "bn_hold_s",
+    "bn_hold_interval_s",
     "metrics_source",
     "mean_dn",
     "rms_dn",
@@ -1771,6 +1773,7 @@ class DriftService:
         self._stage_epochs: dict[str, float] = {}
         self._bn_hold_interval_s = 0.0
         self._maps: "OrderedDict[str, tuple[Any, Any]]" = OrderedDict()
+        self._map_masks: "OrderedDict[str, Any]" = OrderedDict()
         self._export_paths: dict[str, str] = {}
         self._thread: threading.Thread | None = None
         self._journal: DriftJournal | None = None
@@ -2402,7 +2405,12 @@ class DriftService:
         return out
 
     def _metrics_extras(
-        self, evidence: BatchEvidence, stats: BatchStatistics, points: Sequence[DriftWorkPoint]
+        self,
+        evidence: BatchEvidence,
+        stats: BatchStatistics,
+        points: Sequence[DriftWorkPoint],
+        *,
+        valid_mask: Any | None = None,
     ) -> dict[str, Any]:
         metrics = _drift_metrics_api()
         if metrics is None or not points:
@@ -2410,7 +2418,8 @@ class DriftService:
         np_mod = _require_numpy()
         extras: dict[str, Any] = {"metrics_source": "drift_metrics"}
         rows, cols = stats.shape
-        invalid_mask = (~stats.valid_mask).astype(np_mod.uint8)
+        valid = np_mod.asarray(stats.valid_mask if valid_mask is None else valid_mask, dtype=bool)
+        invalid_mask = (~valid).astype(np_mod.uint8)
         frames = evidence.frames
         try:
             org = metrics.compute_noise3d_dn(
@@ -2443,7 +2452,7 @@ class DriftService:
                 extras["noise3d_nuc_error"] = str(exc)
         vn_map = None
         try:
-            vn_result = metrics.estimate_vn_bn(frames, rows, cols, valid_mask=stats.valid_mask)
+            vn_result = metrics.estimate_vn_bn(frames, rows, cols, valid_mask=valid)
             vn_map = vn_result.vn_map
             extras["vn_map_bn_dn"] = _as_float(vn_result.bn_dn, None)
         except Exception as exc:
@@ -2462,7 +2471,7 @@ class DriftService:
                     rows,
                     cols,
                     delta_t_k=delta_t,
-                    valid_mask=stats.valid_mask,
+                    valid_mask=valid,
                 )
                 extras["netd_mk"] = float(netd.netd_mk)
                 netd_map = netd.netd_map_mk
@@ -2470,13 +2479,14 @@ class DriftService:
                 extras["netd_error"] = str(exc)
         if netd_map is not None and high_stats is not None and low_stats is not None:
             try:
+                netd_input = np_mod.where(np_mod.isfinite(netd_map), netd_map, 0.0)
                 blind = metrics.find_blind_pixels(
                     np_mod.abs(high_stats.mean_image - low_stats.mean_image),
                     vn_map,
-                    netd_map,
+                    netd_input,
                     rows,
                     cols,
-                    valid_mask=stats.valid_mask,
+                    valid_mask=valid,
                 )
                 extras["blind"] = {
                     key: blind.get(key)
@@ -2498,7 +2508,7 @@ class DriftService:
                 extras["blind_error"] = str(exc)
         try:
             org_flicker = metrics.analyze_flicker(
-                frames, None, rows, cols, valid_mask=stats.valid_mask
+                frames, None, rows, cols, valid_mask=valid
             )
             pre = org_flicker.get("pre") or {}
             post = org_flicker.get("post") or {}
@@ -2511,7 +2521,7 @@ class DriftService:
             if nuc_maps is not None:
                 corrected = self._nuc_frames(frames, nuc_maps[0], nuc_maps[1], nuc_maps[2])
                 nuc_flicker = metrics.analyze_flicker(
-                    frames, corrected, rows, cols, valid_mask=stats.valid_mask
+                    frames, corrected, rows, cols, valid_mask=valid
                 )
                 post = nuc_flicker.get("post") or {}
                 extras["flicker_nuc"] = {
@@ -2557,7 +2567,23 @@ class DriftService:
             saturation_dn=float(points[0].saturation_dn),
             source=evidence.source,
         )
-        extras = self._metrics_extras(evidence, stats, points)
+        calibration_mask = self._calibration_valid_mask(points[0])
+        analysis_stats = stats
+        if calibration_mask is not None:
+            combined = stats.valid_mask & calibration_mask
+            if bool(combined.any()):
+                analysis_stats = replace(
+                    stats,
+                    valid_mask=combined,
+                    valid_pixels=int(combined.sum()),
+                )
+                rows = [
+                    metrics_for_point(analysis_stats, point, nuc.get(point.point_id))
+                    for point in points
+                ]
+        extras = self._metrics_extras(
+            evidence, analysis_stats, points, valid_mask=analysis_stats.valid_mask
+        )
         if extras:
             rows = [
                 replace(metric, extras=dict(extras), metrics_source="drift_metrics")
@@ -2572,6 +2598,15 @@ class DriftService:
     def _maps_path(self, calibration_id: str) -> Path:
         return self.output_dir / "calibration" / f"{calibration_id}.npz"
 
+    def _calibration_valid_mask(self, point: DriftWorkPoint) -> Any | None:
+        """Calibration ∩ independent-bias valid mask persisted alongside K/B."""
+        if point.point_id in self._map_masks:
+            self._map_masks.move_to_end(point.point_id)
+            return self._map_masks[point.point_id]
+        # Force a load (which also loads the persisted mask for new records).
+        self._nuc_for(point, required=False)
+        return self._map_masks.get(point.point_id)
+
     def _calibrate_maps(
         self,
         point: DriftWorkPoint,
@@ -2580,7 +2615,7 @@ class DriftService:
         calibration_id: str,
         *,
         bias_stats: BatchStatistics | None = None,
-    ) -> tuple[Any, Any, dict[str, Any], str]:
+    ) -> tuple[Any, Any, dict[str, Any], str, Any]:
         metrics = _drift_metrics_api()
         if metrics is not None:
             try:
@@ -2614,28 +2649,50 @@ class DriftService:
                 "global_delta_dn": float(summary.get("response_mean_dn") or 0.0),
                 "calibration_summary": summary,
             }
+            combined_mask = calibration_valid
             if bias_stats is not None:
-                b_effective, bias_info = self._bias_from_batch(k_map, bias_stats)
+                combined_mask = calibration_valid & bias_stats.valid_mask
+                b_effective, bias_info = self._bias_from_batch(
+                    k_map, bias_stats, valid_mask=combined_mask
+                )
                 stats.update(bias_info)
-            return k_map, b_effective, stats, "drift_metrics.build_calibration_tables"
+            stats["calibration_valid_ratio"] = float(calibration_valid.mean())
+            stats["bias_valid_ratio"] = (
+                float(bias_stats.valid_mask.mean()) if bias_stats is not None else None
+            )
+            stats["combined_valid_ratio"] = float(np.asarray(combined_mask, dtype=bool).mean())
+            return k_map, b_effective, stats, "drift_metrics.build_calibration_tables", combined_mask
         k_map, b_map, stats = two_point_nuc(
             high_stats.mean_image,
             low_stats.mean_image,
             high_stats.valid_mask & low_stats.valid_mask,
         )
+        combined_mask = high_stats.valid_mask & low_stats.valid_mask
         if bias_stats is not None:
-            b_map, bias_info = self._bias_from_batch(k_map, bias_stats)
+            combined_mask = combined_mask & bias_stats.valid_mask
+            b_map, bias_info = self._bias_from_batch(k_map, bias_stats, valid_mask=combined_mask)
             stats.update(bias_info)
-        return k_map, b_map, stats, "independent_two_point"
+        stats["calibration_valid_ratio"] = float(combined_mask.mean())
+        stats["bias_valid_ratio"] = (
+            float(bias_stats.valid_mask.mean()) if bias_stats is not None else None
+        )
+        stats["combined_valid_ratio"] = float(np.asarray(combined_mask, dtype=bool).mean())
+        return k_map, b_map, stats, "independent_two_point", combined_mask
 
-    def _bias_from_batch(self, k: Any, bias_stats: BatchStatistics) -> tuple[Any, dict[str, Any]]:
+    def _bias_from_batch(
+        self, k: Any, bias_stats: BatchStatistics, *, valid_mask: Any | None = None
+    ) -> tuple[Any, dict[str, Any]]:
         """Re-bias from the **just acquired** low-temperature batch (per-pixel mean).
 
         ``corrected = k*(org - bias_mean) + ref``; the common reference ``ref`` preserves
         the global level, so a per-pixel +10/-10 offset is kept in ORG and removed in NUC.
         """
         np_mod = _require_numpy()
-        valid = bias_stats.valid_mask
+        valid = (
+            np.asarray(valid_mask, dtype=bool)
+            if valid_mask is not None
+            else bias_stats.valid_mask
+        )
         if not bool(valid.any()):
             raise DriftCalibrationError("重新取偏置时没有有效像元")
         bias_mean = np_mod.asarray(bias_stats.mean_image, dtype="float64")
@@ -2650,7 +2707,15 @@ class DriftService:
             "bias_std_dn": float(np_mod.std(bias_mean[valid])),
         }
 
-    def _store_maps(self, point: DriftWorkPoint, k: Any, b: Any, calibration_id: str) -> str:
+    def _store_maps(
+        self,
+        point: DriftWorkPoint,
+        k: Any,
+        b: Any,
+        calibration_id: str,
+        *,
+        valid_mask: Any | None = None,
+    ) -> str:
         maps_file = ""
         if self.plan.persist_calibration_maps:
             path = self._maps_path(calibration_id)
@@ -2660,7 +2725,15 @@ class DriftService:
             temp_path = Path(temp_name)
             try:
                 with os.fdopen(fd, "wb") as handle:
-                    np_mod.savez(handle, k=k, b=b)
+                    if valid_mask is None:
+                        np_mod.savez(handle, k=k, b=b)
+                    else:
+                        np_mod.savez(
+                            handle,
+                            k=k,
+                            b=b,
+                            valid_mask=np_mod.asarray(valid_mask, dtype=np.uint8),
+                        )
                     handle.flush()
                     os.fsync(handle.fileno())
                 os.replace(temp_path, path)
@@ -2673,9 +2746,14 @@ class DriftService:
                 raise
         self._maps[point.point_id] = (k, b)
         self._maps.move_to_end(point.point_id)
+        if valid_mask is not None:
+            self._map_masks[point.point_id] = np.asarray(valid_mask, dtype=bool).copy()
+            self._map_masks.move_to_end(point.point_id)
         limit = max(1, int(self.plan.max_calibration_maps))
         while len(self._maps) > limit:
             self._maps.popitem(last=False)
+        while len(self._map_masks) > limit:
+            self._map_masks.popitem(last=False)
         return maps_file
 
     def _nuc_for(self, point: DriftWorkPoint, *, required: bool = False) -> tuple[Any, Any] | None:
@@ -2701,10 +2779,18 @@ class DriftService:
                     with np_mod.load(path, allow_pickle=False) as payload:
                         k = np_mod.asarray(payload["k"], dtype="float64")
                         b = np_mod.asarray(payload["b"], dtype="float64")
+                        mask_array = (
+                            np_mod.asarray(payload["valid_mask"], dtype=bool)
+                            if "valid_mask" in payload
+                            else None
+                        )
                 except Exception as exc:
                     raise DriftCalibrationError(f"读取工作点 {point.point_id} 的 K/B 失败: {exc}") from exc
                 self._maps[point.point_id] = (k, b)
                 self._maps.move_to_end(point.point_id)
+                if mask_array is not None:
+                    self._map_masks[point.point_id] = mask_array
+                    self._map_masks.move_to_end(point.point_id)
                 limit = max(1, int(self.plan.max_calibration_maps))
                 while len(self._maps) > limit:
                     self._maps.popitem(last=False)
@@ -3091,8 +3177,25 @@ class DriftService:
                 raise
             low_stats = acquired[gid]["20"][1]
             high_stats = acquired[gid]["35"][1]
-            bn_reference = self._independent_bn(low_stats)
-            bn_verify = self._independent_bn(stats)
+            calibration_mask = self._calibrate_maps(
+                points[0], high_stats, low_stats, "mask-probe", bias_stats=stats
+            )[4]
+            low_valid = low_stats.valid_mask & calibration_mask
+            verify_valid = stats.valid_mask & calibration_mask
+            bn_reference = self._independent_bn(
+                replace(
+                    low_stats,
+                    valid_mask=low_valid,
+                    valid_pixels=int(low_valid.sum()),
+                )
+            )
+            bn_verify = self._independent_bn(
+                replace(
+                    stats,
+                    valid_mask=verify_valid,
+                    valid_pixels=int(verify_valid.sum()),
+                )
+            )
             check = self._bn_check(bn_reference, bn_verify)
             tolerance = float(check["tolerance_dn"])
             residual = float(check["residual_dn"])
@@ -3129,14 +3232,16 @@ class DriftService:
                     12,
                 )
                 try:
-                    k, b, nuc_stats, metrics_source = self._calibrate_maps(
+                    k, b, nuc_stats, metrics_source, calibration_mask = self._calibrate_maps(
                         point, high_stats, low_stats, calibration_id, bias_stats=stats
                     )
                 except DriftCalibrationError as exc:
                     self._fail_critical(f"工作点 {point.point_id} 两点标定失败: {exc}", ctx)
                     raise
                 try:
-                    maps_file = self._store_maps(point, k, b, maps_id)
+                    maps_file = self._store_maps(
+                        point, k, b, maps_id, valid_mask=calibration_mask
+                    )
                 except OSError as exc:
                     self._fail_critical(f"持久化 K/B 失败: {exc}", ctx)
                     raise
@@ -4251,7 +4356,14 @@ class DriftService:
             except DriftBatchMismatch as exc:
                 self._fail_critical(f"Bₙ 复验出现错批: {exc}", ctx)
                 raise
-            bn_verify = self._independent_bn(stats)
+            calibration_mask = self._calibration_valid_mask(group_points[0])
+            combined_valid = stats.valid_mask
+            if calibration_mask is not None:
+                combined_valid = stats.valid_mask & calibration_mask
+            check_stats = replace(
+                stats, valid_mask=combined_valid, valid_pixels=int(combined_valid.sum())
+            )
+            bn_verify = self._independent_bn(check_stats)
             check = self._bn_check(reference, bn_verify)
             tolerance = float(check["tolerance_dn"])
             residual = float(check["residual_dn"])
@@ -4262,7 +4374,7 @@ class DriftService:
                 np_mod = _require_numpy()
                 k_map, b_effective_map = nuc_maps
                 corrected_mean = k_map * np_mod.asarray(stats.mean_image, dtype="float64") + b_effective_map
-                valid = stats.valid_mask
+                valid = combined_valid
                 if bool(valid.any()):
                     spatial_residual = float(np_mod.std(corrected_mean[valid]))
             spatial_passed = (
@@ -4623,6 +4735,8 @@ class DriftService:
             record["tint_us"] = row.get("tint_us", row.get("integration_us"))
             record["sampled_at"] = row.get("sampled_at") or row.get("committed_at")
             record["committed_at"] = row.get("committed_at") or row.get("sampled_at")
+            record["bn_hold_s"] = row.get("bn_hold_s", self.plan.bn_hold_s)
+            record["bn_hold_interval_s"] = row.get("bn_hold_interval_s")
             record["status"] = row.get("status") or (
                 "committed" if record_type == "sample" else ""
             )
@@ -5001,7 +5115,7 @@ def render_report_html(
         "well_fill_ratio", "saturation_gap", "well_fill_gap", "saturation_guard_ratio",
         "drift_dn_per_min", "flicker_index", "noise_1f", "drift_limit", "flicker_limit",
         "drift_gap", "flicker_gap", "tint_us", "elapsed_s", "slot_index", "discard",
-        "frame_count",
+        "frame_count", "bn_hold_s", "bn_hold_interval_s",
     }
     labels = {
         "point_id": "工作点",
@@ -5022,6 +5136,8 @@ def render_report_html(
         "committed_at": "提交时间",
         "clock_source": "时钟",
         "calibration_id": "标定 ID",
+        "bn_hold_s": "Bn 保持设定 (s)",
+        "bn_hold_interval_s": "Bn 实际间隔 (s)",
         "metrics_source": "指标来源",
         "mean_dn": "均值 mean_dn (DN)",
         "rms_dn": "RMS (DN)",
@@ -5105,7 +5221,8 @@ def render_report_html(
         "bn_reference_dn", "bn_residual_dn", "vn_dn", "diff_noise_dn", "noise3d_org_T",
         "noise3d_org_TI", "noise3d_org_TJ", "noise3d_org_TIJ", "noise3d_nuc_IJ",
         "noise3d_nuc_I", "noise3d_nuc_J", "netd_mk", "blind_total_bad_count",
-        "flicker_org_pixels", "flicker_nuc_pixels", "calibration_id", "note",
+        "flicker_org_pixels", "flicker_nuc_pixels", "calibration_id",
+        "bn_hold_s", "bn_hold_interval_s", "note",
     )
     calibration = table(calibration_header, calibration_rows, "无标定记录")
     charts = "".join(

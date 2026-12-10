@@ -549,3 +549,62 @@ def test_independent_low_batch_rebiases_per_pixel_offsets(tmp_path: Path) -> Non
     updated = service.calibration_index.find(low)
     assert updated is not None and updated.get("last_verify_spatial_passed") is False
     assert updated.get("bn_passed") is True
+
+
+def test_single_bad_calibration_pixel_is_masked_everywhere(tmp_path: Path) -> None:
+    low = DriftWorkPoint("low", 20.0, 0.0, 0, frames=4, discard=0, height=16, width=16)
+    high = DriftWorkPoint("high", 35.0, 0.0, 0, frames=4, discard=0, height=16, width=16)
+    plan = DriftPlan(
+        work_points=(high, low),
+        duration_s=300.0,
+        slot_s=300.0,
+        calib_frames=6,
+        sample_frames=4,
+        discard=0,
+        preheat_s=0.0,
+        clock_source="virtual",
+        persist_calibration_maps=True,
+    ).normalized()
+
+    def acquire(point, _plan, slot, _ctx):  # noqa: ANN001
+        count = 6 if slot < 0 else 4
+        base = 5000.0 if slot == -1 else 3200.0
+        rng = np.random.default_rng(7 + slot)
+        frames = base + rng.normal(0.0, 1.0, (count, 16, 16))
+        if slot == -1:
+            frames[:, 0, 0] = 65000.0  # high-temperature saturated pixel, low stays normal
+        return BatchEvidence(
+            frames=frames,
+            batch_ref=f"s{slot}",
+            source="test",
+            frames_count=count,
+            shape=frames.shape,
+        )
+
+    hooks = DriftHooks(
+        confirm_power=lambda *_a: PowerEvidence(True, "test", True, 12.0, 0.5),
+        set_temperature=lambda target, *_a: TemperatureEvidence(target, target, True, "test"),
+        read_temperature=lambda target, *_a: TemperatureEvidence(target, target, True, "test"),
+        acquire=acquire,
+    )
+    service = DriftService(plan, output_dir=tmp_path, create_run_subdir=False, hooks=hooks)
+    result = service.run()
+    assert result.state == "finished", result.error
+    record = service.calibration_index.find(low)
+    assert record is not None and record["maps_file"]
+    mask = service._calibration_valid_mask(low)
+    assert mask is not None and bool(mask[0, 0]) is False and bool(mask[1, 1]) is True
+    row = next(row for row in service.journal.rows if row["status"] == "committed")
+    assert row["valid_pixels"] == 255
+    assert row["effective_pixel_ratio"] < 1.0
+    assert row["netd_mk"] is not None and row["netd_mk"] > 0
+    assert row["noise3d_org"]["sigma_t_dn"] is not None
+    assert row["noise3d_nuc"]["sigma_vh_dn"] is not None
+    assert row["blind"]["total_bad_count"] >= 1
+    assert row["blind"]["total_bad_rate"] > 0
+    # Reopened service loads the same mask from the npz, not an all-ones fallback.
+    reopened = DriftService.resume_from(service.journal.path, hooks=hooks)
+    reopened._maps.clear()
+    reopened._map_masks.clear()
+    reloaded = reopened._calibration_valid_mask(low)
+    assert reloaded is not None and bool(reloaded[0, 0]) is False
