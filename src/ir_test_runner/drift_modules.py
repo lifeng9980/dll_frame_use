@@ -77,6 +77,7 @@ _PLAN_PARAMS: tuple[ParamDef, ...] = (
     ParamDef("duration_s", "float", 18000.0, "s", description="长测预算（默认 5 h）"),
     ParamDef("slot_s", "float", 300.0, "s", description="分时采样槽周期"),
     ParamDef("preheat_s", "float", 600.0, "s", description="控温后预热/浸泡时间"),
+    ParamDef("bn_hold_s", "float", 60.0, "s", description="20 °C 低点标定到独立 Bn 的最短间隔（TE 可改）"),
     ParamDef("gpol_values", "str", "0", description="逗号分隔 GPOL 工作点，如 0,1.5"),
     ParamDef("tint_values", "str", "0", description="逗号分隔积分时间 (us)，如 0,1000"),
     ParamDef("frames", "int", 100, "frames", description="每槽每点帧数"),
@@ -405,7 +406,7 @@ def _overlay_plan_params(
 
     overrides: dict[str, Any] = {}
     float_fields = (
-        "high_c", "low_c", "hold_c", "duration_s", "slot_s", "preheat_s",
+        "high_c", "low_c", "hold_c", "duration_s", "slot_s", "preheat_s", "bn_hold_s",
         "drift_limit_dn_per_min", "flicker_limit", "bn_rel_tolerance",
         "bn_abs_tolerance_dn", "bn_spatial_tolerance_dn", "power_min_voltage_v", "power_min_current_a",
         "temp_stability_c", "min_valid_ratio", "max_saturated_ratio",

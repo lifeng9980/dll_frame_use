@@ -559,6 +559,7 @@ class DriftPlan:
     duration_s: float = 18000.0
     slot_s: float = 300.0
     preheat_s: float = 600.0
+    bn_hold_s: float = 60.0
     temp_setpoint_tolerance_c: float = 0.1
     temp_stability_c: float = 0.01
     temp_stability_points: int = 3
@@ -682,6 +683,7 @@ class DriftPlan:
             "duration_s": _as_float,
             "slot_s": _as_float,
             "preheat_s": _as_float,
+            "bn_hold_s": _as_float,
             "temp_setpoint_tolerance_c": _as_float,
             "temp_stability_c": _as_float,
             "temp_stability_points": _as_int,
@@ -754,6 +756,7 @@ class DriftPlan:
             "duration_s": float(self.duration_s),
             "slot_s": float(self.slot_s),
             "preheat_s": float(self.preheat_s),
+            "bn_hold_s": float(self.bn_hold_s),
             "temp_setpoint_tolerance_c": float(self.temp_setpoint_tolerance_c),
             "temp_stability_c": float(self.temp_stability_c),
             "temp_stability_points": int(self.temp_stability_points),
@@ -815,6 +818,8 @@ class DriftPlan:
             raise DriftConfigError("slot_s 必须大于 0")
         if float(self.duration_s) < 0.0:
             raise DriftConfigError("duration_s 不能为负")
+        if float(self.bn_hold_s) < 0:
+            raise DriftConfigError("bn_hold_s 不能为负")
         if not (0.0 < float(self.temp_stability_c) < 100.0):
             raise DriftConfigError("temp_stability_c 非法")
         if int(self.temp_stability_points) < 1:
@@ -1559,10 +1564,12 @@ class CalibrationIndex:
         plan: DriftPlan,
         *,
         write_text: Callable[[Path, str], None] | None = None,
+        now_iso: Callable[[], str] | None = None,
     ) -> None:
         self.path = Path(path)
         self.plan = plan
         self._write_text = write_text or _atomic_write_text
+        self._now_iso = now_iso or _utc_now_iso
         self.records: list[dict[str, Any]] = []
         self.updated_at = ""
         if self.path.exists():
@@ -1616,7 +1623,7 @@ class CalibrationIndex:
             and str(existing.get("calibration_id") or "") != calibration_id
         ]
         self.records.append(item)
-        self.updated_at = _utc_now_iso()
+        self.updated_at = self._now_iso()
         self.save()
 
     def save(self) -> None:
@@ -1761,6 +1768,8 @@ class DriftService:
         self._consecutive_failures = 0
         self._paused_since_epoch: float | None = None
         self._stage_stats: dict[str, dict[str, tuple[BatchEvidence, BatchStatistics, list[PointMetrics]]]] = {}
+        self._stage_epochs: dict[str, float] = {}
+        self._bn_hold_interval_s = 0.0
         self._maps: "OrderedDict[str, tuple[Any, Any]]" = OrderedDict()
         self._export_paths: dict[str, str] = {}
         self._thread: threading.Thread | None = None
@@ -1804,7 +1813,10 @@ class DriftService:
         journal_path = self.output_dir / JOURNAL_NAME
         index_path = self.output_dir / CALIBRATION_NAME
         self._calibration_index = CalibrationIndex(
-            index_path, self.plan, write_text=self.hooks.write_text
+            index_path,
+            self.plan,
+            write_text=self.hooks.write_text,
+            now_iso=lambda: self._iso(self._ctx),
         )
         if not journal_path.exists():
             return
@@ -1944,7 +1956,10 @@ class DriftService:
             self._journal.save()
             if self._calibration_index is None:
                 self._calibration_index = CalibrationIndex(
-                    self.output_dir / CALIBRATION_NAME, self.plan, write_text=self.hooks.write_text
+                    self.output_dir / CALIBRATION_NAME,
+                    self.plan,
+                    write_text=self.hooks.write_text,
+                    now_iso=lambda: self._iso(self._ctx),
                 )
 
     def _set_state(
@@ -2793,7 +2808,15 @@ class DriftService:
     def _stage_path(self, label: str, group_id: str) -> Path:
         return self.output_dir / "calibration" / f"stage_{label}_{group_id}.npz"
 
-    def _save_stage_stats(self, label: str, group_id: str, evidence: BatchEvidence, stats: BatchStatistics) -> None:
+    def _save_stage_stats(
+        self,
+        label: str,
+        group_id: str,
+        evidence: BatchEvidence,
+        stats: BatchStatistics,
+        *,
+        epoch: float | None = None,
+    ) -> None:
         np_mod = _require_numpy()
         path = self._stage_path(label, group_id)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -2815,6 +2838,7 @@ class DriftService:
                     source=np_mod.asarray(evidence.source),
                     batch_ref=np_mod.asarray(evidence.batch_ref),
                     pixel_inverted=np_mod.asarray(-1 if evidence.pixel_inverted is None else int(bool(evidence.pixel_inverted))),
+                    stage_epoch=np_mod.asarray(float(epoch if epoch is not None else 0.0)),
                 )
                 handle.flush()
                 os.fsync(handle.fileno())
@@ -2845,6 +2869,7 @@ class DriftService:
                 inverted_raw = int(payload["pixel_inverted"])
                 valid_pixels = int(payload["valid_pixels"])
                 saturated_pixels = int(payload["saturated_pixels"])
+                stage_epoch = float(payload["stage_epoch"]) if "stage_epoch" in payload else 0.0
         except Exception as exc:
             raise DriftCalibrationError(f"读取 {label} 阶段标定数据失败 {path}: {exc}") from exc
         stats = BatchStatistics(
@@ -2868,6 +2893,8 @@ class DriftService:
             shape=(frame_count, int(shape[0]), int(shape[1])),
             pixel_inverted=None if inverted_raw < 0 else bool(inverted_raw),
         )
+        if stage_epoch > 0:
+            self._stage_epochs[label] = stage_epoch
         return evidence, stats, []
 
 
@@ -2967,8 +2994,11 @@ class DriftService:
                     raise
                 acquired[gid][label] = (evidence, stats, metrics)
                 self._stage_stats.setdefault(label, {})[gid] = (evidence, stats, metrics)
+                self._stage_epochs[label] = self._epoch(ctx)
                 try:
-                    self._save_stage_stats(label, gid, evidence, stats)
+                    self._save_stage_stats(
+                        label, gid, evidence, stats, epoch=self._stage_epochs[label]
+                    )
                 except OSError as exc:
                     self._fail_critical(f"持久化 {label} 阶段标定数据失败: {exc}", ctx)
                     raise
@@ -3019,6 +3049,20 @@ class DriftService:
                     + ", ".join(gid[:8] for gid in missing)
                 )
             self._settle_temperature(float(self.plan.low_c), ctx, soak=False)
+        low_epoch = self._stage_epochs.get("20")
+        if low_epoch:
+            target_epoch = float(low_epoch) + float(self.plan.bn_hold_s)
+            if target_epoch > self._epoch(ctx):
+                self.log(
+                    f"20 °C 低点标定后保持 {self.plan.bn_hold_s:g}s 再采独立 Bₙ 批"
+                    f"（clock={self.clock_source}）",
+                    ctx=ctx,
+                )
+                self._wait_until(target_epoch, ctx)
+            self._bn_hold_interval_s = max(0.0, self._epoch(ctx) - float(low_epoch))
+        else:
+            self._bn_hold_interval_s = 0.0
+            self.log("未找到 20 °C 阶段时间戳，独立 Bₙ 间隔记为 0", level="warning", ctx=ctx)
         verify: dict[str, dict[str, Any]] = {}
         for gid, points in groups.items():
             representative = points[0]
@@ -3122,6 +3166,7 @@ class DriftService:
                     "bn_rel_residual": float(rel_residual),
                     "bn_tolerance_dn": float(tolerance),
                     "bn_passed": bool(passed),
+                    "bn_hold_interval_s": float(self._bn_hold_interval_s),
                     "effective_pixel_ratio": float(low_stats.effective_pixel_ratio),
                     "saturated_ratio": float(low_stats.saturated_ratio),
                     "k_mean": nuc_stats["k_mean"],
@@ -3154,6 +3199,7 @@ class DriftService:
                 )
                 row["bn_reference_dn"] = float(bn_reference)
                 row["bn_residual_dn"] = float(residual)
+                row["bn_hold_interval_s"] = float(self._bn_hold_interval_s)
                 self._journal.append_calibration_row(row)
                 calibration_rows.append(row)
                 if ctx is not None:
@@ -4366,6 +4412,8 @@ class DriftService:
                     outcome = self.sample_slot(ctx, wait=True)
                     if str(outcome.get("status")) == "completed":
                         break
+                if self._wait_budget_end(ctx):
+                    raise DriftStopped("长测已取消")
                 self._finalize("finished", ctx=ctx, export=export)
             except DriftStopped as exc:
                 self._finalize("stopped", error=str(exc), ctx=ctx, export=export)
@@ -4405,11 +4453,35 @@ class DriftService:
         self._finalize("finished", ctx=ctx)
         return self.result()
 
+    def _wait_budget_end(self, ctx: Any = None) -> bool:
+        """Wait out the budget tail after the last slot; returns True when cancelled.
+
+        Sampling coverage is ``(slot_count-1)*slot_s`` (last slot deadline); the budget
+        end may be up to one slot later.  Waiting here makes ``elapsed_s`` truthful
+        without inventing samples, and pause/cancel remain cooperative.
+        """
+        if self._hold_start_epoch is None:
+            return False
+        target = float(self._hold_start_epoch) + float(self.plan.duration_s)
+        if self._epoch(ctx) >= target:
+            return bool(ctx is not None and ctx.is_stopped())
+        self.log(
+            f"全部槽已提交，等待预算末尾 {target - self._epoch(ctx):g}s 后收尾",
+            ctx=ctx,
+        )
+        try:
+            self._wait_until(target, ctx)
+        except DriftStopped:
+            return True
+        return bool(ctx is not None and ctx.is_stopped())
+
     def complete(self, ctx: Any = None) -> None:
         """Close a slot-loop run (no export): UI's final export node calls this."""
         if self._state in {"finished", "failed", "stopped"}:
             return
         stopped = bool(ctx is not None and ctx.is_stopped()) or self._state == "stopping"
+        if not stopped:
+            stopped = self._wait_budget_end(ctx)
         if stopped:
             self._set_state(
                 "stopped",
