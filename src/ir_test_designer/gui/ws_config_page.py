@@ -325,11 +325,20 @@ KIND_BY_CATEGORY: dict[str, WsStepKind] = {k.category: k for k in WS_STEP_KINDS}
 
 
 def create_ws_module_registry() -> ModuleRegistry:
-    """Default designer module catalog plus the WS-1000 电源读取/达稳与万用表契约."""
+    """Default designer module catalog plus the WS-1000 电源读取/达稳与万用表契约.
+
+    ``drift.*`` 长测/漂移模块与 Runner 共用同一份 ModuleSpec（
+    :func:`ir_test_runner.drift_modules.register_drift_modules`），否则 Designer 的静态
+    校验会把样板工程里的真实长测节点判成“未注册模块”。导入放在函数内，保持 GUI 模块
+    导入期不依赖 runner 包（runner 侧又复用 designer.core，避免反向环）。
+    """
     registry = create_default_registry()
     for spec in _EXTRA_MODULES:
         if not registry.has(spec.module_id):
             registry.register(spec)
+    from ir_test_runner.drift_modules import register_drift_modules
+
+    register_drift_modules(registry)
     return registry
 
 

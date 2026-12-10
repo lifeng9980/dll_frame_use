@@ -12,14 +12,15 @@
 | `src/ir_test_designer/gui/` | PySide6 Designer 界面（画布、流程编排、脚本/配置编辑、属性检查器） |
 | `src/ir_test_runner/` | 无 Qt 运行器（不可变快照、模拟串行状态机与 `--smoke` / `--headless` CLI） |
 | `tests/` | core、runner 单元测试与 offscreen GUI 回归测试 |
-| `docs/` | 当前阶段目标、契约与限制说明 |
+| `docs/` | 当前阶段目标、契约与限制说明；漂移/闪变长测见 `docs/fpa-drift-flicker-guide.md` |
 
 ## 架构与阶段限制
 
 1. **Core 零界面依赖**：`src/ir_test_designer/core/` 与 `src/ir_test_runner/` 禁止导入 `PySide6`、`silx` 或 `ir_test_designer.gui`。
 2. **严格区分已实现与未实现能力**：
    - 当前已完成 P0–P2 Designer 与 P3 无 Qt 模拟串行执行（`ir_test_runner --headless`）。
-   - 不得将模拟节点或预览模式表述为已具备脚本隔离进程、冻结 SDK 硬件控制、供电联锁或实机测量验收能力。
+   - 已新增漂移/闪变长测入口 `examples/ws1000-fpa-drift-flicker`（4 页签：配方与预检 / 35→20→Bn 独立验证 / 27.5 °C 长测监控 / 全组比较与归档）及 Runner 长测三态控制；操作与边界见 [漂移闪变操作指南](docs/fpa-drift-flicker-guide.md)。该样板已完成**离线/仿真契约回归**（配方导入、阶段标定、分时槽长测、暂停/继续/停止、备注、CSV/离线 HTML），**尚未完成实机验收**：实机阈值、满阱/70% 饱和防线、观测温度与 `noise_1f/flicker_index` 判据须由 TE 确认并走人工门禁。
+   - 不得将模拟节点或预览模式表述为已具备脚本隔离进程、冻结 SDK 硬件控制、供电联锁或实机测量验收能力；长测暂停只在节点/槽安全边界生效，`flow.parallel` 分支不得做长时间设备采集。
 3. **边界约束**：
    - 不修改冻结 SDK C ABI；后续接入设备与采集时必须遵守同一设备 owner 与保电规程。
    - 不建设通用协议编辑器、`.h` 结构体解析器或 MES 系统。
