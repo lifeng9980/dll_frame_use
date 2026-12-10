@@ -2603,7 +2603,26 @@ class DriftService:
         if point.point_id in self._map_masks:
             self._map_masks.move_to_end(point.point_id)
             return self._map_masks[point.point_id]
-        # Force a load (which also loads the persisted mask for new records).
+        # K/B may still be in the map LRU while its mask was evicted; reload the mask
+        # from the same npz instead of silently falling back to an all-valid mask.
+        record = self.calibration_index.find(point)
+        maps_file = _as_text(record.get("maps_file")) if record is not None else ""
+        if maps_file:
+            path = self.output_dir / maps_file
+            if path.exists():
+                np_mod = _require_numpy()
+                try:
+                    with np_mod.load(path, allow_pickle=False) as payload:
+                        if "valid_mask" in payload:
+                            mask = np_mod.asarray(payload["valid_mask"], dtype=bool)
+                            self._map_masks[point.point_id] = mask
+                            self._map_masks.move_to_end(point.point_id)
+                            return mask
+                except Exception as exc:
+                    raise DriftCalibrationError(
+                        f"读取工作点 {point.point_id} 的标定有效掩膜失败: {exc}"
+                    ) from exc
+        # Legacy record without a persisted mask: force a normal load, then report None.
         self._nuc_for(point, required=False)
         return self._map_masks.get(point.point_id)
 
