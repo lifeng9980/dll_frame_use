@@ -1634,8 +1634,16 @@ class WsRunnerWindow(QWidget):
             check.setToolTip(f"配方极性值无法解析（{raw!r}）：开关已锁定，请修正配方后重新导入")
             return
         self._recipe_polarity_inverted = inverted
-        if not self._running:
-            # Idle: follow the recipe exactly (normal -> raw, inverted -> 65535-x).
+        # Apply when idle *or* when the finishing run is already finalized.  During an
+        # active acquisition the polarity must never flip, but ``_on_run_finished`` mirrors
+        # the report before clearing ``_running``; that point is safe because the engine
+        # has finalized the context.
+        ctx = self._ctx
+        active_run = bool(
+            self._running and ctx is not None and not ctx.is_finalized and not ctx.is_stopped()
+        )
+        if not active_run:
+            # Idle/finished: follow the recipe exactly (normal -> raw, inverted -> 65535-x).
             self._apply_session_polarity(inverted)
             self._sync_pixel_invert_check()
         label = "反转 65535-x" if inverted else "原始极性别反转"
