@@ -596,7 +596,7 @@
      "title": "最近提交",
      "x": 16,
      "y": 212,
-     "w": 403,
+     "w": 310,
      "h": 60,
      "props": {},
      "bind": {
@@ -604,12 +604,27 @@
      }
     },
     {
+     "id": "w_df_kpi_sampled_until",
+     "kind": "kpi",
+     "title": "最后采样时刻",
+     "x": 334,
+     "y": 212,
+     "w": 180,
+     "h": 60,
+     "props": {
+      "unit": "s"
+     },
+     "bind": {
+      "source": "drift_sampled_until_s"
+     }
+    },
+    {
      "id": "w_df_kpi_power",
      "kind": "kpi",
      "title": "供电确认",
-     "x": 427,
+     "x": 522,
      "y": 212,
-     "w": 243,
+     "w": 240,
      "h": 60,
      "props": {},
      "bind": {
@@ -620,9 +635,9 @@
      "id": "w_df_kpi_clock_run",
      "kind": "kpi",
      "title": "时钟来源",
-     "x": 678,
+     "x": 770,
      "y": 212,
-     "w": 346,
+     "w": 254,
      "h": 60,
      "props": {},
      "bind": {

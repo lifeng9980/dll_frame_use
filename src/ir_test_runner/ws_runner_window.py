@@ -706,6 +706,9 @@ class WsRunnerWindow(QWidget):
         self._ctx: RunContext | None = None
         self.last_report: RunReport | None = None
         self.last_reports: list[RunReport] = []
+        #: Authoritative end-of-run values: a late/stray poll must not replace the finished
+        #: elapsed/coverage with the last per-slot mirror still sitting in runtime_vars.
+        self._finished_values: dict[str, Any] = {}
         self._running_flow_name = ""
         self._live_frame_count = 0
         #: Bumped on every project/station switch so late telemetry callbacks and queued
@@ -1135,6 +1138,7 @@ class WsRunnerWindow(QWidget):
         self._ctx = None
         self.last_report = None
         self.last_reports = []
+        self._finished_values = {}
         self._running_flow_name = ""
         self._live_frame_count = 0
         self._recipe_polarity_locked = False
@@ -2287,6 +2291,7 @@ class WsRunnerWindow(QWidget):
             return
 
         self._ctx = RunContext(initial_vars=self._initial_values())
+        self._finished_values = {}
         if self.project_dir is not None:
             # Zero-Qt node handlers (drift/analysis/file modules) resolve relative recipe and
             # export paths through the engine's project anchor.  The engine only exposes it to
@@ -2333,6 +2338,7 @@ class WsRunnerWindow(QWidget):
             self._set_status(f"失败：{report.error or report.state.value}", error=True, hold_s=6.0)
 
         self._consume_trace_scalars(report.trace)
+        self._finished_values = dict(report.vars)
         self._apply_values(self._values_from_report(report), skip_live_plot1d=True)
         self._log_flow_result(report, flow_name)
 
@@ -2499,7 +2505,11 @@ class WsRunnerWindow(QWidget):
                     values[variable] = item.outputs[key]
                     # Keep the per-session runtime vars in sync for attribute-style bindings.
                     self.session.runtime_vars[variable] = item.outputs[key]
+        # The run context is the authoritative end-of-run snapshot.  ``session.runtime_vars``
+        # still holds the *last per-node* mirror (e.g. drift_elapsed_s from the final slot),
+        # so it must not overwrite the finished report's elapsed/coverage values.
         values.update(self.session.runtime_vars)
+        values.update(report.vars)
         return values
 
     def _poll_live_values(self) -> None:
@@ -2507,6 +2517,8 @@ class WsRunnerWindow(QWidget):
         values.update(self.session.runtime_vars)
         if self._ctx is not None:
             values.update(self._ctx.vars)
+        if not self._running and self._finished_values:
+            values.update(self._finished_values)
         if self._running and self._ctx is not None:
             # A run-wide ctx snapshot still carries the parameter's *start* value; it must
             # never overwrite what the operator just typed (e.g. the long-run note box is

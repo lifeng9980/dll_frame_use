@@ -46,6 +46,7 @@
   "duration_s": 18000,           // 5 h 预算
   "slot_s": 300,                 // 分时槽周期
   "preheat_s": 600,              // 控温后预热/浸泡
+  "bn_hold_s": 60,               // 20 °C 低点标定后到独立 Bn 的最短间隔（可配）
   "calib_frames": 100,
   "sample_frames": 100,
   "discard": 12,
@@ -71,6 +72,8 @@
 - `saturation_gap = well_fill_ratio − 0.70`，`>0` 超限，行 `verdict=fail` 并带中文 `note`；
 - 另给硬饱和 `saturated_ratio`（≥ `saturation_dn` 的像元比例）与有效像元比例；
 - 缺少输入或 `guard=0` 时 `invalid`，**绝不静默 pass**。
+
+> **阈值量级风险**：`drift_limit_dn_per_min`、`flicker_limit`、`bn_abs_tolerance_dn`、`bn_rel_tolerance` 等出厂值只是**配方示例**。由于 Bn 可能是绝对 DN 偏置，也可能是相对大偏置的比例量，直接套用示例阈值可能过松/过紧；实机必须由 TE 按器件与工位确认量级后再写入配方，平台不会把这些示例值当作验收结论。
 
 示例中的 `mean_dn` 只是仿真提示；实机满阱、积分时间与 70% 阈值必须由 TE 确认后写入配方/工位，平台不会替用户判定“实机 70% 合格”。
 
@@ -111,15 +114,16 @@
 | 记录备注 | `props.drift_action=note` | 写入 `ctx.vars["drift_note_requests"]`，服务在下一安全边界 drain 成 journal note「[操作员备注] …」，CSV/HTML 都带上；运行中 100 ms 轮询不会清空正在编辑的备注框（画布输入值优先于过期的运行参数快照） |
 | 最近批均值/RMS 图 | `drift_last_mean_image` / `drift_last_rms_image` | 服务每槽发布；无新批时保留上一批，不重复伪造 |
 | 趋势曲线 | `drift_series_hold` | hold 组（27.5 °C）逐槽漂移趋势 |
+| 最后采样时刻 | `drift_sampled_until_s` | 最后一槽的采样截止时刻（与“已完成预算 6s/5h”分开显示，避免把最后采样时刻误当成总时长） |
 
-状态栏会显示：工作点序号/总数、当前点 ID、已运行/预算秒数、漏槽数、暂停原因与“将在下一安全边界继续”。
+状态栏会显示：工作点序号/总数、当前点 ID、已运行/预算秒数、漏槽数、暂停原因与“将在下一安全边界继续”。长测完成后，“已运行”KPI 与 RunReport 同源（等于预算 elapsed，如 5 h 虚拟长测为 18000 s），最后采样时刻单独列在“最后采样时刻”KPI（如 17700 s），并可在 `drift_completion_note` 中看到“最后一槽截止 / 槽覆盖 / 预算”的完成说明。
 
 服务发布的主要变量（零 Qt，UI 直接绑定）：
 
 ```
 drift_state / drift_message / drift_power_ok
 drift_point_id / drift_point_index / drift_point_total / drift_group / drift_temp_c / drift_gpol_v / drift_tint_us / drift_frames
-drift_slot_index / drift_elapsed_s / drift_budget_s / drift_remaining_s / drift_missed_slots
+drift_slot_index / drift_elapsed_s / drift_budget_s / drift_remaining_s / drift_missed_slots / drift_sampled_until_s / drift_coverage_s / drift_completion_note
 drift_last_committed / drift_committed_count / drift_batch_id
 drift_last_mean_image / drift_last_rms_image
 drift_rows（含 well_fill_ratio/saturation_gap/verdict） / drift_series_35 / drift_series_20 / drift_series_hold / drift_series_bn
@@ -192,3 +196,4 @@ $env:QT_QPA_PLATFORM = "offscreen"
 3. `noise_1f` / `flicker_index` 已接入指标组的纯算法实现，但实机阈值与 golden 验收仍需指标/TE 确认；行 `note` 会标注临时/未对齐状态。
 4. 70% 饱和防线已按 `well_fill_ratio ≤ 0.70` 判定；实机满阱 DN、积分时间与阈值仍须 TE 确认。
 5. 协作暂停只对串行流程生效；`flow.parallel` 分支会在整个并行节点 join 后才响应暂停，禁止在并行分支内做长时间设备采集。
+6. `bn_hold_s` 默认 60 s（20 °C 低点标定后到独立 Bn 的最短间隔，可配）；示例阈值均为 TE 待确认量级，绝对 DN 与相对大偏置两种口径不可混用。

@@ -307,6 +307,16 @@ def test_recipe_preflight_calibration_long_run_and_exports(
         assert run.vars["drift_committed_count"] >= 4
         assert run.vars["drift_slot_index"] >= 0
         assert run.vars["drift_series_hold"], "hold(27.5) 逐槽序列未发布"
+        # Finished-state display must match the run report (budget elapsed), while the last
+        # sample instant is a separate, explicitly labelled KPI.
+        assert run.vars["drift_elapsed_s"] == 6.0
+        assert run.vars["drift_sampled_until_s"] == 4.0
+        assert "预算 6s" in run.vars["drift_completion_note"]
+        window._poll_live_values()
+        app.processEvents()
+        records = {record.spec.id: record for record in window.bound_widgets}
+        assert records["w_df_kpi_elapsed"].value_label.text().strip() == "6 s"
+        assert records["w_df_kpi_sampled_until"].value_label.text().strip() == "4 s"
         csv_path = Path(run.vars["drift_csv_path"])
         html_path = Path(run.vars["drift_html_path"])
         assert csv_path.is_file() and html_path.is_file(), (csv_path, html_path)
