@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
     QCheckBox,
+    QComboBox,
     QFileDialog,
     QHBoxLayout,
     QHeaderView,
@@ -89,6 +90,13 @@ MAX_LAST_REPORTS = 20
 
 #: Widget kinds whose (expensive) repaint is deferred while their page tab is not visible.
 DEFERRED_RENDER_KINDS: tuple[str, ...] = ("plot2d", "plot1d", "histogram", "table")
+
+#: Title-bar detector-port combo width (compact: ``COM12`` plus the drop-down arrow).
+DETECTOR_PORT_COMBO_MIN_WIDTH = 92
+
+#: Upper bound for ``#titleLabel`` so a long project name can never widen the frameless
+#: WS-1000 window past its 1073 px blueprint (the full name stays in the tooltip/title bar).
+TITLE_LABEL_MAX_WIDTH = 200
 
 #: Canvas widget kinds the operator can edit directly (values flow back into runtime vars).
 INPUT_KINDS: tuple[str, ...] = (
@@ -474,6 +482,20 @@ def display_frame(frame: Any) -> Any:
         # A new array: the raw frame handed over by the session is never mutated.
         return np.subtract(np.uint16(65535), array, dtype=np.uint16)
     return array
+
+
+class DetectorPortCombo(QComboBox):
+    """Editable COM-port selector that re-enumerates the serial ports when opened.
+
+    Hot-plugged USB-CDC adapters appear only after a fresh enumeration, so the operator must
+    never need to restart the runner (or the station) to see the new port in the list.
+    """
+
+    about_to_show = Signal()
+
+    def showPopup(self) -> None:  # noqa: N802 - Qt API
+        self.about_to_show.emit()
+        super().showPopup()
 
 
 class CustomTabWidget(QWidget):
@@ -880,6 +902,11 @@ class WsRunnerWindow(QWidget):
 
         self.title_label = QLabel(self.project.name, bar)
         self.title_label.setObjectName("titleLabel")
+        # Bounded width: the title bar already carries the station, polarity, detector port and
+        # run controls, so an arbitrarily long project name must not push them out of the
+        # 1073 px WS-1000 window (the label keeps the full text, the tooltip shows it too).
+        self.title_label.setMaximumWidth(TITLE_LABEL_MAX_WIDTH)
+        self.title_label.setToolTip(self.project.name)
         layout.addWidget(self.ico_label)
         layout.addWidget(self.title_label)
         layout.addStretch(1)
@@ -904,6 +931,31 @@ class WsRunnerWindow(QWidget):
         self.pixel_invert_check.setChecked(bool(getattr(self.session, "pixels_inverted", True)))
         self.pixel_invert_check.blockSignals(previous_signals)
         self.pixel_invert_check.toggled.connect(self._on_pixel_invert_toggled)
+        # Compact detector COM selector + a one-click "release the long-lived serial handle"
+        # button: swapping the port or handing it to another tool must never need a restart.
+        self.detector_port_combo = DetectorPortCombo(bar)
+        self.detector_port_combo.setObjectName("detectorPortCombo")
+        self.detector_port_combo.setEditable(True)
+        self.detector_port_combo.setMinimumWidth(DETECTOR_PORT_COMBO_MIN_WIDTH)
+        self.detector_port_combo.setToolTip(
+            "探测器串口（COM 口）：切换后立即生效，下一次 CC 指令使用新端口"
+        )
+        self._populate_detector_ports()
+        # Opening the drop-down re-enumerates the ports (hot-plugged adapters show up).
+        self.detector_port_combo.about_to_show.connect(self._populate_detector_ports)
+        self.detector_port_combo.activated.connect(
+            lambda _index=0: self.set_detector_port(self.detector_port_combo.currentText())
+        )
+        edit = self.detector_port_combo.lineEdit()
+        if edit is not None:
+            edit.editingFinished.connect(
+                lambda: self.set_detector_port(self.detector_port_combo.currentText())
+            )
+        self.close_serial_btn = QPushButton("关串口", bar)
+        self.close_serial_btn.setObjectName("closeSerialBtn")
+        self.close_serial_btn.setToolTip("释放探测器串口长连接，便于其他工具使用或重新插拔")
+        self.close_serial_btn.setFixedHeight(22)
+        self.close_serial_btn.clicked.connect(self.close_detector_serial)
         self.stop_btn = QPushButton("停止", bar)
         self.stop_btn.setObjectName("stopBtn")
         self.stop_btn.setEnabled(False)
@@ -918,6 +970,8 @@ class WsRunnerWindow(QWidget):
         layout.addWidget(self.station_label)
         layout.addWidget(self.switch_station_btn)
         layout.addWidget(self.pixel_invert_check)
+        layout.addWidget(self.detector_port_combo)
+        layout.addWidget(self.close_serial_btn)
         layout.addWidget(self.stop_btn)
         layout.addWidget(self.status_label)
 
@@ -1508,8 +1562,9 @@ class WsRunnerWindow(QWidget):
         self.session.map_project_resources(self.project)
         self.session.runtime_vars["live_view_on"] = False
         self._bind_session_frame_callback()
-        # The new station may own a different polarity default: mirror it without dispatch.
+        # The new station may own a different polarity default / detector port: mirror both.
         self._sync_pixel_invert_check()
+        self._populate_detector_ports()
         if hasattr(self, "station_label"):
             self.station_label.setText(self.session.describe())
         notice = self.session.load_error or "工位配置已加载"
@@ -1659,6 +1714,93 @@ class WsRunnerWindow(QWidget):
         if check is None:
             return
         check.setEnabled(not (locked or self._recipe_polarity_locked))
+
+    # -- title-bar 探测器串口 ----------------------------------------------
+    @staticmethod
+    def _available_serial_ports() -> list[str]:
+        """Local COM ports reported by ``pyserial`` (empty when it is not installed)."""
+        try:  # pragma: no cover - depends on the host packages
+            from serial.tools import list_ports  # type: ignore
+        except Exception:
+            return []
+        try:
+            ports = {str(info.device).strip() for info in list_ports.comports() if info.device}
+        except Exception:  # pragma: no cover - a broken enumeration never crashes the UI
+            return []
+        return sorted(port for port in ports if port)
+
+    def _populate_detector_ports(self, *, current: str | None = None) -> list[str]:
+        """Fill ``detectorPortCombo`` with the local COM ports plus the station port.
+
+        Without ``pyserial`` (or when enumeration fails) the combo still shows the station's
+        configured port, so the operator always sees — and can restore — the live value.
+        """
+        combo = getattr(self, "detector_port_combo", None)
+        if combo is None:
+            return []
+        station_port = self.detector_port()
+        ports = self._available_serial_ports()
+        active = str(current if current is not None else station_port or "").strip()
+        if active and active not in ports:
+            ports.insert(0, active)
+        previous = combo.blockSignals(True)
+        try:
+            combo.clear()
+            if ports:
+                combo.addItems(ports)
+            combo.setCurrentText(active)
+        finally:
+            combo.blockSignals(previous)
+        return ports
+
+    def detector_port(self) -> str:
+        """Current detector COM port reported by the live session (``""`` when unknown)."""
+        reader = getattr(self.session, "detector_port", None)
+        if not callable(reader):
+            return ""
+        try:
+            return str(reader() or "").strip()
+        except Exception:  # pragma: no cover - defensive: a session without a station
+            return ""
+
+    def set_detector_port(self, port: str) -> str:
+        """Switch the live session detector port and mirror it into the title-bar combo."""
+        requested = str(port or "").strip()
+        setter = getattr(self.session, "set_detector_port", None)
+        applied = requested
+        if callable(setter):
+            try:
+                applied = str(setter(requested) or requested)
+            except Exception as exc:  # pragma: no cover - defensive: driver refused
+                self._set_status(f"探测器串口切换失败：{exc}", error=True)
+                self._populate_detector_ports()
+                return self.detector_port()
+        self._populate_detector_ports(current=applied)
+        self._set_status(f"探测器串口已切换为 {applied}", hold_s=2.5)
+        return applied
+
+    def close_detector_serial(self) -> bool:
+        """Release the detector serial long-lived handle (title-bar 关串口)."""
+        closer = getattr(self.session, "close_detector_serial", None)
+        closed = False
+        if callable(closer):
+            try:
+                closed = bool(closer())
+            except Exception as exc:  # pragma: no cover - defensive: driver refused
+                self._set_status(f"关闭探测器串口失败：{exc}", error=True)
+                return False
+        # Idempotent by design: a second click is a clean no-op, never an error.
+        self._set_status("已关闭探测器串口", hold_s=2.5)
+        return closed
+
+    def _set_serial_controls_locked(self, locked: bool) -> None:
+        """Lock the COM selector / 关串口 button while a flow owns the serial port."""
+        for control in (
+            getattr(self, "detector_port_combo", None),
+            getattr(self, "close_serial_btn", None),
+        ):
+            if control is not None:
+                control.setEnabled(not locked)
 
     def _reset_plot2d_levels(self) -> None:
         """Force the next frame to re-seed the 2%–98% auto contrast on every ``plot2d``."""
@@ -2309,8 +2451,10 @@ class WsRunnerWindow(QWidget):
         self._running_flow_name = flow.name
         self.stop_btn.setEnabled(True)
         # Polarity is locked for the whole run: flipping it mid-acquisition would mix
-        # inverted and raw frames inside one measurement.
+        # inverted and raw frames inside one measurement. The detector COM port is owned by
+        # the running flow for the same reason (switching it reopens the serial handle).
         self._set_pixel_invert_locked(True)
+        self._set_serial_controls_locked(True)
         self._set_status(f"执行中：{flow.name}…")
         self._poll_timer.start(POLL_INTERVAL_MS)
 
@@ -2409,8 +2553,9 @@ class WsRunnerWindow(QWidget):
         self._running = False
         self._running_flow_name = ""
         self.stop_btn.setEnabled(False)
-        # Idle again: the operator may flip the polarity for the next measurement.
+        # Idle again: the operator may flip the polarity or move the detector port.
         self._set_pixel_invert_locked(False)
+        self._set_serial_controls_locked(False)
         self.flow_finished.emit(report)
         if self._close_requested:
             # The close was deferred until the worker really exited; now it is safe to
@@ -3330,69 +3475,185 @@ class WsRunnerWindow(QWidget):
         return cls._xy_field(record, "x_field"), cls._xy_field(record, "y_field")
 
     @staticmethod
-    def _xy_pairs(value: Any, x_field: str, y_field: str) -> tuple[list[float], list[float]] | None:
+    def _finite_number(value: Any) -> float | None:
+        """Finite float of one payload cell (``None`` for blanks, bools, junk, NaN/inf)."""
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return None
+        return number if math.isfinite(number) else None
+
+    @classmethod
+    def _series_from_rows(
+        cls, rows: list[dict[str, Any]], x_field: str, y_fields: tuple[str, ...]
+    ) -> list[list[float]] | None:
+        """``[xs, ys_1, ... ys_n]`` for the rows where *every* field is finite.
+
+        Each series is filtered on its own required fields (X included), so a missing band
+        statistic can never shift the main curve, and a plot that has no usable row stays
+        empty instead of drawing ``None`` as ``0``.
+        """
+        if not y_fields:
+            return None
+        xs: list[float] = []
+        columns: list[list[float]] = [[] for _ in y_fields]
+        for row in rows:
+            x_number = cls._finite_number(row.get(x_field))
+            numbers = [cls._finite_number(row.get(field)) for field in y_fields]
+            if x_number is None or any(number is None for number in numbers):
+                continue
+            xs.append(x_number)
+            for column, number in zip(columns, numbers):
+                column.append(float(number))
+        if not xs:
+            return None
+        return [xs, *columns]
+
+    @staticmethod
+    def _xy_rows(value: Any) -> list[dict[str, Any]] | None:
+        """``list[dict]`` rows of an XY payload, or ``None`` when it is not a row list."""
+        rows = value.tolist() if hasattr(value, "tolist") and not isinstance(value, (str, bytes)) else value
+        if not isinstance(rows, (list, tuple)) or not rows:
+            return None
+        if not all(isinstance(row, dict) for row in rows):
+            return None
+        return [row for row in rows]
+
+    @classmethod
+    def _xy_pairs(
+        cls, value: Any, x_field: str, y_field: str
+    ) -> tuple[list[float], list[float]] | None:
         """Extract finite ``(xs, ys)`` pairs from a ``list[dict]`` payload.
 
         ``None`` means "the payload is not a row list at all", so the caller falls back to
         the scalar-history render. A list of rows always returns two parallel lists, which
         may be empty when no row carries both fields as finite numbers.
         """
-        rows = value.tolist() if hasattr(value, "tolist") and not isinstance(value, (str, bytes)) else value
-        if not isinstance(rows, (list, tuple)) or not rows:
+        rows = cls._xy_rows(value)
+        if rows is None:
             return None
-        if not all(isinstance(row, dict) for row in rows):
-            return None
-        xs: list[float] = []
-        ys: list[float] = []
-        for row in rows:
-            x_value = scalar_value(row.get(x_field))
-            y_value = scalar_value(row.get(y_field))
-            if x_value is _MISSING or y_value is _MISSING:
-                continue
-            if isinstance(x_value, bool) or isinstance(y_value, bool):
-                continue
-            try:
-                x_number, y_number = float(x_value), float(y_value)
-            except (TypeError, ValueError):
-                continue
-            if not (math.isfinite(x_number) and math.isfinite(y_number)):
-                continue
-            xs.append(x_number)
-            ys.append(y_number)
-        return xs, ys
+        series = cls._series_from_rows(rows, x_field, (y_field,))
+        if series is None:
+            return [], []
+        return series[0], series[1]
 
     def _render_plot1d(self, record: BoundWidget, value: Any) -> None:
         """Render a ``plot1d``: an XY/PTC curve when fields are declared, else history."""
         x_field, y_field = self._xy_spec(record)
         if x_field and y_field:
-            pairs = self._xy_pairs(value, x_field, y_field)
-            if pairs is not None:
-                xs, ys = pairs
-                if xs:
-                    self._render_xy_curve(record, xs, ys)
+            rows = self._xy_rows(value)
+            if rows is not None:
+                self._render_xy_curve(record, rows)
                 return
         self._render_plot(record, value)
 
-    def _render_xy_curve(self, record: BoundWidget, xs: list[float], ys: list[float]) -> None:
-        """Draw ``(xs, ys)`` 1:1, so non-monotonic X sweeps (PTC) keep their real shape."""
+    def _render_xy_curve(self, record: BoundWidget, value: Any) -> None:
+        """Redraw one XY/PTC canvas: 5 %–95 % band, main curve, then extra Y curves.
+
+        Optional props (``spec.props`` wins over the legacy ``spec.bind`` alias):
+
+        * ``band_low_field`` / ``band_high_field`` — quantile envelope drawn behind the
+          curves (e.g. ``p05_dn`` / ``p95_dn``);
+        * ``extra_y_fields`` — comma separated ``field`` or ``field:图例`` companions drawn
+          on the same X (e.g. ``median_dn:中位数``).
+
+        The whole canvas is cleared first so a shorter retry never leaves a stale trace.
+        Non-monotonic X sweeps keep their measured order (PTC hysteresis).
+        """
         widget = record.widget
         add_curve = getattr(widget, "addCurve", None)
         if not callable(add_curve):
             return
-        title = record.spec.title or "曲线"
+        x_field, y_field = self._xy_spec(record)
+        if not (x_field and y_field):
+            return
+        rows = self._xy_rows(value)
+        if rows is None:
+            return
+        main_series = self._series_from_rows(rows, x_field, (y_field,))
+        if main_series is None:
+            return
+        xs, ys = main_series
+        clear_canvas = getattr(widget, "clear", None)
+        if callable(clear_canvas):
+            clear_canvas()
+
+        low_field = self._xy_field(record, "band_low_field")
+        high_field = self._xy_field(record, "band_high_field")
+        add_band = getattr(widget, "addBand", None)
+        if callable(add_band) and low_field and high_field:
+            band = self._series_from_rows(rows, x_field, (low_field, high_field))
+            if band is not None:
+                try:
+                    add_band(band[0], band[1], band[2], legend="5%–95%")
+                except TypeError:  # pragma: no cover - canvas without band support
+                    pass
+
+        self._draw_xy_series(record, xs, ys, record.spec.title or "曲线", color="#6877D4")
+        for field, legend in self._extra_y_fields(record):
+            extra = self._series_from_rows(rows, x_field, (field,))
+            if extra is None:
+                continue
+            # No explicit colour: the canvas' multi-curve palette gives each companion its
+            # own high-contrast colour (red, green, ...) instead of a wall of identical blue.
+            self._draw_xy_series(record, extra[0], extra[1], legend)
+
+        self._apply_xy_axis_labels(record)
+
+    @staticmethod
+    def _extra_y_fields(record: BoundWidget) -> list[tuple[str, str]]:
+        """Parse ``extra_y_fields`` (``field:legend,field``) into ordered pairs."""
+        props = record.spec.props or {}
+        bind = record.spec.bind or {}
+        raw = props.get("extra_y_fields") or bind.get("extra_y_fields") or ""
+        if isinstance(raw, (list, tuple)):
+            items = [str(item) for item in raw]
+        else:
+            items = str(raw).split(",")
+        pairs: list[tuple[str, str]] = []
+        for item in items:
+            text = item.strip()
+            if not text:
+                continue
+            field, _separator, legend = text.partition(":")
+            field = field.strip()
+            if not field:
+                continue
+            pairs.append((field, legend.strip() or field))
+        return pairs
+
+    def _draw_xy_series(
+        self,
+        record: BoundWidget,
+        xs: list[float],
+        ys: list[float],
+        legend: str,
+        *,
+        color: str | None = None,
+    ) -> None:
+        """Draw one ``(xs, ys)`` trace 1:1 (never sorted, never re-indexed)."""
+        widget = record.widget
+        add_curve = getattr(widget, "addCurve", None)
+        if not callable(add_curve) or not xs:
+            return
+        kwargs: dict[str, Any] = {
+            "legend": legend,
+            "symbol": ".",
+            "replace": True,
+            "resetzoom": True,
+        }
+        if color:
+            kwargs["color"] = color
         try:
-            add_curve(
-                xs,
-                ys,
-                legend=title,
-                color="#6877D4",
-                symbol=".",
-                replace=True,
-                resetzoom=True,
-            )
+            add_curve(xs, ys, **kwargs)
         except TypeError:  # pragma: no cover - older silx signature
-            widget.clear()
-            widget.addCurve(xs, ys, legend=title, color="#6877D4")
+            widget.addCurve(xs, ys, legend=legend)
+
+    def _apply_xy_axis_labels(self, record: BoundWidget) -> None:
+        """Label both axes from ``x_label`` / ``y_label`` (field names as fallback)."""
+        widget = record.widget
         x_label = self._xy_field(record, "x_label") or self._xy_field(record, "x_field")
         y_label = self._xy_field(record, "y_label") or self._xy_field(record, "y_field")
         try:

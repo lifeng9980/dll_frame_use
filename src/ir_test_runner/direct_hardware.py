@@ -1797,6 +1797,69 @@ class DirectHardwareSession:
         raw = self.station.get("sdk_prefix") or section.get("sdk_prefix") or ""
         return _resolve_path_string(raw, self._station_dir())
 
+    # -- detector serial port (runner title-bar COM selection) -------------
+    def detector_port(self) -> str:
+        """Current station detector port (``detector.location``); ``""`` when unset."""
+        with self._lock:
+            section = dict(self._section("detector"))
+        return str(section.get("location") or "").strip()
+
+    def close_detector_serial(self) -> bool:
+        """Release the cached detector serial session; ``False`` when none was open.
+
+        The driver object stays cached exactly like :meth:`_release_detector_session`, so
+        the next CC node transparently reopens a fresh handle (online CC writes cost one
+        command again). This never touches the verified power-off fence: cutting detector
+        power still goes through :meth:`power_set_output` and its condition drain gate.
+        """
+        with self._lock:
+            driver = self._detector_driver
+        if driver is None:
+            return False
+        for name in ("close", "invalidate"):
+            closer = getattr(driver, name, None)
+            if not callable(closer):
+                continue
+            try:
+                closer()
+            except Exception:
+                # Try the next release hook rather than masking the operator action.
+                continue
+            return True
+        return False
+
+    def set_detector_port(self, port: str) -> str:
+        """Point the in-memory station detector at ``port`` (old handle released first).
+
+        Nothing is written to disk: the station profile on disk keeps its own value, so a
+        restart returns to the audited configuration. Only the live session (``station``
+        ``detector.location`` plus the matching ``devices`` entry) is re-pointed so the
+        next ``DetectorDriver`` call opens the newly selected COM port.
+        """
+        name = str(port or "").strip()
+        # Release the previous port *before* the new name is published: an open handle on
+        # the old COM port would otherwise make IR_OpenDevice fail with IR_BUSY.
+        self.close_detector_serial()
+        with self._lock:
+            detector = dict(_as_dict(self.station.get("detector")))
+            detector["location"] = name
+            self.station["detector"] = detector
+            device_id = str(detector.get("device_id") or detector.get("device") or "").strip()
+            devices = _as_dict(self.station.get("devices"))
+            updated: dict[str, Any] = {}
+            for key, value in devices.items():
+                if not isinstance(value, dict):
+                    updated[key] = value
+                    continue
+                item = dict(value)
+                role = str(item.get("role") or "").strip().lower()
+                kind = str(item.get("kind") or item.get("device") or "").strip().lower()
+                if key == device_id or role == "detector" or (kind == "detector" and not role):
+                    item["location"] = name
+                updated[key] = item
+            self.station["devices"] = updated
+        return name
+
     # -- detector shadow profile (station ``detector.profile``) -------------
     def get_detector_profile(self) -> Any | None:
         """Lazily load the station detector profile shadow; ``None`` when unavailable.

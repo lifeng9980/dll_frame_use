@@ -8,11 +8,15 @@ Covers the regressions this module exists for:
 * pages that are not the active tab defer their heavy repaints and are flushed exactly
   once when the operator switches to them, and ``last_reports`` stays bounded;
 * the title-bar 像素反转 switch is the single polarity owner: it mirrors / locks the
-  session, and a display-ready frame is never re-inverted in ``_poll_live_frame``.
+  session, and a display-ready frame is never re-inverted in ``_poll_live_frame``;
+* ``analysis.frame_stats`` reports the exact p05/median/p95 of the mean image cheaply, and
+  a PTC ``plot1d`` can render a 5 %–95 % quantile band plus companion curves;
+* the title-bar detector COM selector / 关串口 button drive the live session without
+  touching the station file or the power fence, and lock while a flow runs.
 
-``LiveCurveCanvas`` needed no new drawing code for XY curves — ``addCurve(x, y, ...)`` was
-already X-agnostic — so these tests pin that contract (arbitrary X ranges, non-monotonic
-PTC sweeps, real ``(X, Y)`` crosshair readout) against future changes.
+``LiveCurveCanvas.addCurve(x, y, ...)`` was already X-agnostic, so these tests pin that
+contract (arbitrary X ranges, non-monotonic PTC sweeps, real ``(X, Y)`` crosshair readout)
+together with the newer band/multi-trace palette against future changes.
 """
 from __future__ import annotations
 
@@ -30,7 +34,7 @@ import numpy as np
 
 from PySide6.QtCore import QEvent, QPointF, Qt
 from PySide6.QtGui import QMouseEvent
-from PySide6.QtWidgets import QApplication, QCheckBox
+from PySide6.QtWidgets import QApplication, QCheckBox, QComboBox, QPushButton
 
 from ir_test_designer.core.project import (
     FlowNodeSpec,
@@ -40,7 +44,13 @@ from ir_test_designer.core.project import (
     WidgetSpec,
 )
 from ir_test_designer.gui.live_curve_canvas import LiveCurveCanvas
+from ir_test_runner.context import RunContext
+from ir_test_runner.direct_hardware import DirectHardwareSession
 from ir_test_runner.engine import RunReport, RunnerState
+from ir_test_runner.instrument_modules import (
+    _percentiles_linear,
+    build_ws1000_instrument_handlers,
+)
 from ir_test_runner.telemetry_monitor import StationTelemetryMonitor
 from ir_test_runner.ws_runner_window import (
     MAX_LAST_REPORTS,
@@ -777,6 +787,410 @@ def test_fingerprint_catches_balanced_in_place_pixel_edit() -> None:
         frame_2[400, 500] = -7.0
         window._apply_values({"noise_samples": frame_2})
         assert len(renders) == 2
+    finally:
+        window.close()
+        QApplication.processEvents()
+
+
+# --------------------------------------------------- frame_stats percentiles (5/50/95)
+def test_frame_stats_reports_exact_p05_median_p95() -> None:
+    """``analysis.frame_stats`` must report the exact percentiles of the mean image."""
+    session = DirectHardwareSession(None)
+    session._store_batch("ref_pct", np.full((3, 4, 5), 1234.0, dtype="float32"))
+    handlers = build_ws1000_instrument_handlers(session)
+    handler = handlers["analysis.frame_stats"]
+
+    output = handler(RunContext(), {"batch_ref": "ref_pct"})
+
+    mean_image = np.asarray(output["mean_image"], dtype=np.float64)
+    expected_p05, expected_median, expected_p95 = np.percentile(mean_image, [5.0, 50.0, 95.0])
+    assert output["p05_dn"] == pytest.approx(float(expected_p05), rel=1e-9)
+    assert output["median_dn"] == pytest.approx(float(expected_median), rel=1e-9)
+    assert output["p95_dn"] == pytest.approx(float(expected_p95), rel=1e-9)
+    assert all(isinstance(output[key], float) for key in ("p05_dn", "median_dn", "p95_dn"))
+    # A uniform frame collapses all three quantiles onto the mean.
+    assert output["p05_dn"] == output["median_dn"] == output["p95_dn"] == pytest.approx(1234.0)
+
+    # A gradient frame exercises the interpolation instead of a trivial constant.
+    ramp = np.arange(1.0, 101.0, dtype=np.float32).reshape(10, 10)
+    session._store_batch("ref_ramp", ramp[None, ...])
+    ramp_output = handler(RunContext(), {"batch_ref": "ref_ramp"})
+    ramp_p05, ramp_median, ramp_p95 = np.percentile(ramp.astype(np.float64), [5.0, 50.0, 95.0])
+    assert ramp_output["p05_dn"] == pytest.approx(float(ramp_p05), rel=1e-9)
+    assert ramp_output["median_dn"] == pytest.approx(float(ramp_median), rel=1e-9)
+    assert ramp_output["p95_dn"] == pytest.approx(float(ramp_p95), rel=1e-9)
+    assert ramp_output["p05_dn"] < ramp_output["median_dn"] < ramp_output["p95_dn"]
+
+    # The values are scalars only: the mean image is not replaced/copied by the stats.
+    assert np.asarray(ramp_output["mean_image"]).shape == ramp.shape
+
+
+def test_frame_stats_percentiles_of_a_full_frame_stay_under_two_milliseconds() -> None:
+    """512×640 percentile extraction is a single sort, not per-quantile partitions."""
+    rng = np.random.default_rng(20240410)
+    mean_image = (rng.random(FRAME_SHAPE, dtype=np.float32) * 4096.0).astype(np.float32)
+
+    timings: list[float] = []
+    values: tuple[float, ...] = ()
+    for _ in range(3):
+        started = time.perf_counter()
+        values = _percentiles_linear(mean_image)
+        timings.append((time.perf_counter() - started) * 1000.0)
+
+    assert min(timings) < 2.0, timings
+    expected = np.percentile(mean_image, [5.0, 50.0, 95.0])
+    np.testing.assert_allclose(values, expected, rtol=1e-9)
+
+
+# ------------------------------------------------- LiveCurveCanvas band / multi-trace
+def _band_canvas() -> LiveCurveCanvas:
+    _app()
+    canvas = LiveCurveCanvas(title="PTC 分位带")
+    canvas.resize(480, 300)
+    canvas.show()
+    QApplication.processEvents()
+    return canvas
+
+
+def test_canvas_add_band_stores_arrays_participates_in_range_and_clears() -> None:
+    canvas = _band_canvas()
+    try:
+        xs = [1.0, 2.0, 3.0, 4.0, 3.0, 2.0, 1.0]  # non-monotonic PTC sweep
+        lows = [1.0, 2.0, 3.0, 4.0, 3.0, 2.0, 1.0]
+        highs = [4.0, 5.0, 6.0, 7.0, 6.0, 5.0, 4.0]
+        canvas.addBand(xs, lows, highs)
+
+        assert canvas.getBands(just_legend=True) == ["5%–95%"]
+        stored_x, stored_low, stored_high = canvas.getBand("5%–95%").getData()
+        np.testing.assert_allclose(stored_x, xs)
+        np.testing.assert_allclose(stored_low, lows)
+        np.testing.assert_allclose(stored_high, highs)
+        assert canvas.has_data() is True
+
+        # The band alone drives the auto-range (it exists before any curve does).
+        x_limits = canvas.getXAxis().getLimits()
+        y_limits = canvas.getYAxis().getLimits()
+        assert x_limits[0] < 1.0 and x_limits[1] > 4.0
+        assert y_limits[0] < 1.0 and y_limits[1] > 7.0
+
+        # It really paints: the band centre is not the empty canvas background.
+        canvas.clear()
+        canvas.addBand([1.0, 4.0], [1.0, 1.0], [9.0, 9.0])
+        QApplication.processEvents()
+        rect = canvas._plot_rect()
+        x_limits, y_limits = canvas._effective_limits()
+        px, py = canvas._to_px(2.5, 5.0, rect, x_limits, y_limits)
+        image = canvas.grab().toImage()
+        painted = image.pixelColor(int(px), int(py))
+        background = image.pixelColor(2, 2)
+        assert painted.name() != background.name()
+
+        # Replacing the same legend keeps one band; clear() drops it again.
+        canvas.addBand([1.0, 4.0], [2.0, 2.0], [8.0, 8.0], replace=True)
+        assert canvas.getBands(just_legend=True) == ["5%–95%"]
+        canvas.clear()
+        assert canvas.getBands() == []
+        assert canvas.has_data() is False
+        assert canvas.getXAxis().getLimits() == pytest.approx((0.0, 1.0))
+    finally:
+        canvas.close()
+
+
+def test_canvas_multi_curve_palette_keeps_the_single_curve_default() -> None:
+    canvas = _band_canvas()
+    try:
+        canvas.addCurve([0, 1], [0, 1], legend="主曲线")
+        assert canvas._series_color(0, None).name() == "#2563eb"  # untouched default blue
+        canvas.addCurve([0, 1], [1, 0], legend="中位数")
+        canvas.addCurve([0, 1], [0.5, 0.5], legend="p05")
+        assert canvas.getAllCurves(just_legend=True) == ["主曲线", "中位数", "p05"]
+        assert canvas._series_color(1, None).name() == "#dc2626"  # 红
+        assert canvas._series_color(2, None).name() == "#059669"  # 绿
+        # An explicit colour still wins over the palette.
+        assert canvas._series_color(1, "#123456").name() == "#123456"
+        # Dark theme swaps to the brighter companion shades.
+        canvas.set_dark_theme(True)
+        assert canvas._series_color(1, None).name() == "#f87171"
+        assert canvas._series_color(2, None).name() == "#34d399"
+        # All three traces are really drawn.
+        assert not canvas.grab().isNull()
+        assert len(canvas.getAllCurves()) == 3
+    finally:
+        canvas.close()
+
+
+# ---------------------------------------------------- runner 分位带 + 附加曲线渲染
+def _percentile_rows() -> list[dict[str, float]]:
+    """PTC rows carrying the main value plus the p05/p95/median companions."""
+    rows: list[dict[str, float]] = []
+    for index in range(8):
+        mean_dn = 1000.0 + 250.0 * index
+        spread = 40.0 + 5.0 * index
+        rows.append(
+            {
+                "mean_dn": mean_dn,
+                "rms2_dn2": (6.0 + index) ** 2,
+                "median_dn": mean_dn - 5.0,
+                "p05_dn": mean_dn - spread,
+                "p95_dn": mean_dn + spread,
+            }
+        )
+    return rows
+
+
+def test_render_xy_curve_draws_the_quantile_band_and_companion_curves() -> None:
+    window = _window()
+    try:
+        window.tab_widget.set_current_index(2)
+        ptc = _record(window, "w_ptc")
+        ptc.spec.props.update(
+            {
+                "band_low_field": "p05_dn",
+                "band_high_field": "p95_dn",
+                "extra_y_fields": "median_dn:中位数",
+            }
+        )
+        rows = _percentile_rows()
+
+        window._apply_values({"ptc_points": rows})
+        QApplication.processEvents()
+
+        canvas = ptc.widget
+        assert canvas.getBands(just_legend=True) == ["5%–95%"]
+        assert canvas.getAllCurves(just_legend=True) == ["PTC 曲线", "中位数"]
+
+        band_x, band_low, band_high = canvas.getBand("5%–95%").getData()
+        np.testing.assert_allclose(band_x, [row["mean_dn"] for row in rows])
+        np.testing.assert_allclose(band_low, [row["p05_dn"] for row in rows])
+        np.testing.assert_allclose(band_high, [row["p95_dn"] for row in rows])
+
+        main_x, main_y = canvas.getCurve("PTC 曲线").getData()
+        np.testing.assert_allclose(main_x, [row["mean_dn"] for row in rows])
+        np.testing.assert_allclose(main_y, [row["rms2_dn2"] for row in rows])
+        median_x, median_y = canvas.getCurve("中位数").getData()
+        np.testing.assert_allclose(median_x, main_x)
+        np.testing.assert_allclose(median_y, [row["median_dn"] for row in rows])
+
+        # The band widens the Y auto-range beyond the main curve alone.
+        y_limits = canvas.getYAxis().getLimits()
+        assert y_limits[1] > max(row["rms2_dn2"] for row in rows)
+
+        # A shorter retry clears the stale trace instead of leaving the old points behind.
+        window._apply_values({"ptc_points": rows[:2]})
+        QApplication.processEvents()
+        assert canvas.getAllCurves(just_legend=True) == ["PTC 曲线", "中位数"]
+        assert canvas.getCurve("PTC 曲线").getData()[0].size == 2
+        assert canvas.getBand("5%–95%").getData()[0].size == 2
+        x_limits = canvas.getXAxis().getLimits()
+        assert x_limits[1] < rows[-1]["mean_dn"]  # the canvas really rescaled
+    finally:
+        window.close()
+        QApplication.processEvents()
+
+
+def test_render_xy_curve_parses_multiple_extra_fields_and_skips_missing_ones() -> None:
+    window = _window()
+    try:
+        window.tab_widget.set_current_index(2)
+        ptc = _record(window, "w_ptc")
+        ptc.spec.props.update({"extra_y_fields": "median_dn:中位数, missing_field, rms2_dn2"})
+        window._apply_values({"ptc_points": _percentile_rows()})
+        QApplication.processEvents()
+
+        # ``missing_field`` is skipped; a field without a legend uses the field name.
+        assert ptc.widget.getAllCurves(just_legend=True) == ["PTC 曲线", "中位数", "rms2_dn2"]
+        assert ptc.widget.getBands() == []
+        assert window._extra_y_fields(ptc) == [
+            ("median_dn", "中位数"),
+            ("missing_field", "missing_field"),
+            ("rms2_dn2", "rms2_dn2"),
+        ]
+    finally:
+        window.close()
+        QApplication.processEvents()
+
+
+# ------------------------------------------- detector serial port (session methods)
+def test_session_detector_port_roundtrip_never_writes_the_station_file() -> None:
+    session = DirectHardwareSession(None)
+    assert session.station_path is None
+    assert session.detector_port() == ""
+    # Nothing is open yet: releasing is a safe no-op.
+    assert session.close_detector_serial() is False
+
+    session.station = {
+        "detector": {"location": "COM3", "device_id": "det_1"},
+        "devices": {
+            "det_1": {"kind": "detector", "location": "COM3"},
+            "cam_1": {"kind": "camera", "location": "usb0"},
+        },
+    }
+    assert session.detector_port() == "COM3"
+
+    assert session.set_detector_port(" COM7 ") == "COM7"
+    assert session.detector_port() == "COM7"
+    assert session.station["detector"]["location"] == "COM7"
+    assert session.station["devices"]["det_1"]["location"] == "COM7"
+    # Unrelated devices keep their own location.
+    assert session.station["devices"]["cam_1"]["location"] == "usb0"
+    # Only the live session was re-pointed: nothing else was mutated.
+    assert session.runtime_vars == {}
+    assert session.station_path is None
+
+
+def test_session_close_detector_serial_releases_before_switching_ports() -> None:
+    session = DirectHardwareSession(None)
+    session.station = {"detector": {"location": "COM3"}, "devices": {}}
+
+    class _Driver:
+        def __init__(self) -> None:
+            self.closed = 0
+
+        def close(self) -> None:
+            self.closed += 1
+
+    driver = _Driver()
+    session._detector_driver = driver
+    assert session.close_detector_serial() is True
+    assert driver.closed == 1
+    # The driver object stays cached (matching _release_detector_session): a second call
+    # closes the reopened handle again instead of silently doing nothing.
+    assert session._detector_driver is driver
+    assert session.close_detector_serial() is True
+    assert driver.closed == 2
+
+    # Switching ports releases the old handle *before* the new name is published.
+    order: list[str] = []
+    original_close = driver.close
+
+    def _tracked_close() -> None:
+        order.append("close:" + session.station["detector"]["location"])
+        original_close()
+
+    driver.close = _tracked_close  # type: ignore[method-assign]
+    assert session.set_detector_port("COM9") == "COM9"
+    assert order == ["close:COM3"]
+    assert session.detector_port() == "COM9"
+
+
+# ------------------------------------------------ title-bar COM combo / 关串口 button
+def test_title_bar_detector_port_combo_and_close_serial_button() -> None:
+    window = _window()
+    try:
+        combo = window.findChild(QComboBox, "detectorPortCombo")
+        assert combo is not None and combo is window.detector_port_combo
+        assert combo.isEditable() is True
+        button = window.findChild(QPushButton, "closeSerialBtn")
+        assert button is not None and button is window.close_serial_btn
+        assert button.text() == "关串口"
+        assert "释放探测器串口长连接" in button.toolTip()
+        assert combo.isEnabled() is True and button.isEnabled() is True
+
+        # Choosing a port re-points the live session and reports it in the status bar.
+        combo.setCurrentText("COM5")
+        combo.activated.emit(0)
+        QApplication.processEvents()
+        assert window.session.detector_port() == "COM5"
+        assert window._status_text == "探测器串口已切换为 COM5"
+        assert combo.currentText() == "COM5"
+        assert "COM5" in [combo.itemText(index) for index in range(combo.count())]
+
+        # 关串口 releases the handle (no open session for a simulation station here).
+        button.click()
+        QApplication.processEvents()
+        assert window._status_text == "已关闭探测器串口"
+    finally:
+        window.close()
+        QApplication.processEvents()
+
+
+def test_title_bar_serial_controls_lock_while_a_flow_runs() -> None:
+    window = _window()
+    try:
+        combo = window.detector_port_combo
+        button = window.close_serial_btn
+
+        window.run_flow("flow_quick")
+        assert _pump(lambda: window.is_running) is True
+        assert combo.isEnabled() is False
+        assert button.isEnabled() is False
+
+        assert window.wait_for_idle(20000) is True
+        assert window.is_running is False
+        assert combo.isEnabled() is True
+        assert button.isEnabled() is True
+    finally:
+        window.close()
+        QApplication.processEvents()
+
+
+def test_detector_port_combo_follows_a_station_switch(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ir_test_runner import ws_runner_window as window_module
+
+    window = _window()
+    try:
+
+        class _StationWithPort(DirectHardwareSession):
+            def __init__(self, *args, **kwargs) -> None:
+                super().__init__(*args, **kwargs)
+                self.station = {"detector": {"location": "COM8"}, "devices": {}}
+
+        monkeypatch.setattr(window_module, "DirectHardwareSession", _StationWithPort)
+        window.set_station_path(None)
+        QApplication.processEvents()
+
+        assert isinstance(window.session, _StationWithPort)
+        assert window.detector_port() == "COM8"
+        assert window.detector_port_combo.currentText() == "COM8"
+        assert "COM8" in [
+            window.detector_port_combo.itemText(index)
+            for index in range(window.detector_port_combo.count())
+        ]
+    finally:
+        window.close()
+        QApplication.processEvents()
+
+
+def test_detector_port_combo_falls_back_to_the_station_port_without_pyserial(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    window = _window()
+    try:
+        window.session.station = {"detector": {"location": "COM12"}, "devices": {}}
+        monkeypatch.setattr(WsRunnerWindow, "_available_serial_ports", staticmethod(lambda: []))
+        ports = window._populate_detector_ports()
+
+        assert ports == ["COM12"]
+        assert window.detector_port_combo.count() == 1
+        assert window.detector_port_combo.currentText() == "COM12"
+    finally:
+        window.close()
+        QApplication.processEvents()
+
+
+def test_detector_port_combo_reenumerates_the_ports_when_opened(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Hot-plugged adapters must show up without restarting the runner."""
+    window = _window()
+    try:
+        combo = window.detector_port_combo
+        monkeypatch.setattr(
+            WsRunnerWindow, "_available_serial_ports", staticmethod(lambda: ["COM1", "COM2"])
+        )
+        window._populate_detector_ports()
+        assert [combo.itemText(index) for index in range(combo.count())] == ["COM1", "COM2"]
+
+        monkeypatch.setattr(
+            WsRunnerWindow,
+            "_available_serial_ports",
+            staticmethod(lambda: ["COM1", "COM2", "COM21"]),
+        )
+        try:
+            combo.showPopup()
+        finally:
+            combo.hidePopup()
+        assert "COM21" in [combo.itemText(index) for index in range(combo.count())]
     finally:
         window.close()
         QApplication.processEvents()

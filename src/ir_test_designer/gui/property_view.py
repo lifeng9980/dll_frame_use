@@ -139,12 +139,25 @@ _FPA_METADATA_DEFS: tuple[tuple[WidgetPropDef, frozenset[str]], ...] = (
 )
 
 #: Opt-in XY / PTC curve fields for ``plot1d``: when both are set, the widget draws the
-#: ``list[dict]`` payload 1:1 (real X vs. real Y) instead of a scalar history.
+#: ``list[dict]`` payload 1:1 (real X vs. real Y) instead of a scalar history. The quantile
+#: band and companion curves are optional and appended last so the property order is stable.
 _PLOT1D_XY_DEFS: tuple[tuple[WidgetPropDef, frozenset[str]], ...] = (
     (WidgetPropDef("x_field", "X 字段", FPA_METADATA_GROUP, "str", ""), frozenset({"plot1d"})),
     (WidgetPropDef("y_field", "Y 字段", FPA_METADATA_GROUP, "str", ""), frozenset({"plot1d"})),
     (WidgetPropDef("x_label", "X 轴标签", FPA_METADATA_GROUP, "str", ""), frozenset({"plot1d"})),
     (WidgetPropDef("y_label", "Y 轴标签", FPA_METADATA_GROUP, "str", ""), frozenset({"plot1d"})),
+    (
+        WidgetPropDef("band_low_field", "分位带下限字段", FPA_METADATA_GROUP, "str", ""),
+        frozenset({"plot1d"}),
+    ),
+    (
+        WidgetPropDef("band_high_field", "分位带上限字段", FPA_METADATA_GROUP, "str", ""),
+        frozenset({"plot1d"}),
+    ),
+    (
+        WidgetPropDef("extra_y_fields", "附加曲线字段", FPA_METADATA_GROUP, "str", ""),
+        frozenset({"plot1d"}),
+    ),
 )
 
 #: WS-1000 ``LinkageEditorDlg`` rules exposed on boolean/selection widgets. The keys are

@@ -2,7 +2,7 @@
   "project_id": "proj_ws1000_fpa_production_v2",
   "name": "WS-1000 FPA 产测 2.0（扫描选点 / 条件门 / 离线报告）",
   "schema_version": 1,
-  "description": "WS-1000 FPA 产测 2.0 样板工程（4 页签，统一 1008 px 内容栅格：x=16..1024，12 px 栏距，8 px 行距）：每个页签顶部有一条步骤引导横条，标出当前步骤与下一步操作；① 双路电源与初始化——解锁联动 → 手动开制冷机/探测器 → 探测器初始化 → FX3 实时画面 → 后台双路功耗+DMM 遥测；② 自动扫描与选点——扫描区间可配：GPOL 起/止/步长（默认 1.5→3.0 V，0.1 V 等间隔 16 点，Decimal 精确等步长，避开 1.0 V 附近早期陡降）与积分时间起/止/步长（默认 1000→17000 μs 共 9 点，2000 μs 等间隔）；「下发帧频与积分/空白」按固定帧频自动配对 blank_us（帧周期 − 积分）后走既有 0x50/0x51 编码，「切换 IWR/ITR」把下拉值规范化为 0/1 写入 0x52 的 ITR 位（走供电联锁）；按物理顺序先 ① GPOL 电压扫描（1.5→3.0 V，0.1 V 等间隔 16 点，避开 1.0 V 附近早期陡降）由 gpol3_select.py 选 Gpol3，再 ② 积分时间扫描（1000…17000 μs 共 9 点，2000 μs 等间隔；二阶差分硬性要求等步长，故用 13000/15000 取代 14000 并保留 17000 上界）由 cmax_knee.py 用二阶差分最小值选 Cmax 并投影半阱/推荐帧频；扫描点由 append_scan_point.py 逐点累加，每点派生 rms2_dn2（RMS²）与 pixel_inverted，供 PTC（RMS² vs Mean）曲线直接消费；三条曲线以 props.x_field/y_field/x_label/y_label 声明坐标语义；③ 室温条件门与图像——flow.manual_gate 设置 only_when=rms_over_count > 0、allow_auto_pass=false、result=self；④ TIFF 与 HTML 报告——默认写 <output_dir>/run_YYYYMMDD_HHMMSS/（同秒冲突加 _01，永不覆盖历史实验；TIFF 与 HTML 共用同一时间戳目录），均值图默认 float32 全精度、RMS 恒 float32；HTML 为单文件离线报告（内嵌 SVG 曲线 + base64 PNG 均值/RMS 图 + PTC 卡片，零外链零脚本）。全部脚本零 Qt、零新增依赖，工程内不含任何本机路径、串口号或仪器地址；工位连接请在运行器的「切换工位」中加载本机 station.local.json。仿真模式的采集不建模探测器对积分时间/GPOL 的响应，因此仿真扫描曲线为恒定值：Cmax 仍可选出转折点，GPOL3 会如实返回「缺少明显的主下降段」并因 fail_on_invalid=true 让流程以 FAILED 结束；实机验收必须按 docs/current-phase.md 的人工门禁流程执行。",
+  "description": "WS-1000 FPA 产测 2.0 样板工程（4 页签，统一 1008 px 内容栅格：x=16..1024，12 px 栏距，8 px 行距）：每个页签顶部有一条步骤引导横条，标出当前步骤与下一步操作；① 双路电源与初始化——解锁联动 → 手动开制冷机/探测器 → 探测器初始化 → FX3 实时画面 → 后台双路功耗+DMM 遥测；② 自动扫描与选点——扫描区间可配：GPOL 起/止/步长（默认 1.5→3.0 V，0.1 V 等间隔 16 点，Decimal 精确等步长，避开 1.0 V 附近早期陡降）与积分时间起/止/步长（默认 1000→17000 μs 共 9 点，2000 μs 等间隔）；「下发帧频与积分/空白」按固定帧频自动配对 blank_us（帧周期 − 积分）后走既有 0x50/0x51 编码，「切换 IWR/ITR」把下拉值规范化为 0/1 写入 0x52 的 ITR 位（走供电联锁）；GPOL 默认工作点 2.75 V：flow_scan_cmax 在扫积分时间前会先 detector.set_gpol 把探测器从关断态拉回工作点，也可用「下发 GPOL」按钮手动下发；GPOL 扫描每点额外记录 p05_dn/median_dn/p95_dn 分位带，选点拒判（fail_on_invalid=false）时曲线与分位带仍完整保留、原因写入 gpol3_invalid_reason；按物理顺序先 ① GPOL 电压扫描（1.5→3.0 V，0.1 V 等间隔 16 点，避开 1.0 V 附近早期陡降）由 gpol3_select.py 选 Gpol3，再 ② 积分时间扫描（1000…17000 μs 共 9 点，2000 μs 等间隔；二阶差分硬性要求等步长，故用 13000/15000 取代 14000 并保留 17000 上界）由 cmax_knee.py 用二阶差分最小值选 Cmax 并投影半阱/推荐帧频；扫描点由 append_scan_point.py 逐点累加，每点派生 rms2_dn2（RMS²）与 pixel_inverted，供 PTC（RMS² vs Mean）曲线直接消费；三条曲线以 props.x_field/y_field/x_label/y_label 声明坐标语义；③ 室温条件门与图像——flow.manual_gate 设置 only_when=rms_over_count > 0、allow_auto_pass=false、result=self；④ TIFF 与 HTML 报告——默认写 <output_dir>/run_YYYYMMDD_HHMMSS/（同秒冲突加 _01，永不覆盖历史实验；TIFF 与 HTML 共用同一时间戳目录），均值图默认 float32 全精度、RMS 恒 float32；HTML 为单文件离线报告（内嵌 SVG 曲线 + base64 PNG 均值/RMS 图 + PTC 卡片，零外链零脚本）。全部脚本零 Qt、零新增依赖，工程内不含任何本机路径、串口号或仪器地址；工位连接请在运行器的「切换工位」中加载本机 station.local.json。仿真模式的采集不建模探测器对积分时间/GPOL 的响应，因此仿真扫描曲线为恒定值：Cmax 仍可选出转折点，GPOL3 会如实返回「缺少明显的主下降段」并因 fail_on_invalid=true 让流程以 FAILED 结束；实机验收必须按 docs/current-phase.md 的人工门禁流程执行。",
   "pages": [
     {
       "id": "page_v2_power",
@@ -306,7 +306,7 @@
         {
           "id": "w_v2_guide_scan",
           "kind": "label",
-          "title": "【第 2/4 步】自动扫描与选点 ▶ 先 ① GPOL 扫描选 Gpol3，再 ② 积分扫描选 Cmax 并生成 PTC 曲线 ｜ 可配扫描区间 · 固定帧频下自动配对空白 · IWR/ITR 切换",
+          "title": "【第 2/4 步】自动扫描与选点 ▶ ① GPOL 扫描(5%–95%带) → ② 积分/Cmax+PTC（支持手动下发 GPOL 2.75V）",
           "x": 16,
           "y": 12,
           "w": 1008,
@@ -636,7 +636,7 @@
           "title": "Cmax GPOL(V)",
           "x": 866,
           "y": 200,
-          "w": 158,
+          "w": 66,
           "h": 64,
           "props": {},
           "bind": {
@@ -656,7 +656,10 @@
             "x_field": "gpol_v",
             "y_field": "mean_dn",
             "x_label": "GPOL (V)",
-            "y_label": "均值 (DN)"
+            "y_label": "均值 (DN)",
+            "band_low_field": "p05_dn",
+            "band_high_field": "p95_dn",
+            "extra_y_fields": "median_dn:中位数"
           },
           "bind": {
             "source": "gpol_points"
@@ -711,6 +714,21 @@
           "props": {},
           "bind": {
             "source": "scan_points"
+          }
+        },
+        {
+          "id": "w_v2_btn_apply_gpol",
+          "kind": "button",
+          "title": "下发 GPOL",
+          "x": 938,
+          "y": 200,
+          "w": 86,
+          "h": 64,
+          "props": {
+            "variant": "default"
+          },
+          "bind": {
+            "flow_id": "flow_apply_gpol"
           }
         }
       ]
@@ -1318,6 +1336,25 @@
       ]
     },
     {
+      "id": "flow_apply_gpol",
+      "name": "手动下发 GPOL 偏压（2.75 V 工作点）",
+      "group": "FPA 产测 2.0 扫描",
+      "nodes": [
+        {
+          "id": "n_v2_gpol_apply",
+          "module_id": "detector.set_gpol",
+          "name": "下发 GPOL 偏压",
+          "params": {
+            "voltage_v": "${cmax_gpol_v}",
+            "_output_to_vars": {
+              "ack_ok": "gpol_ack_ok",
+              "voltage_v": "gpol_applied_v"
+            }
+          }
+        }
+      ]
+    },
+    {
       "id": "flow_apply_timing",
       "name": "下发帧频与积分/空白（自动配对 0x50 + 0x51）",
       "group": "FPA 产测 2.0 扫描",
@@ -1435,6 +1472,18 @@
               "cmax_sweep_count": "cmax_sweep_count",
               "frame_period_us": "frame_period_us",
               "blank_us_at_stop": "blank_us_at_stop"
+            }
+          }
+        },
+        {
+          "id": "n_v2_cmax_set_gpol",
+          "module_id": "detector.set_gpol",
+          "name": "扫积分前先把 GPOL 拉回工作点（2.75 V）",
+          "params": {
+            "voltage_v": "${cmax_gpol_v}",
+            "_output_to_vars": {
+              "ack_ok": "cmax_gpol_ack_ok",
+              "voltage_v": "cmax_gpol_applied_v"
             }
           }
         },
@@ -1626,7 +1675,10 @@
                   "mean_dn": "gpol_mean_dn",
                   "rms_mean_dn": "gpol_rms_mean_dn",
                   "img_over_count": "img_over_count",
-                  "rms_over_count": "rms_over_count"
+                  "rms_over_count": "rms_over_count",
+                  "p05_dn": "gpol_p05_dn",
+                  "median_dn": "gpol_median_dn",
+                  "p95_dn": "gpol_p95_dn"
                 }
               }
             },
@@ -1646,7 +1698,10 @@
                   "gpol_points": "gpol_points",
                   "scan_count": "scan_count",
                   "last_scan_mean_dn": "last_scan_mean_dn"
-                }
+                },
+                "p05_dn": "${gpol_p05_dn}",
+                "median_dn": "${gpol_median_dn}",
+                "p95_dn": "${gpol_p95_dn}"
               }
             }
           ]
@@ -1658,7 +1713,7 @@
           "params": {
             "script_id": "scr_gpol3_select",
             "points": "${gpol_points}",
-            "fail_on_invalid": true,
+            "fail_on_invalid": false,
             "_output_to_vars": {
               "gpol3_valid": "gpol3_valid",
               "gpol3_method": "gpol3_method",
@@ -1906,9 +1961,9 @@
       "id": "prm_cmax_gpol_v",
       "name": "cmax_gpol_v",
       "type": "float",
-      "default": 3.3,
+      "default": 2.75,
       "unit": "V",
-      "description": "积分时间扫描使用的 GPOL 偏压（全程必须一致）"
+      "description": "积分时间扫描/手动下发使用的 GPOL 偏压（TC002A 光电流开启工作点 2.75 V；GPOL 扫描结束后必须用它把探测器从关断态拉回工作点）"
     },
     {
       "id": "prm_manual_wait_s",

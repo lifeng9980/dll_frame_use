@@ -90,8 +90,59 @@ _BUTTON_QSS = {
     },
 }
 
-#: Fallback palette for a second/third trace in the same canvas.
-_SERIES_COLORS: tuple[str, ...] = ("#2563EB", "#10B981", "#F59E0B", "#EF4444", "#8B5CF6")
+#: Multi-curve palette: index 0 is the untouched single-curve default (theme blue), the
+#: following entries are the high-contrast companions used by multi-trace / PTC canvases.
+_MULTI_SERIES_COLORS: tuple[tuple[str, str], ...] = (
+    ("#2563EB", "#60A5FA"),  # 蓝 (identical to the single-curve theme colour)
+    ("#DC2626", "#F87171"),  # 红
+    ("#059669", "#34D399"),  # 绿
+    ("#D97706", "#FBBF24"),  # 橙
+    ("#7C3AED", "#A78BFA"),  # 紫
+)
+
+#: Backwards-compatible flat alias of the light-theme multi-curve palette.
+_SERIES_COLORS: tuple[str, ...] = tuple(light for light, _dark in _MULTI_SERIES_COLORS)
+
+#: Alpha of the translucent 5 %–95 % quantile band fill (out of 255).
+_BAND_ALPHA = 45
+
+
+class _BandHandle:
+    """One translucent low/high band (5 %–95 % quantile envelope) drawn beneath the curves."""
+
+    __slots__ = ("_legend", "_x", "_low", "_high", "_color", "_rev", "_poly", "_poly_key")
+
+    def __init__(
+        self,
+        legend: str,
+        x: np.ndarray,
+        low: np.ndarray,
+        high: np.ndarray,
+        color: str | None,
+    ) -> None:
+        self._legend = legend
+        self._x = x
+        self._low = low
+        self._high = high
+        self._color = color
+        self._rev = 0
+        self._poly: QPolygonF | None = None
+        self._poly_key: tuple[Any, ...] | None = None
+
+    def getLegend(self) -> str:  # noqa: N802 - silx-flavoured API
+        return self._legend
+
+    def getData(self, copy: bool = True) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        if copy:
+            return self._x.copy(), self._low.copy(), self._high.copy()
+        return self._x, self._low, self._high
+
+    def getColor(self) -> str | None:
+        return self._color
+
+    def touch(self) -> None:
+        self._rev += 1
+        self._poly = None
 
 
 class _CurveHandle:
@@ -276,6 +327,7 @@ class LiveCurveCanvas(QWidget):
 
         self._curves: list[_CurveHandle] = []
         self._histograms: list[_HistogramHandle] = []
+        self._bands: list[_BandHandle] = []
 
         # View limits: ``None`` means "auto-fit the data" (resetZoom / 自动量程).
         self._xlim: tuple[float, float] | None = None
@@ -425,6 +477,55 @@ class LiveCurveCanvas(QWidget):
         else:
             self.update()
 
+    def addBand(
+        self,
+        x: Any,
+        y_low: Any,
+        y_high: Any,
+        legend: str = "5%–95%",
+        color: Any = None,
+        *,
+        replace: bool = True,
+        resetzoom: bool = True,
+    ) -> None:
+        """Add (or replace) one translucent ``y_low``/``y_high`` band behind the curves.
+
+        The band is the inexpensive way to show a 5 %–95 % quantile envelope around a PTC
+        curve: it stores three 1D float arrays, participates in the auto-range and is
+        cleared with :meth:`clear`; samples are paired 1:1 in the given X order (a
+        non-monotonic sweep keeps its shape).
+        """
+        xs = _finite_1d(x)
+        lows = _finite_1d(y_low)
+        highs = _finite_1d(y_high)
+        if xs is None or lows is None or highs is None:
+            return
+        size = min(xs.size, lows.size, highs.size)
+        if size == 0:
+            return
+        xs, lows, highs = xs[:size], lows[:size], highs[:size]
+        mask = np.isfinite(xs) & np.isfinite(lows) & np.isfinite(highs)
+        if not mask.all():
+            xs, lows, highs = xs[mask], lows[mask], highs[mask]
+        if xs.size == 0:
+            return
+        # A scrambled statistic must never paint a self-intersecting polygon.
+        low, high = np.minimum(lows, highs), np.maximum(lows, highs)
+        text = str(legend or "5%–95%")
+        explicit = _color_name(color)
+        handle = self._find_band(text) if replace else None
+        if handle is None:
+            self._bands.append(_BandHandle(text, xs, low, high, explicit))
+        else:
+            handle._x, handle._low, handle._high = xs, low, high
+            if explicit is not None:
+                handle._color = explicit
+            handle.touch()
+        if resetzoom:
+            self.resetZoom()
+        else:
+            self.update()
+
     def addHistogram(  # noqa: N802 - silx API
         self,
         histogram: Any,
@@ -465,9 +566,10 @@ class LiveCurveCanvas(QWidget):
             self.update()
 
     def clear(self) -> None:
-        """Drop every curve/histogram and return to auto-range (silx semantic)."""
+        """Drop every curve/histogram/band and return to auto-range (silx semantic)."""
         self._curves.clear()
         self._histograms.clear()
+        self._bands.clear()
         self._hover_data = None
         self._pan_origin = None
         self._pan_limits = None
@@ -484,7 +586,18 @@ class LiveCurveCanvas(QWidget):
         self.update()
 
     def has_data(self) -> bool:
-        return bool(self._curves or self._histograms)
+        return bool(self._curves or self._histograms or self._bands)
+
+    def getBands(self, just_legend: bool = False) -> list[Any]:
+        """Every quantile band on this canvas (legends only when ``just_legend``)."""
+        if just_legend:
+            return [band.getLegend() for band in self._bands]
+        return list(self._bands)
+
+    def getBand(self, legend: str | None = None) -> _BandHandle | None:
+        if legend is None:
+            return self._bands[-1] if self._bands else None
+        return self._find_band(str(legend))
 
     # -- silx item accessors ------------------------------------------------
     def getAllCurves(self, just_legend: bool = False) -> list[Any]:  # noqa: N802 - silx API
@@ -530,6 +643,12 @@ class LiveCurveCanvas(QWidget):
                 return item
         return None
 
+    def _find_band(self, legend: str) -> _BandHandle | None:
+        for band in self._bands:
+            if band.getLegend() == legend:
+                return band
+        return None
+
     # -- axis shims ---------------------------------------------------------
     def _set_axis_limits(self, which: str, vmin: Any, vmax: Any) -> None:
         try:
@@ -573,6 +692,14 @@ class LiveCurveCanvas(QWidget):
             xmax = max(xmax, float(edges[-1]))
             ymin = min(ymin, 0.0)
             ymax = max(ymax, float(np.max(counts)))
+        for band in self._bands:
+            if band._x.size == 0:
+                continue
+            found = True
+            xmin = min(xmin, float(np.min(band._x)))
+            xmax = max(xmax, float(np.max(band._x)))
+            ymin = min(ymin, float(np.min(band._low)))
+            ymax = max(ymax, float(np.max(band._high)))
         if not found or not (math.isfinite(xmin) and math.isfinite(xmax)):
             return None
         return xmin, xmax, ymin, ymax
@@ -653,6 +780,43 @@ class LiveCurveCanvas(QWidget):
         curve._poly_key = key
         return poly
 
+    def _band_polygon(self, band: _BandHandle, rect: QRectF, xlim, ylim) -> QPolygonF | None:
+        """Device-space polygon of one low/high band (forward lows, reversed highs)."""
+        key = (band._rev, rect.x(), rect.y(), rect.width(), rect.height(), xlim, ylim)
+        if band._poly_key == key and band._poly is not None:
+            return band._poly
+        xs, lows, highs = band._x, band._low, band._high
+        if xs.size == 0:
+            band._poly = None
+            band._poly_key = key
+            return None
+        left, top = rect.left(), rect.top()
+        width, height = rect.width(), rect.height()
+        xspan = xlim[1] - xlim[0]
+        yspan = ylim[1] - ylim[0]
+        if xspan != 0.0:
+            px = left + (xs - xlim[0]) * (width / xspan)
+        else:
+            px = np.full(xs.shape, left, dtype=float)
+        if yspan != 0.0:
+            py_low = rect.bottom() - (lows - ylim[0]) * (height / yspan)
+            py_high = rect.bottom() - (highs - ylim[0]) * (height / yspan)
+        else:
+            py_low = np.full(lows.shape, rect.bottom(), dtype=float)
+            py_high = np.full(highs.shape, rect.bottom(), dtype=float)
+        np.clip(px, left - 4096.0, rect.right() + 4096.0, out=px)
+        np.clip(py_low, top - 4096.0, rect.bottom() + 4096.0, out=py_low)
+        np.clip(py_high, top - 4096.0, rect.bottom() + 4096.0, out=py_high)
+        points = [QPointF(x_value, y_value) for x_value, y_value in zip(px.tolist(), py_low.tolist())]
+        points.extend(
+            QPointF(x_value, y_value)
+            for x_value, y_value in zip(px[::-1].tolist(), py_high[::-1].tolist())
+        )
+        polygon = QPolygonF(points)
+        band._poly = polygon
+        band._poly_key = key
+        return polygon
+
     def _histogram_polygon(
         self, item: _HistogramHandle, rect: QRectF, xlim, ylim
     ) -> tuple[QPolygonF | None, list[QLineF]]:
@@ -694,12 +858,16 @@ class LiveCurveCanvas(QWidget):
         return poly, dividers
 
     def _series_color(self, index: int, explicit: str | None) -> QColor:
+        """Trace colour for ``index``: theme blue first, then high-contrast companions.
+
+        Index 0 keeps the original single-curve theme colour, so a one-trace canvas looks
+        exactly as before; the second and third traces switch to red/green (the old palette
+        used a near-identical green/blue pair that made multi-curve comparisons unreadable).
+        """
         if explicit:
             return QColor(explicit)
-        base = QColor(self._palette["curve"])
-        if index <= 0:
-            return base
-        return QColor(_SERIES_COLORS[index % len(_SERIES_COLORS)])
+        light, dark = _MULTI_SERIES_COLORS[index % len(_MULTI_SERIES_COLORS)]
+        return QColor(dark if self._dark else light)
 
     # ------------------------------------------------------------------ interaction
     def _mouse_in_plot(self, pos: QPointF) -> bool:
@@ -880,6 +1048,17 @@ class LiveCurveCanvas(QWidget):
     def _paint_series(self, painter, rect, xlim, ylim, palette) -> None:
         painter.save()
         painter.setClipRect(rect)
+
+        # Quantile bands are the backdrop: translucent fill only, so the curves stay crisp.
+        for band in self._bands:
+            polygon = self._band_polygon(band, rect, xlim, ylim)
+            if polygon is None or polygon.isEmpty():
+                continue
+            fill = QColor(band._color or palette["curve"])
+            fill.setAlpha(_BAND_ALPHA)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(fill)
+            painter.drawPolygon(polygon)
 
         for index, item in enumerate(self._histograms):
             polygon, dividers = self._histogram_polygon(item, rect, xlim, ylim)
@@ -1083,6 +1262,17 @@ class LiveCurveCanvas(QWidget):
 
 
 # ---------------------------------------------------------------------- helpers
+def _finite_1d(value: Any) -> np.ndarray | None:
+    """Best-effort 1D float array (``None`` for junk); non-finite entries are kept."""
+    if value is None:
+        return None
+    try:
+        array = np.asarray(value, dtype=float)
+    except (TypeError, ValueError):
+        return None
+    return array.reshape(-1) if array.ndim == 0 else array.ravel()
+
+
 def _as_xy(x: Any, y: Any) -> tuple[np.ndarray | None, np.ndarray | None]:
     """Normalize ``addCurve`` arguments into equal-length float arrays."""
     y_arr = np.asarray(y, dtype=float).ravel() if y is not None else None

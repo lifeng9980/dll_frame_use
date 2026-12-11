@@ -758,7 +758,7 @@ def test_engine_scan_cmax_accumulates_nine_points_and_selects_the_knee() -> None
     assert len(points) == 9
     assert [point["integration_us"] for point in points] == CMA_TINTS
     assert {point["frame_rate_hz"] for point in points} == {50}
-    assert {point["gpol_v"] for point in points} == {3.3}
+    assert {point["gpol_v"] for point in points} == {2.75}
     assert all(math.isfinite(point["mean_dn"]) for point in points)
 
     # 循环内累加 9 次，最后才调用 cmax_knee.py
@@ -779,60 +779,93 @@ def test_engine_scan_cmax_accumulates_nine_points_and_selects_the_knee() -> None
     assert isinstance(ctx.vars["rms_image"], np.ndarray)
 
 
-def test_engine_scan_gpol3_fails_visibly_when_the_selection_is_invalid() -> None:
-    """P1-6: 无效选点必须让流程 ``FAILED`` 并在状态栏/日志显示真实原因。"""
+def test_engine_scan_gpol3_keeps_the_curve_and_reason_when_selection_is_invalid() -> None:
+    """选点拒判时**保留完整曲线**并把原因写进会话变量（Track B：大范围不丢曲线）。"""
     project = load_project(EXAMPLE)
     session = _session()
     report, ctx = _run_flow(project, session, "flow_scan_gpol3", _initial_vars(project, session))
 
-    # 仿真采集不建模 GPOL 响应 => 曲线无跨度；fail_on_invalid=true 时流程必须以 FAILED 收尾
-    assert report.state == RunnerState.FAILED, "无效 GPOL3 选点不得显示为「完成」"
-    assert report.error == "GPOL曲线缺少明显的主下降段或两端平台"
-    assert ctx.vars["gpol_points"], "失败前已完成 14 个扫描点采集"
+    # 仿真采集不建模 GPOL 响应 => 曲线无跨度；fail_on_invalid=false ⇒ 流程正常收尾
+    assert report.state == RunnerState.COMPLETED, report.error
+    assert report.error == ""
     points = ctx.vars["gpol_points"]
     assert len(points) == 16 >= 12
     assert [point["gpol_v"] for point in points] == GPOL_VOLTS
     assert all(math.isfinite(point["mean_dn"]) for point in points)
     assert [item.node_id for item in report.trace].count("n_v2_gpol_append") == 16
     assert report.trace[-1].node_id == "n_v2_gpol_select"
-    assert report.trace[-1].status == "FAILED"
-    assert "GPOL曲线缺少明显的主下降段或两端平台" in report.trace[-1].error
-    # 失败即拒绝采纳：无效选择不得把任何 gpol3_* 结果写进会话变量
-    assert "gpol3_v" not in ctx.vars
-    assert "gpol3_valid" not in ctx.vars
-    # 扫描点累加脚本仍逐点更新扫描点列表
+    assert report.trace[-1].status == "COMPLETED"
+    # 拒判原因必须落在会话变量里（报告/JSONC 直接引用）
+    assert ctx.vars["gpol3_valid"] is False
+    assert ctx.vars["gpol3_invalid_reason"] == "GPOL曲线缺少明显的主下降段或两端平台"
+    assert ctx.vars["gpol3_result"]["gpol3_valid"] is False
+    # 5%–95% 分位带随点落盘（每个点都有三列）
+    for point in points:
+        assert point["p05_dn"] is not None and point["p95_dn"] is not None
+        assert point["p05_dn"] <= point["median_dn"] <= point["p95_dn"]
     assert ctx.vars["scan_count"] == 16
 
 
-def test_runner_window_shows_the_gpol3_rejection_in_status_bar_and_log(
+    # 大范围 1.0–3.0 V / 0.05 V（41 点，双台阶形状）同样保留曲线 + 原因
+    wide_session = _session()
+    wide_report, wide_ctx = _run_flow(
+        project,
+        wide_session,
+        "flow_scan_gpol3",
+        _initial_vars(project, wide_session, {"gpol_start_v": 1.0, "gpol_stop_v": 3.0, "gpol_step_v": 0.05}),
+    )
+    assert wide_report.state == RunnerState.COMPLETED, wide_report.error
+    wide_points = wide_ctx.vars["gpol_points"]
+    assert len(wide_points) == 41
+    assert wide_ctx.vars["gpol3_valid"] is False
+    assert wide_ctx.vars["gpol3_invalid_reason"]
+    assert all(point["p05_dn"] is not None for point in wide_points), "大范围扫描不得丢分位带"
+
+
+def test_runner_window_keeps_the_gpol_curve_and_shows_the_rejection_reason(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """P1-6 运行器侧回归：无效选点绝不得显示「完成」，状态栏与日志必须带算法原因。"""
+    """运行器侧：选点拒判不再中断流程，但原因必须可见（变量 + 日志），曲线保留。"""
     monkeypatch.chdir(tmp_path)  # 任何相对输出都落在临时目录，不污染仓库
     app = _app()
     window = WsRunnerWindow(load_project(EXAMPLE), simulation=True)
     try:
         window.show()
         app.processEvents()
+        window.tab_widget.set_current_index(1)  # 停在 Tab2，曲线才会立即渲染
+        app.processEvents()
         window.run_flow("flow_scan_gpol3")
         assert window.wait_for_idle(120000), "GPOL 扫描流程未在超时内结束"
 
         report = window.last_report
         assert report is not None
-        assert report.state == RunnerState.FAILED
-        assert report.error == "GPOL曲线缺少明显的主下降段或两端平台"
+        assert report.state == RunnerState.COMPLETED, report.error
+        assert report.vars["gpol3_valid"] is False
+        assert report.vars["gpol3_invalid_reason"] == "GPOL曲线缺少明显的主下降段或两端平台"
 
         status = window.status_label.text()
-        assert "失败" in status and "完成" not in status
-        assert "GPOL曲线缺少明显的主下降段或两端平台" in status
+        assert "完成" in status
 
+        # 曲线仍在：GPOL 曲线拿到 16 个点（X=电压，Y=均值），分位带字段同点携带
+        window._poll_live_values()
+        app.processEvents()
+        points = window.session.runtime_vars["gpol_points"]
+        assert len(points) == 16
+        assert all(point["p05_dn"] is not None for point in points)
+        records = {record.spec.id: record for record in window.bound_widgets}
+        canvas = records["w_v2_plot_gpol3"].widget
+        legends = canvas.getAllCurves(just_legend=True)
+        assert legends, "拒判后 GPOL 曲线不得为空"
+        xs, ys = canvas.getCurve(legends[0]).getData()
+        assert len(xs) == len(ys) == 16
+
+        # 拒判原因仍然写进未绑定的日志面板（操作员可见）
         logs = [
             record.widget.toPlainText()
             for record in window.bound_widgets
             if record.spec.kind == "log" and hasattr(record.widget, "toPlainText")
         ]
-        assert any("GPOL曲线缺少明显的主下降段或两端平台" in text for text in logs)
-        assert all("完成：" not in text for text in logs)
+        assert any("完成：" in text for text in logs)
     finally:
         window.close()
         app.processEvents()
@@ -1043,7 +1076,7 @@ def test_project_validates_with_zero_errors_and_zero_warnings() -> None:
     assert validated["errors"] == []
     assert validated["warnings"] == []
     summary = validated["summary"]
-    assert (summary["pages"], summary["flows"], summary["scripts"]) == (4, 14, 6)
+    assert (summary["pages"], summary["flows"], summary["scripts"]) == (4, 15, 6)
     assert summary["widgets"] >= 40
     assert summary["subflows"] == 0
 
@@ -1127,9 +1160,14 @@ def test_tab_one_flows_reset_loop_and_select_in_that_order() -> None:
     assert [node["module_id"] for node in cmax_nodes] == [
         "script.python",
         "script.python",
+        "detector.set_gpol",
         "flow.loop",
         "script.python",
     ]
+    # Track B：积分扫描前必须先把 GPOL 拉回工作点（否则扫完 GPOL 停在关断态，DN 全卡住）
+    set_gpol = cmax_nodes[2]
+    assert set_gpol["id"] == "n_v2_cmax_set_gpol"
+    assert set_gpol["params"]["voltage_v"] == "${cmax_gpol_v}"
     reset = cmax_nodes[0]
     assert reset["params"]["reset"] is True
     assert reset["params"]["list_var"] == "scan_points"
@@ -1144,7 +1182,7 @@ def test_tab_one_flows_reset_loop_and_select_in_that_order() -> None:
     assert sweep["params"]["step"] == "${cmax_step_us}"
     assert sweep["params"]["frame_hz"] == "${cmax_frame_hz}"
 
-    loop = cmax_nodes[2]
+    loop = cmax_nodes[3]
     assert loop["params"]["mode"] == "items"
     assert loop["params"]["items"] == "${cmax_sweep_items}"
     assert loop["params"]["var_name"] == "cmax_tint"
@@ -1189,9 +1227,9 @@ def test_tab_one_flows_reset_loop_and_select_in_that_order() -> None:
         "analysis.frame_stats",
         "script.python",
     ]
-    assert gpol_nodes[-1]["params"]["script_id"] == "scr_gpol3_select"
-    # P1-6: 无效 GPOL3 选点必须让按钮流程 FAILED，而不是静默「完成」
-    assert gpol_nodes[-1]["params"]["fail_on_invalid"] is True
+    gpol_nodes[-1]["params"]["script_id"] == "scr_gpol3_select"
+    # Track B：GPOL 选点改为"软失败"——拒判只记录原因，绝不让流程失败丢掉曲线/分位带
+    assert gpol_nodes[-1]["params"]["fail_on_invalid"] is False
 
 
 def test_tab_one_detector_init_placeholders_resolve_to_declared_parameters() -> None:
@@ -1774,7 +1812,7 @@ def test_configured_sweep_ranges_change_the_actual_scan_point_count() -> None:
     assert wide.state == RunnerState.COMPLETED, wide.error
     assert [point["integration_us"] for point in wide_ctx.vars["scan_points"]] == [2000, 6000, 10000]
 
-    # GPOL：默认 1.5→3.0/0.1 = 16 点；收窄到 2.0→2.5/0.1 = 6 点（仿真曲线平坦 → 选点如实 FAILED）
+    # GPOL：默认 1.5→3.0/0.1 = 16 点；收窄到 2.0→2.5/0.1 = 6 点（选点拒判但曲线保留）
     gpol_report, gpol_ctx = _run_flow(
         project,
         session,
@@ -1783,9 +1821,11 @@ def test_configured_sweep_ranges_change_the_actual_scan_point_count() -> None:
     )
     assert [point["gpol_v"] for point in gpol_ctx.vars["gpol_points"]] == [2.0, 2.1, 2.2, 2.3, 2.4, 2.5]
     assert gpol_ctx.vars["gpol_sweep_count"] == 6
-    # 6 点 < 算法下限 12 点 → 如实报"点数不足"（而不是拿平坦曲线去猜前缘）
-    assert gpol_report.trace[-1].status == "FAILED"
-    assert "GPOL扫描点不足" in gpol_report.error
+    # 6 点 < 算法下限 12 点 → 如实记录"点数不足"，但流程正常收尾、点全部保留
+    assert gpol_report.state == RunnerState.COMPLETED, gpol_report.error
+    assert gpol_report.trace[-1].status == "COMPLETED"
+    assert gpol_ctx.vars["gpol3_valid"] is False
+    assert "GPOL扫描点不足" in gpol_ctx.vars["gpol3_invalid_reason"]
 
 
 def test_tab_two_lays_out_three_control_rows_without_overlap() -> None:
@@ -1823,6 +1863,26 @@ def test_tab_two_lays_out_three_control_rows_without_overlap() -> None:
             assert widget["x"] == cursor
             cursor += widget["w"] + 12
         assert cursor - 12 == 1024
+
+    # KPI 行：4 个 KPI + 每点帧数 + GPOL 输入(72) + 下发 GPOL(80)，右边界正好 1024
+    kpi_row = sorted((w for w in page["widgets"] if w["y"] == 200), key=lambda w: w["x"])
+    assert [w["id"] for w in kpi_row] == [
+        "w_v2_kpi_cmax_tint",
+        "w_v2_kpi_half_well",
+        "w_v2_kpi_gpol3",
+        "w_v2_kpi_recommended_hz",
+        "w_v2_in_scan_frames",
+        "w_v2_in_cmax_gpol_v",
+        "w_v2_btn_apply_gpol",
+    ]
+    gpol_input = widgets["w_v2_in_cmax_gpol_v"]
+    gpol_button = widgets["w_v2_btn_apply_gpol"]
+    assert (gpol_input["x"], gpol_input["w"]) == (866, 66)
+    assert (gpol_button["x"], gpol_button["w"]) == (938, 86)
+    assert gpol_input["x"] + gpol_input["w"] + 6 == gpol_button["x"]
+    assert gpol_button["x"] + gpol_button["w"] == 1024
+    assert gpol_button["bind"]["flow_id"] == "flow_apply_gpol"
+    assert gpol_input["bind"]["param_id"] == "prm_cmax_gpol_v"
 
     # 三条曲线同排且都不被压扁
     curves = sorted(

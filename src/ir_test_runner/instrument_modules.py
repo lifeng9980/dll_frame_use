@@ -24,6 +24,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import math
 import os
 from pathlib import Path
 import tempfile
@@ -753,6 +754,11 @@ def build_ws1000_instrument_handlers(session: Any) -> dict[str, NodeHandler]:
         img_over_count = _count_out_of_bounds(mean_image, img_min, img_max)
         rms_over_count = _count_out_of_bounds(rms_image, rms_min, rms_max)
         rms_mean_dn = float(rms_image.mean())
+        # Distribution shape of the same mean image: three scalars (no extra image copy) so
+        # an XY/PTC curve can carry a 5 %–95 % band around its median without a second pass.
+        # They are published as node output values (``ctx.vars`` / ``report.vars``) like every
+        # other handler key; the frozen WS-1000 output-port list stays untouched.
+        p05_dn, median_dn, p95_dn = _percentiles_linear(mean_image)
         return {
             "mean_image": mean_image,
             "rms_image": rms_image,
@@ -760,6 +766,9 @@ def build_ws1000_instrument_handlers(session: Any) -> dict[str, NodeHandler]:
             "rms_mean_dn": rms_mean_dn,
             # RMS^2 (variance) is drawn directly by PTC (RMS² vs Mean) without a second pass.
             "rms2_mean_dn2": float(rms_mean_dn ** 2),
+            "p05_dn": p05_dn,
+            "median_dn": median_dn,
+            "p95_dn": p95_dn,
             "img_over_count": img_over_count,
             "rms_over_count": rms_over_count,
             "pass_check": bool(img_over_count == 0 and rms_over_count == 0),
@@ -811,6 +820,34 @@ def _batch_pixel_inverted(ctx: RunContext | None, session: Any, params: dict[str
         if isinstance(value, bool):
             return value
     return False
+
+
+def _percentiles_linear(image: Any, qs: tuple[float, ...] = (5.0, 50.0, 95.0)) -> tuple[float, ...]:
+    """Exact linear-interpolated percentiles of one image (``np.percentile`` equivalent).
+
+    Semantics are identical to ``np.percentile(image, list(qs))`` — the same order
+    statistics and the same linear interpolation between them — but a single ``np.sort`` of
+    the flattened frame is measurably cheaper than the per-quantile partitions
+    ``np.percentile`` performs, which is what keeps ``analysis.frame_stats`` inside its
+    2 ms budget on a 512×640 frame. Only the requested quantiles are returned, so no
+    additional image-sized result is allocated beyond the transient sorted copy.
+    """
+    values = np.asarray(image)
+    flat = np.sort(values.ravel())
+    count = int(flat.size)
+    if count == 0:  # pragma: no cover - defensive: callers reject empty frames first
+        return tuple(float("nan") for _ in qs)
+    results: list[float] = []
+    for q in qs:
+        position = min(max(float(q), 0.0), 100.0) / 100.0 * (count - 1)
+        lower = int(math.floor(position))
+        upper = min(lower + 1, count - 1)
+        low_value = float(flat[lower])
+        if lower == upper:
+            results.append(low_value)
+            continue
+        results.append(low_value + (float(flat[upper]) - low_value) * (position - lower))
+    return tuple(results)
 
 
 def _count_out_of_bounds(image: Any, lower: float | None, upper: float | None) -> int:

@@ -15,7 +15,9 @@
 报告内容（全部离线内嵌，零外链、零 ``<script>``）：
 
 * KPI 表 + 明细表；
-* **GPOL3 / Cmax / PTC（``RMS² vs Mean``）三张纯内嵌 SVG 曲线**，含选点标注；
+* **GPOL3 / Cmax / PTC（``RMS² vs Mean``）三张纯内嵌 SVG 曲线**，含选点标注；GPOL 图在
+  扫描点带 ``p05_dn`` / ``p95_dn`` 时自动加**半透明 5 %–95 % 分位带**（``<polygon>``），
+  带 ``median_dn`` 时加**中位数虚线**，因此"大范围扫描 + 自动选点拒判"时曲线依然完整可读；
 * 均值图与 RMS 噪声图的 **8-bit 灰度 PNG**（``data:image/png;base64,…``）：纯 ``zlib`` +
   ``struct`` 手写编码器，2%–98% 自动拉伸，宽度 > 320 px 时 2× 下采样保持单文件轻巧；
 * 抬头与 JSONC 都记录 ``pixel_inverted``（像素反相标记），便于复盘采集口径。
@@ -241,15 +243,36 @@ def _svg_scan(
     y_label: str,
     marker: tuple[float, float, str] | None = None,
     unit: str = "",
+    band_low_key: str = "",
+    band_high_key: str = "",
+    extra_key: str = "",
+    extra_label: str = "",
 ) -> str:
-    """Render one scan curve as inline SVG (axes + grid + polyline + point markers)."""
+    """Render one scan curve as inline SVG (axes + grid + polyline + point markers).
+
+    When ``band_low_key`` / ``band_high_key`` are given, a semi-transparent
+    ``<polygon>`` (e.g. GPOL 5 %–95 % 分位带) is filled first; ``extra_key`` adds a
+    dashed polyline (e.g. 中位数). Both are optional per row: rows missing the extra
+    fields simply fall back to the plain mean curve.
+    """
     samples: list[tuple[float, float]] = []
+    band: list[tuple[float, float, float]] = []
+    extra: list[tuple[float, float]] = []
     for row in rows:
         x_value = _finite(row.get(x_key))
         y_value = _finite(row.get(y_key))
         if x_value is None or y_value is None:
             continue
         samples.append((x_value, y_value))
+        if band_low_key and band_high_key:
+            low = _finite(row.get(band_low_key))
+            high = _finite(row.get(band_high_key))
+            if low is not None and high is not None:
+                band.append((x_value, min(low, high), max(low, high)))
+        if extra_key:
+            extra_value = _finite(row.get(extra_key))
+            if extra_value is not None:
+                extra.append((x_value, extra_value))
     if not samples:
         return (
             f'<p class="empty">暂无扫描数据（{html.escape(aria_label)}）</p>'
@@ -257,6 +280,9 @@ def _svg_scan(
 
     xs = [sample[0] for sample in samples]
     ys = [sample[1] for sample in samples]
+    for _x, low, high in band:
+        ys.extend((low, high))
+    ys.extend(value for _x, value in extra)
     x_min, x_max = min(xs), max(xs)
     y_min, y_max = min(ys), max(ys)
     if x_max - x_min <= 0:
@@ -304,6 +330,19 @@ def _svg_scan(
             f'<text x="{sx(x_tick):.1f}" y="{SVG_HEIGHT - PAD_BOTTOM + 18:.1f}" '
             f'text-anchor="middle" font-size="11" fill="#6b7280">{x_tick:.4g}</text>'
         )
+    if band:
+        upper = " ".join(f"{sx(x):.1f},{sy(high):.1f}" for x, _low, high in band)
+        lower = " ".join(f"{sx(x):.1f},{sy(low):.1f}" for x, low, _high in reversed(band))
+        parts.append(
+            f'<polygon points="{upper} {lower}" fill="#4f6df5" fill-opacity="0.16" '
+            'stroke="#93a2f6" stroke-width="1"/>'
+        )
+    if extra:
+        extra_points = " ".join(f"{sx(x):.1f},{sy(y):.1f}" for x, y in extra)
+        parts.append(
+            f'<polyline points="{extra_points}" fill="none" stroke="#f59e0b" '
+            'stroke-width="1.6" stroke-dasharray="6 4"/>'
+        )
     points = " ".join(f"{sx(x):.1f},{sy(y):.1f}" for x, y in samples)
     parts.append(f'<polyline points="{points}" fill="none" stroke="#4f6df5" stroke-width="2"/>')
     for x, y in samples:
@@ -321,6 +360,25 @@ def _svg_scan(
             f'text-anchor="middle" font-size="12" fill="#b91c1c">'
             f'{html.escape(marker_label)}</text>'
         )
+    if band or extra:
+        legend_x = PAD_LEFT + 10
+        legend_y = PAD_TOP + 12
+        entries: list[tuple[str, str, str]] = []
+        entries.append(("均值", "#4f6df5", "2"))
+        if band:
+            entries.append((f"{band_low_key.upper()}–{band_high_key.upper()} 分位带", "#93a2f6", "8"))
+        if extra:
+            entries.append((extra_label or extra_key, "#f59e0b", "2"))
+        for index, (label, color, width) in enumerate(entries):
+            line_y = legend_y + index * 14
+            parts.append(
+                f'<line x1="{legend_x:.1f}" y1="{line_y:.1f}" x2="{legend_x + 18:.1f}" '
+                f'y2="{line_y:.1f}" stroke="{color}" stroke-width="{width}"/>'
+            )
+            parts.append(
+                f'<text x="{legend_x + 24:.1f}" y="{line_y + 4:.1f}" font-size="10" '
+                f'fill="#4b5563">{html.escape(label)}</text>'
+            )
     parts.append(
         f'<text x="{SVG_WIDTH / 2:.1f}" y="{SVG_HEIGHT - 8:.1f}" text-anchor="middle" '
         f'font-size="12" fill="#374151">{html.escape(x_label)}</text>'
@@ -511,6 +569,10 @@ def _build_html(
         y_label="图像均值",
         marker=gpol_marker,
         unit="DN",
+        band_low_key="p05_dn",
+        band_high_key="p95_dn",
+        extra_key="median_dn",
+        extra_label="中位数",
     )
     ptc_svg = _svg_scan(
         scan_points,
@@ -673,6 +735,7 @@ def run(ctx: Any, inputs: Mapping[str, Any] | None, params: Mapping[str, Any] | 
             "pixel_inverted": pixel_inverted,
             "run_output_dir": str(output_dir),
             "embedded_images": sorted(embedded),
+            "gpol_band": {"low": "p05_dn", "high": "p95_dn", "extra": "median_dn"},
             "ptc_curve": {"x": "mean_dn", "y": "rms2_dn2", "unit": "DN^2"},
         },
         "kpi": {
