@@ -581,14 +581,20 @@ def _session_hooks(session: Any) -> DriftHooks:
         if not isinstance(outputs, Mapping):
             return PowerEvidence(False, "invalid", detail="power_status 返回非对象")
         enabled = bool(outputs.get("output_enabled", outputs.get("enabled", False)))
+        source = str(outputs.get("source") or "session")
+        confirmed = enabled
+        detail = "" if enabled else "供电通道未开启"
+        if confirmed and source == "cache" and _strict(session) and plan.power_allow_cache_source is not True:
+            confirmed = False
+            detail = "真实硬件只读供电来源为 cache，拒绝以缓存冒充实测回读"
         return PowerEvidence(
-            confirmed=enabled,
-            source=str(outputs.get("source") or "session"),
+            confirmed=confirmed,
+            source=source,
             enabled=enabled,
             voltage_v=_as_float(outputs.get("voltage_v"), None),
             current_a=_as_float(outputs.get("current_a"), None),
             channel=_as_int(outputs.get("channel"), _as_int(params.get("channel"), 1)),
-            detail="" if enabled else "供电通道未开启",
+            detail=detail,
         )
 
     def set_temperature(target: float, plan: DriftPlan, ctx: Any) -> TemperatureEvidence | None:

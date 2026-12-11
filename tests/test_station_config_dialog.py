@@ -592,3 +592,61 @@ def test_direct_hardware_stays_zero_qt() -> None:
         assert top not in {"PySide6", "silx", "shiboken6"}, name
         assert not name.startswith("ir_test_designer.gui"), name
         assert "station_config_dialog" not in name, name
+
+
+def test_set_detector_port_fails_closed_when_old_serial_close_raises() -> None:
+    """P1 regression: close failure must raise and keep the previous COM port intact."""
+    from ir_test_runner.direct_hardware import DirectHardwareSession
+
+    class _BrokenDriver:
+        def close(self) -> None:
+            raise OSError("COM_OLD handle still busy")
+
+        def invalidate(self) -> None:
+            raise OSError("invalidate also failed")
+
+    session = DirectHardwareSession(None)
+    session.station = {"detector": {"location": "COM_OLD"}}
+    session._detector_driver = _BrokenDriver()
+
+    with pytest.raises(RuntimeError, match="关闭探测器串口失败"):
+        session.set_detector_port("COM_NEW")
+
+    assert session.detector_port() == "COM_OLD"
+
+
+def test_drift_plan_rejects_cached_power_evidence_by_default() -> None:
+    """P1 regression: strict hardware drift rejects source='cache' by default."""
+    from types import SimpleNamespace
+
+    from ir_test_runner.drift_modules import _session_hooks
+    from ir_test_runner.drift_service import DriftPlan, DriftWorkPoint
+
+    plan = DriftPlan(
+        work_points=(
+            DriftWorkPoint(
+                point_id="p_high",
+                temperature_c=35.0,
+                gpol_v=2.75,
+                integration_us=5000,
+                frames=10,
+                discard=2,
+            ),
+        )
+    )
+    assert plan.power_allow_cache_source is None
+
+    hw_session = SimpleNamespace(
+        mode="hardware",
+        power_status=lambda _params: {
+            "output_enabled": True,
+            "source": "cache",
+            "voltage_v": 12.0,
+            "current_a": 0.5,
+        },
+    )
+    hooks = _session_hooks(hw_session)
+    ev = hooks.confirm_power(plan.work_points[0], plan, None)
+    assert ev is not None
+    assert ev.confirmed is False
+    assert "cache" in ev.detail

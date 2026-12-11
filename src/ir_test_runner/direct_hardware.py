@@ -1979,26 +1979,39 @@ class DirectHardwareSession:
     def close_detector_serial(self) -> bool:
         """Release the cached detector serial session; ``False`` when none was open.
 
-        The driver object stays cached exactly like :meth:`_release_detector_session`, so
-        the next CC node transparently reopens a fresh handle (online CC writes cost one
-        command again). This never touches the verified power-off fence: cutting detector
-        power still goes through :meth:`power_set_output` and its condition drain gate.
+        Drains any in-flight detector serial op via ``_detector_fence_cond`` before
+        closing, and fails closed (raises ``RuntimeError``) if every available close hook
+        raises — so ``set_detector_port`` never re-points ``detector.location`` while the
+        old COM handle is still open.
         """
-        with self._lock:
-            driver = self._detector_driver
-        if driver is None:
-            return False
-        for name in ("close", "invalidate"):
-            closer = getattr(driver, name, None)
-            if not callable(closer):
-                continue
+        with self._detector_fence_cond:
+            self._detector_power_off_fences += 1
             try:
-                closer()
-            except Exception:
-                # Try the next release hook rather than masking the operator action.
-                continue
-            return True
-        return False
+                while self._detector_active_ops > 0:
+                    self._detector_fence_cond.wait(timeout=0.05)
+                with self._lock:
+                    driver = self._detector_driver
+                if driver is None:
+                    return False
+                last_error: Exception | None = None
+                tried = False
+                for name in ("close", "invalidate"):
+                    closer = getattr(driver, name, None)
+                    if not callable(closer):
+                        continue
+                    tried = True
+                    try:
+                        closer()
+                    except Exception as exc:
+                        last_error = exc
+                        continue
+                    return True
+                if tried and last_error is not None:
+                    raise RuntimeError(f"关闭探测器串口失败: {last_error}") from last_error
+                return False
+            finally:
+                self._detector_power_off_fences = max(0, self._detector_power_off_fences - 1)
+                self._detector_fence_cond.notify_all()
 
     def set_detector_port(self, port: str) -> str:
         """Point the in-memory station detector at ``port`` (old handle released first).

@@ -578,7 +578,7 @@ class DriftPlan:
     capture: dict[str, Any] = field(default_factory=dict)
     power_min_voltage_v: float = 0.0
     power_min_current_a: float = 0.0
-    power_allow_cache_source: bool = True
+    power_allow_cache_source: bool | None = None
     max_batch_retries: int = 1
     max_temp_retries: int = 2
     block_on_temp_unstable: bool = True
@@ -2210,7 +2210,7 @@ class DriftService:
             evidence = PowerEvidence(True, "simulation", True, 12.0, 0.5, detail="离线服务未接工位，按仿真供电记录")
         confirmed = bool(evidence.confirmed)
         detail = evidence.detail
-        if confirmed and str(evidence.source) == "cache" and not self.plan.power_allow_cache_source:
+        if confirmed and str(evidence.source) == "cache" and self.plan.power_allow_cache_source is False:
             confirmed = False
             detail = "只读供电来源为 cache，计划禁止 cache 作为证据"
         if confirmed and float(self.plan.power_min_voltage_v) > 0:

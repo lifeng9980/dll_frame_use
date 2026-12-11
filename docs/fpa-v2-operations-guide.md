@@ -31,7 +31,7 @@
 | 能力 | 状态 | 说明 |
 |---|---|---|
 | 4 页签产测工程（电源/初始化、扫描选点、条件人工门、离线报告） | ✅ 已实现 | 本手册第 1 章逐页说明 |
-| Cmax 二阶差分选点、GPOL3 主下降段前缘选点 | ✅ 已实现 | 与 `ProductionPointSelection.cpp` 逐行对齐；脚本默认软返回结构化结果，样板工程显式 `fail_on_invalid=true`，无效选点即让流程 `FAILED` |
+| Cmax 二阶差分选点、GPOL3 主下降段前缘选点 | ✅ 已实现 | 与 `ProductionPointSelection.cpp` 逐行对齐；Cmax 样板开启 `fail_on_invalid=true`，GPOL3 样板设为 `fail_on_invalid=false`（大范围摸底扫描拒判时保留完整 5%–95% 分位带与曲线，`gpol3_v` 留空并在日志/报告注明「仅保留扫描曲线，未产生可用选点」） |
 | 无损 TIFF（均值默认 float32，0.0 DN 误差）与单文件离线 HTML | ✅ 已实现 | 零外部依赖，无 CDN / 脚本 / 字体外链 |
 | 严格条件人工门 `only_when` | ✅ 已实现 | 条件不成立 `auto_bypass` 不阻塞；成立才等待 5 键 |
 | MCP 原子「脚本 + 流程 + 按钮」提交与离线验通 | ✅ 已实现 | `apply_ws_project_edits` / `test_ws_script` |
@@ -230,12 +230,12 @@ detector.set_integration_time(integration_us=${gpol_tint_us}, frame_hz=${cmax_fr
    ├─ capture.acquire_batch(resource_id=res_fx3, frames=${scan_frames}, discard=12)
    ├─ analysis.frame_stats(mean_dn → gpol_mean_dn, …)
    └─ script.python(append_scan_point, integration_us=${gpol_tint_us}, gpol_v=${gpol_v}, …)
-script.python(gpol3_select, points=${gpol_points}, fail_on_invalid=true)
+script.python(gpol3_select, points=${gpol_points}, fail_on_invalid=false)
 ```
 
 - **默认扫描窗口 1.50→3.00 V（0.1 V 步进 16 点，可在 Tab2 区间行改）**：刻意避开 1.0 V 附近的早期陡降，避免把「低压侧异常下坠」误当成主下降段；16 点同时满足算法「≥12 点 + 均匀步长 + 两端平台」。
 - 算法：5 点滑动平均 → 相邻斜率 → 最陡下降段 → 两端平台与跨度（≥1000 DN）校验 → 从最陡点回溯到「下降速度达到最大值 10%」的前缘，取该实测点电压。
-- **常见"报红"是预期行为**：仿真不建模 GPOL 响应（曲线恒定 → 跨度 0），选点会返回 `GPOL曲线缺少明显的主下降段或两端平台` 并让流程 `FAILED`；实机若扫描范围不对（整段都在平坦区）也应报同一原因，按第 6 章排查，不要忽略红灯。
+- **拒判时保留完整曲线（`fail_on_invalid=false`）**：大范围扫描（如 `1.0–3.0 V` 双台阶）或仿真下若未命中有效主下降段，流程不会清空画面，而是完整保留 5%–95% 分位带与曲线，同时令 `gpol3_valid=false`、`gpol3_v=--`（**仅保留扫描曲线，未产生可用选点**），并在日志与离线报告记录 `gpol3_invalid_reason`；后续 Cmax 扫描严格使用你手动输入的 GPOL（默认 `2.75 V`），绝不自动采纳无效选点。
 
 **② 积分时间扫描选 Cmax + PTC（后做，定曝光）**
 
