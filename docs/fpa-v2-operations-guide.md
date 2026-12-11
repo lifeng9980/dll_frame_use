@@ -50,12 +50,12 @@
 
 ## 1. `examples/ws1000-fpa-production-v2` 实机操作手册
 
-工程结构：4 页签 / 67 控件 / 12 流程 / 5 个零 Qt 脚本 / 5 个逻辑资源 / 12 个工程参数。所有页签共用 1008 px 内容栅格（x=16…1024，12 px 栏距，8 px 行距），窗口默认尺寸下无滚动条。
+工程结构：4 页签 / 77 控件 / 14 流程 / 6 个零 Qt 脚本 / 5 个逻辑资源 / 19 个工程参数。所有页签共用 1008 px 内容栅格（x=16…1024，12 px 栏距，8 px 行距），窗口默认尺寸下无滚动条。
 
 | 页签 | 页面 ID | 控件数 | 职责 |
 |---|---|---|---|
 | 双路电源与初始化 | `page_v2_power` | 19 | 手动上电、探测器初始化、FX3 实时画面、后台功耗/DMM 遥测 |
-| 自动扫描与选点 | `page_v2_scan` | 16 | **① GPOL 选点 → ② 积分扫描选 Cmax + PTC 曲线** |
+| 自动扫描与选点 | `page_v2_scan` | 26 | **① GPOL 选点 → ② 积分扫描选 Cmax + PTC**；可配扫描区间、自动配对空白、IWR/ITR 切换 |
 | 室温条件门与图像 | `page_v2_room` | 18 | `only_when` 条件人工判定门 + 均值/RMS 双图 |
 | TIFF 与 HTML 报告 | `page_v2_report` | 14 | float32 无损 TIFF + 单文件离线 HTML（内嵌 PNG + PTC）|
 
@@ -148,13 +148,61 @@ Set-Location <repo-root>
 | `w_v2_btn_scan_gpol3` | ② GPOL3 自动选点 | `flow_scan_gpol3` |
 | `w_v2_btn_stop` | 停止 | `props.gate_action="cancel"`（取消当前运行） |
 | `w_v2_in_frame_hz` | 帧频(Hz) | 参数 `cmax_frame_hz`（默认 50） |
+| `w_v2_in_gpol_tint` | 积分时间(us) | 参数 `gpol_tint_us`（默认 5000，上限 19500） |
+| `w_v2_kpi_blank_us` | 自动空白(us) | 源 `blank_us`：点「下发帧频与积分/空白」后显示 `帧周期 − 积分时间` |
+| `w_v2_btn_apply_timing` | 下发帧频与积分/空白 | `flow_apply_timing`（先算 blank 再走既有 `0x50`+`0x51` 下发） |
+| `w_v2_combo_itr_mode` | IWR / ITR | 下拉，参数 `itr_mode`，选项 `0 (IWR/默认)` / `1 (ITR)` |
+| `w_v2_btn_switch_itr` | 切换 IWR/ITR | `flow_switch_itr_iwr`（写 `0x52` 的 `ITR` 位，受供电联锁保护） |
+| `w_v2_in_gpol_start` / `_stop` / `_step` | GPOL 起(V) / 止(V) / 步长(V) | 参数 `gpol_start_v` / `gpol_stop_v` / `gpol_step_v`（默认 1.5 / 3.0 / 0.1） |
+| `w_v2_in_cmax_start` / `_stop` / `_step` | 积分 起(us) / 止(us) / 步长(us) | 参数 `cmax_start_us` / `cmax_stop_us` / `cmax_step_us`（默认 1000 / 17000 / 2000） |
 | `w_v2_in_scan_frames` | 每点帧数 | 参数 `scan_frames`（默认 40） |
-| `w_v2_in_gpol_tint` | GPOL 积分(us) | 参数 `gpol_tint_us`（默认 5000，上限 19500） |
 | `w_v2_in_cmax_gpol_v` | Cmax GPOL(V) | 参数 `cmax_gpol_v`（默认 3.3，文本输入 → 运行时按数值解析） |
 | `w_v2_kpi_cmax_tint` / `w_v2_kpi_half_well` / `w_v2_kpi_gpol3` / `w_v2_kpi_recommended_hz` | 4 个 KPI | 源：`cmax_turning_integration_us` / `tint_half_well_us` / `gpol3_v` / `recommended_hz` |
 | `w_v2_plot_gpol3` / `w_v2_plot_cmax` | 两条 `LiveCurveCanvas` 活曲线 | 源：`gpol_mean_dn` / `cmax_mean_dn`（每个扫描点追加一个采样） |
 | `w_v2_plot_ptc` | PTC 曲线 `RMS² vs Mean`（轻量 `plot1d`，非 2D ROI） | 源：`scan_points`；`props.x_field=mean_dn` / `y_field=rms2_dn2` |
 | `w_v2_table_scan` | 扫描点汇总表 | 源：`scan_points`（列：integration_us / gpol_v / frame_rate_hz / mean_dn / rms_mean_dn） |
+
+**可配扫描区间（`build_sweep_list.py`）**
+
+扫描点不再写死在流程里，而是由参数在运行时生成（`script.python` → `scr_build_sweep_list`）：
+
+| 参数 | 默认 | 规则 |
+|---|---|---|
+| `gpol_start_v` / `gpol_stop_v` / `gpol_step_v` | 1.5 / 3.0 / 0.1 | `0.0 ≤ start ≤ stop ≤ 3.3`，`step > 0`；用 `Decimal` 生成精确等步长（绝无 `0.30000000000000004` 漂移） |
+| `cmax_start_us` / `cmax_stop_us` / `cmax_step_us` | 1000 / 17000 / 2000 | 整数 μs，`step ≥ 1`，且 **`stop ≤ 1_000_000 // 帧频`**（50 Hz → 20000 μs） |
+| 任意区间 | — | 点数必须在 `2 ≤ n ≤ 500`，超限直接报中文原因 |
+
+- 两个扫描流程在 `flow.loop` 前各加一步 `script.python(scr_build_sweep_list)`，把生成的列表写入
+  `gpol_sweep_items` / `cmax_sweep_items`，循环再用 `items: "${gpol_sweep_items}"` / `"${cmax_sweep_items}"` 消费。
+- **改参数即改点数**：例如把 `cmax_start_us/stop_us/step_us` 改成 `1000/5000/2000` → 实际只扫 3 点；把
+  `gpol_start_v/stop_v` 收窄到 `2.0/2.5` → 6 点（会因 <12 点被选点算法如实拒绝，属预期保护）。
+- 区间非法时**一步都不会下发到设备**（校验在循环之前），状态栏直接给出中文原因。
+
+**时序配对：固定帧频下的积分 / 空白（`flow_apply_timing`）**
+
+```
+script.python(build_sweep_list, kind=timing_preview, frame_hz=${cmax_frame_hz}, integration_us=${gpol_tint_us})
+  → 返回 frame_period_us = 1_000_000 // frame_hz、blank_us = frame_period_us − integration_us
+detector.set_integration_time(integration_us=${gpol_tint_us}, frame_hz=${cmax_frame_hz})
+  → 内部按同一公式编码 0x50（积分）+ 0x51（空白）/ 或 0x52 位域
+```
+
+- 界面「自动空白(us)」KPI 绑定 `blank_us`：点一次「下发帧频与积分/空白」就能看到本次配对结果，例如
+  50 Hz + 15000 μs → 帧周期 20000、空白 5000；20 Hz + 15000 μs → 帧周期 50000、空白 35000。
+- 积分时间超过帧周期时**不会下发**，直接 `FAILED` 并提示
+  `积分时间 21000 us 超过 50 Hz 的帧周期 20000 us；请降低积分时间或降低帧频`。
+- 本平台不提供"改帧频自动换算积分"的隐藏逻辑：帧频、积分时间都由操作员显式给定，空白时间由固定公式配对。
+
+**IWR / ITR 切换（`flow_switch_itr_iwr`）**
+
+```
+script.python(build_sweep_list, kind=itr_value, mode=${itr_mode})  → {"itr_bit": "0" | "1"}
+detector.set_config_field(field_id="ITR", value=${itr_bit})        → 写 0x52 的 ITR 位（1-bit, start_bit=0）
+```
+
+- 下拉接受 `0 (IWR/默认)` / `1 (ITR)`，脚本也兼容 `IWR` / `ITR` / `0` / `1`（含大小写与空格）；无法识别的值直接报错。
+- TC002A 默认 `ITR="0"`（**IWR = Integration While Read：积分与读出并行**）；切成 `ITR`（Integration Then Read：先积分、后读出）后一帧周期变为 `T_int + T_readout + T_blank`（见第 6 章 #5）。
+- 写入走既有供电联锁：`detector` 工位配置缺 `power` 子块、或电源未开时会被拒绝，不会静默写进去。
 
 **物理顺序（按钮从左到右）**：`w_v2_btn_scan_gpol3`（`x=16`，标题 `① GPOL 电压扫描 → 自动选 Gpol3`）→ `w_v2_btn_scan_cmax`（`x=356`，标题 `② 积分时间扫描 → 选 Cmax + PTC`）→ `w_v2_btn_stop`（`x=696`）。先做 GPOL 选点再扫积分时间，和「先定偏压、再定曝光」的物理流程一致；`flow_id` 未改名，既有脚本/文档/MCP 调用零改动。
 
@@ -174,8 +222,10 @@ Set-Location <repo-root>
 
 ```
 script.python(append_scan_point, reset=true, list_var=gpol_points)   ← 清空 GPOL 列表
+script.python(build_sweep_list, kind=gpol, start=${gpol_start_v}, stop=${gpol_stop_v}, step=${gpol_step_v})
+  → gpol_sweep_items（默认 1.5→3.0/0.1 = 16 点）
 detector.set_integration_time(integration_us=${gpol_tint_us}, frame_hz=${cmax_frame_hz})   ← 固定扫描用积分时间
-└─ flow.loop(mode="items", items=[1.5,1.6,…,3.0], var_name="gpol_v")   ← 16 点，0.1 V 等间隔
+└─ flow.loop(mode="items", items="${gpol_sweep_items}", var_name="gpol_v")
    ├─ detector.set_gpol(voltage_v=${gpol_v})
    ├─ capture.acquire_batch(resource_id=res_fx3, frames=${scan_frames}, discard=12)
    ├─ analysis.frame_stats(mean_dn → gpol_mean_dn, …)
@@ -183,7 +233,7 @@ detector.set_integration_time(integration_us=${gpol_tint_us}, frame_hz=${cmax_fr
 script.python(gpol3_select, points=${gpol_points}, fail_on_invalid=true)
 ```
 
-- **扫描窗口 1.50→3.00 V（0.1 V 步进 16 点）**：刻意避开 1.0 V 附近的早期陡降，避免把「低压侧异常下坠」误当成主下降段；16 点同时满足算法「≥12 点 + 均匀步长 + 两端平台」。
+- **默认扫描窗口 1.50→3.00 V（0.1 V 步进 16 点，可在 Tab2 区间行改）**：刻意避开 1.0 V 附近的早期陡降，避免把「低压侧异常下坠」误当成主下降段；16 点同时满足算法「≥12 点 + 均匀步长 + 两端平台」。
 - 算法：5 点滑动平均 → 相邻斜率 → 最陡下降段 → 两端平台与跨度（≥1000 DN）校验 → 从最陡点回溯到「下降速度达到最大值 10%」的前缘，取该实测点电压。
 - **常见"报红"是预期行为**：仿真不建模 GPOL 响应（曲线恒定 → 跨度 0），选点会返回 `GPOL曲线缺少明显的主下降段或两端平台` 并让流程 `FAILED`；实机若扫描范围不对（整段都在平坦区）也应报同一原因，按第 6 章排查，不要忽略红灯。
 
@@ -193,7 +243,10 @@ script.python(gpol3_select, points=${gpol_points}, fail_on_invalid=true)
 
 ```
 script.python(append_scan_point, reset=true, list_var=scan_points)   ← 清空扫描列表
-└─ flow.loop(mode="items", items=[1000,3000,5000,7000,9000,11000,13000,15000,17000], var_name="cmax_tint")
+script.python(build_sweep_list, kind=integration, start=${cmax_start_us}, stop=${cmax_stop_us},
+              step=${cmax_step_us}, frame_hz=${cmax_frame_hz})
+  → cmax_sweep_items（默认 1000→17000/2000 = 9 点）＋ frame_period_us / blank_us_at_stop
+└─ flow.loop(mode="items", items="${cmax_sweep_items}", var_name="cmax_tint")
    ├─ detector.set_integration_time(integration_us=${cmax_tint}, frame_hz=${cmax_frame_hz})
    ├─ capture.acquire_batch(resource_id=res_fx3, frames=${scan_frames}, discard=12)
    ├─ analysis.frame_stats(mean_dn → cmax_mean_dn, rms_mean_dn → cmax_rms_mean_dn, mean_image/rms_image → 同名变量)
@@ -201,7 +254,7 @@ script.python(append_scan_point, reset=true, list_var=scan_points)   ← 清空�
 script.python(cmax_knee, points=${scan_points}, frame_rate_hz=${cmax_frame_hz}, fail_on_invalid=true)
 ```
 
-- **9 点、2000 μs 严格等间隔（1000…17000 μs）**：二阶差分算法硬性要求等步长（C++ 同口径，`|step−first|≤1e-6`），因此 14000 μs 用 13000/15000 取代、并保留 17000 μs 上界；17000 μs 仍小于 50 Hz 帧周期 20000 μs，不会触发「积分时间超过帧周期」。
+- **默认 9 点、2000 μs 严格等间隔（1000…17000 μs，可配）**：二阶差分算法硬性要求等步长（C++ 同口径，`|step−first|≤1e-6`），因此 14000 μs 用 13000/15000 取代、并保留 17000 μs 上界；17000 μs 仍小于 50 Hz 帧周期 20000 μs，不会触发「积分时间超过帧周期」。
 - 选点算法：对**均值序列**取二阶差分 `d2[i] = mean[i] - 2·mean[i-1] + mean[i-2]`，取最小值点（首次最小值获胜）作为 Cmax 转折点；同时投影 `half_well_dn = (min_mean + cmax_dn)/2`、最近实测点 `tint_half_well_us`、`recommended_hz`（>19500 μs 时建议 20 Hz，否则 50 Hz）。
 - 校验顺序与 C++ 完全一致：帧频过滤 → 值域（`tint>0`、`0≤mean≤65535`、`0≤gpol≤3.3`）→ 严格递增且 GPOL 一致 → 等间隔 → 至少 3 点。
 - **PTC 数据同源**：`append_scan_point.py` 为每个点派生 `rms2_dn2 = round(rms_mean_dn², 6)` 与 `pixel_inverted`，`w_v2_plot_ptc` 与报告里的 PTC 卡片都用同一份 `scan_points`，无需二次采集。
@@ -327,7 +380,9 @@ TIFF 是标准 **未压缩、单页、小端（`II`+42）** 灰度图：均值�
 | 4 | 开启 FX3 实时画面 | 图像区出图，标题 `FX3 实时图像` | 断电时标题会变 `（探测器已断电 / 无信号）` |
 | 5 | 连续监测 | `后台监测已启动：连续监测：双路功耗+DMM` | 3 条曲线持续增长 |
 | 6 | Tab2「① GPOL 电压扫描 → 自动选 Gpol3」 | 实机 `完成`；仿真/平坦曲线 `失败：…（GPOL曲线缺少明显的主下降段或两端平台）` | 红灯必须当原因排查，不得当成通过；实机 GPOL3 约 2.8 V 档 |
-| 7 | Tab2「② 积分时间扫描 → 选 Cmax + PTC」 | `完成：② 积分时间扫描 → 二阶差分选 Cmax + PTC` | 4 个 KPI 有值、Cmax 曲线 9 点、PTC 曲线与表格同源 |
+| 7 | Tab2「② 积分时间扫描 → 选 Cmax + PTC」 | `完成：② 积分时间扫描 → 二阶差分选 Cmax + PTC` | 4 个 KPI 有值、Cmax 曲线点数=区间行配置、PTC 曲线与表格同源 |
+| 7.1 | Tab2「下发帧频与积分/空白」 | `完成：下发帧频与积分/空白（自动配对 0x50 + 0x51）` | `自动空白(us)` KPI = `1_000_000//帧频 − 积分时间` |
+| 7.2 | Tab2「切换 IWR/ITR」 | `完成：切换 IWR / ITR 模式（0x52 ITR 位）` | 下拉 `1 (ITR)` → 日志/变量 `itr_bit=1`；未开电被联锁拒绝 |
 | 8 | Tab3「室温测试」 | 合格 → `完成`（无弹窗）；超限 → 阻塞等待 5 键 | 日志出现「条件未触发，自动放行」或倒计时文案 |
 | 9 | Tab4「导出无损 TIFF」 | `完成：④ 导出无损 TIFF…`，`均值 TIFF` 标签显示路径 | `<output>/run_YYYYMMDD_HHMMSS/` 内出现 `_mean.tiff` / `_rms.tiff` |
 | 10 | Tab4「生成离线 HTML 报告」 | `完成：⑤ 生成单文件离线 HTML 报告` | 与 TIFF **同一** `run_*` 目录内出现 `_report.html` + `_test_information.jsonc`；报告含 3 条 SVG 曲线 + 2 张内嵌 PNG |
@@ -1058,7 +1113,7 @@ def run(ctx, inputs, params):
 `capture.open` 成功（标题变 `FX3 实时图像`）+ 探测器已上电并初始化 + 画面源 `live` 有帧。任一条不满足，标题会显示对应中文状态，`plot2d` 保持占位。若 `capture.open` 报 `采集设备未接入：工位 capture 配置缺少受支持的采集接口`，检查 `capture.backend` 是否为 `fx3`/`ir_station.acquisition`/`acquisition`/`simulation` 之一。
 
 **#4 帧周期硬约束（代码校验）**
-`detector.set_integration_time` 会计算 `period_us = 1_000_000 // frame_hz` 并拒绝 `integration_us > period_us`。50 Hz → 20000 μs、20 Hz → 50000 μs。本工程的 Cmax 扫描上限 17000 μs、GPOL 扫描积分默认 5000 μs 都在安全区。
+`detector.set_integration_time` 会计算 `period_us = 1_000_000 // frame_hz` 并拒绝 `integration_us > period_us`。50 Hz → 20000 μs、20 Hz → 50000 μs。本工程的 Cmax 扫描上限 17000 μs、GPOL 扫描积分默认 5000 μs 都在安全区；「扫描区间」行的 `积分 止(us)` 与「下发帧频与积分/空白」按钮会用**同一公式**提前拦截超限值（见 1.3）。
 
 **#5 50 Hz + 15000 μs 积分实测约 33.4 FPS：ITR 物理时序，不是卡顿**
 
@@ -1115,6 +1170,10 @@ def run(ctx, inputs, params):
 | `gpol3_valid` / `gpol3_v` / `gpol3_point_index` / `gpol3_mean_dn` / `gpol3_steepest_slope_dn_per_v` / `gpol3_threshold_slope_dn_per_v` / `gpol3_invalid_reason` / `gpol3_result` | `gpol3_select.py` | GPOL3 选点结果 |
 | `mean_image` / `rms_image` / `mean_dn` / `rms_mean_dn` / `img_over_count` / `rms_over_count` | `analysis.frame_stats` | 同批帧统计（TIFF/HTML 的输入） |
 | `rms2_dn2` / `pixel_inverted` | `append_scan_point.py`（每点派生） | PTC 纵轴（RMS²，缺失为 `None`）/ 像素反相口径 |
+| `gpol_sweep_items` / `cmax_sweep_items` | `build_sweep_list.py` | 由区间参数生成的扫描点列表（`flow.loop` 的 `items`） |
+| `gpol_sweep_count` / `cmax_sweep_count` | `build_sweep_list.py` | 扫描点数（2…500） |
+| `frame_period_us` / `blank_us` / `blank_us_at_stop` | `build_sweep_list.py` | 帧周期、自动空白、扫描末点空白 |
+| `itr_bit` | `build_sweep_list.py` | `0`=IWR / `1`=ITR（写 `0x52` ITR 位用） |
 | `mean_tiff_path` / `rms_tiff_path` / `tiff_width` / `tiff_height` / `tiff_saved_ok` | `save_tiff.py` | TIFF 产物与尺寸 |
 | `run_output_dir` | `save_tiff.py` / `export_html_report.py` | 本次实验的时间戳目录（第二个导出脚本复用它，4 个文件成组） |
 | `html_report_path` / `info_json_path` / `report_ok` | `export_html_report.py` | 报告产物 |

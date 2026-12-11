@@ -81,6 +81,7 @@ def _load_script(name: str):
     return module
 
 
+SWEEP = _load_script("build_sweep_list")
 APPEND = _load_script("append_scan_point")
 CMAX = _load_script("cmax_knee")
 GPOL3 = _load_script("gpol3_select")
@@ -1042,7 +1043,7 @@ def test_project_validates_with_zero_errors_and_zero_warnings() -> None:
     assert validated["errors"] == []
     assert validated["warnings"] == []
     summary = validated["summary"]
-    assert (summary["pages"], summary["flows"], summary["scripts"]) == (4, 12, 5)
+    assert (summary["pages"], summary["flows"], summary["scripts"]) == (4, 14, 6)
     assert summary["widgets"] >= 40
     assert summary["subflows"] == 0
 
@@ -1084,6 +1085,32 @@ def test_tab_one_is_the_automated_scan_and_selection_page() -> None:
         "tint_half_well_us",
         "gpol3_v",
         "recommended_hz",
+        # 固定帧频下自动配对的空白时间（时限与模式控制行）
+        "blank_us",
+    }
+    # 时序/模式与区间配置控件的绑定必须齐全
+    assert widgets["w_v2_btn_apply_timing"]["bind"]["flow_id"] == "flow_apply_timing"
+    assert widgets["w_v2_btn_switch_itr"]["bind"]["flow_id"] == "flow_switch_itr_iwr"
+    assert widgets["w_v2_combo_itr_mode"]["bind"]["param_id"] == "prm_itr_mode"
+    assert widgets["w_v2_combo_itr_mode"]["props"]["items"] == "0 (IWR/默认),1 (ITR)"
+    range_params = {
+        widgets[widget_id]["bind"]["param_id"]
+        for widget_id in (
+            "w_v2_in_gpol_start",
+            "w_v2_in_gpol_stop",
+            "w_v2_in_gpol_step",
+            "w_v2_in_cmax_start",
+            "w_v2_in_cmax_stop",
+            "w_v2_in_cmax_step",
+        )
+    }
+    assert range_params == {
+        "prm_gpol_start_v",
+        "prm_gpol_stop_v",
+        "prm_gpol_step_v",
+        "prm_cmax_start_us",
+        "prm_cmax_stop_us",
+        "prm_cmax_step_us",
     }
     curves = {widget["bind"]["source"] for widget in page["widgets"] if widget["kind"] == "plot1d"}
     assert curves == {"gpol_points", "scan_points"}
@@ -1099,6 +1126,7 @@ def test_tab_one_flows_reset_loop_and_select_in_that_order() -> None:
     cmax_nodes = flows["flow_scan_cmax"]["nodes"]
     assert [node["module_id"] for node in cmax_nodes] == [
         "script.python",
+        "script.python",
         "flow.loop",
         "script.python",
     ]
@@ -1107,9 +1135,18 @@ def test_tab_one_flows_reset_loop_and_select_in_that_order() -> None:
     assert reset["params"]["list_var"] == "scan_points"
     assert reset["params"]["script_id"] == "scr_append_scan_point"
 
-    loop = cmax_nodes[1]
+    # 扫描区间改由 build_sweep_list.py 按参数生成（不再是写死的列表）
+    sweep = cmax_nodes[1]
+    assert sweep["params"]["script_id"] == "scr_build_sweep_list"
+    assert sweep["params"]["kind"] == "integration"
+    assert sweep["params"]["start"] == "${cmax_start_us}"
+    assert sweep["params"]["stop"] == "${cmax_stop_us}"
+    assert sweep["params"]["step"] == "${cmax_step_us}"
+    assert sweep["params"]["frame_hz"] == "${cmax_frame_hz}"
+
+    loop = cmax_nodes[2]
     assert loop["params"]["mode"] == "items"
-    assert loop["params"]["items"] == CMA_TINTS
+    assert loop["params"]["items"] == "${cmax_sweep_items}"
     assert loop["params"]["var_name"] == "cmax_tint"
     assert [child["module_id"] for child in loop["children"]] == [
         "detector.set_integration_time",
@@ -1134,8 +1171,18 @@ def test_tab_one_flows_reset_loop_and_select_in_that_order() -> None:
             "last_scan_mean_dn": "last_scan_mean_dn",
         },
     }
+    gpol_sweep = next(node for node in gpol_nodes if node["id"] == "n_v2_gpol_sweep")
+    assert gpol_sweep["params"]["script_id"] == "scr_build_sweep_list"
+    assert gpol_sweep["params"]["kind"] == "gpol"
+    assert gpol_sweep["params"]["start"] == "${gpol_start_v}"
+    assert gpol_sweep["params"]["stop"] == "${gpol_stop_v}"
+    assert gpol_sweep["params"]["step"] == "${gpol_step_v}"
+    # sweep 必须在 loop 之前（否则 items 变量不存在）
+    gpol_ids = [node["id"] for node in gpol_nodes]
+    assert gpol_ids.index("n_v2_gpol_sweep") < gpol_ids.index("n_v2_gpol_loop")
+
     gpol_loop = next(node for node in gpol_nodes if node["module_id"] == "flow.loop")
-    assert gpol_loop["params"]["items"] == GPOL_VOLTS and len(GPOL_VOLTS) >= 12
+    assert gpol_loop["params"]["items"] == "${gpol_sweep_items}"
     assert [child["module_id"] for child in gpol_loop["children"]] == [
         "detector.set_gpol",
         "capture.acquire_batch",
@@ -1270,6 +1317,7 @@ def test_every_script_is_declared_on_disk_and_zero_qt() -> None:
         "scripts/gpol3_select.py",
         "scripts/save_tiff.py",
         "scripts/export_html_report.py",
+        "scripts/build_sweep_list.py",
     }
     for script in report["scripts"]:
         source = (EXAMPLE / script["path"]).read_text(encoding="utf-8")
@@ -1544,6 +1592,248 @@ def test_gpol3_rejects_a_two_step_curve_spanning_the_whole_window() -> None:
         GPOL3.run(None, {}, {"points": points, "fail_on_invalid": True})
 
 
+# ======================================================================= 可配扫描区间 / IWR-ITR / 时序配对
+def test_build_sweep_list_gpol_is_exact_and_drift_free() -> None:
+    """GPOL 等步长用 Decimal 生成，绝不出现 0.30000000000000004 类浮点漂移。"""
+    result = SWEEP.run(None, {}, {"kind": "gpol", "start": 1.5, "stop": 3.0, "step": 0.1})
+
+    items = result["gpol_sweep_items"]
+    assert result["gpol_sweep_count"] == len(items) == 16
+    assert items[0] == 1.5 and items[-1] == 3.0
+    # 逐点与一位小数的十进制字面量完全一致（无 1.5999999999999999 之类）
+    assert [f"{value:.1f}" for value in items] == [f"{1.5 + 0.1 * index:.1f}" for index in range(16)]
+    assert all(float(f"{value:.1f}") == value for value in items)
+    # 相邻步长严格相等（浮点比较仍是精确的，因为值本身就是十进制短小数）
+    steps = [round(b - a, 10) for a, b in zip(items, items[1:])]
+    assert set(steps) == {0.1}
+
+
+def test_build_sweep_list_integration_rejects_samples_beyond_the_frame_period() -> None:
+    """固定帧频下积分时间绝不允许超过帧周期（50 Hz → 20000 μs）。"""
+    ok = SWEEP.run(
+        None, {}, {"kind": "integration", "frame_hz": 50, "start": 1000, "stop": 17000, "step": 2000}
+    )
+    assert ok["cmax_sweep_items"] == [1000, 3000, 5000, 7000, 9000, 11000, 13000, 15000, 17000]
+    assert ok["cmax_sweep_count"] == 9
+    assert ok["frame_period_us"] == 20000
+    assert ok["blank_us_at_stop"] == 3000  # 20000 - 17000
+
+    with pytest.raises(ValueError, match="帧周期"):
+        SWEEP.run(
+            None, {}, {"kind": "integration", "frame_hz": 50, "start": 1000, "stop": 21000, "step": 2000}
+        )
+    # 20 Hz → 50000 μs，同一上限就合法了
+    assert SWEEP.run(
+        None, {}, {"kind": "integration", "frame_hz": 20, "start": 1000, "stop": 21000, "step": 2000}
+    )["blank_us_at_stop"] == 50000 - 21000
+
+
+@pytest.mark.parametrize(
+    "params, message",
+    [
+        ({"kind": "gpol", "start": 1.5, "stop": 3.4, "step": 0.1}, "3.3"),
+        ({"kind": "gpol", "start": 3.0, "stop": 1.5, "step": 0.1}, "起始"),
+        ({"kind": "gpol", "start": 1.5, "stop": 3.0, "step": 0}, "步长"),
+        ({"kind": "integration", "frame_hz": 50, "start": 1000, "stop": 20000, "step": 10}, "上限"),
+        ({"kind": "integration", "frame_hz": 50, "start": 1000, "stop": 1500, "step": 2000}, "2 个扫描点"),
+        ({"kind": "nope"}, "kind"),
+    ],
+)
+def test_build_sweep_list_rejects_invalid_ranges(params: dict, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        SWEEP.run(None, {}, params)
+
+
+def test_build_sweep_list_timing_preview_auto_pairs_the_blank_time() -> None:
+    """``blank_us = 1_000_000 // frame_hz − integration_us``（与 0x50/0x51 编码同口径）。"""
+    preview = SWEEP.run(None, {}, {"kind": "timing_preview", "frame_hz": 50, "integration_us": 15000})
+    assert preview == {"frame_period_us": 20000, "blank_us": 5000, "integration_us": 15000, "frame_hz": 50}
+
+    low = SWEEP.run(None, {}, {"kind": "timing_preview", "frame_hz": 20, "integration_us": 30000})
+    assert (low["frame_period_us"], low["blank_us"]) == (50000, 20000)
+
+    with pytest.raises(ValueError, match="帧周期"):
+        SWEEP.run(None, {}, {"kind": "timing_preview", "frame_hz": 50, "integration_us": 20001})
+    with pytest.raises(ValueError, match="帧频"):
+        SWEEP.run(None, {}, {"kind": "timing_preview", "frame_hz": 0, "integration_us": 1000})
+
+
+@pytest.mark.parametrize(
+    "mode, expected",
+    [
+        ("0 (IWR/默认)", "0"),
+        ("1 (ITR)", "1"),
+        ("IWR", "0"),
+        ("ITR", "1"),
+        ("0", "0"),
+        ("1", "1"),
+        (0, "0"),
+        (1, "1"),
+        (True, "1"),
+        ("  itr  ", "1"),
+    ],
+)
+def test_build_sweep_list_normalizes_the_itr_dropdown(mode, expected) -> None:
+    assert SWEEP.run(None, {}, {"kind": "itr_value", "mode": mode})["itr_bit"] == expected
+
+
+def test_build_sweep_list_rejects_an_unknown_itr_mode() -> None:
+    with pytest.raises(ValueError, match="IWR/ITR"):
+        SWEEP.run(None, {}, {"kind": "itr_value", "mode": "2"})
+
+
+def test_flow_apply_timing_publishes_the_auto_blank_and_rejects_over_period() -> None:
+    """「下发帧频与积分/空白」按钮：自动空白随积分时间变化，超帧周期明确失败。"""
+    project = load_project(EXAMPLE)
+    session = _session()
+    report, ctx = _run_flow(
+        project,
+        session,
+        "flow_apply_timing",
+        _initial_vars(project, session, {"gpol_tint_us": 15000, "cmax_frame_hz": 50}),
+    )
+    assert report.state == RunnerState.COMPLETED, report.error
+    assert ctx.vars["frame_period_us"] == 20000
+    assert ctx.vars["blank_us"] == 5000
+    assert [item.module_id for item in report.trace] == ["script.python", "detector.set_integration_time"]
+    assert report.trace[-1].outputs["integration_us"] == 15000
+
+    # 20 Hz 下同样的积分时间 → 帧周期 50000，空白 35000
+    slow, slow_ctx = _run_flow(
+        project,
+        session,
+        "flow_apply_timing",
+        _initial_vars(project, session, {"gpol_tint_us": 15000, "cmax_frame_hz": 20}),
+    )
+    assert slow.state == RunnerState.COMPLETED, slow.error
+    assert (slow_ctx.vars["frame_period_us"], slow_ctx.vars["blank_us"]) == (50000, 35000)
+
+    # 超过帧周期 → 流程 FAILED（状态栏直接显示中文原因）
+    over, _over_ctx = _run_flow(
+        project,
+        session,
+        "flow_apply_timing",
+        _initial_vars(project, session, {"gpol_tint_us": 21000, "cmax_frame_hz": 50}),
+    )
+    assert over.state == RunnerState.FAILED
+    assert "帧周期" in over.error
+
+
+def test_flow_switch_itr_iwr_normalizes_and_writes_the_config_bit() -> None:
+    """IWR/ITR 下拉 → 规范化 0/1 → 写 0x52 ITR 位（默认 IWR）。"""
+    project = load_project(EXAMPLE)
+    session = _session()
+
+    default_report, default_ctx = _run_flow(
+        project, session, "flow_switch_itr_iwr", _initial_vars(project, session)
+    )
+    assert default_report.state == RunnerState.COMPLETED, default_report.error
+    assert default_ctx.vars["itr_bit"] == "0"
+    assert [item.node_id for item in default_report.trace] == ["n_v2_itr_normalize", "n_v2_itr_write"]
+    assert default_report.trace[-1].module_id == "detector.set_config_field"
+    assert default_report.trace[-1].params["field_id"] == "ITR"
+    assert default_report.trace[-1].params["value"] == "0"
+
+    itr_report, itr_ctx = _run_flow(
+        project,
+        session,
+        "flow_switch_itr_iwr",
+        _initial_vars(project, session, {"itr_mode": "1 (ITR)"}),
+    )
+    assert itr_report.state == RunnerState.COMPLETED, itr_report.error
+    assert itr_ctx.vars["itr_bit"] == "1"
+    assert itr_report.trace[-1].params["value"] == "1"
+
+
+def test_configured_sweep_ranges_change_the_actual_scan_point_count() -> None:
+    """改 `cmax_start_us/stop_us/step_us` 与 GPOL 起/止/步长后，实际扫描点数随之变化。"""
+    project = load_project(EXAMPLE)
+    session = _session()
+
+    report, ctx = _run_flow(
+        project,
+        session,
+        "flow_scan_cmax",
+        _initial_vars(
+            project, session, {"cmax_start_us": 1000, "cmax_stop_us": 5000, "cmax_step_us": 2000}
+        ),
+    )
+    assert report.state == RunnerState.COMPLETED, report.error
+    assert [point["integration_us"] for point in ctx.vars["scan_points"]] == [1000, 3000, 5000]
+    assert ctx.vars["cmax_sweep_count"] == 3
+    assert ctx.vars["blank_us_at_stop"] == 20000 - 5000
+
+    wide, wide_ctx = _run_flow(
+        project,
+        session,
+        "flow_scan_cmax",
+        _initial_vars(
+            project, session, {"cmax_start_us": 2000, "cmax_stop_us": 10000, "cmax_step_us": 4000}
+        ),
+    )
+    assert wide.state == RunnerState.COMPLETED, wide.error
+    assert [point["integration_us"] for point in wide_ctx.vars["scan_points"]] == [2000, 6000, 10000]
+
+    # GPOL：默认 1.5→3.0/0.1 = 16 点；收窄到 2.0→2.5/0.1 = 6 点（仿真曲线平坦 → 选点如实 FAILED）
+    gpol_report, gpol_ctx = _run_flow(
+        project,
+        session,
+        "flow_scan_gpol3",
+        _initial_vars(project, session, {"gpol_start_v": 2.0, "gpol_stop_v": 2.5, "gpol_step_v": 0.1}),
+    )
+    assert [point["gpol_v"] for point in gpol_ctx.vars["gpol_points"]] == [2.0, 2.1, 2.2, 2.3, 2.4, 2.5]
+    assert gpol_ctx.vars["gpol_sweep_count"] == 6
+    # 6 点 < 算法下限 12 点 → 如实报"点数不足"（而不是拿平坦曲线去猜前缘）
+    assert gpol_report.trace[-1].status == "FAILED"
+    assert "GPOL扫描点不足" in gpol_report.error
+
+
+def test_tab_two_lays_out_three_control_rows_without_overlap() -> None:
+    """Tab2 紧凑排布：引导条 + 主按钮行 + 时序行 + 区间行 + KPI 行 + 三条曲线 + 数据表。"""
+    report = inspect_ws_project(EXAMPLE)
+    page = report["pages"][1]
+    widgets = {widget["id"]: widget for widget in page["widgets"]}
+    rects = [(w["id"], w["x"], w["y"], w["w"], w["h"]) for w in page["widgets"]]
+
+    # 7 个行带、8 px 行距、右边界 1024、底部 680
+    bands = sorted({(w["y"], w["h"]) for w in page["widgets"]})
+    assert [band[0] for band in bands] == [12, 48, 96, 156, 200, 272, 500]
+    for (y, height), (next_y, _next_h) in zip(bands, bands[1:]):
+        assert next_y - (y + height) == 8
+    assert max(y + height for _i, _x, y, _w, height in rects) == 680
+    assert max(x + width for _i, x, _y, width, _h in rects) == 1024
+
+    for index, (first_id, ax, ay, aw, ah) in enumerate(rects):
+        for second_id, bx, by, bw, bh in rects[index + 1 :]:
+            overlap = min(ax + aw, bx + bw) > max(ax, bx) and min(ay + ah, by + bh) > max(ay, by)
+            assert not overlap, (first_id, second_id, "控件重叠")
+
+    # 时序行与区间行各 6 列、等宽铺满
+    for band_y, widget_ids in (
+        (96, ["w_v2_in_frame_hz", "w_v2_in_gpol_tint", "w_v2_kpi_blank_us",
+              "w_v2_btn_apply_timing", "w_v2_combo_itr_mode", "w_v2_btn_switch_itr"]),
+        (156, ["w_v2_in_gpol_start", "w_v2_in_gpol_stop", "w_v2_in_gpol_step",
+               "w_v2_in_cmax_start", "w_v2_in_cmax_stop", "w_v2_in_cmax_step"]),
+    ):
+        row = sorted((widgets[widget_id] for widget_id in widget_ids), key=lambda w: w["x"])
+        assert [w["id"] for w in row] == widget_ids
+        assert {w["y"] for w in row} == {band_y}
+        cursor = 16
+        for widget in row:
+            assert widget["x"] == cursor
+            cursor += widget["w"] + 12
+        assert cursor - 12 == 1024
+
+    # 三条曲线同排且都不被压扁
+    curves = sorted(
+        (w for w in page["widgets"] if w["kind"] == "plot1d"), key=lambda w: w["x"]
+    )
+    assert [w["id"] for w in curves] == ["w_v2_plot_gpol3", "w_v2_plot_cmax", "w_v2_plot_ptc"]
+    assert {w["y"] for w in curves} == {272}
+    assert all(w["h"] >= 200 for w in curves), "三条曲线不得被压扁"
+    assert widgets["w_v2_table_scan"]["y"] >= 480
+
+
 # ======================================================================= offscreen previews
 PREVIEW_CASES = {
     0: {
@@ -1607,7 +1897,7 @@ PREVIEW_CASES = {
         },
         "sample_frames": {},
         "plot2d": [],
-        "plot1d": ["w_v2_plot_cmax", "w_v2_plot_gpol3", "w_v2_plot_ptc"],
+        "plot1d": ["w_v2_plot_gpol3", "w_v2_plot_cmax", "w_v2_plot_ptc"],
     },
     2: {
         "sample_vars": {

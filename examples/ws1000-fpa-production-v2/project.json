@@ -2,7 +2,7 @@
   "project_id": "proj_ws1000_fpa_production_v2",
   "name": "WS-1000 FPA 产测 2.0（扫描选点 / 条件门 / 离线报告）",
   "schema_version": 1,
-  "description": "WS-1000 FPA 产测 2.0 样板工程（4 页签，统一 1008 px 内容栅格：x=16..1024，12 px 栏距，8 px 行距）：每个页签顶部有一条步骤引导横条，标出当前步骤与下一步操作；① 双路电源与初始化——解锁联动 → 手动开制冷机/探测器 → 探测器初始化 → FX3 实时画面 → 后台双路功耗+DMM 遥测；② 自动扫描与选点——按物理顺序先 ① GPOL 电压扫描（1.5→3.0 V，0.1 V 等间隔 16 点，避开 1.0 V 附近早期陡降）由 gpol3_select.py 选 Gpol3，再 ② 积分时间扫描（1000…17000 μs 共 9 点，2000 μs 等间隔；二阶差分硬性要求等步长，故用 13000/15000 取代 14000 并保留 17000 上界）由 cmax_knee.py 用二阶差分最小值选 Cmax 并投影半阱/推荐帧频；扫描点由 append_scan_point.py 逐点累加，每点派生 rms2_dn2（RMS²）与 pixel_inverted，供 PTC（RMS² vs Mean）曲线直接消费；三条曲线以 props.x_field/y_field/x_label/y_label 声明坐标语义；③ 室温条件门与图像——flow.manual_gate 设置 only_when=rms_over_count > 0、allow_auto_pass=false、result=self；④ TIFF 与 HTML 报告——默认写 <output_dir>/run_YYYYMMDD_HHMMSS/（同秒冲突加 _01，永不覆盖历史实验；TIFF 与 HTML 共用同一时间戳目录），均值图默认 float32 全精度、RMS 恒 float32；HTML 为单文件离线报告（内嵌 SVG 曲线 + base64 PNG 均值/RMS 图 + PTC 卡片，零外链零脚本）。全部脚本零 Qt、零新增依赖，工程内不含任何本机路径、串口号或仪器地址；工位连接请在运行器的「切换工位」中加载本机 station.local.json。仿真模式的采集不建模探测器对积分时间/GPOL 的响应，因此仿真扫描曲线为恒定值：Cmax 仍可选出转折点，GPOL3 会如实返回「缺少明显的主下降段」并因 fail_on_invalid=true 让流程以 FAILED 结束；实机验收必须按 docs/current-phase.md 的人工门禁流程执行。",
+  "description": "WS-1000 FPA 产测 2.0 样板工程（4 页签，统一 1008 px 内容栅格：x=16..1024，12 px 栏距，8 px 行距）：每个页签顶部有一条步骤引导横条，标出当前步骤与下一步操作；① 双路电源与初始化——解锁联动 → 手动开制冷机/探测器 → 探测器初始化 → FX3 实时画面 → 后台双路功耗+DMM 遥测；② 自动扫描与选点——扫描区间可配：GPOL 起/止/步长（默认 1.5→3.0 V，0.1 V 等间隔 16 点，Decimal 精确等步长，避开 1.0 V 附近早期陡降）与积分时间起/止/步长（默认 1000→17000 μs 共 9 点，2000 μs 等间隔）；「下发帧频与积分/空白」按固定帧频自动配对 blank_us（帧周期 − 积分）后走既有 0x50/0x51 编码，「切换 IWR/ITR」把下拉值规范化为 0/1 写入 0x52 的 ITR 位（走供电联锁）；按物理顺序先 ① GPOL 电压扫描（1.5→3.0 V，0.1 V 等间隔 16 点，避开 1.0 V 附近早期陡降）由 gpol3_select.py 选 Gpol3，再 ② 积分时间扫描（1000…17000 μs 共 9 点，2000 μs 等间隔；二阶差分硬性要求等步长，故用 13000/15000 取代 14000 并保留 17000 上界）由 cmax_knee.py 用二阶差分最小值选 Cmax 并投影半阱/推荐帧频；扫描点由 append_scan_point.py 逐点累加，每点派生 rms2_dn2（RMS²）与 pixel_inverted，供 PTC（RMS² vs Mean）曲线直接消费；三条曲线以 props.x_field/y_field/x_label/y_label 声明坐标语义；③ 室温条件门与图像——flow.manual_gate 设置 only_when=rms_over_count > 0、allow_auto_pass=false、result=self；④ TIFF 与 HTML 报告——默认写 <output_dir>/run_YYYYMMDD_HHMMSS/（同秒冲突加 _01，永不覆盖历史实验；TIFF 与 HTML 共用同一时间戳目录），均值图默认 float32 全精度、RMS 恒 float32；HTML 为单文件离线报告（内嵌 SVG 曲线 + base64 PNG 均值/RMS 图 + PTC 卡片，零外链零脚本）。全部脚本零 Qt、零新增依赖，工程内不含任何本机路径、串口号或仪器地址；工位连接请在运行器的「切换工位」中加载本机 station.local.json。仿真模式的采集不建模探测器对积分时间/GPOL 的响应，因此仿真扫描曲线为恒定值：Cmax 仍可选出转折点，GPOL3 会如实返回「缺少明显的主下降段」并因 fail_on_invalid=true 让流程以 FAILED 结束；实机验收必须按 docs/current-phase.md 的人工门禁流程执行。",
   "pages": [
     {
       "id": "page_v2_power",
@@ -306,7 +306,7 @@
         {
           "id": "w_v2_guide_scan",
           "kind": "label",
-          "title": "【第 2/4 步】自动扫描与选点 ▶ 先 ① GPOL 扫描选 Gpol3，再 ② 积分扫描选 Cmax 并生成 PTC 曲线",
+          "title": "【第 2/4 步】自动扫描与选点 ▶ 先 ① GPOL 扫描选 Gpol3，再 ② 积分扫描选 Cmax 并生成 PTC 曲线 ｜ 可配扫描区间 · 固定帧频下自动配对空白 · IWR/ITR 切换",
           "x": 16,
           "y": 12,
           "w": 1008,
@@ -318,21 +318,6 @@
             "current": true
           },
           "bind": {}
-        },
-        {
-          "id": "w_v2_btn_scan_cmax",
-          "kind": "button",
-          "title": "② 积分时间扫描 → 选 Cmax + PTC",
-          "x": 356,
-          "y": 48,
-          "w": 328,
-          "h": 40,
-          "props": {
-            "variant": "primary"
-          },
-          "bind": {
-            "flow_id": "flow_scan_cmax"
-          }
         },
         {
           "id": "w_v2_btn_scan_gpol3",
@@ -347,6 +332,21 @@
           },
           "bind": {
             "flow_id": "flow_scan_gpol3"
+          }
+        },
+        {
+          "id": "w_v2_btn_scan_cmax",
+          "kind": "button",
+          "title": "② 积分时间扫描 → 选 Cmax + PTC",
+          "x": 356,
+          "y": 48,
+          "w": 328,
+          "h": 40,
+          "props": {
+            "variant": "primary"
+          },
+          "bind": {
+            "flow_id": "flow_scan_cmax"
           }
         },
         {
@@ -369,8 +369,8 @@
           "title": "帧频(Hz)",
           "x": 16,
           "y": 96,
-          "w": 243,
-          "h": 36,
+          "w": 158,
+          "h": 52,
           "props": {
             "value": 50,
             "min_val": 1,
@@ -382,31 +382,13 @@
           }
         },
         {
-          "id": "w_v2_in_scan_frames",
-          "kind": "number_input",
-          "title": "每点帧数",
-          "x": 271,
-          "y": 96,
-          "w": 243,
-          "h": 36,
-          "props": {
-            "value": 40,
-            "min_val": 2,
-            "max_val": 500,
-            "step": 2
-          },
-          "bind": {
-            "param_id": "prm_scan_frames"
-          }
-        },
-        {
           "id": "w_v2_in_gpol_tint",
           "kind": "number_input",
-          "title": "GPOL 积分(us)",
-          "x": 526,
+          "title": "积分时间(us)",
+          "x": 186,
           "y": 96,
-          "w": 243,
-          "h": 36,
+          "w": 158,
+          "h": 52,
           "props": {
             "value": 5000,
             "min_val": 100,
@@ -418,16 +400,156 @@
           }
         },
         {
-          "id": "w_v2_in_cmax_gpol_v",
-          "kind": "text_input",
-          "title": "Cmax GPOL(V)",
-          "x": 781,
+          "id": "w_v2_kpi_blank_us",
+          "kind": "kpi",
+          "title": "自动空白(us)",
+          "x": 356,
           "y": 96,
-          "w": 243,
+          "w": 158,
+          "h": 52,
+          "props": {
+            "unit": "us"
+          },
+          "bind": {
+            "source": "blank_us"
+          }
+        },
+        {
+          "id": "w_v2_btn_apply_timing",
+          "kind": "button",
+          "title": "下发帧频与积分/空白",
+          "x": 526,
+          "y": 96,
+          "w": 158,
+          "h": 52,
+          "props": {
+            "variant": "primary"
+          },
+          "bind": {
+            "flow_id": "flow_apply_timing"
+          }
+        },
+        {
+          "id": "w_v2_combo_itr_mode",
+          "kind": "combo",
+          "title": "IWR / ITR",
+          "x": 696,
+          "y": 96,
+          "w": 158,
+          "h": 52,
+          "props": {
+            "items": "0 (IWR/默认),1 (ITR)"
+          },
+          "bind": {
+            "param_id": "prm_itr_mode"
+          }
+        },
+        {
+          "id": "w_v2_btn_switch_itr",
+          "kind": "button",
+          "title": "切换 IWR/ITR",
+          "x": 866,
+          "y": 96,
+          "w": 158,
+          "h": 52,
+          "props": {
+            "variant": "default"
+          },
+          "bind": {
+            "flow_id": "flow_switch_itr_iwr"
+          }
+        },
+        {
+          "id": "w_v2_in_gpol_start",
+          "kind": "text_input",
+          "title": "GPOL 起(V)",
+          "x": 16,
+          "y": 156,
+          "w": 158,
           "h": 36,
           "props": {},
           "bind": {
-            "param_id": "prm_cmax_gpol_v"
+            "param_id": "prm_gpol_start_v"
+          }
+        },
+        {
+          "id": "w_v2_in_gpol_stop",
+          "kind": "text_input",
+          "title": "GPOL 止(V)",
+          "x": 186,
+          "y": 156,
+          "w": 158,
+          "h": 36,
+          "props": {},
+          "bind": {
+            "param_id": "prm_gpol_stop_v"
+          }
+        },
+        {
+          "id": "w_v2_in_gpol_step",
+          "kind": "text_input",
+          "title": "GPOL 步长(V)",
+          "x": 356,
+          "y": 156,
+          "w": 158,
+          "h": 36,
+          "props": {},
+          "bind": {
+            "param_id": "prm_gpol_step_v"
+          }
+        },
+        {
+          "id": "w_v2_in_cmax_start",
+          "kind": "number_input",
+          "title": "积分 起(us)",
+          "x": 526,
+          "y": 156,
+          "w": 158,
+          "h": 36,
+          "props": {
+            "value": 1000,
+            "min_val": 1,
+            "max_val": 20000,
+            "step": 100
+          },
+          "bind": {
+            "param_id": "prm_cmax_start_us"
+          }
+        },
+        {
+          "id": "w_v2_in_cmax_stop",
+          "kind": "number_input",
+          "title": "积分 止(us)",
+          "x": 696,
+          "y": 156,
+          "w": 158,
+          "h": 36,
+          "props": {
+            "value": 17000,
+            "min_val": 1,
+            "max_val": 20000,
+            "step": 100
+          },
+          "bind": {
+            "param_id": "prm_cmax_stop_us"
+          }
+        },
+        {
+          "id": "w_v2_in_cmax_step",
+          "kind": "number_input",
+          "title": "积分 步长(us)",
+          "x": 866,
+          "y": 156,
+          "w": 158,
+          "h": 36,
+          "props": {
+            "value": 2000,
+            "min_val": 1,
+            "max_val": 20000,
+            "step": 100
+          },
+          "bind": {
+            "param_id": "prm_cmax_step_us"
           }
         },
         {
@@ -435,9 +557,9 @@
           "kind": "kpi",
           "title": "Cmax 积分时间",
           "x": 16,
-          "y": 140,
-          "w": 243,
-          "h": 72,
+          "y": 200,
+          "w": 158,
+          "h": 64,
           "props": {
             "unit": "us"
           },
@@ -449,10 +571,10 @@
           "id": "w_v2_kpi_half_well",
           "kind": "kpi",
           "title": "半阱积分时间",
-          "x": 271,
-          "y": 140,
-          "w": 243,
-          "h": 72,
+          "x": 186,
+          "y": 200,
+          "w": 158,
+          "h": 64,
           "props": {
             "unit": "us"
           },
@@ -464,10 +586,10 @@
           "id": "w_v2_kpi_gpol3",
           "kind": "kpi",
           "title": "GPOL3 电压",
-          "x": 526,
-          "y": 140,
-          "w": 243,
-          "h": 72,
+          "x": 356,
+          "y": 200,
+          "w": 158,
+          "h": 64,
           "props": {
             "unit": "V"
           },
@@ -479,10 +601,10 @@
           "id": "w_v2_kpi_recommended_hz",
           "kind": "kpi",
           "title": "推荐帧频",
-          "x": 781,
-          "y": 140,
-          "w": 243,
-          "h": 72,
+          "x": 526,
+          "y": 200,
+          "w": 158,
+          "h": 64,
           "props": {
             "unit": "Hz"
           },
@@ -491,22 +613,34 @@
           }
         },
         {
-          "id": "w_v2_plot_cmax",
-          "kind": "plot1d",
-          "title": "Cmax 积分时间扫描曲线",
-          "x": 356,
-          "y": 220,
-          "w": 328,
-          "h": 220,
+          "id": "w_v2_in_scan_frames",
+          "kind": "number_input",
+          "title": "每点帧数",
+          "x": 696,
+          "y": 200,
+          "w": 158,
+          "h": 64,
           "props": {
-            "unit": "DN",
-            "x_field": "integration_us",
-            "y_field": "mean_dn",
-            "x_label": "积分时间 (μs)",
-            "y_label": "均值 (DN)"
+            "value": 40,
+            "min_val": 2,
+            "max_val": 500,
+            "step": 2
           },
           "bind": {
-            "source": "scan_points"
+            "param_id": "prm_scan_frames"
+          }
+        },
+        {
+          "id": "w_v2_in_cmax_gpol_v",
+          "kind": "text_input",
+          "title": "Cmax GPOL(V)",
+          "x": 866,
+          "y": 200,
+          "w": 158,
+          "h": 64,
+          "props": {},
+          "bind": {
+            "param_id": "prm_cmax_gpol_v"
           }
         },
         {
@@ -514,7 +648,7 @@
           "kind": "plot1d",
           "title": "GPOL 电压扫描曲线",
           "x": 16,
-          "y": 220,
+          "y": 272,
           "w": 328,
           "h": 220,
           "props": {
@@ -529,14 +663,20 @@
           }
         },
         {
-          "id": "w_v2_table_scan",
-          "kind": "table",
-          "title": "扫描点汇总（积分时间 / GPOL / 均值 / RMS）",
-          "x": 16,
-          "y": 448,
-          "w": 1008,
-          "h": 232,
-          "props": {},
+          "id": "w_v2_plot_cmax",
+          "kind": "plot1d",
+          "title": "Cmax 积分时间扫描曲线",
+          "x": 356,
+          "y": 272,
+          "w": 328,
+          "h": 220,
+          "props": {
+            "unit": "DN",
+            "x_field": "integration_us",
+            "y_field": "mean_dn",
+            "x_label": "积分时间 (μs)",
+            "y_label": "均值 (DN)"
+          },
           "bind": {
             "source": "scan_points"
           }
@@ -546,7 +686,7 @@
           "kind": "plot1d",
           "title": "PTC 曲线 (RMS² vs Mean)",
           "x": 696,
-          "y": 220,
+          "y": 272,
           "w": 328,
           "h": 220,
           "props": {
@@ -556,6 +696,19 @@
             "x_label": "均值 (DN)",
             "y_label": "RMS² (DN²)"
           },
+          "bind": {
+            "source": "scan_points"
+          }
+        },
+        {
+          "id": "w_v2_table_scan",
+          "kind": "table",
+          "title": "扫描点汇总（积分时间 / GPOL / 均值 / RMS）",
+          "x": 16,
+          "y": 500,
+          "w": 1008,
+          "h": 180,
+          "props": {},
           "bind": {
             "source": "scan_points"
           }
@@ -1165,6 +1318,73 @@
       ]
     },
     {
+      "id": "flow_apply_timing",
+      "name": "下发帧频与积分/空白（自动配对 0x50 + 0x51）",
+      "group": "FPA 产测 2.0 扫描",
+      "nodes": [
+        {
+          "id": "n_v2_timing_preview",
+          "module_id": "script.python",
+          "name": "计算帧周期与自动空白",
+          "params": {
+            "script_id": "scr_build_sweep_list",
+            "kind": "timing_preview",
+            "frame_hz": "${cmax_frame_hz}",
+            "integration_us": "${gpol_tint_us}",
+            "_output_to_vars": {
+              "frame_period_us": "frame_period_us",
+              "blank_us": "blank_us",
+              "integration_us": "timing_integration_us",
+              "frame_hz": "timing_frame_hz"
+            }
+          }
+        },
+        {
+          "id": "n_v2_timing_apply",
+          "module_id": "detector.set_integration_time",
+          "name": "下发帧频 + 积分（空白 = 帧周期 − 积分）",
+          "params": {
+            "integration_us": "${gpol_tint_us}",
+            "frame_hz": "${cmax_frame_hz}"
+          }
+        }
+      ]
+    },
+    {
+      "id": "flow_switch_itr_iwr",
+      "name": "切换 IWR / ITR 模式（0x52 ITR 位）",
+      "group": "FPA 产测 2.0 扫描",
+      "nodes": [
+        {
+          "id": "n_v2_itr_normalize",
+          "module_id": "script.python",
+          "name": "规范化 IWR/ITR 下拉值",
+          "params": {
+            "script_id": "scr_build_sweep_list",
+            "kind": "itr_value",
+            "mode": "${itr_mode}",
+            "_output_to_vars": {
+              "itr_bit": "itr_bit"
+            }
+          }
+        },
+        {
+          "id": "n_v2_itr_write",
+          "module_id": "detector.set_config_field",
+          "name": "写入 0x52 ITR 位（供电联锁保护）",
+          "params": {
+            "field_id": "ITR",
+            "value": "${itr_bit}",
+            "_output_to_vars": {
+              "ack_ok": "itr_ack_ok",
+              "field_id": "itr_field_id",
+              "value": "itr_field_value"
+            }
+          }
+        }
+      ]
+    },
+    {
       "id": "flow_fx3_stop",
       "name": "停止 FX3 采集",
       "group": "电源与初始化",
@@ -1200,22 +1420,31 @@
           }
         },
         {
+          "id": "n_v2_cmax_sweep",
+          "module_id": "script.python",
+          "name": "按区间生成积分时间扫描点（校验帧周期）",
+          "params": {
+            "script_id": "scr_build_sweep_list",
+            "kind": "integration",
+            "start": "${cmax_start_us}",
+            "stop": "${cmax_stop_us}",
+            "step": "${cmax_step_us}",
+            "frame_hz": "${cmax_frame_hz}",
+            "_output_to_vars": {
+              "cmax_sweep_items": "cmax_sweep_items",
+              "cmax_sweep_count": "cmax_sweep_count",
+              "frame_period_us": "frame_period_us",
+              "blank_us_at_stop": "blank_us_at_stop"
+            }
+          }
+        },
+        {
           "id": "n_v2_cmax_loop",
           "module_id": "flow.loop",
-          "name": "积分时间扫描（9 点，2000 μs 等间隔，列表累加）",
+          "name": "积分时间扫描（可配区间，列表累加）",
           "params": {
             "mode": "items",
-            "items": [
-              1000,
-              3000,
-              5000,
-              7000,
-              9000,
-              11000,
-              13000,
-              15000,
-              17000
-            ],
+            "items": "${cmax_sweep_items}",
             "var_name": "cmax_tint"
           },
           "children": [
@@ -1328,6 +1557,22 @@
           }
         },
         {
+          "id": "n_v2_gpol_sweep",
+          "module_id": "script.python",
+          "name": "按区间生成 GPOL 扫描点（Decimal 等步长）",
+          "params": {
+            "script_id": "scr_build_sweep_list",
+            "kind": "gpol",
+            "start": "${gpol_start_v}",
+            "stop": "${gpol_stop_v}",
+            "step": "${gpol_step_v}",
+            "_output_to_vars": {
+              "gpol_sweep_items": "gpol_sweep_items",
+              "gpol_sweep_count": "gpol_sweep_count"
+            }
+          }
+        },
+        {
           "id": "n_v2_gpol_set_tint",
           "module_id": "detector.set_integration_time",
           "name": "固定 GPOL 扫描积分时间",
@@ -1339,27 +1584,10 @@
         {
           "id": "n_v2_gpol_loop",
           "module_id": "flow.loop",
-          "name": "GPOL 电压扫描（16 点，1.5→3.0 V，列表累加）",
+          "name": "GPOL 电压扫描（可配区间，列表累加）",
           "params": {
             "mode": "items",
-            "items": [
-              1.5,
-              1.6,
-              1.7,
-              1.8,
-              1.9,
-              2.0,
-              2.1,
-              2.2,
-              2.3,
-              2.4,
-              2.5,
-              2.6,
-              2.7,
-              2.8,
-              2.9,
-              3.0
-            ],
+            "items": "${gpol_sweep_items}",
             "var_name": "gpol_v"
           },
           "children": [
@@ -1604,6 +1832,12 @@
       "name": "离线 HTML 报告",
       "path": "scripts/export_html_report.py",
       "entry": "run"
+    },
+    {
+      "id": "scr_build_sweep_list",
+      "name": "扫描区间/时序配对构建",
+      "path": "scripts/build_sweep_list.py",
+      "entry": "run"
     }
   ],
   "resources": [
@@ -1738,6 +1972,62 @@
       "default": 500,
       "unit": "ms",
       "description": "后台双路功耗与 DMM 轮询间隔"
+    },
+    {
+      "id": "prm_gpol_start_v",
+      "name": "gpol_start_v",
+      "type": "float",
+      "default": 1.5,
+      "unit": "V",
+      "description": "GPOL 扫描起始电压（0.0–3.3 V）"
+    },
+    {
+      "id": "prm_gpol_stop_v",
+      "name": "gpol_stop_v",
+      "type": "float",
+      "default": 3.0,
+      "unit": "V",
+      "description": "GPOL 扫描终止电压（0.0–3.3 V）"
+    },
+    {
+      "id": "prm_gpol_step_v",
+      "name": "gpol_step_v",
+      "type": "float",
+      "default": 0.1,
+      "unit": "V",
+      "description": "GPOL 扫描步长（Decimal 精确等步长）"
+    },
+    {
+      "id": "prm_cmax_start_us",
+      "name": "cmax_start_us",
+      "type": "int",
+      "default": 1000,
+      "unit": "us",
+      "description": "积分时间扫描起始值"
+    },
+    {
+      "id": "prm_cmax_stop_us",
+      "name": "cmax_stop_us",
+      "type": "int",
+      "default": 17000,
+      "unit": "us",
+      "description": "积分时间扫描终止值（不得超过 1_000_000 // 帧频）"
+    },
+    {
+      "id": "prm_cmax_step_us",
+      "name": "cmax_step_us",
+      "type": "int",
+      "default": 2000,
+      "unit": "us",
+      "description": "积分时间扫描步长"
+    },
+    {
+      "id": "prm_itr_mode",
+      "name": "itr_mode",
+      "type": "str",
+      "default": "0 (IWR/默认)",
+      "unit": "",
+      "description": "IWR/ITR 模式：0 (IWR/默认) 或 1 (ITR)，写入 0x52 ITR 位"
     }
   ],
   "dut_profile": {
