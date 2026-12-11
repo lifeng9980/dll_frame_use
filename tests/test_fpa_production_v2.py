@@ -1088,7 +1088,8 @@ def test_three_tab_titles_and_the_1008px_grid() -> None:
     for page in report["pages"]:
         rects = [(w["id"], w["x"], w["y"], w["w"], w["h"]) for w in page["widgets"]]
         assert min(x for _, x, _, _, _ in rects) == GRID_LEFT, page["id"]
-        assert max(x + w for _, x, _, w, _ in rects) == GRID_RIGHT, page["id"]
+        expected_right = 1536 if page["id"] == "page_v2_scan" else GRID_RIGHT
+        assert max(x + w for _, x, _, w, _ in rects) == expected_right, page["id"]
         assert max(y + h for _, _, y, _, h in rects) == GRID_BOTTOM, page["id"]
 
         for index, (first_id, ax, ay, aw, ah) in enumerate(rects):
@@ -1097,7 +1098,13 @@ def test_three_tab_titles_and_the_1008px_grid() -> None:
                 overlap = min(ax + aw, bx + bw) > max(ax, bx) and min(ay + ah, by + bh) > max(ay, by)
                 assert not overlap, (page["id"], first_id, second_id, "控件重叠")
 
-        bands = sorted({(w["y"], w["h"]) for w in page["widgets"]})
+        # The scan page has an independent live-preview column, so vertical row-gap
+        # checks apply to the original 1008 px work area only.
+        layout_widgets = [
+            widget for widget in page["widgets"]
+            if page["id"] != "page_v2_scan" or widget["x"] < GRID_RIGHT
+        ]
+        bands = sorted({(w["y"], w["h"]) for w in layout_widgets})
         for (y, height), (next_y, _next_height) in zip(bands, bands[1:]):
             assert next_y - (y + height) == GRID_ROW_GAP, (page["id"], y, next_y)
 
@@ -1107,6 +1114,11 @@ def test_tab_one_is_the_automated_scan_and_selection_page() -> None:
     page = report["pages"][1]
     assert page["id"] == "page_v2_scan"
     widgets = {widget["id"]: widget for widget in page["widgets"]}
+
+    live_preview = widgets["w_v2_plot_live_fx3_scan"]
+    assert live_preview["kind"] == "plot2d"
+    assert live_preview["bind"]["source"] == "live"
+    assert live_preview["x"] >= GRID_RIGHT
 
     assert widgets["w_v2_btn_scan_cmax"]["bind"]["flow_id"] == "flow_scan_cmax"
     assert widgets["w_v2_btn_scan_gpol3"]["bind"]["flow_id"] == "flow_scan_gpol3"
@@ -1120,6 +1132,11 @@ def test_tab_one_is_the_automated_scan_and_selection_page() -> None:
         "recommended_hz",
         # 固定帧频下自动配对的空白时间（时限与模式控制行）
         "blank_us",
+        "gpol_applied_v",
+        "applied_integration_us",
+        "live_mean_dn",
+        "live_p05_dn",
+        "live_p95_dn",
     }
     # 时序/模式与区间配置控件的绑定必须齐全
     assert widgets["w_v2_btn_apply_timing"]["bind"]["flow_id"] == "flow_apply_timing"
@@ -1836,12 +1853,17 @@ def test_tab_two_lays_out_three_control_rows_without_overlap() -> None:
     rects = [(w["id"], w["x"], w["y"], w["w"], w["h"]) for w in page["widgets"]]
 
     # 7 个行带、8 px 行距、右边界 1024、底部 680
-    bands = sorted({(w["y"], w["h"]) for w in page["widgets"]})
-    assert [band[0] for band in bands] == [12, 48, 96, 156, 200, 272, 500]
-    for (y, height), (next_y, _next_h) in zip(bands, bands[1:]):
-        assert next_y - (y + height) == 8
+    left_widgets = [widget for widget in page["widgets"] if widget["x"] < GRID_RIGHT]
+    right_widgets = [widget for widget in page["widgets"] if widget["x"] >= GRID_RIGHT]
+    left_bands = sorted({(w["y"], w["h"]) for w in left_widgets})
+    right_bands = sorted({(w["y"], w["h"]) for w in right_widgets})
+    assert [band[0] for band in left_bands] == [12, 48, 96, 156, 200, 272, 500]
+    assert [band[0] for band in right_bands] == [48, 96, 168, 464, 536]
+    for bands in (left_bands, right_bands):
+        for (y, height), (next_y, _next_h) in zip(bands, bands[1:]):
+            assert next_y - (y + height) == 8
     assert max(y + height for _i, _x, y, _w, height in rects) == 680
-    assert max(x + width for _i, x, _y, width, _h in rects) == 1024
+    assert max(x + width for _i, x, _y, width, _h in rects) == 1536
 
     for index, (first_id, ax, ay, aw, ah) in enumerate(rects):
         for second_id, bx, by, bw, bh in rects[index + 1 :]:
@@ -1955,8 +1977,8 @@ PREVIEW_CASES = {
                 ]
             ],
         },
-        "sample_frames": {},
-        "plot2d": [],
+        "sample_frames": {"live": _frame(77, mean=32000.0, sigma=200.0)},
+        "plot2d": ["w_v2_plot_live_fx3_scan"],
         "plot1d": ["w_v2_plot_gpol3", "w_v2_plot_cmax", "w_v2_plot_ptc"],
     },
     2: {

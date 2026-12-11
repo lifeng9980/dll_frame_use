@@ -70,6 +70,25 @@ def _snapshot(**overrides: object) -> dict[str, object]:
         "detector_profile": "config/tc002a.profile.jsonc",
         "cooler_power_port": "COM7",
         "detector_power_port": "DP100-SN1",
+        "power_devices": {
+            "pwr_cooler": {"kind": "udp6730", "connection": {"host": "192.0.2.7", "port": 502}},
+            "pwr_det": {
+                "kind": "dp100",
+                "connection": {
+                    "driver_path": "drivers/dp100_bridge.dll",
+                    "driver_id": "dp100",
+                    "driver_config": {
+                        "dll_path": "drivers/dp100_bridge.dll",
+                        "serial": "DP100-SN1",
+                        "timeout_ms": 3000,
+                    },
+                },
+            },
+        },
+        "power_roles": {
+            "cooler": {"device_id": "pwr_cooler", "channel": 1},
+            "detector": {"device_id": "pwr_det", "channel": 1},
+        },
         "manual_power_confirmed": False,
         "dmm_resource": "USB0::OLD::INSTR",
         "fx3_device": "0",
@@ -88,12 +107,16 @@ STATION_DOCUMENT: dict[str, object] = {
         "cam_1": {"kind": "camera", "location": "usb0"},
     },
     "power": {
-        "cooler": {"kind": "udp6730", "device_id": "pwr_cooler", "connection": {"port": "COM7"}},
+        "cooler": {"kind": "udp6730", "device_id": "pwr_cooler", "connection": {"host": "192.0.2.7", "port": "COM7"}},
         "detector": {
             "kind": "dp100",
             "device_id": "pwr_det",
             "channel": 1,
-            "connection": {"driver_config": {"serial": "DP100-SN1"}},
+            "connection": {
+                "driver_path": "drivers/dp100_bridge.dll",
+                "driver_id": "dp100",
+                "driver_config": {"dll_path": "drivers/dp100_bridge.dll", "serial": "DP100-SN1", "timeout_ms": 3000},
+            },
         },
     },
     "dmm": {"kind": "dmm6500", "visa_resource": "USB0::OLD::INSTR"},
@@ -236,6 +259,12 @@ def test_direct_hardware_session_snapshot_roundtrips_the_dialog_fields(tmp_path:
     assert snapshot["detector_profile"] == ""
     assert snapshot["cooler_power_port"] == "COM7"
     assert snapshot["detector_power_port"] == "DP100-SN1"  # from driver_config.serial
+    assert snapshot["power_roles"] == {
+        "cooler": {"device_id": "pwr_cooler", "channel": 1},
+        "detector": {"device_id": "pwr_det", "channel": 1},
+    }
+    assert snapshot["power_devices"]["pwr_cooler"]["kind"] == "udp6730"
+    assert snapshot["power_devices"]["pwr_det"]["kind"] == "dp100"
     assert snapshot["manual_power_confirmed"] is False
     assert snapshot["dmm_resource"] == "USB0::OLD::INSTR"
     assert snapshot["fx3_device"] == "0"
@@ -272,6 +301,9 @@ def test_dialog_loads_offscreen_prefills_and_refreshes_resources(tmp_path: Path)
 
         # Current station values are pre-filled even when they are not enumerated.
         assert dialog.detector_port_combo.currentText() == "COM3"
+        assert dialog.power_devices_table.rowCount() == 2
+        assert dialog.detector_power_device_combo.currentText() == "pwr_det"
+        assert dialog.cooler_power_device_combo.currentText() == "pwr_cooler"
         assert dialog.dmm_resource_combo.currentText() == "USB0::OLD::INSTR"
         assert dialog.detector_profile_edit.text() == "config/tc002a.profile.jsonc"
         assert dialog.blackbody_host_edit.text() == "10.0.0.5"
@@ -299,6 +331,145 @@ def test_dialog_loads_offscreen_prefills_and_refreshes_resources(tmp_path: Path)
         assert "C:\\" not in dialog.detector_profile_edit.placeholderText()
     finally:
         dialog.close()
+
+
+def test_power_devices_support_mixed_models_and_role_mapping(tmp_path: Path) -> None:
+    from PySide6.QtWidgets import QComboBox, QTableWidgetItem
+
+    dialog = _dialog(
+        tmp_path,
+        snapshot={"power_devices": {}, "power_roles": {}},
+        station_document={"detector": {}, "devices": {}, "power": {}},
+    )
+    try:
+        for row, (device_id, kind, connection) in enumerate(
+            [
+                ("bench_it", "it6332a", {"visa": "USB0::IT6332A::INSTR"}),
+                ("cooler_udp", "udp6730", {"host": "192.0.2.5", "port": 502}),
+                (
+                    "detector_dp",
+                    "dp100",
+                    {
+                        "driver_path": "drivers/dp100_bridge.dll",
+                        "driver_id": "dp100",
+                        "driver_config": {
+                            "dll_path": "drivers/dp100_bridge.dll",
+                            "serial": "DP100-01",
+                            "timeout_ms": 3000,
+                        },
+                    },
+                ),
+            ]
+        ):
+            dialog._add_power_device()
+            dialog.power_devices_table.item(row, 0).setText(device_id)
+            model = dialog.power_devices_table.cellWidget(row, 1)
+            assert isinstance(model, QComboBox)
+            model.setCurrentText(kind)
+            dialog.power_devices_table.setCurrentCell(row, 0)
+            dialog.power_connection_edit.setPlainText(json.dumps(connection))
+        dialog._refresh_power_role_options()
+        dialog.detector_power_device_combo.setCurrentText("bench_it")
+        dialog.detector_power_channel.setValue(2)
+        dialog.cooler_power_device_combo.setCurrentText("cooler_udp")
+
+        overrides = dialog.overrides()
+        merged = merge_station_overrides({"detector": {}, "devices": {}, "power": {}}, overrides)
+
+        assert merged["power"]["detector"] == {"device_id": "bench_it", "channel": 2}
+        assert merged["power"]["cooler"] == {"device_id": "cooler_udp", "channel": 1}
+        assert merged["detector"]["power"] == merged["power"]["detector"]
+        assert merged["devices"]["detector_dp"]["kind"] == "dp100"
+        assert merged["devices"]["detector_dp"]["connection"]["driver_config"]["serial"] == "DP100-01"
+        assert not any(key in merged["power"]["detector"] for key in ("voltage_v", "current_limit_a"))
+    finally:
+        dialog.close()
+
+
+def test_power_configuration_rejects_invalid_role_references_and_channels() -> None:
+    devices = {"udp": {"kind": "udp6730", "connection": {"host": "192.0.2.5", "port": 502}}}
+    with pytest.raises(ValueError, match="不存在"):
+        merge_station_overrides(
+            {}, {"power_devices": devices, "power_roles": {"detector": {"device_id": "missing", "channel": 1}}}
+        )
+    with pytest.raises(ValueError, match="通道"):
+        merge_station_overrides(
+            {}, {"power_devices": devices, "power_roles": {"detector": {"device_id": "udp", "channel": 2}}}
+        )
+
+
+def test_generic_power_supply_kind_uses_declared_driver() -> None:
+    session = DirectHardwareSession(None)
+    session.station = {
+        "devices": {"supply": {"kind": "power_supply", "driver": "it6332a", "connection": {"visa": "USB0::TEST"}}},
+        "power": {"detector": {"device_id": "supply", "channel": 3}},
+    }
+
+    config = session._power_device_cfg({"role": "detector"}, 3)
+
+    assert config["kind"] == "it6332a"
+    assert config["connection"] == {"visa": "USB0::TEST"}
+
+
+def test_dialog_rejects_invalid_connection_json_before_applying(tmp_path: Path) -> None:
+    dialog = _dialog(
+        tmp_path,
+        snapshot={"power_devices": {}, "power_roles": {}},
+        station_document={"detector": {}, "devices": {}, "power": {}},
+    )
+    try:
+        dialog._add_power_device()
+        dialog.power_connection_edit.setPlainText("{broken")
+        dialog.apply_only_btn.click()
+
+        assert dialog.apply_only is False
+        assert "connection JSON 无效" in dialog.status_label.text()
+    finally:
+        dialog.close()
+
+
+def test_power_mapping_change_releases_cached_driver_without_output_actions() -> None:
+    class CachedPowerDriver:
+        def __init__(self) -> None:
+            self.close_calls = 0
+
+        def close(self) -> None:
+            self.close_calls += 1
+
+    session = DirectHardwareSession(None)
+    session.station = {
+        "devices": {"old": {"kind": "it6332a", "connection": {"visa": "USB0::OLD"}}},
+        "power": {"detector": {"device_id": "old", "channel": 1}},
+        "detector": {"power": {"device_id": "old", "channel": 1}},
+    }
+    driver = CachedPowerDriver()
+    session._power_driver = driver
+    session._power_driver_checked = True
+    session._power[1] = {"enabled": True, "voltage_v": 5.0, "current_a": 0.1}
+
+    session.apply_station_overrides(
+        {
+            "power_devices": {"new": {"kind": "udp6730", "connection": {"host": "192.0.2.8", "port": 502}}},
+            "power_roles": {"detector": {"device_id": "new", "channel": 1}, "cooler": None},
+        }
+    )
+
+    assert driver.close_calls == 1
+    assert session._power_driver is None
+    assert session.station["power"]["detector"] == {"device_id": "new", "channel": 1}
+    assert session.station["detector"]["power"] == {"device_id": "new", "channel": 1}
+    assert session._power == {}
+
+
+def test_station_mapping_cannot_change_inside_detector_operation_fence() -> None:
+    session = DirectHardwareSession(None)
+    session.station = {"devices": {}, "power": {}, "detector": {"location": "COM3"}}
+    session._detector_active_ops = 1
+
+    with pytest.raises(RuntimeError, match="联锁正在执行"):
+        session.apply_station_overrides({"detector_port": "COM4"})
+
+    assert session.detector_port() == "COM3"
 
 
 def test_apply_only_button_updates_memory_and_writes_nothing(tmp_path: Path) -> None:

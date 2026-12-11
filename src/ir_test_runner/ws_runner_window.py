@@ -2960,6 +2960,7 @@ class WsRunnerWindow(QWidget):
                 display_ready = self._session_display_frame(array)
             except Exception:
                 return
+        self._publish_live_frame_metrics(display_ready)
         rendered = False
         for record in self.bound_widgets:
             if not self._is_live_plot2d(record):
@@ -2987,6 +2988,28 @@ class WsRunnerWindow(QWidget):
                 self._set_plot2d_titles(state.plot2d_title)
             if state.status_text is not None:
                 self._set_status(state.status_text)
+
+    def _publish_live_frame_metrics(self, frame: Any) -> None:
+        """Publish bounded preview DN statistics for operator tuning feedback."""
+        if np is None:
+            return
+        try:
+            array = np.asarray(frame)
+            if array.ndim != 2 or array.size == 0:
+                return
+            stride = max(1, math.ceil(math.sqrt(array.size / 16384)))
+            sample = np.asarray(array[::stride, ::stride], dtype=np.float64).reshape(-1)
+            sample = sample[np.isfinite(sample)]
+            if sample.size == 0:
+                return
+            metrics = {
+                "live_mean_dn": float(np.mean(sample)),
+                "live_p05_dn": float(np.percentile(sample, 5)),
+                "live_p95_dn": float(np.percentile(sample, 95)),
+            }
+        except Exception:
+            return
+        self.session.runtime_vars.update(metrics)
 
     def _session_display_frame(self, frame: Any) -> Any:
         """Apply the session polarity to a raw frame exactly once (``65535 - x``).

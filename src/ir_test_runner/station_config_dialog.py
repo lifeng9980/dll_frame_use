@@ -37,7 +37,12 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QPlainTextEdit,
     QPushButton,
+    QScrollArea,
+    QSpinBox,
+    QTableWidget,
+    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -73,8 +78,6 @@ MANUAL_POWER_WARNING = "仅适用于无程控电源的纯手动直流供电场�
 #: Dialog field object names (also the override keys where they map 1:1).
 FIELD_DETECTOR_PORT = "detector_port"
 FIELD_DETECTOR_PROFILE = "detector_profile"
-FIELD_COOLER_POWER_PORT = "cooler_power_port"
-FIELD_DETECTOR_POWER_PORT = "detector_power_port"
 FIELD_MANUAL_POWER = "manual_power_confirmed"
 FIELD_DMM_RESOURCE = "dmm_resource"
 FIELD_FX3_DEVICE = "fx3_device"
@@ -219,7 +222,7 @@ class StationConfigDialog(QDialog):
         self.setObjectName(DIALOG_OBJECT_NAME)
         self.setWindowTitle(DIALOG_TITLE)
         self.setModal(True)
-        self.resize(620, 560)
+        self.resize(860, 820)
 
         self._snapshot: dict[str, Any] = dict(snapshot or {})
         self._station_document: dict[str, Any] | None = (
@@ -244,6 +247,8 @@ class StationConfigDialog(QDialog):
             "visa_resources": [],
             "fx3_devices": list(FX3_DEFAULT_DEVICES),
         }
+        self._power_device_extras: dict[str, dict[str, Any]] = {}
+        self._power_device_selected_row = -1
 
         self._build_ui()
         self.refresh_resources()
@@ -256,6 +261,16 @@ class StationConfigDialog(QDialog):
         combo.setEditable(True)
         combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         return combo
+
+    @staticmethod
+    def _channel_row(combo: QComboBox, channel: QSpinBox, parent: QWidget) -> QWidget:
+        holder = QWidget(parent)
+        row = QHBoxLayout(holder)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.addWidget(combo, 1)
+        row.addWidget(QLabel("通道", holder))
+        row.addWidget(channel)
+        return holder
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -273,6 +288,16 @@ class StationConfigDialog(QDialog):
         header.addWidget(hint, 1)
         header.addWidget(self.refresh_btn)
         root.addLayout(header)
+
+        scroll = QScrollArea(self)
+        scroll.setObjectName("stationConfigScrollArea")
+        scroll.setWidgetResizable(True)
+        content = QWidget(scroll)
+        body = QVBoxLayout(content)
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(8)
+        scroll.setWidget(content)
+        root.addWidget(scroll, 1)
 
         # 1) detector serial + profile
         detector_box = QGroupBox("探测器", self)
@@ -296,31 +321,78 @@ class StationConfigDialog(QDialog):
         profile_holder.setLayout(profile_row)
         profile_row.setContentsMargins(0, 0, 0, 0)
         detector_form.addRow("探测器配置 (.jsonc)", profile_holder)
-        root.addWidget(detector_box)
+        body.addWidget(detector_box)
 
-        # 2) dual power rails
-        power_box = QGroupBox("双路电源", self)
-        power_form = QFormLayout(power_box)
-        power_form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
-        self.cooler_power_port_combo = self._combo(FIELD_COOLER_POWER_PORT)
-        self.cooler_power_port_combo.setToolTip("制冷机电源（UDP6730 等）的串口 / 资源名")
-        power_form.addRow("制冷机电源（UDP6730/串口）", self.cooler_power_port_combo)
-        self.detector_power_port_combo = self._combo(FIELD_DETECTOR_POWER_PORT)
-        self.detector_power_port_combo.setToolTip("探测器电源（DP100 等）的 COM 口 / USB 序号 / 序列号")
-        power_form.addRow("探测器电源（DP100/程控）", self.detector_power_port_combo)
+        # 2) Any number of power devices, mapped to logical roles independently.
+        power_box = QGroupBox("电源设备与用途映射", self)
+        power_layout = QVBoxLayout(power_box)
+        power_layout.addWidget(QLabel("添加任意组合的 IT6332A、UDP6730、DP100，再分别映射到探测器或制冷机。连接 JSON 按驱动契约填写。", power_box))
+        self.power_devices_table = QTableWidget(0, 2, power_box)
+        self.power_devices_table.setObjectName("powerDevicesTable")
+        self.power_devices_table.setHorizontalHeaderLabels(["设备 ID", "型号"])
+        self.power_devices_table.horizontalHeader().setStretchLastSection(True)
+        self.power_devices_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.power_devices_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        power_layout.addWidget(self.power_devices_table)
+        device_buttons = QHBoxLayout()
+        self.add_power_device_btn = QPushButton("添加电源设备", power_box)
+        self.add_power_device_btn.setObjectName("addPowerDeviceBtn")
+        self.remove_power_device_btn = QPushButton("移除所选设备", power_box)
+        self.remove_power_device_btn.setObjectName("removePowerDeviceBtn")
+        device_buttons.addWidget(self.add_power_device_btn)
+        device_buttons.addWidget(self.remove_power_device_btn)
+        device_buttons.addStretch(1)
+        power_layout.addLayout(device_buttons)
+        power_layout.addWidget(QLabel("所选设备连接参数（JSON）", power_box))
+        self.power_connection_edit = QPlainTextEdit(power_box)
+        self.power_connection_edit.setObjectName("powerConnectionJson")
+        self.power_connection_edit.setPlaceholderText(
+            '{"visa": "USB0::...::INSTR"} 或 {"host": "192.168.1.10", "port": 502}'
+        )
+        self.power_connection_edit.setToolTip(
+            'IT6332A 常用 {"visa":"..."}；UDP6730 常用 {"host":"...","port":502}；'
+            'DP100 必须包含 driver_path、driver_id、driver_config（dll_path、serial、timeout_ms）。'
+            "完整字段以 docs/fpa-v2-operations-guide.md 的电源能力矩阵为准。"
+        )
+        self.power_connection_edit.setMaximumHeight(88)
+        power_layout.addWidget(self.power_connection_edit)
+        role_form = QFormLayout()
+        self.detector_power_device_combo = self._combo("detectorPowerDevice")
+        self.detector_power_device_combo.setEditable(False)
+        self.detector_power_channel = QSpinBox(power_box)
+        self.detector_power_channel.setObjectName("detectorPowerChannel")
+        self.detector_power_channel.setRange(1, 3)
+        role_form.addRow(
+            "探测器供电",
+            self._channel_row(self.detector_power_device_combo, self.detector_power_channel, power_box),
+        )
+        self.cooler_power_device_combo = self._combo("coolerPowerDevice")
+        self.cooler_power_device_combo.setEditable(False)
+        self.cooler_power_channel = QSpinBox(power_box)
+        self.cooler_power_channel.setObjectName("coolerPowerChannel")
+        self.cooler_power_channel.setRange(1, 3)
+        role_form.addRow(
+            "制冷机供电",
+            self._channel_row(self.cooler_power_device_combo, self.cooler_power_channel, power_box),
+        )
+        power_layout.addLayout(role_form)
+        self.power_devices_table.currentCellChanged.connect(self._on_power_device_selected)
+        self.power_devices_table.cellChanged.connect(lambda *_args: self._refresh_power_role_options())
+        self.add_power_device_btn.clicked.connect(self._add_power_device)
+        self.remove_power_device_btn.clicked.connect(self._remove_power_device)
 
         self.manual_power_check = QCheckBox("无程控电源：人工确认探测器已手动上电", power_box)
         self.manual_power_check.setObjectName(FIELD_MANUAL_POWER)
         self.manual_power_check.setToolTip(MANUAL_POWER_WARNING)
         self.manual_power_check.toggled.connect(self._on_manual_power_toggled)
-        power_form.addRow("手动供电确认", self.manual_power_check)
+        power_layout.addWidget(self.manual_power_check)
         self.manual_power_warning = QLabel(MANUAL_POWER_WARNING, power_box)
         self.manual_power_warning.setObjectName("manual_power_warning")
         self.manual_power_warning.setWordWrap(True)
         self.manual_power_warning.setStyleSheet("color:#B45309;")
         self.manual_power_warning.setVisible(False)
-        power_form.addRow("", self.manual_power_warning)
-        root.addWidget(power_box)
+        power_layout.addWidget(self.manual_power_warning)
+        body.addWidget(power_box)
 
         # 3) DMM
         dmm_box = QGroupBox("万用表 DMM6500", self)
@@ -329,7 +401,7 @@ class StationConfigDialog(QDialog):
         self.dmm_resource_combo = self._combo(FIELD_DMM_RESOURCE)
         self.dmm_resource_combo.setToolTip("VISA 资源名（留空表示不连接 DMM）")
         dmm_form.addRow("VISA 资源", self.dmm_resource_combo)
-        root.addWidget(dmm_box)
+        body.addWidget(dmm_box)
 
         # 4) FX3
         fx3_box = QGroupBox("采集卡 FX3 USB", self)
@@ -338,7 +410,7 @@ class StationConfigDialog(QDialog):
         self.fx3_device_combo = self._combo(FIELD_FX3_DEVICE)
         self.fx3_device_combo.setToolTip("FX3 设备索引（留空表示不启用实时采集）")
         fx3_form.addRow("FX3 设备", self.fx3_device_combo)
-        root.addWidget(fx3_box)
+        body.addWidget(fx3_box)
 
         # 5) blackbody TCP (optional)
         blackbody_box = QGroupBox("黑体 TCP（可选）", self)
@@ -352,13 +424,13 @@ class StationConfigDialog(QDialog):
         self.blackbody_port_edit.setObjectName(FIELD_BLACKBODY_PORT)
         self.blackbody_port_edit.setPlaceholderText("例如 5000")
         blackbody_form.addRow("黑体端口", self.blackbody_port_edit)
-        root.addWidget(blackbody_box)
+        body.addWidget(blackbody_box)
 
         self.status_label = QLabel("", self)
         self.status_label.setObjectName("station_config_status")
         self.status_label.setWordWrap(True)
-        root.addWidget(self.status_label)
-        root.addStretch(1)
+        body.addWidget(self.status_label)
+        body.addStretch(1)
 
         buttons = QHBoxLayout()
         buttons.setSpacing(8)
@@ -398,8 +470,6 @@ class StationConfigDialog(QDialog):
             elif key == "fx3_devices":
                 self._resources[key] = list(FX3_DEFAULT_DEVICES)
         self._fill_combo(self.detector_port_combo, self._resources["com_ports"])
-        self._fill_combo(self.cooler_power_port_combo, self._resources["com_ports"])
-        self._fill_combo(self.detector_power_port_combo, self._resources["com_ports"])
         self._fill_combo(self.dmm_resource_combo, self._resources["visa_resources"])
         self._fill_combo(self.fx3_device_combo, self._resources["fx3_devices"])
         com_count = len(self._resources["com_ports"])
@@ -435,8 +505,7 @@ class StationConfigDialog(QDialog):
         data = dict(snapshot or {})
         self.detector_port_combo.setCurrentText(str(data.get(FIELD_DETECTOR_PORT) or ""))
         self.detector_profile_edit.setText(str(data.get(FIELD_DETECTOR_PROFILE) or ""))
-        self.cooler_power_port_combo.setCurrentText(str(data.get(FIELD_COOLER_POWER_PORT) or ""))
-        self.detector_power_port_combo.setCurrentText(str(data.get(FIELD_DETECTOR_POWER_PORT) or ""))
+        self._load_power_configuration(data)
         self.dmm_resource_combo.setCurrentText(str(data.get(FIELD_DMM_RESOURCE) or ""))
         self.fx3_device_combo.setCurrentText(str(data.get(FIELD_FX3_DEVICE) or ""))
         self.blackbody_host_edit.setText(str(data.get(FIELD_BLACKBODY_HOST) or ""))
@@ -451,11 +520,12 @@ class StationConfigDialog(QDialog):
 
     def overrides(self) -> dict[str, Any]:
         """Every edited value, keyed like :data:`STATION_OVERRIDE_KEYS` (empty = clear)."""
+        power_devices, power_roles = self._power_configuration_overrides()
         return {
             FIELD_DETECTOR_PORT: self.detector_port_combo.currentText().strip(),
             FIELD_DETECTOR_PROFILE: self.detector_profile_edit.text().strip(),
-            FIELD_COOLER_POWER_PORT: self.cooler_power_port_combo.currentText().strip(),
-            FIELD_DETECTOR_POWER_PORT: self.detector_power_port_combo.currentText().strip(),
+            "power_devices": power_devices,
+            "power_roles": power_roles,
             FIELD_MANUAL_POWER: bool(self.manual_power_check.isChecked()),
             FIELD_DMM_RESOURCE: self.dmm_resource_combo.currentText().strip(),
             FIELD_FX3_DEVICE: self.fx3_device_combo.currentText().strip(),
@@ -481,8 +551,8 @@ class StationConfigDialog(QDialog):
             for key in (
                 FIELD_DETECTOR_PORT,
                 FIELD_DETECTOR_PROFILE,
-                FIELD_COOLER_POWER_PORT,
-                FIELD_DETECTOR_POWER_PORT,
+                "power_devices",
+                "power_roles",
                 FIELD_MANUAL_POWER,
                 FIELD_DMM_RESOURCE,
                 FIELD_FX3_DEVICE,
@@ -490,6 +560,192 @@ class StationConfigDialog(QDialog):
                 FIELD_BLACKBODY_PORT,
             )
             if self._snapshot.get(key) not in (None, "")
+        }
+
+    def _load_power_configuration(self, data: Mapping[str, Any]) -> None:
+        devices = data.get("power_devices")
+        roles = data.get("power_roles")
+        self._power_device_extras = {}
+        self.power_devices_table.setRowCount(0)
+        if isinstance(devices, Mapping):
+            for device_id, raw_config in devices.items():
+                if not isinstance(raw_config, Mapping):
+                    continue
+                config = copy.deepcopy(dict(raw_config))
+                kind_candidates = [config.get("kind"), config.get("driver")]
+                supported = {"it6332a", "udp6730", "dp100", "external-power"}
+                kind = next(
+                    (str(candidate).strip().lower() for candidate in kind_candidates
+                     if str(candidate or "").strip().lower() in supported),
+                    str(next((candidate for candidate in kind_candidates if candidate), "未配置型号")).strip().lower(),
+                )
+                connection = config.pop("connection", {})
+                config.pop("driver", None)
+                config.pop("kind", None)
+                self._append_power_device(str(device_id), kind, connection, config)
+        role_map = roles if isinstance(roles, Mapping) else {}
+        self._refresh_power_role_options()
+        self._set_role_mapping(self.detector_power_device_combo, self.detector_power_channel, role_map.get("detector"))
+        self._set_role_mapping(self.cooler_power_device_combo, self.cooler_power_channel, role_map.get("cooler"))
+
+    @staticmethod
+    def _set_role_mapping(combo: QComboBox, channel: QSpinBox, value: Any) -> None:
+        mapping = value if isinstance(value, Mapping) else {}
+        device_id = str(mapping.get("device_id") or "不绑定")
+        combo.setCurrentText(device_id)
+        try:
+            channel.setValue(int(mapping.get("channel", 1)))
+        except (TypeError, ValueError):
+            channel.setValue(1)
+
+    def _append_power_device(
+        self, device_id: str, kind: str, connection: Any, extras: Mapping[str, Any] | None = None
+    ) -> int:
+        row = self.power_devices_table.rowCount()
+        self.power_devices_table.insertRow(row)
+        id_item = QTableWidgetItem(device_id)
+        connection_data = connection if isinstance(connection, Mapping) else {}
+        id_item.setData(
+            Qt.ItemDataRole.UserRole,
+            json.dumps(connection_data, ensure_ascii=False, indent=2),
+        )
+        id_item.setData(Qt.ItemDataRole.UserRole + 1, kind)
+        self.power_devices_table.setItem(row, 0, id_item)
+        model = QComboBox(self.power_devices_table)
+        model.addItems(["it6332a", "udp6730", "dp100", "external-power"])
+        if kind not in {"it6332a", "udp6730", "dp100", "external-power"}:
+            model.addItem(f"不支持：{kind}")
+        model.setCurrentText(kind if kind in {"it6332a", "udp6730", "dp100", "external-power"} else f"不支持：{kind}")
+        model.currentTextChanged.connect(
+            lambda value, selected_row=row: self._on_power_model_changed(selected_row, value)
+        )
+        self.power_devices_table.setCellWidget(row, 1, model)
+        self._power_device_extras[device_id] = copy.deepcopy(dict(extras or {}))
+        return row
+
+    def _on_power_model_changed(self, row: int, kind: str) -> None:
+        if self._power_device_selected_row == row:
+            self._save_power_connection(row)
+        item = self.power_devices_table.item(row, 0)
+        if item is None:
+            return
+        previous_kind = str(item.data(Qt.ItemDataRole.UserRole + 1) or "")
+        if kind == previous_kind:
+            return
+        item.setData(Qt.ItemDataRole.UserRole + 1, kind)
+        templates = {
+            "it6332a": {"visa": ""},
+            "udp6730": {"host": "", "port": 502},
+            "dp100": {
+                "driver_path": "drivers/dp100_bridge.dll",
+                "driver_id": "dp100",
+                "driver_config": {"dll_path": "drivers/dp100_bridge.dll", "serial": "", "timeout_ms": 3000},
+            },
+            "external-power": {
+                "driver_path": "drivers/dp100_bridge.dll",
+                "driver_id": "external-power",
+                "driver_config": {"dll_path": "drivers/dp100_bridge.dll", "serial": "", "timeout_ms": 3000},
+            },
+        }
+        template = templates.get(kind)
+        if template is None:
+            return
+        text = json.dumps(template, ensure_ascii=False, indent=2)
+        item.setData(Qt.ItemDataRole.UserRole, text)
+        if self._power_device_selected_row == row:
+            self.power_connection_edit.setPlainText(text)
+
+    def _save_power_connection(self, row: int) -> None:
+        if row < 0 or row >= self.power_devices_table.rowCount():
+            return
+        item = self.power_devices_table.item(row, 0)
+        if item is not None:
+            item.setData(Qt.ItemDataRole.UserRole, self.power_connection_edit.toPlainText())
+
+    def _on_power_device_selected(self, row: int, _column: int, previous_row: int, _previous_column: int) -> None:
+        self._save_power_connection(previous_row)
+        if row < 0:
+            self.power_connection_edit.clear()
+            self.power_connection_edit.setEnabled(False)
+            self._power_device_selected_row = -1
+            return
+        self._power_device_selected_row = row
+        item = self.power_devices_table.item(row, 0)
+        self.power_connection_edit.setEnabled(True)
+        self.power_connection_edit.setPlainText(str(item.data(Qt.ItemDataRole.UserRole) or "{}") if item else "{}")
+
+    def _refresh_power_role_options(self) -> None:
+        ids = []
+        for row in range(self.power_devices_table.rowCount()):
+            item = self.power_devices_table.item(row, 0)
+            value = item.text().strip() if item else ""
+            if value and value not in ids:
+                ids.append(value)
+        for combo in (self.detector_power_device_combo, self.cooler_power_device_combo):
+            current = combo.currentText()
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItem("不绑定")
+            combo.addItems(ids)
+            combo.setCurrentText(current if current in ids else "不绑定")
+            combo.blockSignals(False)
+
+    def _add_power_device(self) -> None:
+        self._save_power_connection(self._power_device_selected_row)
+        existing = {
+            self.power_devices_table.item(row, 0).text().strip()
+            for row in range(self.power_devices_table.rowCount())
+            if self.power_devices_table.item(row, 0) is not None
+        }
+        index = 1
+        while f"power_{index}" in existing:
+            index += 1
+        row = self._append_power_device(f"power_{index}", "it6332a", {})
+        self.power_devices_table.selectRow(row)
+        self._refresh_power_role_options()
+
+    def _remove_power_device(self) -> None:
+        row = self.power_devices_table.currentRow()
+        if row < 0:
+            return
+        self._save_power_connection(row)
+        self.power_devices_table.removeRow(row)
+        self._power_device_selected_row = -1
+        self._refresh_power_role_options()
+
+    def _power_configuration_overrides(self) -> tuple[dict[str, Any], dict[str, Any]]:
+        self._save_power_connection(self._power_device_selected_row)
+        devices: dict[str, Any] = {}
+        for row in range(self.power_devices_table.rowCount()):
+            item = self.power_devices_table.item(row, 0)
+            model = self.power_devices_table.cellWidget(row, 1)
+            device_id = item.text().strip() if item else ""
+            if not device_id:
+                raise ValueError("电源设备 ID 不能为空")
+            if device_id in devices:
+                raise ValueError(f"电源设备 ID 重复：{device_id}")
+            try:
+                connection = json.loads(str(item.data(Qt.ItemDataRole.UserRole) or "{}"))
+            except (TypeError, json.JSONDecodeError) as exc:
+                raise ValueError(f"电源设备 {device_id} 的 connection JSON 无效：{exc}") from exc
+            if not isinstance(connection, dict):
+                raise ValueError(f"电源设备 {device_id} 的 connection 必须是 JSON 对象")
+            extras = copy.deepcopy(self._power_device_extras.get(device_id, {}))
+            extras.update(
+                {
+                    "kind": model.currentText() if isinstance(model, QComboBox) else "",
+                    "connection": connection,
+                }
+            )
+            devices[device_id] = extras
+
+        def role(combo: QComboBox, channel: QSpinBox) -> dict[str, Any] | None:
+            device_id = combo.currentText().strip()
+            return {"device_id": device_id, "channel": channel.value()} if device_id and device_id != "不绑定" else None
+
+        return devices, {
+            "detector": role(self.detector_power_device_combo, self.detector_power_channel),
+            "cooler": role(self.cooler_power_device_combo, self.cooler_power_channel),
         }
 
     def merged_station(self) -> dict[str, Any]:
@@ -529,6 +785,11 @@ class StationConfigDialog(QDialog):
             self.status_label.setText(MANUAL_POWER_WARNING)
 
     def _on_apply_only_clicked(self) -> None:
+        try:
+            self.merged_station()
+        except Exception as exc:
+            self.status_label.setText(f"配置无效：{exc}")
+            return
         self.apply_only = True
         self.saved_path = None
         self.accept()

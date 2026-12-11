@@ -730,6 +730,139 @@
           "bind": {
             "flow_id": "flow_apply_gpol"
           }
+        },
+        {
+          "id": "w_v2_btn_live_scan",
+          "kind": "button",
+          "title": "开启实时画面",
+          "x": 1040,
+          "y": 48,
+          "w": 240,
+          "h": 40,
+          "props": {
+            "variant": "primary"
+          },
+          "bind": {
+            "flow_id": "flow_fx3_live"
+          }
+        },
+        {
+          "id": "w_v2_btn_live_stop_scan",
+          "kind": "button",
+          "title": "停止实时画面",
+          "x": 1296,
+          "y": 48,
+          "w": 240,
+          "h": 40,
+          "props": {
+            "variant": "default"
+          },
+          "bind": {
+            "flow_id": "flow_fx3_stop"
+          }
+        },
+        {
+          "id": "w_v2_kpi_live_gpol_scan",
+          "kind": "kpi",
+          "title": "最近确认 GPOL",
+          "x": 1040,
+          "y": 96,
+          "w": 243,
+          "h": 64,
+          "props": {
+            "unit": "V"
+          },
+          "bind": {
+            "source": "gpol_applied_v"
+          }
+        },
+        {
+          "id": "w_v2_kpi_live_tint_scan",
+          "kind": "kpi",
+          "title": "最近确认积分时间",
+          "x": 1293,
+          "y": 96,
+          "w": 243,
+          "h": 64,
+          "props": {
+            "unit": "us"
+          },
+          "bind": {
+            "source": "applied_integration_us"
+          }
+        },
+        {
+          "id": "w_v2_plot_live_fx3_scan",
+          "kind": "plot2d",
+          "title": "实时 FPA 图像 · 调参反馈",
+          "x": 1040,
+          "y": 168,
+          "w": 496,
+          "h": 288,
+          "props": {
+            "colormap": "gray"
+          },
+          "bind": {
+            "source": "live"
+          }
+        },
+        {
+          "id": "w_v2_kpi_live_mean_scan",
+          "kind": "kpi",
+          "title": "画面均值",
+          "x": 1040,
+          "y": 464,
+          "w": 158,
+          "h": 64,
+          "props": {
+            "unit": "DN"
+          },
+          "bind": {
+            "source": "live_mean_dn"
+          }
+        },
+        {
+          "id": "w_v2_kpi_live_p05_scan",
+          "kind": "kpi",
+          "title": "P05",
+          "x": 1209,
+          "y": 464,
+          "w": 158,
+          "h": 64,
+          "props": {
+            "unit": "DN"
+          },
+          "bind": {
+            "source": "live_p05_dn"
+          }
+        },
+        {
+          "id": "w_v2_kpi_live_p95_scan",
+          "kind": "kpi",
+          "title": "P95",
+          "x": 1378,
+          "y": 464,
+          "w": 158,
+          "h": 64,
+          "props": {
+            "unit": "DN"
+          },
+          "bind": {
+            "source": "live_p95_dn"
+          }
+        },
+        {
+          "id": "w_v2_label_live_scan_hint",
+          "kind": "label",
+          "title": "实时响应",
+          "x": 1040,
+          "y": 536,
+          "w": 496,
+          "h": 48,
+          "props": {
+            "text": "应用 GPOL 或积分时间后观察新帧与 DN 分位数。仿真画面不代表真实探测器响应。"
+          },
+          "bind": {}
         }
       ]
     },
@@ -1382,7 +1515,12 @@
           "name": "下发帧频 + 积分（空白 = 帧周期 − 积分）",
           "params": {
             "integration_us": "${gpol_tint_us}",
-            "frame_hz": "${cmax_frame_hz}"
+            "frame_hz": "${cmax_frame_hz}",
+            "_output_to_vars": {
+              "ack_ok": "timing_ack_ok",
+              "integration_us": "applied_integration_us",
+              "frame_hz": "applied_frame_hz"
+            }
           }
         }
       ]

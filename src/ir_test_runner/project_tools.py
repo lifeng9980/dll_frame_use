@@ -95,6 +95,8 @@ DMM_MODE_UNITS: dict[str, tuple[str, str]] = {
 #: Manual-gate actions a production page may declare through ``props.gate_action``.
 #: ``cancel`` stops the active run instead of answering the pending gate.
 GATE_ACTIONS: tuple[str, ...] = ("pass", "retry", "skip", "fail", "toggle_pause", "cancel")
+# Runner-owned preview values are populated by the live-frame pump, not by a project flow.
+LIVE_FRAME_METRIC_SOURCES = frozenset({"live_mean_dn", "live_p05_dn", "live_p95_dn"})
 
 #: Widget kinds that hold siblings instead of drawing content (skipped by overlap checks).
 CONTAINER_KINDS: tuple[str, ...] = ("group_box",)
@@ -1020,7 +1022,7 @@ def _validate_project_model(
             raw_source = _text((widget.bind or {}).get("source"))
             if raw_source:
                 norm = _strip_source_prefix(raw_source)
-                if norm and norm not in declared_vars:
+                if norm and norm not in declared_vars and norm not in LIVE_FRAME_METRIC_SOURCES:
                     warnings.append(
                         f"[binding] {widget.id}: 数据源 '{raw_source}' 未在工程流程输出或参数中声明（若为动态脚本来源可忽略）"
                     )

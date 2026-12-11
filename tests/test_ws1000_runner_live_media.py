@@ -108,6 +108,9 @@ def test_live_fx3_uint16_frame_is_inverted_and_painted_into_plot2d() -> None:
         assert painted.shape == (512, 640)
         assert int(painted[0, 0]) == 65535 - 1000
         assert int(painted[-1, -1]) == 65535 - 1000
+        assert window.session.runtime_vars["live_mean_dn"] == 65535 - 1000
+        assert window.session.runtime_vars["live_p05_dn"] == 65535 - 1000
+        assert window.session.runtime_vars["live_p95_dn"] == 65535 - 1000
         # Raw frame handed in by the session stays untouched.
         assert int(raw_frame[0, 0]) == 1000
         assert "实时图像 640×512" in window.status_label.text()
@@ -118,6 +121,7 @@ def test_live_fx3_uint16_frame_is_inverted_and_painted_into_plot2d() -> None:
         window._poll_timer.timeout.emit()
         updated = plot2d.widget.getImage().getData()
         assert int(updated[0, 0]) == 65535 - 2000
+        assert window.session.runtime_vars["live_mean_dn"] == 65535 - 2000
         assert window._live_frame_count == 2
     finally:
         window.close()

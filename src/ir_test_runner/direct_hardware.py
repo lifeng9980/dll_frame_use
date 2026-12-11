@@ -773,6 +773,8 @@ STATION_OVERRIDE_KEYS: tuple[str, ...] = (
     "detector_profile",
     "cooler_power_port",
     "detector_power_port",
+    "power_devices",
+    "power_roles",
     "manual_power_confirmed",
     "dmm_resource",
     "fx3_device",
@@ -951,6 +953,40 @@ def merge_station_overrides(
     if "detector_power_port" in data:
         _sync_power_role_port(document, "detector", _override_text(data.get("detector_power_port")))
 
+    if "power_devices" in data or "power_roles" in data:
+        station_devices, station_roles = _station_power_snapshot(document)
+        devices = data.get("power_devices", station_devices)
+        roles = data.get("power_roles", station_roles)
+        devices = _validate_power_devices(devices)
+        roles = _validate_power_roles(roles, devices)
+        preserved_devices = {
+            key: value
+            for key, value in _as_dict(document.get("devices")).items()
+            if str(_as_dict(value).get("kind") or _as_dict(value).get("driver") or "").strip().lower()
+            not in _POWER_KINDS
+        }
+        document["devices"] = {**preserved_devices, **devices}
+        power = _section_of(document, "power")
+        for role in ("detector", "cooler"):
+            old = dict(_as_dict(power.get(role)))
+            binding = roles.get(role) or {}
+            device_id = str(binding.get("device_id") or "")
+            if not device_id:
+                power.pop(role, None)
+                continue
+            old.update(roles[role])
+            for key in ("kind", "driver", "device", "connection", "device_cfg"):
+                old.pop(key, None)
+            power[role] = old
+        detector = _section_of(document, "detector")
+        detector_power = dict(_as_dict(detector.get("power")))
+        detector_binding = roles.get("detector")
+        if detector_binding:
+            detector_power.update(detector_binding)
+            detector["power"] = detector_power
+        else:
+            detector.pop("power", None)
+
     if "manual_power_confirmed" in data:
         # Explicit, auditable acknowledgement: only ``True`` relaxes the CC interlock.
         document["manual_power_confirmed"] = bool(data.get("manual_power_confirmed"))
@@ -985,6 +1021,173 @@ def merge_station_overrides(
             else:
                 blackbody.pop("connection", None)
     return document
+
+
+def _station_power_snapshot(
+    station: Mapping[str, Any],
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Return editable power devices and role bindings, promoting legacy inline roles."""
+    devices = _as_dict(station.get("devices"))
+    power = _as_dict(station.get("power"))
+    result_devices: dict[str, dict[str, Any]] = {}
+    result_roles: dict[str, dict[str, Any]] = {}
+    for device_id, item in devices.items():
+        config = _as_dict(item)
+        candidates = [config.get(key) for key in ("kind", "driver", "device")]
+        kind = next(
+            (
+                str(candidate).strip().lower()
+                for candidate in candidates
+                if str(candidate or "").strip().lower() in _POWER_KINDS
+            ),
+            "",
+        )
+        if kind in _POWER_KINDS:
+            result_devices[str(device_id)] = copy.deepcopy(config)
+    for role in ("detector", "cooler"):
+        role_config = _as_dict(power.get(role))
+        if role == "detector" and not role_config:
+            role_config = _as_dict(_as_dict(station.get("detector")).get("power"))
+        role_candidates = [role_config.get(key) for key in ("kind", "driver", "device")]
+        kind = next(
+            (
+                str(candidate).strip().lower()
+                for candidate in role_candidates
+                if str(candidate or "").strip().lower() in _POWER_KINDS
+            ),
+            "",
+        )
+        device_id = str(role_config.get("device_id") or "").strip()
+        if device_id and device_id not in result_devices:
+            result_devices[device_id] = copy.deepcopy(_as_dict(devices.get(device_id)))
+        existing_config = _as_dict(result_devices.get(device_id)) if device_id else {}
+        existing_kind = next(
+            (
+                str(existing_config.get(key)).strip().lower()
+                for key in ("kind", "driver", "device")
+                if str(existing_config.get(key) or "").strip().lower() in _POWER_KINDS
+            ),
+            "",
+        )
+        if kind in _POWER_KINDS and (not device_id or not existing_kind):
+            if not device_id:
+                base_id = f"legacy_{role}"
+                device_id = base_id
+                suffix = 2
+                while device_id in result_devices or device_id in devices:
+                    device_id = f"{base_id}_{suffix}"
+                    suffix += 1
+            legacy_config = {
+                key: copy.deepcopy(value)
+                for key, value in role_config.items()
+                if key not in {"device_id", "channel", "role"}
+            }
+            result_devices[device_id] = {**existing_config, **legacy_config}
+            result_devices[device_id].setdefault("kind", kind)
+        channel = _as_channel(role_config.get("channel"))
+        if device_id and device_id in result_devices:
+            result_roles[role] = {"device_id": device_id, "channel": channel}
+    return result_devices, result_roles
+
+
+def _validate_power_devices(value: Any) -> dict[str, dict[str, Any]]:
+    if not isinstance(value, Mapping):
+        raise ValueError("电源设备必须是设备 ID 到设备配置的映射")
+    devices: dict[str, dict[str, Any]] = {}
+    for raw_id, raw_config in value.items():
+        device_id = str(raw_id).strip()
+        if not device_id or device_id in devices:
+            raise ValueError("电源设备 ID 不能为空或重复")
+        if not isinstance(raw_config, Mapping):
+            raise ValueError(f"电源设备 {device_id} 配置必须是对象")
+        config = copy.deepcopy(dict(raw_config))
+        candidates = [config.get("kind"), config.get("driver")]
+        kind = next(
+            (
+                str(candidate).strip().lower()
+                for candidate in candidates
+                if str(candidate or "").strip().lower() in _POWER_KINDS
+            ),
+            "",
+        )
+        if kind not in _POWER_KINDS:
+            raise ValueError(f"电源设备 {device_id} 型号不支持：{kind or '空'}")
+        connection = config.get("connection", {})
+        if not isinstance(connection, Mapping):
+            raise ValueError(f"电源设备 {device_id} connection 必须是对象")
+        connection = copy.deepcopy(dict(connection))
+        if kind == "it6332a":
+            visa = next(
+                (connection.get(key) for key in ("visa", "address", "resource")
+                 if isinstance(connection.get(key), str) and connection[key].strip()),
+                None,
+            )
+            if visa is None:
+                raise ValueError(f"电源设备 {device_id} 的 IT6332A connection 需要填写 VISA 地址")
+        if kind == "udp6730":
+            host = next(
+                (connection.get(key) for key in ("host", "ip", "address")
+                 if isinstance(connection.get(key), str) and connection[key].strip()),
+                None,
+            )
+            if host is None:
+                raise ValueError(f"电源设备 {device_id} 的 UDP6730 connection 需要填写主机地址")
+        if kind in {"dp100", "external-power"}:
+            expected = {"driver_path", "driver_id", "driver_config"}
+            details = connection.get("driver_config")
+            if (
+                set(connection) != expected
+                or not isinstance(details, Mapping)
+                or set(details) != {"dll_path", "serial", "timeout_ms"}
+            ):
+                raise ValueError(f"电源设备 {device_id} 的 DP100 connection 字段不完整或多余")
+            if not all(
+                isinstance(connection.get(key), str) and str(connection[key]).strip()
+                for key in ("driver_path", "driver_id")
+            ):
+                raise ValueError(f"电源设备 {device_id} 的 DP100 driver_path / driver_id 必须填写")
+            if not isinstance(details.get("dll_path"), str) or not details["dll_path"].strip():
+                raise ValueError(f"电源设备 {device_id} 的 DP100 dll_path 必须填写")
+            serial = details.get("serial")
+            if not isinstance(serial, str) or not serial.strip() or any(not 32 <= ord(char) <= 126 for char in serial):
+                raise ValueError(f"电源设备 {device_id} 的 DP100 serial 必须是可打印 ASCII")
+            if type(details.get("timeout_ms")) is not int or details["timeout_ms"] < 1:
+                raise ValueError(f"电源设备 {device_id} 的 DP100 timeout_ms 必须是正整数")
+        if not connection:
+            raise ValueError(f"电源设备 {device_id} connection 不能为空")
+        config["kind"] = kind
+        config.pop("driver", None)
+        config["connection"] = connection
+        try:
+            json.dumps(config, ensure_ascii=False, allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"电源设备 {device_id} 配置不是有效 JSON：{exc}") from exc
+        devices[device_id] = config
+    return devices
+
+
+def _validate_power_roles(value: Any, devices: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    if not isinstance(value, Mapping):
+        raise ValueError("电源用途映射必须是对象")
+    result: dict[str, dict[str, Any]] = {}
+    allowed_channels = {"it6332a": (1, 2, 3), "udp6730": (1,), "dp100": (1,), "external-power": (1,)}
+    for role in ("detector", "cooler"):
+        raw = value.get(role)
+        if raw in (None, ""):
+            continue
+        if not isinstance(raw, Mapping):
+            raise ValueError(f"{role} 用途映射必须是对象")
+        device_id = str(raw.get("device_id") or "").strip()
+        if not device_id:
+            continue
+        if device_id not in devices:
+            raise ValueError(f"{role} 用途引用了不存在的电源设备：{device_id}")
+        kind = str(_as_dict(devices[device_id]).get("kind") or "")
+        channel = raw.get("channel", 1)
+        if type(channel) is not int or channel not in allowed_channels[kind]:
+            raise ValueError(f"{role} 用途的 {kind} 通道必须是 {list(allowed_channels[kind])}")
+        result[role] = {"device_id": device_id, "channel": channel}
+    return result
 
 
 def resolve_station_path(candidate: Path | str | None = None) -> Path | None:
@@ -1866,14 +2069,18 @@ class DirectHardwareSession:
                 }
             if device_id:
                 device.setdefault("device_id", device_id)
-            kind = str(
-                device.get("kind")
-                or role_cfg.get("kind")
-                or role_cfg.get("device")
-                or power.get("kind")
-                or ""
-            ).strip().lower()
-            if kind:
+            kind_candidates = [
+                device.get("kind"), device.get("driver"), role_cfg.get("kind"),
+                role_cfg.get("driver"), role_cfg.get("device"), power.get("kind"),
+            ]
+            kind = next(
+                (str(candidate).strip().lower() for candidate in kind_candidates
+                 if str(candidate or "").strip().lower() in _POWER_KINDS),
+                "",
+            )
+            if kind in _POWER_KINDS:
+                device["kind"] = kind
+            elif kind:
                 device.setdefault("kind", kind)
         base = self._station_dir()
         device = _resolved_power_device(device, base)
@@ -2046,6 +2253,7 @@ class DirectHardwareSession:
         capture = _as_dict(station.get("capture"))
         blackbody = _as_dict(station.get("blackbody"))
         blackbody_connection = _as_dict(blackbody.get("connection"))
+        power_devices, power_roles = _station_power_snapshot(station)
 
         def _port_of(section: dict[str, Any]) -> str:
             connection = _as_dict(section.get("connection"))
@@ -2060,6 +2268,8 @@ class DirectHardwareSession:
             "detector_profile": _override_text(detector.get("profile")),
             "cooler_power_port": _port_of(cooler),
             "detector_power_port": _port_of(detector_power),
+            "power_devices": power_devices,
+            "power_roles": power_roles,
             "manual_power_confirmed": bool(
                 _as_bool(station.get("manual_power_confirmed"), False)
             ),
@@ -2074,22 +2284,53 @@ class DirectHardwareSession:
     def apply_station_overrides(self, overrides: Mapping[str, Any] | None) -> None:
         """Apply dialog overrides to the live station (memory only, zero Qt).
 
-        Every cached serial / USB handle (detector, DMM, FX3) is released first so the next
-        operation opens the newly selected resource; the detector supply **is never touched**
-        here — no voltage/current is written and the power-off fence keeps its full authority.
+        Cached detector / DMM / FX3 handles are released before reopening their resources.
+        A changed power map closes only the modern driver's cached communication handles under
+        its IO lock. It never enables, disables, or writes voltage/current to a supply.
         """
         data = {str(key): value for key, value in dict(overrides or {}).items()}
         if not data:
             return
-        self._release_io_handles()
-        with self._lock:
-            self.station = merge_station_overrides(self.station, data)
-            if "detector_profile" in data:
-                # A new profile must be re-parsed (the shadow state belongs to the old one).
-                self._detector_profile = None
-                self._detector_profile_checked = False
-            if "detector_port" in data:
-                self.runtime_vars["detector_port"] = _override_text(data.get("detector_port"))
+        with self._detector_fence_cond:
+            if self._detector_power_off_fences or self._detector_active_ops:
+                raise RuntimeError("探测器操作或断电联锁正在执行，暂不能修改工位配置")
+            self._detector_power_off_fences += 1
+            previous_station = copy.deepcopy(self.station)
+        try:
+            updated_station = merge_station_overrides(previous_station, data)
+            old_detector_power = _as_dict(_as_dict(previous_station.get("detector")).get("power"))
+            new_detector_power = _as_dict(_as_dict(updated_station.get("detector")).get("power"))
+            power_config_changed = any(
+                previous_station.get(key) != updated_station.get(key)
+                for key in ("devices", "power")
+            ) or old_detector_power != new_detector_power
+            stale_power_driver = None
+            with self._power_io_lock:
+                with self._lock:
+                    if power_config_changed and not self._power_legacy:
+                        stale_power_driver = self._power_driver
+                        self._power_driver = None
+                        self._power_driver_checked = False
+                    if power_config_changed:
+                        # Channel-numbered cache entries belong to the previous physical map.
+                        self._power.clear()
+                    self.station = updated_station
+                # Modern PowerDriver.close() releases cached handles without changing outputs.
+                # Keep it under the IO lock so no concurrent power operation can reuse the old map.
+                if stale_power_driver is not None:
+                    _release_driver(stale_power_driver)
+            self._release_io_handles()
+            with self._lock:
+                if "detector_profile" in data:
+                    # A new profile must be re-parsed (the shadow state belongs to the old one).
+                    self._detector_profile = None
+                    self._detector_profile_checked = False
+                if "detector_port" in data:
+                    self.runtime_vars["detector_port"] = _override_text(data.get("detector_port"))
+        finally:
+            with self._detector_fence_cond:
+                self._detector_power_off_fences = max(0, self._detector_power_off_fences - 1)
+                self._detector_fence_cond.notify_all()
 
     def _release_io_handles(self) -> None:
         """Release cached detector / DMM / FX3 handles without touching any power driver."""
