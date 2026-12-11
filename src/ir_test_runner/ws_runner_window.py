@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QComboBox,
+    QDialog,
     QFileDialog,
     QHBoxLayout,
     QHeaderView,
@@ -96,7 +97,7 @@ DETECTOR_PORT_COMBO_MIN_WIDTH = 92
 
 #: Upper bound for ``#titleLabel`` so a long project name can never widen the frameless
 #: WS-1000 window past its 1073 px blueprint (the full name stays in the tooltip/title bar).
-TITLE_LABEL_MAX_WIDTH = 200
+TITLE_LABEL_MAX_WIDTH = 150
 
 #: Canvas widget kinds the operator can edit directly (values flow back into runtime vars).
 INPUT_KINDS: tuple[str, ...] = (
@@ -178,7 +179,7 @@ TITLE_BUTTON_ICON_SIZE = 16
 
 #: ``#statusLabel`` elision budget: never wider than ``STATUS_MAX_WIDTH`` so the
 #: 30×30 title-bar buttons can never be pushed off-screen by a long VISA/hardware text.
-STATUS_MIN_WIDTH = 140
+STATUS_MIN_WIDTH = 90
 STATUS_MAX_WIDTH = 420
 STATUS_RESERVED_WIDTH = 560
 
@@ -917,6 +918,12 @@ class WsRunnerWindow(QWidget):
         self.switch_station_btn.setObjectName("switchStationBtn")
         self.switch_station_btn.setToolTip("自动查找本机 station.local.json，或手动选择工位配置")
         self.switch_station_btn.clicked.connect(self.switch_station)
+        # 工位配置… dialog: enumerate local COM / VISA / FX3 resources and point the station at
+        # them without hand-editing station.local.json (session-only or saved locally).
+        self.station_config_btn = QPushButton("工位配置…", bar)
+        self.station_config_btn.setObjectName("stationConfigBtn")
+        self.station_config_btn.setToolTip("枚举本机 COM / VISA / FX3 资源并配置当前工位")
+        self.station_config_btn.clicked.connect(self.open_station_config)
         # Compact 像素反转 switch: the single polarity owner for live view, batch statistics
         # and every export. Locked while a flow runs so a mid-measurement flip can never
         # mix polarities inside one acquisition.
@@ -969,6 +976,7 @@ class WsRunnerWindow(QWidget):
 
         layout.addWidget(self.station_label)
         layout.addWidget(self.switch_station_btn)
+        layout.addWidget(self.station_config_btn)
         layout.addWidget(self.pixel_invert_check)
         layout.addWidget(self.detector_port_combo)
         layout.addWidget(self.close_serial_btn)
@@ -1794,13 +1802,76 @@ class WsRunnerWindow(QWidget):
         return closed
 
     def _set_serial_controls_locked(self, locked: bool) -> None:
-        """Lock the COM selector / 关串口 button while a flow owns the serial port."""
+        """Lock the COM selector / 关串口 / 工位配置… controls while a flow runs."""
         for control in (
             getattr(self, "detector_port_combo", None),
             getattr(self, "close_serial_btn", None),
+            getattr(self, "station_config_btn", None),
         ):
             if control is not None:
                 control.setEnabled(not locked)
+
+    # -- 工位配置… dialog --------------------------------------------------
+    def open_station_config(self) -> Any:
+        """Open the modal 工位配置… dialog and apply its result (blocking).
+
+        Returns the dialog so tests/tooling can inspect it; ``None`` while a flow runs (the
+        detector serial port and the station itself are owned by the running acquisition).
+        """
+        if self._running:
+            self._set_status("正在执行，停止后再修改工位配置", error=True)
+            return None
+        from ir_test_runner.station_config_dialog import StationConfigDialog
+
+        reader = getattr(self.session, "station_config_snapshot", None)
+        snapshot = reader() if callable(reader) else {}
+        dialog = StationConfigDialog(
+            snapshot,
+            station_document=getattr(self.session, "station", None),
+            station_path=getattr(self.session, "station_path", None),
+            parent=self,
+        )
+        self.station_config_dialog = dialog
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.apply_station_config_dialog(dialog)
+        return dialog
+
+    def apply_station_config_dialog(self, dialog: Any) -> bool:
+        """Apply one dialog result: session-only overrides, or a freshly saved local file."""
+        if bool(getattr(dialog, "apply_only", False)):
+            applier = getattr(self.session, "apply_station_overrides", None)
+            if callable(applier):
+                try:
+                    applier(dialog.overrides())
+                except Exception as exc:  # pragma: no cover - defensive: driver refused
+                    self._set_status(f"应用工位配置失败：{exc}", error=True)
+                    return False
+            self._refresh_station_widgets()
+            self._set_status("工位配置仅应用到当前会话", hold_s=2.5)
+            return True
+        saved = getattr(dialog, "saved_path", None)
+        if saved is None:
+            return False
+        target = Path(saved)
+        try:
+            self.set_station_path(target)
+        except Exception as exc:
+            self._set_status(f"工位配置加载失败：{exc}", error=True)
+            return False
+        problem = str(getattr(self.session, "load_error", "") or "")
+        if problem:
+            # The file was written, but the new session could not adopt it: say so loudly.
+            self._set_status(f"工位配置已保存，但加载提示：{problem}", error=True)
+            return False
+        self._set_status(f"工位配置已保存并应用：{target.name}", hold_s=2.5)
+        return True
+
+    def _refresh_station_widgets(self) -> None:
+        """Mirror a session-only station change into the title bar (port + station label)."""
+        self._populate_detector_ports()
+        self._sync_pixel_invert_check()
+        if hasattr(self, "station_label"):
+            self.station_label.setText(self.session.describe())
 
     def _reset_plot2d_levels(self) -> None:
         """Force the next frame to re-seed the 2%–98% auto contrast on every ``plot2d``."""

@@ -13,6 +13,7 @@ relative to the station profile folder.
 from __future__ import annotations
 
 from contextlib import contextmanager, nullcontext
+import copy
 import ctypes
 import importlib
 import inspect
@@ -23,7 +24,7 @@ from pathlib import Path
 import sys
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 from uuid import uuid4
 
 from ir_test_designer.core.modules import (
@@ -766,6 +767,20 @@ def _release_driver(driver: Any) -> None:
 # --------------------------------------------------------------------------- station discovery
 
 
+#: Dialog override key -> the station value it edits (documented for the runner dialog).
+STATION_OVERRIDE_KEYS: tuple[str, ...] = (
+    "detector_port",
+    "detector_profile",
+    "cooler_power_port",
+    "detector_power_port",
+    "manual_power_confirmed",
+    "dmm_resource",
+    "fx3_device",
+    "blackbody_host",
+    "blackbody_port",
+)
+
+
 def is_valid_station_document(document: Any) -> bool:
     """Return True when a JSON document looks like a Workbench station profile."""
     if not isinstance(document, dict):
@@ -813,6 +828,163 @@ def discover_local_station(
             break
         current = current.parent
     return None
+
+
+def _override_text(value: Any) -> str:
+    """Trimmed text of one dialog/station value (``None`` becomes ``""`` = *clear*)."""
+    return "" if value is None else str(value).strip()
+
+
+def _set_or_drop(mapping: dict[str, Any], key: str, value: str) -> None:
+    """Write ``value``, or drop ``key`` when the operator cleared the field."""
+    if value:
+        mapping[key] = value
+    else:
+        mapping.pop(key, None)
+
+
+def _section_of(document: dict[str, Any], name: str) -> dict[str, Any]:
+    """Mutable copy of one station section, published back into ``document``."""
+    section = dict(_as_dict(document.get(name)))
+    document[name] = section
+    return section
+
+
+def _sync_detector_device_location(document: dict[str, Any]) -> None:
+    """Mirror ``detector.location`` into the matching ``devices`` entry (same port)."""
+    detector = _as_dict(document.get("detector"))
+    location = _override_text(detector.get("location"))
+    device_id = _override_text(detector.get("device_id") or detector.get("device"))
+    devices = _as_dict(document.get("devices"))
+    if not devices and not device_id:
+        return
+    updated: dict[str, Any] = {}
+    for key, value in devices.items():
+        if not isinstance(value, dict):
+            updated[key] = value
+            continue
+        item = dict(value)
+        role = _override_text(item.get("role")).lower()
+        kind = _override_text(item.get("kind") or item.get("device")).lower()
+        if key == device_id or role == "detector" or (kind == "detector" and not role):
+            if location:
+                item["location"] = location
+            else:
+                item.pop("location", None)
+        updated[key] = item
+    document["devices"] = updated
+
+
+def _sync_power_role_port(document: dict[str, Any], role: str, port: str) -> None:
+    """Point one power rail at ``port`` (``connection.port`` + its ``devices`` bundle).
+
+    A DP100-style rail that already declares ``connection.driver_config.serial`` is
+    serial-addressed: the same text updates that key too, so entering the instrument serial
+    number works exactly like entering a COM port. No voltage/current key is ever written.
+    """
+    power = _as_dict(document.get("power"))
+    role_cfg = _as_dict(power.get(role))
+    if not role_cfg and not port:
+        # Never invent an empty rail section for a station that has neither.
+        return
+    power = _section_of(document, "power")
+    role_cfg = dict(_as_dict(power.get(role)))
+    power[role] = role_cfg
+    connection = dict(_as_dict(role_cfg.get("connection")))
+    _set_or_drop(connection, "port", port)
+    driver_config = _as_dict(connection.get("driver_config"))
+    if "serial" in driver_config:
+        serial_config = dict(driver_config)
+        _set_or_drop(serial_config, "serial", port)
+        connection["driver_config"] = serial_config
+    if connection:
+        role_cfg["connection"] = connection
+    else:
+        role_cfg.pop("connection", None)
+
+    device_id = _override_text(role_cfg.get("device_id") or role_cfg.get("device"))
+    devices = _as_dict(document.get("devices"))
+    if not devices or not device_id:
+        return
+    updated = dict(devices)
+    bundle = updated.get(device_id)
+    if isinstance(bundle, dict):
+        item = dict(bundle)
+        item_connection = dict(_as_dict(item.get("connection")))
+        _set_or_drop(item_connection, "port", port)
+        item_driver_config = _as_dict(item_connection.get("driver_config"))
+        if "serial" in item_driver_config:
+            serial_config = dict(item_driver_config)
+            _set_or_drop(serial_config, "serial", port)
+            item_connection["driver_config"] = serial_config
+        if item_connection:
+            item["connection"] = item_connection
+        else:
+            item.pop("connection", None)
+        updated[device_id] = item
+        document["devices"] = updated
+
+
+def merge_station_overrides(
+    station: Mapping[str, Any] | None, overrides: Mapping[str, Any] | None
+) -> dict[str, Any]:
+    """Merge station-dialog overrides into a station document (pure, zero Qt).
+
+    Accepted keys are :data:`STATION_OVERRIDE_KEYS`; an empty string clears the value, an
+    absent key leaves it untouched. **No power setpoint is ever written** (only routing:
+    ``connection.port`` / ``driver_config.serial``), and the manual-supply acknowledgement is
+    stored as a top-level ``manual_power_confirmed`` flag so the CC interlock can audit it.
+    """
+    document = copy.deepcopy(dict(station or {}))
+    data = dict(overrides or {})
+
+    if "detector_port" in data:
+        detector = _section_of(document, "detector")
+        _set_or_drop(detector, "location", _override_text(data.get("detector_port")))
+        _sync_detector_device_location(document)
+    if "detector_profile" in data:
+        detector = _section_of(document, "detector")
+        _set_or_drop(detector, "profile", _override_text(data.get("detector_profile")))
+
+    if "cooler_power_port" in data:
+        _sync_power_role_port(document, "cooler", _override_text(data.get("cooler_power_port")))
+    if "detector_power_port" in data:
+        _sync_power_role_port(document, "detector", _override_text(data.get("detector_power_port")))
+
+    if "manual_power_confirmed" in data:
+        # Explicit, auditable acknowledgement: only ``True`` relaxes the CC interlock.
+        document["manual_power_confirmed"] = bool(data.get("manual_power_confirmed"))
+
+    if "dmm_resource" in data:
+        dmm_resource = _override_text(data.get("dmm_resource"))
+        if dmm_resource or _as_dict(document.get("dmm")):
+            dmm = _section_of(document, "dmm")
+            _set_or_drop(dmm, "visa_resource", dmm_resource)
+
+    if "fx3_device" in data:
+        fx3_device = _override_text(data.get("fx3_device"))
+        if fx3_device or _as_dict(document.get("capture")):
+            capture = _section_of(document, "capture")
+            _set_or_drop(capture, "device", fx3_device)
+
+    if "blackbody_host" in data or "blackbody_port" in data:
+        host_text = _override_text(data.get("blackbody_host"))
+        port_text = _override_text(data.get("blackbody_port"))
+        if host_text or port_text or _as_dict(document.get("blackbody")):
+            blackbody = _section_of(document, "blackbody")
+            connection = dict(_as_dict(blackbody.get("connection")))
+            if "blackbody_host" in data:
+                _set_or_drop(connection, "host", host_text)
+            if "blackbody_port" in data:
+                if port_text.isdigit():
+                    connection["port"] = int(port_text)
+                else:
+                    _set_or_drop(connection, "port", port_text)
+            if connection:
+                blackbody["connection"] = connection
+            else:
+                blackbody.pop("connection", None)
+    return document
 
 
 def resolve_station_path(candidate: Path | str | None = None) -> Path | None:
@@ -1836,29 +2008,97 @@ class DirectHardwareSession:
         ``detector.location`` plus the matching ``devices`` entry) is re-pointed so the
         next ``DetectorDriver`` call opens the newly selected COM port.
         """
-        name = str(port or "").strip()
+        name = _override_text(port)
         # Release the previous port *before* the new name is published: an open handle on
         # the old COM port would otherwise make IR_OpenDevice fail with IR_BUSY.
         self.close_detector_serial()
         with self._lock:
-            detector = dict(_as_dict(self.station.get("detector")))
-            detector["location"] = name
-            self.station["detector"] = detector
-            device_id = str(detector.get("device_id") or detector.get("device") or "").strip()
-            devices = _as_dict(self.station.get("devices"))
-            updated: dict[str, Any] = {}
-            for key, value in devices.items():
-                if not isinstance(value, dict):
-                    updated[key] = value
-                    continue
-                item = dict(value)
-                role = str(item.get("role") or "").strip().lower()
-                kind = str(item.get("kind") or item.get("device") or "").strip().lower()
-                if key == device_id or role == "detector" or (kind == "detector" and not role):
-                    item["location"] = name
-                updated[key] = item
-            self.station["devices"] = updated
-        return name
+            self.station = merge_station_overrides(self.station, {"detector_port": name})
+        return self.detector_port()
+    # -- station resource configuration (runner 工位配置… dialog) -----------
+    def station_config_snapshot(self) -> dict[str, Any]:
+        """Every port / resource / profile the station dialog must pre-fill.
+
+        Read-only view of the *live* station (session overrides included); the dialog merges
+        the operator's edits back through :meth:`apply_station_overrides`.
+        """
+        with self._lock:
+            station = copy.deepcopy(self.station)
+            station_path = str(self.station_path) if self.station_path is not None else ""
+        detector = _as_dict(station.get("detector"))
+        power = _as_dict(station.get("power"))
+        cooler = _as_dict(power.get("cooler"))
+        detector_power = _as_dict(power.get("detector"))
+        dmm = _as_dict(station.get("dmm"))
+        capture = _as_dict(station.get("capture"))
+        blackbody = _as_dict(station.get("blackbody"))
+        blackbody_connection = _as_dict(blackbody.get("connection"))
+
+        def _port_of(section: dict[str, Any]) -> str:
+            connection = _as_dict(section.get("connection"))
+            value = _override_text(connection.get("port"))
+            if value:
+                return value
+            return _override_text(_as_dict(connection.get("driver_config")).get("serial"))
+
+        return {
+            "station_path": station_path,
+            "detector_port": _override_text(detector.get("location")),
+            "detector_profile": _override_text(detector.get("profile")),
+            "cooler_power_port": _port_of(cooler),
+            "detector_power_port": _port_of(detector_power),
+            "manual_power_confirmed": bool(
+                _as_bool(station.get("manual_power_confirmed"), False)
+            ),
+            "dmm_resource": _override_text(
+                dmm.get("visa_resource") or dmm.get("address") or dmm.get("resource")
+            ),
+            "fx3_device": _override_text(capture.get("device")),
+            "blackbody_host": _override_text(blackbody_connection.get("host")),
+            "blackbody_port": _override_text(blackbody_connection.get("port")),
+        }
+
+    def apply_station_overrides(self, overrides: Mapping[str, Any] | None) -> None:
+        """Apply dialog overrides to the live station (memory only, zero Qt).
+
+        Every cached serial / USB handle (detector, DMM, FX3) is released first so the next
+        operation opens the newly selected resource; the detector supply **is never touched**
+        here — no voltage/current is written and the power-off fence keeps its full authority.
+        """
+        data = {str(key): value for key, value in dict(overrides or {}).items()}
+        if not data:
+            return
+        self._release_io_handles()
+        with self._lock:
+            self.station = merge_station_overrides(self.station, data)
+            if "detector_profile" in data:
+                # A new profile must be re-parsed (the shadow state belongs to the old one).
+                self._detector_profile = None
+                self._detector_profile_checked = False
+            if "detector_port" in data:
+                self.runtime_vars["detector_port"] = _override_text(data.get("detector_port"))
+
+    def _release_io_handles(self) -> None:
+        """Release cached detector / DMM / FX3 handles without touching any power driver."""
+        self.close_detector_serial()
+        with self._lock:
+            dmm = self._dmm_driver
+            self._dmm_driver = None
+            self._dmm_key = None
+            capture = self._fx3
+            self._fx3 = None
+            self._capture_info = {}
+            self._capture.update({"opened": False})
+        _release_driver(dmm)
+        _release_driver(capture)
+
+    def _manual_power_confirmed(self) -> bool:
+        """True only when the operator explicitly acknowledged a manual (no-PC-supply) setup."""
+        with self._lock:
+            if _as_bool(self.station.get("manual_power_confirmed"), False):
+                return True
+            detector = _as_dict(self.station.get("detector"))
+        return _as_bool(detector.get("manual_power_confirmed"), False)
 
     # -- detector shadow profile (station ``detector.profile``) -------------
     def get_detector_profile(self) -> Any | None:
@@ -2641,9 +2881,15 @@ class DirectHardwareSession:
             if not callable(method):
                 raise RuntimeError(f"探测器驱动不支持 {action}，请升级硬件驱动包")
             detector_cfg = self._resolved_detector_cfg()
+            manual_power = False
             if not _as_dict(detector_cfg.get("power")):
                 # No detector supply binding: the driver would ACK without any readback gate.
-                raise RuntimeError("未配置探测器供电联锁，拒绝下发探测器寄存器指令")
+                # The single documented exception is an explicit operator acknowledgement of a
+                # purely manual DC supply (no programmable rail at all). It is auditable on the
+                # station (``manual_power_confirmed``) and reported as ``manual_confirmed``.
+                if not self._manual_power_confirmed():
+                    raise RuntimeError("未配置探测器供电联锁，拒绝下发探测器寄存器指令")
+                manual_power = True
             base = self._station_dir()
             sdk_dll = self._hardware_dll()
             candidates: dict[str, Any] = {
@@ -2653,9 +2899,13 @@ class DirectHardwareSession:
                 # The session profile is reused so the driver's shadow ``0x52`` blob persists.
                 "profile": self.get_detector_profile(),
                 # Forward-compatible hardening: a driver that understands it must never fall
-                # back to the "no supply bound" ACK-only gate.
-                "require_power_interlock": True,
+                # back to the "no supply bound" ACK-only gate — unless the operator explicitly
+                # confirmed the manual supply, in which case the injected gate below is used.
+                "require_power_interlock": not manual_power,
             }
+            if manual_power:
+                # Authority is the operator's acknowledgement, not a synthesized reading.
+                candidates["power_ready"] = lambda: True
             if sdk_dll is not None:
                 candidates["sdk_dll_path"] = str(sdk_dll)
             # Reuse an already-open persistent PowerDriver handle so the interlock never opens
@@ -2681,6 +2931,9 @@ class DirectHardwareSession:
                 detail = _reading_dict(method(**call_kwargs))
             except Exception as exc:
                 raise RuntimeError(f"探测器 CC 指令 {action} 失败: {exc}") from exc
+            if manual_power:
+                # Explicit, auditable metadata: this write had no programmable supply gate.
+                detail = {**detail, "power_interlock": "manual_confirmed"}
             return "hardware", _writes_from_detail(detail, report), detail
 
     def _remember_detector(
@@ -2706,6 +2959,12 @@ class DirectHardwareSession:
                 merged.update(fields)
                 self._detector_state["config_fields"] = merged
             self.runtime_vars.update(updates)
+
+    @staticmethod
+    def _interlock_metadata(detail: Mapping[str, Any]) -> dict[str, Any]:
+        """``power_interlock`` marker when the manual-supply exemption allowed this write."""
+        value = _override_text(_as_dict(detail).get("power_interlock"))
+        return {"power_interlock": value} if value else {}
 
     @staticmethod
     def _require_ack(action: str, mode: str, detail: dict[str, Any]) -> None:
@@ -2841,6 +3100,7 @@ class DirectHardwareSession:
             "mode": mode,
             **values,
             "writes": writes,
+            **self._interlock_metadata(detail),
         }
 
     def detector_set_gpol(self, ctx: RunContext, params: dict[str, Any]) -> dict[str, Any]:
@@ -2861,6 +3121,7 @@ class DirectHardwareSession:
             "mode": mode,
             "voltage_v": voltage,
             "writes": writes,
+            **self._interlock_metadata(detail),
         }
 
     def detector_set_timing(self, ctx: RunContext, params: dict[str, Any]) -> dict[str, Any]:
@@ -2887,6 +3148,7 @@ class DirectHardwareSession:
             "mode": mode,
             **values,
             "writes": writes,
+            **self._interlock_metadata(detail),
         }
 
     def detector_set_config_field(
@@ -2931,6 +3193,7 @@ class DirectHardwareSession:
             "field_id": field_id,
             "value": value,
             "writes": writes,
+            **self._interlock_metadata(detail),
         }
 
     def detector_send_raw_cmd(self, ctx: RunContext, params: dict[str, Any]) -> dict[str, Any]:
@@ -2975,6 +3238,7 @@ class DirectHardwareSession:
             "cmd_hex": command_text,
             "payload_hex": payload_text,
             "writes": writes,
+            **self._interlock_metadata(detail),
         }
 
     def capture_open(self, ctx: RunContext, params: dict[str, Any]) -> dict[str, Any]:
