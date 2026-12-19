@@ -724,7 +724,7 @@ def test_property_tree_exposes_telemetry_action_for_buttons() -> None:
     group = view.topLevelItem(fpa_index)
     labels = [group.child(i).text(0) for i in range(group.childCount())]
     # Sits right next to the manual-gate action inside the FPA metadata group.
-    assert labels == ["人工判定动作", "后台遥测动作"]
+    assert labels == ["人工判定动作", "后台遥测动作", "运行控制动作"]
 
     combo = view._editors["telemetry_action"]
     assert [combo.itemData(i) for i in range(combo.count())] == [

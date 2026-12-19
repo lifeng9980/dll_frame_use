@@ -1076,7 +1076,7 @@ def test_project_validates_with_zero_errors_and_zero_warnings() -> None:
     assert validated["errors"] == []
     assert validated["warnings"] == []
     summary = validated["summary"]
-    assert (summary["pages"], summary["flows"], summary["scripts"]) == (4, 15, 6)
+    assert (summary["pages"], summary["flows"], summary["scripts"]) == (4, 16, 6)
     assert summary["widgets"] >= 40
     assert summary["subflows"] == 0
 

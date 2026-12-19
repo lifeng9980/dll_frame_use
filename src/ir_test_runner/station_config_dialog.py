@@ -41,6 +41,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSpinBox,
+    QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -62,6 +63,7 @@ __all__ = [
     "StationConfigDialog",
     "default_station_file",
     "enumerate_local_resources",
+    "validate_station_readiness",
     "write_station_document",
 ]
 
@@ -138,6 +140,124 @@ def enumerate_local_resources() -> dict[str, list[str]]:
         "visa_resources": _enumerate_visa_resources(),
         "fx3_devices": _enumerate_fx3_devices(),
     }
+
+
+def validate_station_readiness(
+    overrides: Mapping[str, Any],
+    resources: Mapping[str, Any] | None = None,
+    *,
+    base_dir: Path | str | None = None,
+) -> list[tuple[str, str]]:
+    """Pure-Python, read-only station configuration check (never opens hardware or powers on).
+
+    Returns ``[(level, message), ...]`` where ``level`` is ``"ok"``, ``"warn"`` or ``"error"``.
+    """
+    findings: list[tuple[str, str]] = []
+    res = dict(resources or {})
+    com_ports = {str(x).strip() for x in (res.get("com_ports") or []) if str(x).strip()}
+    visa_list = {str(x).strip() for x in (res.get("visa_resources") or []) if str(x).strip()}
+    root = Path(base_dir) if base_dir is not None else Path.cwd()
+
+    def _exists(raw: Any) -> bool:
+        text = str(raw or "").strip()
+        if not text:
+            return False
+        candidate = Path(text)
+        if candidate.is_absolute():
+            return candidate.is_file()
+        return (root / candidate).is_file() or candidate.is_file()
+
+    # Detector serial + profile
+    det_port = str(overrides.get(FIELD_DETECTOR_PORT) or "").strip()
+    if not det_port:
+        findings.append(("warn", "探测器串口未配置"))
+    elif com_ports and det_port not in com_ports:
+        findings.append(("warn", f"探测器串口 {det_port} 不在当前枚举列表中（请检查连接/供电）"))
+    else:
+        findings.append(("ok", f"探测器串口 {det_port}"))
+
+    det_profile = str(overrides.get(FIELD_DETECTOR_PROFILE) or "").strip()
+    if not det_profile:
+        findings.append(("warn", "探测器配置文件 (.jsonc) 未填写"))
+    elif _exists(det_profile):
+        findings.append(("ok", f"探测器配置存在：{det_profile}"))
+    else:
+        findings.append(("error", f"未找到探测器配置文件：{det_profile}"))
+
+    # Power devices & roles (no auto power-on)
+    power_devices = overrides.get("power_devices")
+    devices = power_devices if isinstance(power_devices, Mapping) else {}
+    power_roles = overrides.get("power_roles")
+    roles = power_roles if isinstance(power_roles, Mapping) else {}
+    manual_ok = bool(overrides.get(FIELD_MANUAL_POWER))
+    if not roles.get("detector") and not manual_ok:
+        findings.append(("warn", "探测器未绑定程控电源，且未勾选手动供电确认（CC 写入会被联锁拒绝）"))
+    elif manual_ok and not roles.get("detector"):
+        findings.append(("ok", "电源联锁：人工确认手动供电"))
+    for device_id, raw_cfg in devices.items():
+        if not isinstance(raw_cfg, Mapping):
+            continue
+        kind = str(raw_cfg.get("kind") or "").strip().lower()
+        conn = raw_cfg.get("connection")
+        if not isinstance(conn, Mapping):
+            findings.append(("error", f"电源 {device_id} ({kind}) 的 connection 不是对象"))
+            continue
+        if kind == "it6332a":
+            visa = str(conn.get("visa") or "").strip()
+            if not visa:
+                findings.append(("error", f"电源 {device_id} (IT6332A) 缺少 VISA 地址"))
+            elif visa_list and visa not in visa_list:
+                findings.append(("warn", f"电源 {device_id} 的 VISA 资源未在当前列表中：{visa}"))
+            else:
+                findings.append(("ok", f"电源 {device_id} (IT6332A) 参数完整"))
+        elif kind == "udp6730":
+            host = str(conn.get("host") or "").strip()
+            port = conn.get("port")
+            if not host:
+                findings.append(("error", f"电源 {device_id} (UDP6730) 缺少 IP/Host"))
+            elif port in (None, ""):
+                findings.append(("error", f"电源 {device_id} (UDP6730) 缺少端口"))
+            else:
+                findings.append(("ok", f"电源 {device_id} (UDP6730) {host}:{port}"))
+        elif kind in {"dp100", "external-power"}:
+            drv_cfg = conn.get("driver_config")
+            drv_cfg_map = drv_cfg if isinstance(drv_cfg, Mapping) else {}
+            drv_path = str(conn.get("driver_path") or "").strip()
+            dll_path = str(drv_cfg_map.get("dll_path") or "").strip()
+            if not drv_path:
+                findings.append(("error", f"电源 {device_id} ({kind}) 缺少 driver_path"))
+            elif not _exists(drv_path):
+                findings.append(("warn", f"电源 {device_id} 未找到驱动文件：{drv_path}"))
+            if not dll_path:
+                findings.append(("error", f"电源 {device_id} ({kind}) 缺少 driver_config.dll_path"))
+            elif drv_path and _exists(drv_path) and _exists(dll_path):
+                findings.append(("ok", f"电源 {device_id} ({kind}) 驱动路径有效"))
+        else:
+            findings.append(("warn", f"电源 {device_id} 型号未识别：{kind or '空'}"))
+
+    # DMM
+    dmm = str(overrides.get(FIELD_DMM_RESOURCE) or "").strip()
+    if dmm:
+        if visa_list and dmm not in visa_list:
+            findings.append(("warn", f"DMM VISA 资源未在当前列表中：{dmm}"))
+        else:
+            findings.append(("ok", f"DMM6500：{dmm}"))
+
+    # Blackbody TCP
+    bb_host = str(overrides.get(FIELD_BLACKBODY_HOST) or "").strip()
+    bb_port = str(overrides.get(FIELD_BLACKBODY_PORT) or "").strip()
+    if bb_host:
+        if not bb_port:
+            findings.append(("error", "已填黑体 IP 但缺少端口"))
+        else:
+            try:
+                pnum = int(bb_port)
+                if not (1 <= pnum <= 65535):
+                    raise ValueError("out of range")
+                findings.append(("ok", f"黑体 TCP {bb_host}:{pnum}"))
+            except ValueError:
+                findings.append(("error", f"黑体端口无效：{bb_port!r}（需 1..65535）"))
+    return findings
 
 
 # --------------------------------------------------------------------- persistence
@@ -249,6 +369,7 @@ class StationConfigDialog(QDialog):
         }
         self._power_device_extras: dict[str, dict[str, Any]] = {}
         self._power_device_selected_row = -1
+        self._syncing_power_conn = False
 
         self._build_ui()
         self.refresh_resources()
@@ -279,14 +400,24 @@ class StationConfigDialog(QDialog):
 
         header = QHBoxLayout()
         header.setSpacing(8)
-        hint = QLabel("枚举本机资源后填写工位配置；留空表示不使用该设备。", self)
+        hint = QLabel("枚举本机资源后填写工位配置；留空表示不使用该设备（不会打开硬件或自动上电）。", self)
         hint.setWordWrap(True)
         self.refresh_btn = QPushButton("刷新资源", self)
         self.refresh_btn.setObjectName("refreshBtn")
         self.refresh_btn.setToolTip("重新枚举本机 COM / VISA / FX3 资源（不会打开任何设备）")
         self.refresh_btn.clicked.connect(self.refresh_resources)
+        self.auto_fill_btn = QPushButton("自动填入", self)
+        self.auto_fill_btn.setObjectName("autoFillBtn")
+        self.auto_fill_btn.setToolTip("按本机枚举结果仅补齐空缺的串口 / DMM / FX3 / 电源 VISA（不覆盖已有值）")
+        self.auto_fill_btn.clicked.connect(self.auto_fill_resources)
+        self.check_config_btn = QPushButton("只读自检", self)
+        self.check_config_btn.setObjectName("checkConfigBtn")
+        self.check_config_btn.setToolTip("检查路径、枚举匹配和电源联锁完整性（绝不上电、不开设备）")
+        self.check_config_btn.clicked.connect(self.check_readiness)
         header.addWidget(hint, 1)
         header.addWidget(self.refresh_btn)
+        header.addWidget(self.auto_fill_btn)
+        header.addWidget(self.check_config_btn)
         root.addLayout(header)
 
         scroll = QScrollArea(self)
@@ -343,7 +474,101 @@ class StationConfigDialog(QDialog):
         device_buttons.addWidget(self.remove_power_device_btn)
         device_buttons.addStretch(1)
         power_layout.addLayout(device_buttons)
-        power_layout.addWidget(QLabel("所选设备连接参数（JSON）", power_box))
+        # Structured per-model connection fields (no hand-written JSON required).
+        # The raw JSON editor stays bidirectionally synced inside a collapsible toggle
+        # so advanced keys and existing tests remain 100% compatible.
+        self.power_form_stack = QStackedWidget(power_box)
+        self.power_form_stack.setObjectName("powerConnectionFormStack")
+
+        # Page 0: placeholder (no device selected / unknown model)
+        empty_page = QWidget(self.power_form_stack)
+        empty_layout = QHBoxLayout(empty_page)
+        empty_layout.setContentsMargins(0, 0, 0, 0)
+        empty_layout.addWidget(QLabel("选择电源设备后填写连接参数。", empty_page))
+        self.power_form_stack.addWidget(empty_page)
+
+        # Page 1: IT6332A (VISA)
+        it_page = QWidget(self.power_form_stack)
+        it_form = QFormLayout(it_page)
+        it_form.setContentsMargins(0, 0, 0, 0)
+        self.power_visa_combo = self._combo("powerVisaCombo")
+        self.power_visa_combo.setToolTip("从本机枚举的 VISA 地址中选择，或直接粘贴")
+        it_form.addRow("VISA 地址", self.power_visa_combo)
+        self.power_form_stack.addWidget(it_page)
+
+        # Page 2: UDP6730 (TCP host + port)
+        udp_page = QWidget(self.power_form_stack)
+        udp_form = QFormLayout(udp_page)
+        udp_form.setContentsMargins(0, 0, 0, 0)
+        self.power_host_edit = QLineEdit(udp_page)
+        self.power_host_edit.setObjectName("powerHostEdit")
+        self.power_host_edit.setPlaceholderText("例如 192.168.1.10")
+        self.power_port_spin = QSpinBox(udp_page)
+        self.power_port_spin.setObjectName("powerPortSpin")
+        self.power_port_spin.setRange(1, 65535)
+        self.power_port_spin.setValue(502)
+        udp_row = QWidget(udp_page)
+        udp_row_layout = QHBoxLayout(udp_row)
+        udp_row_layout.setContentsMargins(0, 0, 0, 0)
+        udp_row_layout.addWidget(self.power_host_edit, 1)
+        udp_row_layout.addWidget(QLabel("端口", udp_row))
+        udp_row_layout.addWidget(self.power_port_spin)
+        udp_form.addRow("TCP 地址", udp_row)
+        self.power_form_stack.addWidget(udp_page)
+
+        # Page 3: DP100 / external-power (bridge DLL + serial + timeout)
+        dp_page = QWidget(self.power_form_stack)
+        dp_form = QFormLayout(dp_page)
+        dp_form.setContentsMargins(0, 0, 0, 0)
+        self.power_driver_path_edit = QLineEdit(dp_page)
+        self.power_driver_path_edit.setObjectName("powerDriverPathEdit")
+        self.power_driver_path_edit.setPlaceholderText("drivers/dp100_bridge.dll")
+        dp_drv_browse = QPushButton("浏览…", dp_page)
+        dp_drv_browse.clicked.connect(lambda: self._browse_power_file(self.power_driver_path_edit))
+        drv_row = QWidget(dp_page)
+        drv_layout = QHBoxLayout(drv_row)
+        drv_layout.setContentsMargins(0, 0, 0, 0)
+        drv_layout.addWidget(self.power_driver_path_edit, 1)
+        drv_layout.addWidget(dp_drv_browse)
+        dp_form.addRow("驱动路径", drv_row)
+
+        self.power_serial_edit = QLineEdit(dp_page)
+        self.power_serial_edit.setObjectName("powerSerialEdit")
+        self.power_serial_edit.setPlaceholderText("电源序列号 / 设备标识")
+        self.power_timeout_spin = QSpinBox(dp_page)
+        self.power_timeout_spin.setObjectName("powerTimeoutSpin")
+        self.power_timeout_spin.setRange(100, 60000)
+        self.power_timeout_spin.setSingleStep(500)
+        self.power_timeout_spin.setValue(3000)
+        self.power_timeout_spin.setSuffix(" ms")
+        sn_row = QWidget(dp_page)
+        sn_layout = QHBoxLayout(sn_row)
+        sn_layout.setContentsMargins(0, 0, 0, 0)
+        sn_layout.addWidget(self.power_serial_edit, 1)
+        sn_layout.addWidget(QLabel("超时", sn_row))
+        sn_layout.addWidget(self.power_timeout_spin)
+        dp_form.addRow("序列号", sn_row)
+
+        self.power_dll_path_edit = QLineEdit(dp_page)
+        self.power_dll_path_edit.setObjectName("powerDllPathEdit")
+        self.power_dll_path_edit.setPlaceholderText("留空默认与驱动路径一致")
+        dp_dll_browse = QPushButton("浏览…", dp_page)
+        dp_dll_browse.clicked.connect(lambda: self._browse_power_file(self.power_dll_path_edit))
+        dll_row = QWidget(dp_page)
+        dll_layout = QHBoxLayout(dll_row)
+        dll_layout.setContentsMargins(0, 0, 0, 0)
+        dll_layout.addWidget(self.power_dll_path_edit, 1)
+        dll_layout.addWidget(dp_dll_browse)
+        dp_form.addRow("桥接 DLL", dll_row)
+        self.power_form_stack.addWidget(dp_page)
+
+        power_layout.addWidget(self.power_form_stack)
+
+        self.toggle_power_json_check = QCheckBox("显示高级连接参数（JSON）", power_box)
+        self.toggle_power_json_check.setObjectName("togglePowerJsonCheck")
+        self.toggle_power_json_check.setChecked(False)
+        power_layout.addWidget(self.toggle_power_json_check)
+
         self.power_connection_edit = QPlainTextEdit(power_box)
         self.power_connection_edit.setObjectName("powerConnectionJson")
         self.power_connection_edit.setPlaceholderText(
@@ -355,7 +580,19 @@ class StationConfigDialog(QDialog):
             "完整字段以 docs/fpa-v2-operations-guide.md 的电源能力矩阵为准。"
         )
         self.power_connection_edit.setMaximumHeight(88)
+        self.power_connection_edit.setVisible(False)
         power_layout.addWidget(self.power_connection_edit)
+        self.toggle_power_json_check.toggled.connect(self.power_connection_edit.setVisible)
+
+        # Two-way sync between structured controls and the raw JSON editor.
+        self.power_visa_combo.currentTextChanged.connect(self._sync_json_from_structured_form)
+        self.power_host_edit.textChanged.connect(self._sync_json_from_structured_form)
+        self.power_port_spin.valueChanged.connect(self._sync_json_from_structured_form)
+        self.power_driver_path_edit.textChanged.connect(self._sync_json_from_structured_form)
+        self.power_serial_edit.textChanged.connect(self._sync_json_from_structured_form)
+        self.power_timeout_spin.valueChanged.connect(self._sync_json_from_structured_form)
+        self.power_dll_path_edit.textChanged.connect(self._sync_json_from_structured_form)
+        self.power_connection_edit.textChanged.connect(self._sync_structured_form_from_json)
         role_form = QFormLayout()
         self.detector_power_device_combo = self._combo("detectorPowerDevice")
         self.detector_power_device_combo.setEditable(False)
@@ -472,6 +709,8 @@ class StationConfigDialog(QDialog):
         self._fill_combo(self.detector_port_combo, self._resources["com_ports"])
         self._fill_combo(self.dmm_resource_combo, self._resources["visa_resources"])
         self._fill_combo(self.fx3_device_combo, self._resources["fx3_devices"])
+        if hasattr(self, "power_visa_combo"):
+            self._fill_combo(self.power_visa_combo, self._resources["visa_resources"])
         com_count = len(self._resources["com_ports"])
         visa_count = len(self._resources["visa_resources"])
         self.status_label.setText(
@@ -654,6 +893,171 @@ class StationConfigDialog(QDialog):
         item.setData(Qt.ItemDataRole.UserRole, text)
         if self._power_device_selected_row == row:
             self.power_connection_edit.setPlainText(text)
+            self._load_structured_power_form(kind, text)
+
+    def _selected_power_kind(self, row: int | None = None) -> str:
+        target_row = self._power_device_selected_row if row is None else row
+        if target_row < 0 or target_row >= self.power_devices_table.rowCount():
+            return ""
+        widget = self.power_devices_table.cellWidget(target_row, 1)
+        if isinstance(widget, QComboBox):
+            return widget.currentText().strip().lower()
+        item = self.power_devices_table.item(target_row, 0)
+        return str(item.data(Qt.ItemDataRole.UserRole + 1) or "").strip().lower() if item else ""
+
+    def _load_structured_power_form(self, kind: str, raw_json: str) -> None:
+        """Populate the structured fields for the selected power model (no hardware I/O)."""
+        if self._syncing_power_conn:
+            return
+        self._syncing_power_conn = True
+        try:
+            try:
+                parsed = json.loads(raw_json or "{}")
+            except (TypeError, json.JSONDecodeError):
+                parsed = {}
+            data = parsed if isinstance(parsed, dict) else {}
+            if kind == "it6332a":
+                self.power_form_stack.setCurrentIndex(1)
+                self._fill_combo(self.power_visa_combo, self._resources.get("visa_resources", []))
+                self.power_visa_combo.setCurrentText(str(data.get("visa") or ""))
+            elif kind == "udp6730":
+                self.power_form_stack.setCurrentIndex(2)
+                self.power_host_edit.setText(str(data.get("host") or ""))
+                try:
+                    port_val = int(data.get("port", 502))
+                    if 1 <= port_val <= 65535:
+                        self.power_port_spin.setValue(port_val)
+                except (TypeError, ValueError):
+                    self.power_port_spin.setValue(502)
+            elif kind in {"dp100", "external-power"}:
+                self.power_form_stack.setCurrentIndex(3)
+                drv_cfg = data.get("driver_config")
+                cfg = drv_cfg if isinstance(drv_cfg, dict) else {}
+                self.power_driver_path_edit.setText(str(data.get("driver_path") or ""))
+                self.power_serial_edit.setText(str(cfg.get("serial") or ""))
+                self.power_dll_path_edit.setText(str(cfg.get("dll_path") or ""))
+                try:
+                    timeout_val = int(cfg.get("timeout_ms", 3000))
+                    if 100 <= timeout_val <= 60000:
+                        self.power_timeout_spin.setValue(timeout_val)
+                except (TypeError, ValueError):
+                    self.power_timeout_spin.setValue(3000)
+            else:
+                self.power_form_stack.setCurrentIndex(0)
+        finally:
+            self._syncing_power_conn = False
+
+    def _sync_json_from_structured_form(self, *_args: Any) -> None:
+        """Merge edits from structured fields into ``powerConnectionJson`` preserving extras."""
+        if self._syncing_power_conn or self._power_device_selected_row < 0:
+            return
+        kind = self._selected_power_kind()
+        if kind not in {"it6332a", "udp6730", "dp100", "external-power"}:
+            return
+        try:
+            current = json.loads(self.power_connection_edit.toPlainText() or "{}")
+            data = current if isinstance(current, dict) else {}
+        except (TypeError, json.JSONDecodeError):
+            data = {}
+        if kind == "it6332a":
+            data["visa"] = self.power_visa_combo.currentText().strip()
+        elif kind == "udp6730":
+            data["host"] = self.power_host_edit.text().strip()
+            data["port"] = int(self.power_port_spin.value())
+        else:
+            drv_path = self.power_driver_path_edit.text().strip()
+            dll_path = self.power_dll_path_edit.text().strip() or drv_path
+            data["driver_path"] = drv_path
+            data["driver_id"] = kind
+            cfg = dict(data.get("driver_config")) if isinstance(data.get("driver_config"), dict) else {}
+            cfg["dll_path"] = dll_path
+            cfg["serial"] = self.power_serial_edit.text().strip()
+            cfg["timeout_ms"] = int(self.power_timeout_spin.value())
+            data["driver_config"] = cfg
+        self._syncing_power_conn = True
+        try:
+            self.power_connection_edit.setPlainText(json.dumps(data, ensure_ascii=False, indent=2))
+        finally:
+            self._syncing_power_conn = False
+
+    def _sync_structured_form_from_json(self) -> None:
+        if self._syncing_power_conn or self._power_device_selected_row < 0:
+            return
+        kind = self._selected_power_kind()
+        self._load_structured_power_form(kind, self.power_connection_edit.toPlainText())
+
+    def _browse_power_file(self, target: QLineEdit) -> None:
+        start_dir = str(self._station_path.parent) if self._station_path is not None else ""
+        path, _selected = QFileDialog.getOpenFileName(
+            self,
+            "选择电源驱动 / 桥接 DLL",
+            start_dir,
+            "动态库 (*.dll *.so *.dylib);;所有文件 (*.*)",
+        )
+        if path:
+            target.setText(path)
+
+    def auto_fill_resources(self) -> dict[str, str]:
+        """Fill only *empty* station fields from enumerated local resources (never opens hardware)."""
+        filled: dict[str, str] = {}
+        notes: list[str] = []
+        com_ports = list(self._resources.get("com_ports") or [])
+        visa_list = list(self._resources.get("visa_resources") or [])
+        fx3_list = list(self._resources.get("fx3_devices") or [])
+
+        if not self.detector_port_combo.currentText().strip() and com_ports:
+            pick = com_ports[0]
+            self.detector_port_combo.setCurrentText(pick)
+            filled[FIELD_DETECTOR_PORT] = pick
+            if len(com_ports) > 1:
+                notes.append(f"存在多个串口，暂选 {pick}")
+        if not self.dmm_resource_combo.currentText().strip() and visa_list:
+            dmm_hits = [v for v in visa_list if "0X05E6" in v.upper() or "6500" in v]
+            pick = dmm_hits[0] if dmm_hits else (visa_list[0] if len(visa_list) == 1 else "")
+            if pick:
+                self.dmm_resource_combo.setCurrentText(pick)
+                filled[FIELD_DMM_RESOURCE] = pick
+        if not self.fx3_device_combo.currentText().strip() and fx3_list:
+            pick = fx3_list[0]
+            self.fx3_device_combo.setCurrentText(pick)
+            filled[FIELD_FX3_DEVICE] = pick
+        if self._selected_power_kind() == "it6332a" and not self.power_visa_combo.currentText().strip():
+            used = {self.dmm_resource_combo.currentText().strip()}
+            candidates = [v for v in visa_list if v not in used]
+            if len(candidates) == 1:
+                self.power_visa_combo.setCurrentText(candidates[0])
+                filled["power_visa"] = candidates[0]
+
+        if filled:
+            detail = "，".join(f"{k}={v}" for k, v in filled.items())
+            suffix = f"（{'；'.join(notes)}）" if notes else ""
+            self.status_label.setText(f"已自动填入空缺项：{detail}{suffix}")
+        else:
+            self.status_label.setText("没有可自动填入的空缺资源（已有配置不会被覆盖）")
+        return filled
+
+    def check_readiness(self) -> list[tuple[str, str]]:
+        """Run the read-only station configuration check and show a concise summary."""
+        base_dir = self._station_path.parent if self._station_path is not None else Path.cwd()
+        try:
+            findings = validate_station_readiness(
+                self.overrides(), self._resources, base_dir=base_dir
+            )
+        except Exception as exc:
+            self.status_label.setText(f"自检失败：{exc}")
+            return [("error", str(exc))]
+        errors = [msg for lvl, msg in findings if lvl == "error"]
+        warns = [msg for lvl, msg in findings if lvl == "warn"]
+        oks = [msg for lvl, msg in findings if lvl == "ok"]
+        if errors:
+            summary = f"自检发现 {len(errors)} 项错误 / {len(warns)} 项提醒：{errors[0]}"
+        elif warns:
+            summary = f"自检通过（含 {len(warns)} 项提醒）：{warns[0]}"
+        else:
+            summary = f"自检全部通过（{len(oks)} 项就绪，未上电未开设备）"
+        self.status_label.setText(summary)
+        self.status_label.setToolTip("\n".join(f"[{lvl}] {msg}" for lvl, msg in findings))
+        return findings
 
     def _save_power_connection(self, row: int) -> None:
         if row < 0 or row >= self.power_devices_table.rowCount():
@@ -665,14 +1069,27 @@ class StationConfigDialog(QDialog):
     def _on_power_device_selected(self, row: int, _column: int, previous_row: int, _previous_column: int) -> None:
         self._save_power_connection(previous_row)
         if row < 0:
-            self.power_connection_edit.clear()
+            self._syncing_power_conn = True
+            try:
+                self.power_connection_edit.clear()
+                self.power_form_stack.setCurrentIndex(0)
+            finally:
+                self._syncing_power_conn = False
             self.power_connection_edit.setEnabled(False)
+            self.power_form_stack.setEnabled(False)
             self._power_device_selected_row = -1
             return
         self._power_device_selected_row = row
         item = self.power_devices_table.item(row, 0)
+        text = str(item.data(Qt.ItemDataRole.UserRole) or "{}") if item else "{}"
         self.power_connection_edit.setEnabled(True)
-        self.power_connection_edit.setPlainText(str(item.data(Qt.ItemDataRole.UserRole) or "{}") if item else "{}")
+        self.power_form_stack.setEnabled(True)
+        self._syncing_power_conn = True
+        try:
+            self.power_connection_edit.setPlainText(text)
+        finally:
+            self._syncing_power_conn = False
+        self._load_structured_power_form(self._selected_power_kind(row), text)
 
     def _refresh_power_role_options(self) -> None:
         ids = []

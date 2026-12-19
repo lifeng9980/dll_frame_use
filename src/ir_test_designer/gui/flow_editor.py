@@ -93,6 +93,7 @@ class FlowEditor(QWidget):
 
     node_selected = Signal(object)  # FlowNodeSpec | None
     flow_modified = Signal()
+    back_requested = Signal()
 
     def __init__(
         self,
@@ -136,6 +137,11 @@ class FlowEditor(QWidget):
         center_lay.setContentsMargins(2, 2, 2, 2)
 
         bar = QHBoxLayout()
+        self.btn_back_canvas = QPushButton("← 返回画布", center)
+        self.btn_back_canvas.setToolTip("切回界面设计三栏画布工作区")
+        self.flow_combo = QComboBox(center)
+        self.flow_combo.setMinimumWidth(220)
+        self.flow_combo.setToolTip("直接切换当前编辑的工程流程")
         self.lbl_title = QLabel("未选择流程", center)
         self.lbl_title.setStyleSheet("font-weight:700; color:#0f172a;")
         self.btn_add_after = QPushButton("+ 插入后方", center)
@@ -146,6 +152,8 @@ class FlowEditor(QWidget):
         self.btn_down = QPushButton("下移", center)
         self.btn_del = QPushButton("删除", center)
 
+        bar.addWidget(self.btn_back_canvas)
+        bar.addWidget(self.flow_combo)
         bar.addWidget(self.lbl_title)
         bar.addStretch(1)
         for b in (
@@ -222,6 +230,8 @@ class FlowEditor(QWidget):
         self.tree.currentItemChanged.connect(self._on_current_changed)
         self.tree.customContextMenuRequested.connect(self._show_context_menu)
 
+        self.btn_back_canvas.clicked.connect(self.back_requested.emit)
+        self.flow_combo.currentIndexChanged.connect(self._on_flow_combo_changed)
         self.btn_add_after.clicked.connect(lambda: self.add_selected_module(mode="after"))
         self.btn_add_child.clicked.connect(lambda: self.add_selected_module(mode="child"))
         self.btn_dup.clicked.connect(self.duplicate_selected)
@@ -238,12 +248,48 @@ class FlowEditor(QWidget):
 
     def set_project(self, project: ProjectSpec | None) -> None:
         self._project = project
+        self._refresh_flow_combo()
         self._show_inline_props(self._current_node)
 
     def set_flow(self, flow: FlowSpec | None) -> None:
         self._flow = flow
         self.lbl_title.setText(f"流程: {flow.name} ({flow.id})" if flow else "未选择流程")
+        self._sync_flow_combo_selection()
         self.rebuild()
+
+    def _refresh_flow_combo(self) -> None:
+        self.flow_combo.blockSignals(True)
+        self.flow_combo.clear()
+        if self._project is not None:
+            for f in self._project.flows:
+                self.flow_combo.addItem(f"{f.name} ({f.id})", f.id)
+            for sf in self._project.subflows:
+                self.flow_combo.addItem(f"[子] {sf.name} ({sf.id})", sf.id)
+        self.flow_combo.blockSignals(False)
+        has_items = self.flow_combo.count() > 0
+        self.flow_combo.setVisible(has_items)
+        self.lbl_title.setVisible(not has_items)
+        self._sync_flow_combo_selection()
+
+    def _sync_flow_combo_selection(self) -> None:
+        if self._flow is None:
+            return
+        idx = self.flow_combo.findData(self._flow.id)
+        if idx >= 0 and self.flow_combo.currentIndex() != idx:
+            self.flow_combo.blockSignals(True)
+            self.flow_combo.setCurrentIndex(idx)
+            self.flow_combo.blockSignals(False)
+
+    def _on_flow_combo_changed(self, index: int) -> None:
+        if self._project is None or index < 0:
+            return
+        fid = str(self.flow_combo.itemData(index) or "")
+        target = next(
+            (f for f in (*self._project.flows, *self._project.subflows) if f.id == fid),
+            None,
+        )
+        if target is not None and target is not self._flow:
+            self.set_flow(target)
 
     def _icon_for_category(self, category: str) -> QIcon:
         style = QApplication.style()

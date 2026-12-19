@@ -26,9 +26,11 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QComboBox,
+    QDialog,
     QFileDialog,
     QFrame,
     QHBoxLayout,
+    QHeaderView,
     QInputDialog,
     QLabel,
     QMainWindow,
@@ -37,6 +39,8 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSplitter,
     QStackedWidget,
+    QTableWidget,
+    QTableWidgetItem,
     QTabWidget,
     QToolBar,
     QToolButton,
@@ -752,6 +756,7 @@ class IrTestDesignerWindow(QMainWindow):
         splitter = QSplitter(Qt.Orientation.Horizontal, workspace)
         splitter.setObjectName("MiniSplitter")
         splitter.setChildrenCollapsible(False)
+        self.workspace_splitter = splitter
 
         # [0] 控件箱（designer.dll ``QWidgetBoxView``，§2.2）
         widget_box_view = QWidgetBoxView(self.widget_registry, splitter)
@@ -791,6 +796,21 @@ class IrTestDesignerWindow(QMainWindow):
             self.align_actions.append(act)
             self.action_toolbar.add_action(act)
         bar_lay.addWidget(self.action_toolbar, 1)
+        self.btn_edit_bound_flow = QPushButton("编辑绑定流程 ↗", canvas_bar)
+        self.btn_edit_bound_flow.setObjectName("editBoundFlowBtn")
+        self.btn_edit_bound_flow.setFixedHeight(24)
+        self.btn_edit_bound_flow.setEnabled(False)
+        self.btn_edit_bound_flow.setToolTip("选中绑定了流程的按钮/开关后，一键跳转到该流程的编排树")
+        self.btn_edit_bound_flow.clicked.connect(self.open_selected_widget_flow)
+        bar_lay.addWidget(self.btn_edit_bound_flow)
+
+        self.btn_wide_canvas = QPushButton("宽屏画布", canvas_bar)
+        self.btn_wide_canvas.setObjectName("wideCanvasBtn")
+        self.btn_wide_canvas.setCheckable(True)
+        self.btn_wide_canvas.setFixedHeight(24)
+        self.btn_wide_canvas.setToolTip("临时折叠左侧控件箱，为 1024/1536 px 宽页腾出完整水平编辑视口")
+        self.btn_wide_canvas.toggled.connect(self.toggle_wide_canvas)
+        bar_lay.addWidget(self.btn_wide_canvas)
         canvas_lay.addWidget(canvas_bar)
 
         self.page_tabs = TabBarEx(canvas_pane)
@@ -831,6 +851,7 @@ class IrTestDesignerWindow(QMainWindow):
 
         self.flow_editor = FlowEditor(self.registry, self.undo_stack, stack)
         self.flow_editor.flow_modified.connect(self._mark_dirty)
+        self.flow_editor.back_requested.connect(lambda: self.center_tabs.setCurrentIndex(0))
         stack.addWidget(self.flow_editor)  # index 1: 流程树编辑器（配置页可跳转）
         return stack
 
@@ -839,7 +860,12 @@ class IrTestDesignerWindow(QMainWindow):
         bar.setObjectName("statusBar")
         self.status_label = QLabel("就绪", self)
         bar.addWidget(self.status_label, 1)
-        self.issue_label = QLabel("问题 0", self)
+        self.issue_label = QPushButton("问题 0", self)
+        self.issue_label.setObjectName("issueStatusBtn")
+        self.issue_label.setFlat(True)
+        self.issue_label.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.issue_label.setToolTip("点击查看静态检查结果并定位到对应控件/流程节点")
+        self.issue_label.clicked.connect(self.show_issues_dialog)
         bar.addPermanentWidget(self.issue_label)
 
     # ------------------------------------------------------------------ 模式切换
@@ -861,11 +887,68 @@ class IrTestDesignerWindow(QMainWindow):
         self.set_mode_page(0)
         return page
 
-    def _open_flow_tree_editor(self) -> None:
+    def _open_flow_tree_editor(self, flow_id: str = "") -> None:
         self.set_mode_page(1)
         self.center_tabs.setCurrentIndex(1)
-        flows = self.project.flows
-        self.flow_editor.set_flow(flows[0] if flows else None)
+        flows = list(self.project.flows) + list(self.project.subflows)
+        target = next((f for f in flows if f.id == flow_id), None) if flow_id else None
+        if target is None:
+            target = self.project.flows[0] if self.project.flows else None
+        self.flow_editor.set_project(self.project)
+        self.flow_editor.set_flow(target)
+
+    def _selected_widget_flow_id(self, selections: list[Any] | None = None) -> str:
+        if selections is None:
+            canvas = self.canvas
+            page = canvas._page
+            selections = [w for w in (page.widgets if page else []) if w.id in canvas.selected_ids]
+        if len(selections) != 1:
+            return ""
+        spec = selections[0]
+        bind = spec.bind or {}
+        props = spec.props or {}
+        return str(
+            bind.get("flow_id")
+            or bind.get("flow")
+            or props.get("on_flow_id")
+            or props.get("off_flow_id")
+            or ""
+        ).strip()
+
+    def _sync_canvas_context_bar(self, selections: list[Any] | None = None) -> None:
+        btn = getattr(self, "btn_edit_bound_flow", None)
+        if btn is None:
+            return
+        fid = self._selected_widget_flow_id(selections)
+        if not fid:
+            btn.setEnabled(False)
+            btn.setText("编辑绑定流程 ↗")
+            return
+        flow = next((f for f in (*self.project.flows, *self.project.subflows) if f.id == fid), None)
+        label = flow.name if flow is not None else fid
+        if len(label) > 14:
+            label = label[:13] + "…"
+        btn.setEnabled(True)
+        btn.setText(f"编辑流程: {label} ↗")
+
+    def open_selected_widget_flow(self) -> bool:
+        fid = self._selected_widget_flow_id()
+        if not fid:
+            return False
+        self._open_flow_tree_editor(fid)
+        return True
+
+    def toggle_wide_canvas(self, checked: bool) -> None:
+        box = getattr(self, "widget_box_view", None)
+        splitter = getattr(self, "workspace_splitter", None)
+        if box is not None:
+            box.setVisible(not bool(checked))
+        if splitter is not None:
+            total = max(900, splitter.width())
+            if checked:
+                splitter.setSizes([0, max(600, total - 300), 300])
+            else:
+                splitter.setSizes([220, max(480, total - 520), 300])
 
     def _on_config_modified(self) -> None:
         self._refresh_project_combo()
@@ -965,7 +1048,7 @@ class IrTestDesignerWindow(QMainWindow):
             canvas = PageCanvas(self.undo_stack, self.page_tabs, host=self)
             canvas.set_page(page)
             canvas.selection_list_changed.connect(
-                lambda sels, pid=page.id: self.inspector.inspect_widgets(sels, page_id=pid)
+                lambda sels, pid=page.id: self._on_canvas_selection_changed(sels, pid)
             )
             canvas.page_modified.connect(self._mark_dirty)
             canvas.design_mode_changed.connect(self._on_undo_stack_state_changed)
@@ -1099,13 +1182,19 @@ class IrTestDesignerWindow(QMainWindow):
                 self.page_tabs.set_cur_tab(i)
                 return
 
+    def _on_canvas_selection_changed(self, selections: list[Any], page_id: str) -> None:
+        self.inspector.inspect_widgets(selections, page_id=page_id)
+        self._sync_canvas_context_bar(selections)
+
     def _on_page_tab_changed(self, _index: int) -> None:
         if self.page_tabs.count() == 0:
             self.inspector.inspect_widgets([], page_id="")
+            self._sync_canvas_context_bar([])
             return
         canvas = self.canvas
         selections = [w for w in (canvas._page.widgets if canvas._page else []) if w.id in canvas.selected_ids]
         self.inspector.inspect_widgets(selections, page_id=canvas.page_id)
+        self._sync_canvas_context_bar(selections)
         # 页面自己的 design_mode 决定撤销/重做与编辑槽位是否可用。
         self._sync_undo_actions()
 
@@ -1320,6 +1409,42 @@ class IrTestDesignerWindow(QMainWindow):
         self.status_label.setText(f"{self.project.name} · 错误 {errors} / 共 {len(self._issues)} 条静态检查结果")
         self.append_log(f"[VALIDATE] 发现 {len(self._issues)} 个问题")
         return self._issues
+
+    def show_issues_dialog(self) -> QDialog:
+        """Open a compact static-validation dialog; double-clicking jumps to the widget/node."""
+        self.run_validation()
+        dlg = QDialog(self)
+        dlg.setObjectName("ValidationIssuesDialog")
+        dlg.setWindowTitle(f"工程静态检查结果（共 {len(self._issues)} 条）")
+        dlg.resize(680, 340)
+        lay = QVBoxLayout(dlg)
+        if not self._issues:
+            ok_lbl = QLabel("当前工程静态检查全部通过（0 错误 / 0 警告）。", dlg)
+            ok_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            lay.addWidget(ok_lbl, 1)
+        else:
+            tbl = QTableWidget(len(self._issues), 3, dlg)
+            tbl.setHorizontalHeaderLabels(["级别", "位置", "说明（双击定位）"])
+            tbl.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+            tbl.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+            tbl.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+            tbl.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+            tbl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+            tbl.verticalHeader().setVisible(False)
+            for row, iss in enumerate(self._issues):
+                tbl.setItem(row, 0, QTableWidgetItem("错误" if iss.severity == "error" else "警告"))
+                tbl.setItem(row, 1, QTableWidgetItem(f"{iss.location_kind}:{iss.location_id}"))
+                tbl.setItem(row, 2, QTableWidgetItem(iss.message))
+            tbl.cellDoubleClicked.connect(
+                lambda r, c: (self._on_issue_double_clicked(r, c), dlg.accept())
+            )
+            lay.addWidget(tbl, 1)
+        close_btn = QPushButton("关闭", dlg)
+        close_btn.clicked.connect(dlg.accept)
+        lay.addWidget(close_btn, 0, Qt.AlignmentFlag.AlignRight)
+        dlg.show()
+        self._last_issues_dialog = dlg
+        return dlg
 
     def _on_issue_double_clicked(self, row: int, _column: int) -> None:
         if not (0 <= row < len(self._issues)):

@@ -365,7 +365,7 @@ def test_designer_on_commit_row_keeps_existing_fpa_group_order() -> None:
     view = _inspector()
     button = WidgetSpec(id="w_btn", kind="button", title="按钮")
     view.inspect_widget(button)
-    assert _row_labels(view, FPA_METADATA_GROUP) == ["人工判定动作", "后台遥测动作"]
+    assert _row_labels(view, FPA_METADATA_GROUP) == ["人工判定动作", "后台遥测动作", "运行控制动作"]
 
     number_input = WidgetSpec(id="w_num", kind="number_input", title="数值")
     view.inspect_widget(number_input)

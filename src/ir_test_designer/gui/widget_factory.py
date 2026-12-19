@@ -45,6 +45,8 @@ from ir_test_designer.core.widgets import normalize_kind
 BUTTON_VARIANTS: dict[str, tuple[str, str, str, str]] = {
     "primary": ("#2563eb", "#1d4ed8", "#1e40af", "#ffffff"),
     "success": ("#10b981", "#059669", "#047857", "#ffffff"),
+    "warning": ("#d97706", "#b45309", "#92400e", "#ffffff"),
+    "info": ("#0284c7", "#0369a1", "#075985", "#ffffff"),
     "danger": ("#ef4444", "#dc2626", "#b91c1c", "#ffffff"),
     "default": ("#f1f5f9", "#e2e8f0", "#cbd5e1", "#0f172a"),
 }
@@ -85,11 +87,11 @@ QLabel#SliderReadout {
 
 _TABLE_QSS = """
 QTableWidget {
-    background: #ffffff; alternate-background-color: #f8fafc;
+    color: #0f172a; background: #ffffff; alternate-background-color: #f8fafc;
     border: 1px solid #cbd5e1; border-radius: 6px; gridline-color: #e2e8f0;
     selection-background-color: #dbeafe; selection-color: #0f172a;
 }
-QHeaderView::section {
+QHeaderView::section, QTableCornerButton::section {
     background: #f1f5f9; color: #475569; border: none;
     border-right: 1px solid #e2e8f0; border-bottom: 1px solid #cbd5e1;
     padding: 4px 6px; font-weight: 600;
@@ -125,6 +127,7 @@ class ModernToggleSwitch(QAbstractButton):
         self.setText(text)
         self.setChecked(bool(checked))
         self._on_palette = "blue" if str(on_color).lower() == "blue" else "green"
+        self._dark_theme = False
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
@@ -151,11 +154,15 @@ class ModernToggleSwitch(QAbstractButton):
         self._on_palette = "blue" if str(on_color).lower() == "blue" else "green"
         self.update()
 
+    def set_dark_theme(self, dark: bool) -> None:
+        self._dark_theme = bool(dark)
+        self.update()
+
     def _track_color(self) -> QColor:
         if not self.isEnabled():
-            return QColor("#e2e8f0")
+            return QColor("#374151" if self._dark_theme else "#e2e8f0")
         if not self.isChecked():
-            return QColor("#cbd5e1")
+            return QColor("#4B5563" if self._dark_theme else "#cbd5e1")
         base = QColor("#2563eb" if self._on_palette == "blue" else "#10b981")
         # 按下时深化一档，保留稳定的 ON 主色（绿=使能 / 蓝=可选风格）
         return base.darker(118) if self.isDown() else base
@@ -205,7 +212,10 @@ class ModernToggleSwitch(QAbstractButton):
         painter.drawEllipse(thumb)
 
         if self.text():
-            painter.setPen(QColor("#334155" if self.isEnabled() else "#94a3b8"))
+            fg = ("#E5E7EB" if self._dark_theme else "#334155") if self.isEnabled() else (
+                "#6B7280" if self._dark_theme else "#94a3b8"
+            )
+            painter.setPen(QColor(fg))
             text_rect = QRectF(track.right() + 8.0, 0.0, max(0.0, self.width() - track.right() - 10.0), self.height())
             painter.drawText(
                 text_rect,
@@ -245,6 +255,7 @@ class ModernStatusLed(QLabel):
         #: 初始颜色不锁定状态，Runner 仍可通过文案（是/否）自动着色
         self._state = _resolve_led_color(state)
         self._explicit_state = False
+        self._dark_theme = False
         self.setMinimumSize(72, 26)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
@@ -271,6 +282,10 @@ class ModernStatusLed(QLabel):
     def set_on(self, on: bool) -> None:
         """Bool shim mirroring the Runner's "value is good" convention."""
         self.set_state(bool(on))
+
+    def set_dark_theme(self, dark: bool) -> None:
+        self._dark_theme = bool(dark)
+        self.update()
 
     def text(self) -> str:
         """Return the lamp caption (no stock ``QLabel`` text is painted)."""
@@ -355,7 +370,10 @@ class ModernStatusLed(QLabel):
         )
 
         if self._text:
-            painter.setPen(QColor("#1e293b" if self.isEnabled() else "#94a3b8"))
+            fg = ("#E5E7EB" if self._dark_theme else "#1e293b") if self.isEnabled() else (
+                "#6B7280" if self._dark_theme else "#94a3b8"
+            )
+            painter.setPen(QColor(fg))
             font = QFont(self.font())
             font.setWeight(QFont.Weight.DemiBold)
             painter.setFont(font)
@@ -559,17 +577,22 @@ def create_widget_instance(spec: WidgetSpec, parent: QWidget, *, design_mode: bo
 
     if kind == "group_box":
         gb = QGroupBox(title, parent)
-        gb.setStyleSheet(
-            "QGroupBox { border: 1px solid #94a3b8; border-radius: 6px; margin-top: 8px;"
-            " padding-top: 8px; font-weight: 600; background: #f8fafc; }"
-            "QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; color: #334155; }"
-        )
+        gb.setObjectName("wsGroupBox")
+        if design_mode:
+            gb.setStyleSheet(
+                "QGroupBox { border: 1px solid #94a3b8; border-radius: 6px; margin-top: 8px;"
+                " padding-top: 8px; font-weight: 600; background: #f8fafc; }"
+                "QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; color: #334155; }"
+            )
         return gb
     if kind == "button":
+        variant = str(props.get("variant", "primary"))
         w = QPushButton(title, parent)
+        w.setProperty("wsVariant", variant)
         w.setCursor(Qt.CursorShape.PointingHandCursor)
         w.setMinimumHeight(24)
-        w.setStyleSheet(_button_style(str(props.get("variant", "primary"))))
+        if design_mode or variant != "default":
+            w.setStyleSheet(_button_style(variant))
         return w
     if kind == "switch":
         w = ModernToggleSwitch(
@@ -584,7 +607,8 @@ def create_widget_instance(spec: WidgetSpec, parent: QWidget, *, design_mode: bo
     if kind == "radio":
         w = QRadioButton(title, parent)
         w.setChecked(bool(props.get("checked", False)))
-        w.setStyleSheet("QRadioButton { color: #1e293b; spacing: 6px; }")
+        if design_mode:
+            w.setStyleSheet("QRadioButton { color: #1e293b; spacing: 6px; }")
         w.setCursor(Qt.CursorShape.PointingHandCursor)
         return w
     if kind == "number_input":
@@ -595,10 +619,11 @@ def create_widget_instance(spec: WidgetSpec, parent: QWidget, *, design_mode: bo
         if title:
             w.setPrefix(f"{title}: ")
             w.setToolTip(title)
-        w.setStyleSheet(
-            "QSpinBox { background: #ffffff; color: #0f172a; border: 1px solid #cbd5e1;"
-            " border-radius: 4px; padding: 2px 6px; font-weight: 600; }"
-        )
+        if design_mode:
+            w.setStyleSheet(
+                "QSpinBox { background: #ffffff; color: #0f172a; border: 1px solid #cbd5e1;"
+                " border-radius: 4px; padding: 2px 6px; font-weight: 600; }"
+            )
         return w
     if kind == "slider":
         return ValueSlider(
@@ -611,10 +636,7 @@ def create_widget_instance(spec: WidgetSpec, parent: QWidget, *, design_mode: bo
             show_value=bool(props.get("show_value", True)),
         )
     if kind == "text_input":
-        w = QLineEdit(parent)
-        w.setPlaceholderText(title)
-        w.setStyleSheet("QLineEdit { border: 1px solid #cbd5e1; border-radius: 4px; padding: 2px 6px; }")
-        return w
+        return _create_text_input(spec, parent, title, design_mode=design_mode)
     if kind == "combo":
         w = QComboBox(parent)
         raw_items = props.get("items") or ["选项 1", "选项 2"]
@@ -627,7 +649,8 @@ def create_widget_instance(spec: WidgetSpec, parent: QWidget, *, design_mode: bo
     if kind == "checkbox":
         w = QCheckBox(title, parent)
         w.setChecked(bool(props.get("checked", False)))
-        w.setStyleSheet("QCheckBox { color: #1e293b; spacing: 6px; }")
+        if design_mode:
+            w.setStyleSheet("QCheckBox { color: #1e293b; spacing: 6px; }")
         return w
     if kind == "table":
         return _create_table(spec, parent, title, design_mode=design_mode)
@@ -638,13 +661,17 @@ def create_widget_instance(spec: WidgetSpec, parent: QWidget, *, design_mode: bo
         return led
     if kind == "kpi":
         box = QFrame(parent)
-        box.setStyleSheet("background:#f8fafc; border:1px solid #cbd5e1; border-radius:6px;")
+        box.setObjectName("kpiCard")
         lay = QVBoxLayout(box)
         lay.setContentsMargins(8, 6, 8, 6)
         t = QLabel(title, box)
-        t.setStyleSheet("color:#64748b; font-size:9pt; border:none;")
+        t.setObjectName("kpiTitle")
         v = QLabel("--", box)
-        v.setStyleSheet("color:#0f172a; font-size:12pt; font-weight:700; border:none;")
+        v.setObjectName("kpiValue")
+        if design_mode:
+            box.setStyleSheet("background:#f8fafc; border:1px solid #cbd5e1; border-radius:6px;")
+            t.setStyleSheet("color:#64748b; font-size:9pt; border:none;")
+            v.setStyleSheet("color:#0f172a; font-size:12pt; font-weight:700; border:none;")
         lay.addWidget(t)
         lay.addWidget(v)
         return box
@@ -652,7 +679,11 @@ def create_widget_instance(spec: WidgetSpec, parent: QWidget, *, design_mode: bo
         te = QPlainTextEdit(parent)
         te.setReadOnly(True)
         te.setPlaceholderText(title)
-        te.setStyleSheet("QPlainTextEdit { border: 1px solid #cbd5e1; border-radius: 4px; }")
+        if design_mode:
+            te.setStyleSheet(
+                "QPlainTextEdit { background: #ffffff; color: #0f172a; border: 1px solid #cbd5e1; "
+                "border-radius: 4px; }"
+            )
         return te
     if kind == "histogram":
         if not design_mode:
@@ -678,34 +709,174 @@ def create_widget_instance(spec: WidgetSpec, parent: QWidget, *, design_mode: bo
 
             return LiveCurveCanvas(parent, title=title, unit=str(props.get("unit") or ""), mode="curve")
         return _ChartPreview("一维曲线 Plot1D", title, str(bind.get("source") or "未绑定数据源"), parent)
-    return QLabel(title, parent)
+    return _create_label(spec, parent, title, design_mode=design_mode)
+
+
+def _create_label(spec: WidgetSpec, parent: QWidget, title: str, *, design_mode: bool) -> QLabel:
+    props = spec.props or {}
+    body = str(props.get("text") or "").strip()
+    if body and body != title:
+        if title and len(title) <= 12 and not body.startswith(title):
+            display = f"{title}：{body}"
+        else:
+            display = body
+    else:
+        display = title
+    lbl = QLabel(display, parent)
+    lbl.setToolTip(display)
+    if props.get("role") == "step-guide":
+        lbl.setObjectName("stepGuideBanner")
+        if design_mode:
+            lbl.setStyleSheet(
+                "background:#eff6ff; color:#1e3a8a; border:1px solid #bfdbfe;"
+                " border-radius:4px; padding:2px 8px; font-weight:600;"
+            )
+    elif int(spec.h or 0) >= 36 or "\n" in display:
+        lbl.setWordWrap(True)
+        lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+    return lbl
+
+
+class LabeledLineEdit(QLineEdit):
+    """``QLineEdit`` that paints either a left-hand field prefix or a top caption for tall narrow boxes.
+
+    Stays a genuine ``QLineEdit`` subclass so every existing ``isinstance(..., QLineEdit)``
+    binding, validator, focus guard and test continues to work unchanged while eliminating
+    unlabeled mystery input boxes on dense instrument forms.
+    """
+
+    def __init__(self, prefix_label: str = "", parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._prefix_label = str(prefix_label or "").strip()
+        self._dark_theme = False
+        self._update_prefix_margin()
+
+    def set_dark_theme(self, dark: bool) -> None:
+        self._dark_theme = bool(dark)
+        self.update()
+
+    def _use_top_caption(self) -> bool:
+        return bool(self._prefix_label) and 0 < self.width() < 120 and self.height() >= 46
+
+    def _prefix_width(self) -> int:
+        if not self._prefix_label or self._use_top_caption():
+            return 0
+        metrics = self.fontMetrics()
+        ideal = metrics.horizontalAdvance(self._prefix_label + ":") + 14
+        if self.width() <= 0:
+            return min(ideal, 120)
+        # Allow up to 58 % for short numeric boxes (e.g. "GPOL 起(V): 1.5" in 158 px).
+        return min(ideal, max(54, int(self.width() * 0.58)))
+
+    def _update_prefix_margin(self) -> None:
+        if not self._prefix_label:
+            return
+        if self._use_top_caption():
+            self.setTextMargins(4, 16, 4, 2)
+        else:
+            self.setTextMargins(self._prefix_width(), 0, 2, 0)
+
+    def resizeEvent(self, event: Any) -> None:  # noqa: N802 - Qt override
+        super().resizeEvent(event)
+        self._update_prefix_margin()
+
+    def paintEvent(self, event: Any) -> None:  # noqa: N802 - Qt override
+        super().paintEvent(event)
+        if not self._prefix_label:
+            return
+        painter = QPainter(self)
+        try:
+            painter.setPen(QColor("#94a3b8" if self._dark_theme else "#64748b"))
+            if self._use_top_caption():
+                small = QFont(self.font())
+                small.setPointSize(max(7, small.pointSize() - 1))
+                painter.setFont(small)
+                avail = max(0, self.width() - 8)
+                short_label = self._prefix_label
+                if short_label.startswith("Cmax ") and avail < 68:
+                    short_label = short_label[5:]
+                elided = painter.fontMetrics().elidedText(
+                    short_label, Qt.TextElideMode.ElideRight, avail
+                )
+                painter.drawText(
+                    QRectF(4.0, 2.0, float(avail), 15.0),
+                    int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
+                    elided,
+                )
+            else:
+                painter.setFont(self.font())
+                pad = self._prefix_width()
+                avail = max(0, pad - 10)
+                elided = self.fontMetrics().elidedText(
+                    f"{self._prefix_label}:", Qt.TextElideMode.ElideRight, avail
+                )
+                rect = QRectF(8.0, 0.0, float(avail), float(self.height()))
+                painter.drawText(
+                    rect,
+                    int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
+                    elided,
+                )
+        finally:
+            painter.end()
+
+
+def _create_text_input(spec: WidgetSpec, parent: QWidget, title: str, *, design_mode: bool) -> QLineEdit:
+    props = spec.props or {}
+    width = int(spec.w or 0)
+    height = int(spec.h or 0)
+    show_prefix = (
+        bool(props.get("inline_label", True))
+        and 0 < len(title) <= 14
+        and (width == 0 or width >= 130 or height >= 46)
+    )
+    w: QLineEdit = LabeledLineEdit(title if show_prefix else "", parent) if show_prefix else QLineEdit(parent)
+    w.setPlaceholderText("" if show_prefix else title)
+    w.setToolTip(title)
+    if design_mode:
+        w.setStyleSheet(
+            "QLineEdit { background: #ffffff; color: #0f172a; border: 1px solid #cbd5e1; "
+            "border-radius: 4px; padding: 2px 6px; }"
+        )
+    return w
 
 
 def _create_table(spec: WidgetSpec, parent: QWidget, title: str, *, design_mode: bool) -> QTableWidget:
-    """Clean 3×3 preview table; run mode enables editing, design mode does not."""
-    rows, cols = 3, 3
-    table = QTableWidget(rows, cols, parent)
-    table.setStyleSheet(_TABLE_QSS)
-    table.setAlternatingRowColors(True)
-    table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-    table.setHorizontalHeaderLabels(["参数", "数值", "单位"])
-    table.setVerticalHeaderLabels([str(i + 1) for i in range(rows)])
-    table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-    table.verticalHeader().setDefaultSectionSize(24)
-    table.verticalHeader().setVisible(True)
-    table.setShowGrid(True)
-    table.setToolTip(title or "")
-
-    preview = (("功率", "--", "W"), ("温度", "--", "℃"), ("电压", "--", "V"))
-    for row, values in enumerate(preview):
-        for col, text in enumerate(values):
-            item = QTableWidgetItem(text)
-            if design_mode or col == 0:
-                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            table.setItem(row, col, item)
+    """Design mode shows a 3×3 visual stub; runtime mode starts empty (never fake rows)."""
+    props = spec.props or {}
+    raw_cols = props.get("columns") or (spec.bind or {}).get("columns")
     if design_mode:
+        rows, cols = 3, 3
+        table = QTableWidget(rows, cols, parent)
+        table.setStyleSheet(_TABLE_QSS)
+        table.setAlternatingRowColors(True)
+        table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        table.setHorizontalHeaderLabels(["参数", "数值", "单位"])
+        table.setVerticalHeaderLabels([str(i + 1) for i in range(rows)])
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        table.verticalHeader().setDefaultSectionSize(24)
+        table.verticalHeader().setVisible(True)
+        table.setShowGrid(True)
+        table.setToolTip(title or "")
+        preview = (("功率", "--", "W"), ("温度", "--", "℃"), ("电压", "--", "V"))
+        for row, values in enumerate(preview):
+            for col, text in enumerate(values):
+                item = QTableWidgetItem(text)
+                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                table.setItem(row, col, item)
         table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         table.clearSelection()
+        return table
+
+    headers = [str(c) for c in raw_cols] if isinstance(raw_cols, (list, tuple)) and raw_cols else ["状态"]
+    table = QTableWidget(0, len(headers), parent)
+    table.setAlternatingRowColors(True)
+    table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+    table.setHorizontalHeaderLabels(headers)
+    table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+    table.verticalHeader().setDefaultSectionSize(24)
+    table.verticalHeader().setVisible(False)
+    table.setShowGrid(True)
+    table.setToolTip(title or "")
     return table
 
 

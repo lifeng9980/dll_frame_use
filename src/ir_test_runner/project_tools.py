@@ -1316,8 +1316,8 @@ def render_project_preview(
 
     window = WsRunnerWindow(project, simulation=True)
     try:
-        if dark:
-            window.setStyleSheet(load_runner_theme(dark=True))
+        if dark and not getattr(window, "_dark_theme", False):
+            window.toggle_theme()
         # The preview is a deterministic snapshot: stop the live poll timers first.
         for timer_name in ("_poll_timer", "_frame_timer"):
             timer = getattr(window, timer_name, None)

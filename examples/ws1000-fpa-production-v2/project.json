@@ -16,6 +16,7 @@
           "y": 12,
           "w": 1008,
           "h": 28,
+          "parent_id": "",
           "props": {
             "role": "step-guide",
             "step": 1,
@@ -32,6 +33,7 @@
           "y": 48,
           "w": 243,
           "h": 40,
+          "parent_id": "",
           "props": {
             "variant": "primary"
           },
@@ -47,6 +49,7 @@
           "y": 48,
           "w": 243,
           "h": 40,
+          "parent_id": "",
           "props": {
             "variant": "danger"
           },
@@ -62,6 +65,7 @@
           "y": 48,
           "w": 243,
           "h": 40,
+          "parent_id": "",
           "props": {
             "variant": "primary"
           },
@@ -77,6 +81,7 @@
           "y": 48,
           "w": 243,
           "h": 40,
+          "parent_id": "",
           "props": {
             "variant": "danger"
           },
@@ -88,10 +93,11 @@
           "id": "w_v2_btn_det_init",
           "kind": "button",
           "title": "探测器初始化",
-          "x": 16,
+          "x": 186,
           "y": 96,
-          "w": 192,
+          "w": 158,
           "h": 36,
+          "parent_id": "",
           "props": {
             "variant": "primary"
           },
@@ -103,10 +109,11 @@
           "id": "w_v2_btn_fx3_live",
           "kind": "button",
           "title": "开启 FX3 实时画面",
-          "x": 220,
+          "x": 356,
           "y": 96,
-          "w": 192,
+          "w": 158,
           "h": 36,
+          "parent_id": "",
           "props": {
             "variant": "success"
           },
@@ -118,10 +125,11 @@
           "id": "w_v2_btn_fx3_stop",
           "kind": "button",
           "title": "停止 FX3 采集",
-          "x": 424,
+          "x": 526,
           "y": 96,
-          "w": 192,
+          "w": 158,
           "h": 36,
+          "parent_id": "",
           "props": {
             "variant": "danger"
           },
@@ -132,11 +140,12 @@
         {
           "id": "w_v2_btn_mon_all",
           "kind": "button",
-          "title": "连续监测：双路功耗+DMM",
-          "x": 628,
+          "title": "连续监测：双路+DMM",
+          "x": 696,
           "y": 96,
-          "w": 192,
+          "w": 158,
           "h": 36,
+          "parent_id": "",
           "props": {
             "variant": "success",
             "telemetry_action": "toggle_all"
@@ -147,10 +156,11 @@
           "id": "w_v2_chk_unlock_pwr",
           "kind": "checkbox",
           "title": "解锁开电按钮 (联动)",
-          "x": 832,
+          "x": 866,
           "y": 96,
-          "w": 192,
+          "w": 158,
           "h": 36,
+          "parent_id": "",
           "props": {
             "checked": true,
             "linkage": {
@@ -172,6 +182,7 @@
           "y": 140,
           "w": 192,
           "h": 72,
+          "parent_id": "",
           "props": {
             "unit": "W"
           },
@@ -187,6 +198,7 @@
           "y": 140,
           "w": 192,
           "h": 72,
+          "parent_id": "",
           "props": {
             "unit": "A"
           },
@@ -202,6 +214,7 @@
           "y": 140,
           "w": 192,
           "h": 72,
+          "parent_id": "",
           "props": {
             "unit": "W"
           },
@@ -217,6 +230,7 @@
           "y": 140,
           "w": 192,
           "h": 72,
+          "parent_id": "",
           "props": {
             "unit": "A"
           },
@@ -232,6 +246,7 @@
           "y": 140,
           "w": 192,
           "h": 72,
+          "parent_id": "",
           "props": {
             "unit": "V"
           },
@@ -247,6 +262,7 @@
           "y": 220,
           "w": 498,
           "h": 226,
+          "parent_id": "",
           "props": {
             "unit": "W"
           },
@@ -262,6 +278,7 @@
           "y": 220,
           "w": 498,
           "h": 226,
+          "parent_id": "",
           "props": {
             "unit": "W"
           },
@@ -277,6 +294,7 @@
           "y": 454,
           "w": 498,
           "h": 226,
+          "parent_id": "",
           "props": {
             "unit": "V"
           },
@@ -292,12 +310,31 @@
           "y": 454,
           "w": 498,
           "h": 226,
+          "parent_id": "",
           "props": {},
           "bind": {
             "source": "live"
           }
+        },
+        {
+          "id": "w_v2_btn_ready_init",
+          "kind": "button",
+          "title": "一键就绪(初始化+预览)",
+          "x": 16,
+          "y": 96,
+          "w": 158,
+          "h": 36,
+          "parent_id": "",
+          "props": {
+            "tooltip": "先手动上电后点击：顺序执行探测器初始化并打开 FX3 实时画面（绝不会自动上电）",
+            "variant": "info"
+          },
+          "bind": {
+            "flow_id": "flow_ready_init_preview"
+          }
         }
-      ]
+      ],
+      "layout_mode": ""
     },
     {
       "id": "page_v2_scan",
@@ -311,6 +348,7 @@
           "y": 12,
           "w": 1008,
           "h": 28,
+          "parent_id": "",
           "props": {
             "role": "step-guide",
             "step": 2,
@@ -327,6 +365,7 @@
           "y": 48,
           "w": 328,
           "h": 40,
+          "parent_id": "",
           "props": {
             "variant": "primary"
           },
@@ -342,6 +381,7 @@
           "y": 48,
           "w": 328,
           "h": 40,
+          "parent_id": "",
           "props": {
             "variant": "primary"
           },
@@ -357,6 +397,7 @@
           "y": 48,
           "w": 328,
           "h": 40,
+          "parent_id": "",
           "props": {
             "variant": "danger",
             "gate_action": "cancel"
@@ -371,6 +412,7 @@
           "y": 96,
           "w": 158,
           "h": 52,
+          "parent_id": "",
           "props": {
             "value": 50,
             "min_val": 1,
@@ -389,6 +431,7 @@
           "y": 96,
           "w": 158,
           "h": 52,
+          "parent_id": "",
           "props": {
             "value": 5000,
             "min_val": 100,
@@ -407,6 +450,7 @@
           "y": 96,
           "w": 158,
           "h": 52,
+          "parent_id": "",
           "props": {
             "unit": "us"
           },
@@ -422,6 +466,7 @@
           "y": 96,
           "w": 158,
           "h": 52,
+          "parent_id": "",
           "props": {
             "variant": "primary"
           },
@@ -437,6 +482,7 @@
           "y": 96,
           "w": 158,
           "h": 52,
+          "parent_id": "",
           "props": {
             "items": "0 (IWR/默认),1 (ITR)"
           },
@@ -452,6 +498,7 @@
           "y": 96,
           "w": 158,
           "h": 52,
+          "parent_id": "",
           "props": {
             "variant": "default"
           },
@@ -467,6 +514,7 @@
           "y": 156,
           "w": 158,
           "h": 36,
+          "parent_id": "",
           "props": {},
           "bind": {
             "param_id": "prm_gpol_start_v"
@@ -480,6 +528,7 @@
           "y": 156,
           "w": 158,
           "h": 36,
+          "parent_id": "",
           "props": {},
           "bind": {
             "param_id": "prm_gpol_stop_v"
@@ -493,6 +542,7 @@
           "y": 156,
           "w": 158,
           "h": 36,
+          "parent_id": "",
           "props": {},
           "bind": {
             "param_id": "prm_gpol_step_v"
@@ -506,6 +556,7 @@
           "y": 156,
           "w": 158,
           "h": 36,
+          "parent_id": "",
           "props": {
             "value": 1000,
             "min_val": 1,
@@ -524,6 +575,7 @@
           "y": 156,
           "w": 158,
           "h": 36,
+          "parent_id": "",
           "props": {
             "value": 17000,
             "min_val": 1,
@@ -542,6 +594,7 @@
           "y": 156,
           "w": 158,
           "h": 36,
+          "parent_id": "",
           "props": {
             "value": 2000,
             "min_val": 1,
@@ -560,6 +613,7 @@
           "y": 200,
           "w": 158,
           "h": 64,
+          "parent_id": "",
           "props": {
             "unit": "us"
           },
@@ -575,6 +629,7 @@
           "y": 200,
           "w": 158,
           "h": 64,
+          "parent_id": "",
           "props": {
             "unit": "us"
           },
@@ -590,6 +645,7 @@
           "y": 200,
           "w": 158,
           "h": 64,
+          "parent_id": "",
           "props": {
             "unit": "V"
           },
@@ -605,6 +661,7 @@
           "y": 200,
           "w": 158,
           "h": 64,
+          "parent_id": "",
           "props": {
             "unit": "Hz"
           },
@@ -620,6 +677,7 @@
           "y": 200,
           "w": 158,
           "h": 64,
+          "parent_id": "",
           "props": {
             "value": 40,
             "min_val": 2,
@@ -638,6 +696,7 @@
           "y": 200,
           "w": 66,
           "h": 64,
+          "parent_id": "",
           "props": {},
           "bind": {
             "param_id": "prm_cmax_gpol_v"
@@ -651,6 +710,7 @@
           "y": 272,
           "w": 328,
           "h": 220,
+          "parent_id": "",
           "props": {
             "unit": "DN",
             "x_field": "gpol_v",
@@ -673,6 +733,7 @@
           "y": 272,
           "w": 328,
           "h": 220,
+          "parent_id": "",
           "props": {
             "unit": "DN",
             "x_field": "integration_us",
@@ -687,11 +748,12 @@
         {
           "id": "w_v2_plot_ptc",
           "kind": "plot1d",
-          "title": "PTC 曲线 (RMS² vs Mean)",
+          "title": "PTC 曲线 (RMS²-均值)",
           "x": 696,
           "y": 272,
           "w": 328,
           "h": 220,
+          "parent_id": "",
           "props": {
             "unit": "DN²",
             "x_field": "mean_dn",
@@ -711,7 +773,16 @@
           "y": 500,
           "w": 1008,
           "h": 180,
-          "props": {},
+          "parent_id": "",
+          "props": {
+            "columns": [
+              "积分时间 (μs)",
+              "GPOL (V)",
+              "均值 (DN)",
+              "RMS (DN)",
+              "RMS² (DN²)"
+            ]
+          },
           "bind": {
             "source": "scan_points"
           }
@@ -724,6 +795,7 @@
           "y": 200,
           "w": 86,
           "h": 64,
+          "parent_id": "",
           "props": {
             "variant": "default"
           },
@@ -739,6 +811,7 @@
           "y": 48,
           "w": 240,
           "h": 40,
+          "parent_id": "",
           "props": {
             "variant": "primary"
           },
@@ -754,6 +827,7 @@
           "y": 48,
           "w": 240,
           "h": 40,
+          "parent_id": "",
           "props": {
             "variant": "default"
           },
@@ -769,6 +843,7 @@
           "y": 96,
           "w": 243,
           "h": 64,
+          "parent_id": "",
           "props": {
             "unit": "V"
           },
@@ -784,6 +859,7 @@
           "y": 96,
           "w": 243,
           "h": 64,
+          "parent_id": "",
           "props": {
             "unit": "us"
           },
@@ -799,6 +875,7 @@
           "y": 168,
           "w": 496,
           "h": 288,
+          "parent_id": "",
           "props": {
             "colormap": "gray"
           },
@@ -814,6 +891,7 @@
           "y": 464,
           "w": 158,
           "h": 64,
+          "parent_id": "",
           "props": {
             "unit": "DN"
           },
@@ -829,6 +907,7 @@
           "y": 464,
           "w": 158,
           "h": 64,
+          "parent_id": "",
           "props": {
             "unit": "DN"
           },
@@ -844,6 +923,7 @@
           "y": 464,
           "w": 158,
           "h": 64,
+          "parent_id": "",
           "props": {
             "unit": "DN"
           },
@@ -859,12 +939,14 @@
           "y": 536,
           "w": 496,
           "h": 48,
+          "parent_id": "",
           "props": {
             "text": "应用 GPOL 或积分时间后观察新帧与 DN 分位数。仿真画面不代表真实探测器响应。"
           },
           "bind": {}
         }
-      ]
+      ],
+      "layout_mode": ""
     },
     {
       "id": "page_v2_room",
@@ -878,6 +960,7 @@
           "y": 12,
           "w": 1008,
           "h": 28,
+          "parent_id": "",
           "props": {
             "role": "step-guide",
             "step": 3,
@@ -894,6 +977,7 @@
           "y": 48,
           "w": 498,
           "h": 40,
+          "parent_id": "",
           "props": {
             "variant": "primary"
           },
@@ -909,6 +993,7 @@
           "y": 48,
           "w": 498,
           "h": 40,
+          "parent_id": "",
           "props": {
             "variant": "danger",
             "gate_action": "cancel"
@@ -923,6 +1008,7 @@
           "y": 96,
           "w": 192,
           "h": 36,
+          "parent_id": "",
           "props": {
             "variant": "success",
             "gate_action": "pass"
@@ -937,6 +1023,7 @@
           "y": 96,
           "w": 192,
           "h": 36,
+          "parent_id": "",
           "props": {
             "variant": "primary",
             "gate_action": "retry"
@@ -951,6 +1038,7 @@
           "y": 96,
           "w": 192,
           "h": 36,
+          "parent_id": "",
           "props": {
             "variant": "default",
             "gate_action": "skip"
@@ -965,6 +1053,7 @@
           "y": 96,
           "w": 192,
           "h": 36,
+          "parent_id": "",
           "props": {
             "variant": "danger",
             "gate_action": "fail"
@@ -979,6 +1068,7 @@
           "y": 96,
           "w": 192,
           "h": 36,
+          "parent_id": "",
           "props": {
             "variant": "default",
             "gate_action": "toggle_pause"
@@ -993,6 +1083,7 @@
           "y": 140,
           "w": 243,
           "h": 36,
+          "parent_id": "",
           "props": {
             "value": 3,
             "min_val": 0,
@@ -1011,6 +1102,7 @@
           "y": 140,
           "w": 243,
           "h": 36,
+          "parent_id": "",
           "props": {
             "value": 50000,
             "min_val": 0,
@@ -1029,6 +1121,7 @@
           "y": 140,
           "w": 243,
           "h": 36,
+          "parent_id": "",
           "props": {
             "value": 300,
             "min_val": 0,
@@ -1047,6 +1140,7 @@
           "y": 140,
           "w": 243,
           "h": 36,
+          "parent_id": "",
           "props": {
             "value": 60,
             "min_val": 2,
@@ -1065,6 +1159,7 @@
           "y": 184,
           "w": 243,
           "h": 72,
+          "parent_id": "",
           "props": {
             "unit": "DN"
           },
@@ -1080,6 +1175,7 @@
           "y": 184,
           "w": 243,
           "h": 72,
+          "parent_id": "",
           "props": {
             "unit": "DN"
           },
@@ -1095,6 +1191,7 @@
           "y": 184,
           "w": 243,
           "h": 72,
+          "parent_id": "",
           "props": {
             "unit": "px"
           },
@@ -1110,6 +1207,7 @@
           "y": 184,
           "w": 243,
           "h": 72,
+          "parent_id": "",
           "props": {
             "unit": "px"
           },
@@ -1125,6 +1223,7 @@
           "y": 264,
           "w": 498,
           "h": 416,
+          "parent_id": "",
           "props": {},
           "bind": {
             "source": "mean_image"
@@ -1138,12 +1237,14 @@
           "y": 264,
           "w": 498,
           "h": 416,
+          "parent_id": "",
           "props": {},
           "bind": {
             "source": "rms_image"
           }
         }
-      ]
+      ],
+      "layout_mode": ""
     },
     {
       "id": "page_v2_report",
@@ -1157,6 +1258,7 @@
           "y": 12,
           "w": 1008,
           "h": 28,
+          "parent_id": "",
           "props": {
             "role": "step-guide",
             "step": 4,
@@ -1173,6 +1275,7 @@
           "y": 48,
           "w": 498,
           "h": 40,
+          "parent_id": "",
           "props": {
             "variant": "success"
           },
@@ -1188,6 +1291,7 @@
           "y": 48,
           "w": 498,
           "h": 40,
+          "parent_id": "",
           "props": {
             "variant": "primary"
           },
@@ -1203,6 +1307,7 @@
           "y": 96,
           "w": 498,
           "h": 36,
+          "parent_id": "",
           "props": {},
           "bind": {
             "param_id": "prm_output_dir"
@@ -1216,6 +1321,7 @@
           "y": 96,
           "w": 498,
           "h": 36,
+          "parent_id": "",
           "props": {},
           "bind": {
             "param_id": "prm_output_prefix"
@@ -1229,6 +1335,7 @@
           "y": 140,
           "w": 243,
           "h": 64,
+          "parent_id": "",
           "props": {
             "unit": "DN"
           },
@@ -1244,6 +1351,7 @@
           "y": 140,
           "w": 243,
           "h": 64,
+          "parent_id": "",
           "props": {
             "unit": "Hz"
           },
@@ -1259,6 +1367,7 @@
           "y": 140,
           "w": 243,
           "h": 64,
+          "parent_id": "",
           "props": {
             "unit": "us"
           },
@@ -1274,6 +1383,7 @@
           "y": 140,
           "w": 243,
           "h": 64,
+          "parent_id": "",
           "props": {
             "unit": "V"
           },
@@ -1289,7 +1399,15 @@
           "y": 212,
           "w": 498,
           "h": 248,
-          "props": {},
+          "parent_id": "",
+          "props": {
+            "columns": [
+              "积分时间 (μs)",
+              "均值 (DN)",
+              "RMS (DN)",
+              "RMS² (DN²)"
+            ]
+          },
           "bind": {
             "source": "scan_points"
           }
@@ -1302,7 +1420,16 @@
           "y": 212,
           "w": 498,
           "h": 248,
-          "props": {},
+          "parent_id": "",
+          "props": {
+            "columns": [
+              "GPOL (V)",
+              "均值 (DN)",
+              "P05 (DN)",
+              "中位 (DN)",
+              "P95 (DN)"
+            ]
+          },
           "bind": {
             "source": "gpol_points"
           }
@@ -1315,6 +1442,7 @@
           "y": 468,
           "w": 498,
           "h": 112,
+          "parent_id": "",
           "props": {},
           "bind": {
             "source": "html_report_path"
@@ -1328,6 +1456,7 @@
           "y": 468,
           "w": 498,
           "h": 112,
+          "parent_id": "",
           "props": {},
           "bind": {
             "source": "mean_tiff_path"
@@ -1341,10 +1470,12 @@
           "y": 588,
           "w": 1008,
           "h": 92,
+          "parent_id": "",
           "props": {},
           "bind": {}
         }
-      ]
+      ],
+      "layout_mode": ""
     }
   ],
   "flows": [
@@ -1366,7 +1497,10 @@
               "current_a": "cooler_current_a",
               "power_w": "cooler_power_w"
             }
-          }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
         }
       ]
     },
@@ -1388,7 +1522,10 @@
               "current_a": "cooler_current_a",
               "power_w": "cooler_power_w"
             }
-          }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
         }
       ]
     },
@@ -1410,7 +1547,10 @@
               "current_a": "det_current_a",
               "power_w": "det_power_w"
             }
-          }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
         }
       ]
     },
@@ -1432,7 +1572,10 @@
               "current_a": "det_current_a",
               "power_w": "det_power_w"
             }
-          }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
         }
       ]
     },
@@ -1449,7 +1592,10 @@
             "resource_id": "res_detector",
             "integration_us": "${gpol_tint_us}",
             "frame_hz": "${cmax_frame_hz}"
-          }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
         }
       ]
     },
@@ -1464,7 +1610,10 @@
           "name": "打开 FX3 采集流",
           "params": {
             "resource_id": "res_fx3"
-          }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
         }
       ]
     },
@@ -1483,7 +1632,10 @@
               "ack_ok": "gpol_ack_ok",
               "voltage_v": "gpol_applied_v"
             }
-          }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
         }
       ]
     },
@@ -1507,7 +1659,10 @@
               "integration_us": "timing_integration_us",
               "frame_hz": "timing_frame_hz"
             }
-          }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
         },
         {
           "id": "n_v2_timing_apply",
@@ -1521,7 +1676,10 @@
               "integration_us": "applied_integration_us",
               "frame_hz": "applied_frame_hz"
             }
-          }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
         }
       ]
     },
@@ -1541,7 +1699,10 @@
             "_output_to_vars": {
               "itr_bit": "itr_bit"
             }
-          }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
         },
         {
           "id": "n_v2_itr_write",
@@ -1555,7 +1716,10 @@
               "field_id": "itr_field_id",
               "value": "itr_field_value"
             }
-          }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
         }
       ]
     },
@@ -1570,7 +1734,10 @@
           "name": "停止 FX3 采集流",
           "params": {
             "resource_id": "res_fx3"
-          }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
         }
       ]
     },
@@ -1592,7 +1759,10 @@
               "scan_count": "scan_count",
               "last_scan_mean_dn": "last_scan_mean_dn"
             }
-          }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
         },
         {
           "id": "n_v2_cmax_sweep",
@@ -1611,7 +1781,10 @@
               "frame_period_us": "frame_period_us",
               "blank_us_at_stop": "blank_us_at_stop"
             }
-          }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
         },
         {
           "id": "n_v2_cmax_set_gpol",
@@ -1623,7 +1796,10 @@
               "ack_ok": "cmax_gpol_ack_ok",
               "voltage_v": "cmax_gpol_applied_v"
             }
-          }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
         },
         {
           "id": "n_v2_cmax_loop",
@@ -1634,6 +1810,8 @@
             "items": "${cmax_sweep_items}",
             "var_name": "cmax_tint"
           },
+          "execution": "on_prev_success",
+          "result": "self",
           "children": [
             {
               "id": "n_v2_cmax_set_tint",
@@ -1642,7 +1820,10 @@
               "params": {
                 "integration_us": "${cmax_tint}",
                 "frame_hz": "${cmax_frame_hz}"
-              }
+              },
+              "execution": "on_prev_success",
+              "result": "self",
+              "children": []
             },
             {
               "id": "n_v2_cmax_acquire",
@@ -1655,7 +1836,10 @@
                 "_output_to_vars": {
                   "batch_ref": "v2_cmax_batch"
                 }
-              }
+              },
+              "execution": "on_prev_success",
+              "result": "self",
+              "children": []
             },
             {
               "id": "n_v2_cmax_stats",
@@ -1673,7 +1857,10 @@
                   "img_over_count": "img_over_count",
                   "rms_over_count": "rms_over_count"
                 }
-              }
+              },
+              "execution": "on_prev_success",
+              "result": "self",
+              "children": []
             },
             {
               "id": "n_v2_cmax_append",
@@ -1692,7 +1879,10 @@
                   "scan_count": "scan_count",
                   "last_scan_mean_dn": "last_scan_mean_dn"
                 }
-              }
+              },
+              "execution": "on_prev_success",
+              "result": "self",
+              "children": []
             }
           ]
         },
@@ -1719,7 +1909,10 @@
               "cmax_invalid_reason": "cmax_invalid_reason",
               "cmax_result": "cmax_result"
             }
-          }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
         }
       ]
     },
@@ -1741,7 +1934,10 @@
               "scan_count": "scan_count",
               "last_scan_mean_dn": "last_scan_mean_dn"
             }
-          }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
         },
         {
           "id": "n_v2_gpol_sweep",
@@ -1757,7 +1953,10 @@
               "gpol_sweep_items": "gpol_sweep_items",
               "gpol_sweep_count": "gpol_sweep_count"
             }
-          }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
         },
         {
           "id": "n_v2_gpol_set_tint",
@@ -1766,7 +1965,10 @@
           "params": {
             "integration_us": "${gpol_tint_us}",
             "frame_hz": "${cmax_frame_hz}"
-          }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
         },
         {
           "id": "n_v2_gpol_loop",
@@ -1777,6 +1979,8 @@
             "items": "${gpol_sweep_items}",
             "var_name": "gpol_v"
           },
+          "execution": "on_prev_success",
+          "result": "self",
           "children": [
             {
               "id": "n_v2_gpol_set",
@@ -1784,7 +1988,10 @@
               "name": "下发 GPOL 偏压",
               "params": {
                 "voltage_v": "${gpol_v}"
-              }
+              },
+              "execution": "on_prev_success",
+              "result": "self",
+              "children": []
             },
             {
               "id": "n_v2_gpol_acquire",
@@ -1797,7 +2004,10 @@
                 "_output_to_vars": {
                   "batch_ref": "v2_gpol_batch"
                 }
-              }
+              },
+              "execution": "on_prev_success",
+              "result": "self",
+              "children": []
             },
             {
               "id": "n_v2_gpol_stats",
@@ -1818,7 +2028,10 @@
                   "median_dn": "gpol_median_dn",
                   "p95_dn": "gpol_p95_dn"
                 }
-              }
+              },
+              "execution": "on_prev_success",
+              "result": "self",
+              "children": []
             },
             {
               "id": "n_v2_gpol_append",
@@ -1840,7 +2053,10 @@
                 "p05_dn": "${gpol_p05_dn}",
                 "median_dn": "${gpol_median_dn}",
                 "p95_dn": "${gpol_p95_dn}"
-              }
+              },
+              "execution": "on_prev_success",
+              "result": "self",
+              "children": []
             }
           ]
         },
@@ -1863,7 +2079,10 @@
               "gpol3_invalid_reason": "gpol3_invalid_reason",
               "gpol3_result": "gpol3_result"
             }
-          }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
         }
       ]
     },
@@ -1889,6 +2108,7 @@
               "triggered": "gate_triggered"
             }
           },
+          "execution": "on_prev_success",
           "result": "self",
           "children": [
             {
@@ -1902,7 +2122,10 @@
                 "_output_to_vars": {
                   "batch_ref": "v2_room_batch"
                 }
-              }
+              },
+              "execution": "on_prev_success",
+              "result": "self",
+              "children": []
             },
             {
               "id": "n_v2_room_stats",
@@ -1921,7 +2144,10 @@
                   "rms_over_count": "rms_over_count",
                   "pass_check": "v2_room_pass"
                 }
-              }
+              },
+              "execution": "on_prev_success",
+              "result": "self",
+              "children": []
             },
             {
               "id": "n_v2_room_dmm_diode",
@@ -1935,7 +2161,9 @@
                   "unit": "dmm_unit"
                 }
               },
-              "result": "force_pass"
+              "execution": "on_prev_success",
+              "result": "force_pass",
+              "children": []
             }
           ]
         }
@@ -1965,7 +2193,10 @@
               "saved_ok": "tiff_saved_ok",
               "run_output_dir": "run_output_dir"
             }
-          }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
         }
       ]
     },
@@ -1989,7 +2220,41 @@
               "report_ok": "report_ok",
               "run_output_dir": "run_output_dir"
             }
-          }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        }
+      ]
+    },
+    {
+      "id": "flow_ready_init_preview",
+      "name": "一键就绪（初始化+开预览，不上电）",
+      "group": "电源与初始化",
+      "nodes": [
+        {
+          "id": "n_v2_ready_det_init",
+          "module_id": "detector.init",
+          "name": "探测器串口顺序初始化",
+          "params": {
+            "resource_id": "res_detector",
+            "integration_us": "${gpol_tint_us}",
+            "frame_hz": "${cmax_frame_hz}"
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        },
+        {
+          "id": "n_v2_ready_fx3_open",
+          "module_id": "capture.open",
+          "name": "打开 FX3 采集流",
+          "params": {
+            "resource_id": "res_fx3"
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
         }
       ]
     }
@@ -2156,6 +2421,7 @@
       "name": "unlock_power",
       "type": "bool",
       "default": true,
+      "unit": "",
       "description": "勾选后解锁制冷机与探测器开电按钮（联动防误触）"
     },
     {
@@ -2226,6 +2492,7 @@
   "dut_profile": {
     "name": "ws1000_fpa_production_v2",
     "detector": "TC002A",
-    "config_path": ""
+    "config_path": "",
+    "notes": ""
   }
 }

@@ -1,8 +1,8 @@
-# 当前阶段目标与限制（P0–P3 模拟闭环）
+# 当前阶段目标与限制（P0–P3 闭环 + 简化仪器配置 + 双账单算法基座）
 
 ## 1. 当前阶段主题
 
-本分支（`feat/ir-test-platform`）从空分支起步，按 **P0 → P1 → P2 → P3 → P4 → P5 → P6** 顺序构建原生 PySide6 测试工程平台，包含两个独立包：
+本分支（`clean_test_plt`）在 `feat/ir-test-platform` 基础上持续演进原生 PySide6 测试工程平台，包含两个独立包：
 
 - **`ir_test_designer`**：工程设计器（页面组态、流程编排、Python 扩展编辑、工位与 DUT 配置、静态校验）。
 - **`ir_test_runner`**：工程运行器（后续 P3–P6 接入无 Qt 执行引擎与不可变发布快照）。
@@ -26,6 +26,12 @@
   - **严格条件人工门**：`flow.manual_gate` 新增 `only_when` 与 `triggered` 输出；每轮先跑判定子节点，停请求 → 子节点失败 → 条件变量必须由本轮新产出 → 严格求值，条件不成立时 `auto_bypass` 不阻塞，成立才弹窗（`allow_auto_pass=false` 时只接受人工决策）。
   - **`examples/ws1000-fpa-production-v2` 样板工程**（3 页签、1008 px 栅格、`validate_ws_project` 零错误零告警）：5 个自包含零 Qt 脚本——`append_scan_point.py`（循环累加扫描点）、`cmax_knee.py`（1:1 对齐 `ProductionPointSelection.cpp::findProductionCmaxTurningPoint` 的二阶差分最小值选点 + 半阱/推荐帧频投影）、`gpol3_select.py`（1:1 对齐 `findProductionGpol3` 的平滑主下降段 10% 前缘回溯）、`save_tiff.py`（纯 `struct`+NumPy 未压缩单页小端 TIFF，均值默认 **float32 全精度（0.0 DN 损失，仅显式 opt-in 才用 uint16 量化存档）**、RMS 恒 float32，原子落盘且拒绝 `..` 逃逸）、`export_html_report.py`（单文件离线 HTML + 内嵌 SVG 折线 + JSONC 测试信息，零外链零脚本；相对 `output_dir` 解析到工程目录而非启动目录，换目录启动 Runner 也不会散落产物）。两个选点脚本均支持 `fail_on_invalid`（样板工程显式开启）：选点无效时流程以 **`FAILED`** 收尾，运行器状态栏与日志显示算法原始原因，绝不静默显示「完成」，也不让无效工作点进入下游采纳。**边界**：仿真采集不建模探测器对积分时间/GPOL 的响应，故仿真下 GPOL3 会如实返回「缺少明显的主下降段」并使流程 `FAILED`；本样板尚未在实机验收，实机选点/半阱/报告必须走人工门禁（室温条件门 → 扫描判定 → 报告复核），不得把仿真结果当作实机测量。
   - **`examples/ws1000-fpa-drift-flicker` 漂移/闪变长测样板 + Runner 长测界面**（4 页签、1008 px 栅格、`validate_ws_project` 零错误）：① 配方与预检——导入 JSONC 配方（实机 5 h / 离线 6 s 两份），显示离散工作点、`ceil(duration/slot)` 预算与只读预检（供电/温度/目录，绝不上电），并按 `polarity` 锁定标题栏像素反转；② 35→20→Bn 独立验证——`drift.calibrate(stage=high|low|bn)` 三按钮各自产出阶段行与序列，`drift.verify_bn` 独立复验，未通过阻断长测；③ 长测监控——`drift.begin_hold` + `flow.loop(sample_slot)`，暂停/继续/停止直通 `RunContext` 协作暂停（安全边界生效、取消优先、已提交行保留），备注经 `drift_note_requests` 在安全边界落 journal 并进入导出，最近批均值/RMS 图与漏槽/预算状态实时绑定；④ 全组比较与归档——全组比较表 + 观测组(27.5 °C)指标 XY/缺口（`gap=实测−限值`，>0 超出）+ Bn 残差缺口 + UTF-8-SIG CSV / 单文件离线 HTML（零脚本零外链、`run_*` 永不覆盖）。示例提供 2×2 候选组合（GPOL 3.0/3.3 V × Tint 3000/5000 μs）× 35/27.5/20 °C 共 12 工作点；70% 饱和防线作为 TE 确认的配方设计规则记录，服务只做硬饱和/有效像元统计。同时修复 Runner `closeEvent` 在取消未收尾时并发 `session.close()`/销毁运行中 QThread 导致的 0xC0000409：关窗改为延迟到 worker 退出并 join 后再关会话，离屏回归见 `tests/test_ws_runner_close_event.py`。**边界**：仿真采集/温控/供电只用于契约联调，不构成实机测量；`noise_1f/flicker_index` 仍为临时定义待指标黄金向量对齐；实机阈值/满阱/70% 防线与观测温度需 TE 确认。
+- **工位配置简化、通用运行控制与双账单对齐增量（`clean_test_plt`）**：
+  - **`StationConfigDialog` 免 JSON 化与只读自检**：`35548b9`–`11faa0f` 增加工位资源枚举、灵活电源映射与实时 FPA 预览；现进一步提供按型号切换的结构化电源表单（`IT6332A` VISA 下拉 / `UDP6730` IP+端口 / `DP100` 驱动+序列号+超时+DLL 浏览，默认折叠高级 JSON 并保持双向无损同步）、`auto_fill_resources`（仅补空缺项、不覆盖已有配置）与零硬件打开/零上电的 `validate_station_readiness` 只读自检。
+  - **Runner 通用运行控制与原版双层顶栏契约**：`ws_runner_window.py` 对齐 `WsRunner.exe` 反编译与实机界面结构，将 `#titleBar`（仅保留图标、完整工程标题与 4 枚 30×30 窗口按钮）与独立仪器控制条 `#connectWidget`（工位切换/配置、探测器串口热枚举与一键释放、像素反转锁、双栏宽页一键展开/标准宽度切换、运行状态与停止按钮，以及 `Ctrl+L` 指令调试 / `Ctrl+P` 流程调试快捷键）解耦；长测动作泛化为 `RUN_CONTROL_ACTIONS`（`props.run_control`，兼容旧 `props.drift_action`），KPI 卡片绑定多点序列时自动提取最新标量读数，深浅双主题统一覆盖 `#kpiCard`、`#connectWidget`、`#stepGuideBanner` 与默认按钮。
+  - **Designer 组态工作台增强**：`create_ws_module_registry()` 与 `create_runner_registry()` 同步全量模块目录（消除已发布样板工程的假阳性未注册模块报错）；画布新增 `1024×680` 标准视口与 `1536×680` 双栏宽视口参考框、主选控件实时 `(X, Y) W×H` 悬浮坐标胶囊、「编辑绑定流程 ↗」直达对应流程树、「宽屏画布」一键折叠侧栏及底部静态检查计数弹窗定位；`FlowEditor` 顶部新增「← 返回画布」与就地流程切换下拉框；`PropertyTreeView` 暴露 `run_control` 属性；`ResourcePage` 新增零上电只读「自动匹配本机资源」。
+  - **Core 严格清单契约**：`core/project.py` 恢复严格 `schema_version` 校验、未知字段拒绝与磁盘清单拒绝内联脚本 `content`，同时显式保留已发布示例中的 `page.layout_mode`、`resource.config` 与 `dut_profile.notes`。
+  - **双温盲元、近态双账单与空域残差分解**：`drift_metrics.py` 新增 `build_dual_temp_blind_mask`（单温 `M_old` vs 双温 `M_dual`）、`compute_nearstate_flicker_report`（默认 `indep_b` + `b_frames=100` 避开 `self_b` 慢速 RTS 漏检，并兼容 `split_b`/`external_b` 分离 Bill A 纯时域闪元与 Bill B FPN 漂移固残）、`decompose_spatial_fpn_residual`（按三维噪声空域方差分析从二维固定残差中拆出低频行漂 `v_row_dn`、列漂 `h_col_dn` 与高频空域残差 `vh_highfreq_dn`）、`evaluate_well_fill_scalar`（统一 70% 防线公式）及 `slow_drift_flicker_ratio` 消歧别名；`drift_report.py` 拆出纯 SVG/HTML 渲染与 `save_raw_batch_bundle`（由 `DriftPlan.save_raw_batches=True` 显式开启，默认关闭）；`drift_storage.py` 拆出 `DriftJournal` 与 `CalibrationIndex` 原子持久化；`drift_modules.py` 暴露 `save_raw_batches` 参数与 `drift.nearstate_check` 节点；`engine.py` 为纯计算 `script.python` 新增可选 `execution_mode="isolated"`（`-I -B -X utf8` 独立子进程、超时/取消强杀，不含硬件句柄，不是 OS 级沙箱）；`ws1000-fpa-production-v2` 第一页新增不上电的 `flow_ready_init_preview`（「一键就绪(初始化+预览)」）；`append_scan_point.py` 新增可选 `save_2d_tiff=True` 逐档 float32 均值/RMS TIFF 存档，供后续新版四联体检卡与外部 ISP 分析桥接。
 
 ## 3. 当前阶段限制（未实现范围）
 

@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QFileDialog,
+    QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -78,6 +79,7 @@ except Exception:  # pragma: no cover - defensive only
 WINDOW_WIDTH = 1073
 WINDOW_HEIGHT = 796
 TITLE_BAR_HEIGHT = 40
+CONNECT_BAR_HEIGHT = 38
 TAB_MIN_WIDTH = 960
 TAB_MIN_HEIGHT = 600
 POLL_INTERVAL_MS = 100
@@ -96,8 +98,9 @@ DEFERRED_RENDER_KINDS: tuple[str, ...] = ("plot2d", "plot1d", "histogram", "tabl
 DETECTOR_PORT_COMBO_MIN_WIDTH = 92
 
 #: Upper bound for ``#titleLabel`` so a long project name can never widen the frameless
-#: WS-1000 window past its 1073 px blueprint (the full name stays in the tooltip/title bar).
-TITLE_LABEL_MAX_WIDTH = 150
+#: WS-1000 window past its 1073 px blueprint while showing the full title cleanly.
+TITLE_LABEL_MAX_WIDTH = 860
+STATION_LABEL_MAX_WIDTH = 280
 
 #: Canvas widget kinds the operator can edit directly (values flow back into runtime vars).
 INPUT_KINDS: tuple[str, ...] = (
@@ -121,10 +124,11 @@ TELEMETRY_ACTIONS: tuple[str, ...] = (
     "stop_all",
 )
 
-#: Declarative ``props.drift_action`` long-run controls (tri-state pause/resume/stop + note).
+#: Declarative ``props.run_control`` (legacy alias: ``props.drift_action``) controls.
 #: These act on the *active* ``RunContext``/orchestration service instead of queueing a flow,
 #: because a queued pause flow could only run after the long-run flow had already finished.
-DRIFT_ACTIONS: tuple[str, ...] = ("pause", "resume", "stop", "note")
+RUN_CONTROL_ACTIONS: tuple[str, ...] = ("pause", "resume", "stop", "note")
+DRIFT_ACTIONS: tuple[str, ...] = RUN_CONTROL_ACTIONS
 
 #: Recipe polarity tokens accepted from ``recipe_polarity`` (recipe-locked, no mid-run flip).
 RECIPE_POLARITY_INVERTED: tuple[str, ...] = (
@@ -778,8 +782,12 @@ class WsRunnerWindow(QWidget):
         # Eagerly materialise the ``moreBtn`` actions so ``debug_action`` / ``theme_action`` /
         # ``about_action`` exist from construction (public API kept stable).
         self.more_menu = self._build_more_menu()
+        self.debug_shortcut = QShortcut(QKeySequence("Ctrl+L"), self)
+        self.debug_shortcut.activated.connect(self.open_debug_dialog)
         self.process_debug_shortcut = QShortcut(QKeySequence("F9"), self)
         self.process_debug_shortcut.activated.connect(self.open_process_debug_dialog)
+        self.process_debug_ctrl_p_shortcut = QShortcut(QKeySequence("Ctrl+P"), self)
+        self.process_debug_ctrl_p_shortcut.activated.connect(self.open_process_debug_dialog)
         self._apply_values(self._initial_values())
         self._apply_all_linkages()
         # Event-driven timers: nothing runs while the window is idle (0% CPU).  ``_poll_timer``
@@ -801,10 +809,12 @@ class WsRunnerWindow(QWidget):
         central_layout.setContentsMargins(2, 2, 2, 2)
         central_layout.setSpacing(0)
         central_layout.addWidget(self._build_title_bar())
+        central_layout.addWidget(self._build_connect_bar())
 
         self._content = self._build_content()
         central_layout.addWidget(self._content, 1)
         root.addWidget(central)
+        self._sync_fit_page_button()
 
     def _build_content(self, project: ProjectSpec | None = None) -> QWidget:
         """Build the ``#contentWidget`` holding ``#tabBar`` pages for ``project``.
@@ -848,6 +858,7 @@ class WsRunnerWindow(QWidget):
     def _on_page_changed(self, index: int) -> None:
         """Repaint the deferred controls of the tab that just became visible."""
         self._flush_pending_renders(index)
+        self._sync_fit_page_button()
 
     def _flush_pending_renders(self, page_index: int | None = None) -> int:
         """Render at most one deferred value per dirty widget on the now-visible page."""
@@ -912,78 +923,8 @@ class WsRunnerWindow(QWidget):
         layout.addWidget(self.title_label)
         layout.addStretch(1)
 
-        self.station_label = QLabel(self.session.describe(), bar)
-        self.station_label.setObjectName("stationLabel")
-        self.switch_station_btn = QPushButton("切换工位", bar)
-        self.switch_station_btn.setObjectName("switchStationBtn")
-        self.switch_station_btn.setToolTip("自动查找本机 station.local.json，或手动选择工位配置")
-        self.switch_station_btn.clicked.connect(self.switch_station)
-        # 工位配置… dialog: enumerate local COM / VISA / FX3 resources and point the station at
-        # them without hand-editing station.local.json (session-only or saved locally).
-        self.station_config_btn = QPushButton("工位配置…", bar)
-        self.station_config_btn.setObjectName("stationConfigBtn")
-        self.station_config_btn.setToolTip("枚举本机 COM / VISA / FX3 资源并配置当前工位")
-        self.station_config_btn.clicked.connect(self.open_station_config)
-        # Compact 像素反转 switch: the single polarity owner for live view, batch statistics
-        # and every export. Locked while a flow runs so a mid-measurement flip can never
-        # mix polarities inside one acquisition.
-        self.pixel_invert_check = QCheckBox("像素反转", bar)
-        self.pixel_invert_check.setObjectName("pixelInvertCheck")
-        self.pixel_invert_check.setToolTip(
-            "开启后按 65535-x 统一反转实时图、批采统计与导出，运行期间锁定"
-        )
-        # ``setChecked`` would otherwise emit ``toggled`` (and dispatch a polarity write)
-        # while the title bar is still being built.
-        previous_signals = self.pixel_invert_check.blockSignals(True)
-        self.pixel_invert_check.setChecked(bool(getattr(self.session, "pixels_inverted", True)))
-        self.pixel_invert_check.blockSignals(previous_signals)
-        self.pixel_invert_check.toggled.connect(self._on_pixel_invert_toggled)
-        # Compact detector COM selector + a one-click "release the long-lived serial handle"
-        # button: swapping the port or handing it to another tool must never need a restart.
-        self.detector_port_combo = DetectorPortCombo(bar)
-        self.detector_port_combo.setObjectName("detectorPortCombo")
-        self.detector_port_combo.setEditable(True)
-        self.detector_port_combo.setMinimumWidth(DETECTOR_PORT_COMBO_MIN_WIDTH)
-        self.detector_port_combo.setToolTip(
-            "探测器串口（COM 口）：切换后立即生效，下一次 CC 指令使用新端口"
-        )
-        self._populate_detector_ports()
-        # Opening the drop-down re-enumerates the ports (hot-plugged adapters show up).
-        self.detector_port_combo.about_to_show.connect(self._populate_detector_ports)
-        self.detector_port_combo.activated.connect(
-            lambda _index=0: self.set_detector_port(self.detector_port_combo.currentText())
-        )
-        edit = self.detector_port_combo.lineEdit()
-        if edit is not None:
-            edit.editingFinished.connect(
-                lambda: self.set_detector_port(self.detector_port_combo.currentText())
-            )
-        self.close_serial_btn = QPushButton("关串口", bar)
-        self.close_serial_btn.setObjectName("closeSerialBtn")
-        self.close_serial_btn.setToolTip("释放探测器串口长连接，便于其他工具使用或重新插拔")
-        self.close_serial_btn.setFixedHeight(22)
-        self.close_serial_btn.clicked.connect(self.close_detector_serial)
-        self.stop_btn = QPushButton("停止", bar)
-        self.stop_btn.setObjectName("stopBtn")
-        self.stop_btn.setEnabled(False)
-        self.stop_btn.clicked.connect(self.stop_run)
-        self.status_label = QLabel("就绪", bar)
-        self.status_label.setObjectName("statusLabel")
-        self.status_label.setMinimumWidth(STATUS_MIN_WIDTH)
-        self.status_label.setMaximumWidth(STATUS_MAX_WIDTH)
-        self.status_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
-        self.status_label.setToolTip("就绪")
-
-        layout.addWidget(self.station_label)
-        layout.addWidget(self.switch_station_btn)
-        layout.addWidget(self.station_config_btn)
-        layout.addWidget(self.pixel_invert_check)
-        layout.addWidget(self.detector_port_combo)
-        layout.addWidget(self.close_serial_btn)
-        layout.addWidget(self.stop_btn)
-        layout.addWidget(self.status_label)
-
-        # WS-1000 §5.1: moreBtn sits immediately left of minBtn (all 30×30, icon only).
+        # WS-1000 UcsRunner.exe (0x140034230): #titleBar holds ONLY icon, title, spacer and
+        # the four 30x30 window buttons; instrument/station controls sit in #connectWidget below.
         self.more_btn = self._build_title_button("moreBtn", bar)
         self.more_btn.setToolTip("更多")
         self.more_btn.clicked.connect(self._show_more_menu)
@@ -1002,6 +943,145 @@ class WsRunnerWindow(QWidget):
             layout.addWidget(button)
         return bar
 
+    def _build_connect_bar(self) -> QWidget:
+        """Build WS-1000 ``#connectWidget`` instrument & execution strip below ``#titleBar``."""
+        bar = QWidget(self)
+        bar.setObjectName("connectWidget")
+        bar.setFixedHeight(CONNECT_BAR_HEIGHT)
+        self.connect_widget = bar
+        layout = QHBoxLayout(bar)
+        layout.setContentsMargins(12, 4, 12, 4)
+        layout.setSpacing(8)
+
+        self.station_label = QLabel(self.session.describe(), bar)
+        self.station_label.setObjectName("stationLabel")
+        self.station_label.setMaximumWidth(STATION_LABEL_MAX_WIDTH)
+        self.station_label.setToolTip(self.session.describe())
+        self.switch_station_btn = QPushButton("切换工位", bar)
+        self.switch_station_btn.setObjectName("switchStationBtn")
+        self.switch_station_btn.setToolTip("自动查找本机 station.local.json，或手动选择工位配置")
+        self.switch_station_btn.clicked.connect(self.switch_station)
+        self.station_config_btn = QPushButton("工位配置…", bar)
+        self.station_config_btn.setObjectName("stationConfigBtn")
+        self.station_config_btn.setToolTip("枚举本机 COM / VISA / FX3 资源并配置当前工位")
+        self.station_config_btn.clicked.connect(self.open_station_config)
+
+        divider = QFrame(bar)
+        divider.setObjectName("connectDivider")
+        divider.setFrameShape(QFrame.Shape.VLine)
+        divider.setFixedSize(1, 18)
+
+        self.serial_caption_label = QLabel("串口", bar)
+        self.serial_caption_label.setObjectName("serialCaptionLabel")
+
+        self.detector_port_combo = DetectorPortCombo(bar)
+        self.detector_port_combo.setObjectName("detectorPortCombo")
+        self.detector_port_combo.setEditable(True)
+        self.detector_port_combo.setMinimumWidth(DETECTOR_PORT_COMBO_MIN_WIDTH)
+        line_edit = self.detector_port_combo.lineEdit()
+        if line_edit is not None:
+            line_edit.setPlaceholderText("未选串口")
+        self.detector_port_combo.setToolTip(
+            "探测器串口（COM 口）：切换后立即生效，下一次 CC 指令使用新端口"
+        )
+        self._populate_detector_ports()
+        self.detector_port_combo.about_to_show.connect(self._populate_detector_ports)
+        self.detector_port_combo.activated.connect(
+            lambda _index=0: self.set_detector_port(self.detector_port_combo.currentText())
+        )
+        edit = self.detector_port_combo.lineEdit()
+        if edit is not None:
+            edit.editingFinished.connect(
+                lambda: self.set_detector_port(self.detector_port_combo.currentText())
+            )
+        self.close_serial_btn = QPushButton("关串口", bar)
+        self.close_serial_btn.setObjectName("closeSerialBtn")
+        self.close_serial_btn.setToolTip("释放探测器串口长连接，便于其他工具使用或重新插拔")
+        self.close_serial_btn.setFixedHeight(26)
+        self.close_serial_btn.clicked.connect(self.close_detector_serial)
+
+        self.pixel_invert_check = QCheckBox("像素反转", bar)
+        self.pixel_invert_check.setObjectName("pixelInvertCheck")
+        self.pixel_invert_check.setToolTip(
+            "开启后按 65535-x 统一反转实时图、批采统计与导出，运行期间锁定"
+        )
+        previous_signals = self.pixel_invert_check.blockSignals(True)
+        self.pixel_invert_check.setChecked(bool(getattr(self.session, "pixels_inverted", True)))
+        self.pixel_invert_check.blockSignals(previous_signals)
+        self.pixel_invert_check.toggled.connect(self._on_pixel_invert_toggled)
+
+        self.fit_page_btn = QPushButton("展开全宽", bar)
+        self.fit_page_btn.setObjectName("fitPageBtn")
+        self.fit_page_btn.setToolTip("展开窗口以完整显示双栏宽页，免横向滚动")
+        self.fit_page_btn.setVisible(False)
+        self.fit_page_btn.clicked.connect(self.toggle_fit_page_width)
+
+        self.stop_btn = QPushButton("停止", bar)
+        self.stop_btn.setObjectName("stopBtn")
+        self.stop_btn.setEnabled(False)
+        self.stop_btn.clicked.connect(self.stop_run)
+        self.status_label = QLabel("就绪", bar)
+        self.status_label.setObjectName("statusLabel")
+        self.status_label.setMinimumWidth(STATUS_MIN_WIDTH)
+        self.status_label.setMaximumWidth(STATUS_MAX_WIDTH)
+        self.status_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        self.status_label.setToolTip("就绪")
+
+        layout.addWidget(self.station_label)
+        layout.addWidget(self.switch_station_btn)
+        layout.addWidget(self.station_config_btn)
+        layout.addWidget(divider)
+        layout.addWidget(self.serial_caption_label)
+        layout.addWidget(self.detector_port_combo)
+        layout.addWidget(self.close_serial_btn)
+        layout.addWidget(self.pixel_invert_check)
+        layout.addStretch(1)
+        layout.addWidget(self.fit_page_btn)
+        layout.addWidget(self.status_label)
+        layout.addWidget(self.stop_btn)
+        return bar
+
+    def _active_page_needed_width(self) -> int:
+        tab_widget = getattr(self, "tab_widget", None)
+        if tab_widget is None:
+            return WINDOW_WIDTH
+        scroll = tab_widget.pages.currentWidget()
+        surface = scroll.widget() if hasattr(scroll, "widget") else None
+        if surface is None:
+            return WINDOW_WIDTH
+        return int(surface.minimumWidth()) + 32
+
+    def _sync_fit_page_button(self) -> None:
+        btn = getattr(self, "fit_page_btn", None)
+        if btn is None:
+            return
+        needed = self._active_page_needed_width()
+        wide_page = needed > WINDOW_WIDTH + 32
+        expanded = self.width() > WINDOW_WIDTH + 32
+        btn.setVisible(bool(wide_page or expanded))
+        if expanded:
+            btn.setText("标准宽度")
+            btn.setToolTip("收回到 WS-1000 标准窗口宽度 (1073 px)")
+        else:
+            btn.setText("展开全宽")
+            btn.setToolTip(f"展开窗口至 {needed} px，完整显示当前宽页免横向滚动")
+
+    def toggle_fit_page_width(self) -> int:
+        """Toggle between the 1073 px WS-1000 standard width and the active wide page's width."""
+        if self.isMaximized():
+            return self.width()
+        needed = self._active_page_needed_width()
+        if self.width() > WINDOW_WIDTH + 32:
+            target = WINDOW_WIDTH
+        else:
+            screen = self.screen() or QApplication.primaryScreen()
+            raw_cap = screen.availableGeometry().width() if screen is not None else 1920
+            cap = raw_cap if raw_cap > WINDOW_WIDTH else 1920
+            target = min(max(WINDOW_WIDTH, needed), cap)
+        self.resize(target, self.height())
+        self._sync_fit_page_button()
+        return self.width()
+
     @staticmethod
     def _build_title_button(object_name: str, parent: QWidget) -> TitleBarButton:
         """Create one 30×30 title-bar button with the real WS-1000 icon (§5.2)."""
@@ -1019,9 +1099,10 @@ class WsRunnerWindow(QWidget):
         self.select_proj_action.setToolTip("选择另一个 project.json 工程目录或示例工程并重新载入")
         self.select_proj_action.triggered.connect(self.open_select_project_dialog)
         self.debug_action = menu.addAction(MORE_MENU_DEBUG)
+        self.debug_action.setToolTip("打开通信/指令调试器（快捷键 Ctrl+L）")
         self.debug_action.triggered.connect(self.open_debug_dialog)
         self.process_debug_action = menu.addAction(MORE_MENU_PROCESS_DEBUG)
-        self.process_debug_action.setToolTip("打开流程单步/断点调试器（快捷键 F9）")
+        self.process_debug_action.setToolTip("打开流程单步/断点调试器（快捷键 F9 / Ctrl+P）")
         self.process_debug_action.triggered.connect(self.open_process_debug_dialog)
         self.theme_action = menu.addAction(MORE_MENU_THEME)
         self.theme_action.setToolTip("当前：深色主题" if self._dark_theme else "当前：浅色主题")
@@ -1179,6 +1260,7 @@ class WsRunnerWindow(QWidget):
             self._apply_values(self._initial_values())
             self._apply_all_linkages()
             self._sync_initial_hardware_state()
+            self._sync_fit_page_button()
             self._set_status(f"工程已加载，正在初始化数据（{project.name}）", hold_s=2.5)
             return True
 
@@ -1282,6 +1364,7 @@ class WsRunnerWindow(QWidget):
     def resizeEvent(self, event) -> None:  # noqa: N802 - Qt API
         super().resizeEvent(event)
         self._refresh_status_label()
+        self._sync_fit_page_button()
 
     def _toggle_maximized(self) -> None:
         self.showNormal() if self.isMaximized() else self.showMaximized()
@@ -2321,9 +2404,9 @@ class WsRunnerWindow(QWidget):
         if telemetry_action:
             self._handle_telemetry_action(telemetry_action, title, props)
             return
-        drift_action = str(props.get("drift_action") or "").strip().lower()
-        if drift_action:
-            self._handle_drift_action(drift_action, title, props)
+        run_control = str(props.get("run_control") or props.get("drift_action") or "").strip().lower()
+        if run_control:
+            self._handle_run_control_action(run_control, title, props)
             return
         flow_id = canonical_bind_flow(spec.bind)
         if not flow_id:
@@ -2353,53 +2436,72 @@ class WsRunnerWindow(QWidget):
             labels = {"pass": "通过并继续", "retry": "重新采集", "skip": "跳过步骤", "fail": "判定失败"}
             self._set_status(f"人工判定：{labels.get(action, action)}")
 
+    def _sync_session_locks(self, values: dict[str, Any]) -> None:
+        """Apply declarative session-level locks (generic keys with ``recipe_*`` fallback)."""
+        if "session_polarity_locked" in values or "session_polarity" in values:
+            merged = dict(values)
+            if "recipe_polarity_locked" not in merged and "session_polarity_locked" in merged:
+                merged["recipe_polarity_locked"] = merged["session_polarity_locked"]
+            if "recipe_polarity" not in merged and "session_polarity" in merged:
+                merged["recipe_polarity"] = merged["session_polarity"]
+            self._sync_recipe_polarity(merged)
+            return
+        self._sync_recipe_polarity(values)
+
     def _handle_drift_action(
         self, action: str, title: str, props: dict[str, Any] | None = None
     ) -> None:
-        """Route ``props.drift_action`` buttons into the active long-run orchestration.
+        """Legacy wrapper delegating ``props.drift_action`` to :meth:`_handle_run_control_action`."""
+        self._handle_run_control_action(action, title, props)
+
+    def _handle_run_control_action(
+        self, action: str, title: str, props: dict[str, Any] | None = None
+    ) -> None:
+        """Route ``props.run_control`` / ``props.drift_action`` buttons to the live ``RunContext``.
 
         ``pause`` / ``resume`` / ``stop`` act on the live :class:`RunContext` (the same
-        cooperative pause the drift sampling nodes honour with ``ctx.wait_while_paused()``)
-        instead of queueing a flow: a queued pause flow would only start after the long-run
-        flow had already ended.  ``note`` appends an operator note to ``drift_notes`` so the
-        CSV/HTML export can explain an anomaly without editing the recipe mid-run.
+        cooperative pause honoured with ``ctx.wait_while_paused()``) instead of queueing a
+        flow.  ``note`` queues an operator note into ``run_note_requests`` /
+        ``drift_note_requests`` so services drain it at the next safe boundary.
         """
-        if action not in DRIFT_ACTIONS:
-            self._set_status(f"未知长测控制动作：{action}（{title}）", error=True)
+        if action not in RUN_CONTROL_ACTIONS:
+            self._set_status(f"未知运行控制动作：{action}（{title}）", error=True)
             return
         ctx = self._ctx
         if action == "stop":
             if ctx is None or not self._running:
-                self._set_status(f"长测当前未在运行（{title}）")
+                self._set_status(f"当前没有运行中的流程（{title}）")
                 return
             self.stop_run()
-            self._set_status(f"长测已请求停止，将在当前安全边界收尾：{title}")
+            self._set_status(f"已请求停止，将在当前安全边界收尾：{title}")
             return
         if ctx is None or not self._running:
-            self._set_status(f"长测未在运行，无法执行「{title}」")
+            self._set_status(f"当前未在运行，无法执行「{title}」")
             return
         if action == "pause":
             if ctx.pause_state().requested:
-                self._set_status("长测已处于暂停请求状态，将在下一安全边界停住")
+                self._set_status("已处于暂停请求状态，将在下一安全边界停住")
                 return
-            ctx.request_pause("操作员暂停长测")
-            ctx.log("[长测] 操作员请求暂停（下一安全边界生效）")
-            self._set_status("已请求暂停长测：当前采集批次完成后停住，已提交行不丢")
+            ctx.request_pause("操作员暂停")
+            ctx.log("[运行控制] 操作员请求暂停（下一安全边界生效）")
+            self._set_status("已请求暂停：当前采集批次完成后停住，已提交行不丢")
             return
         if action == "resume":
             was_paused = ctx.resume()
             if was_paused:
-                ctx.log("[长测] 操作员继续长测")
-                self._set_status("长测已继续运行")
+                ctx.log("[运行控制] 操作员继续运行")
+                self._set_status("已继续运行")
             else:
-                self._set_status("长测当前未暂停，无需继续")
+                self._set_status("当前未暂停，无需继续")
             return
         # action == "note"
         text = self._drift_note_text(props)
         if not text:
             self._set_status("备注为空：请先在备注框输入内容再提交", error=True)
             return
-        elapsed = ctx.get_var("drift_elapsed_s")
+        elapsed = ctx.get_var("run_elapsed_s")
+        if elapsed is None:
+            elapsed = ctx.get_var("drift_elapsed_s")
         if elapsed is None:
             elapsed = ctx.get_var("$elapsed_s")
         stamp = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -2408,20 +2510,23 @@ class WsRunnerWindow(QWidget):
             "at": stamp,
             "text": text,
         }
-        # ``drift_note_requests`` is the zero-Qt hand-off: the drift service drains it at the
-        # next safe boundary, appends a journal note (CSV/HTML export input) and clears the
-        # queue.  ``drift_notes`` itself is service-owned, so appending there would be lost.
+        queue_key = str((props or {}).get("note_queue_var") or "drift_note_requests").strip() or "drift_note_requests"
         with ctx.lock:
-            requests = list(ctx.vars.get("drift_note_requests") or [])
+            requests = list(ctx.vars.get(queue_key) or [])
             requests.append(note)
-            ctx.vars["drift_note_requests"] = requests
-        ctx.log(f"[长测备注] {text}")
-        self._set_status(f"长测备注已排队（{stamp}），将于下一安全边界落盘：{text}")
+            ctx.vars[queue_key] = requests
+        ctx.log(f"[操作员备注] {text}")
+        self._set_status(f"备注已排队（{stamp}），将于下一安全边界落盘：{text}")
 
     def _drift_note_text(self, props: dict[str, Any] | None) -> str:
         """Read the operator note from a declared text box (never from a fabricated value)."""
         props = props or {}
-        source = str(props.get("drift_note_source") or props.get("note_widget") or "").strip()
+        source = str(
+            props.get("note_source")
+            or props.get("drift_note_source")
+            or props.get("note_widget")
+            or ""
+        ).strip()
         candidates = self.bound_widgets
         if source:
             candidates = [record for record in candidates if record.spec.id == source]
@@ -2429,7 +2534,10 @@ class WsRunnerWindow(QWidget):
             candidates = [
                 record
                 for record in candidates
-                if bool((record.spec.props or {}).get("drift_note_input"))
+                if bool(
+                    (record.spec.props or {}).get("run_note_input")
+                    or (record.spec.props or {}).get("drift_note_input")
+                )
             ]
         for record in candidates:
             widget = record.widget
@@ -2765,22 +2873,30 @@ class WsRunnerWindow(QWidget):
         ctx = self._ctx
         if ctx is None:
             return
-        state = str(ctx.get_var("drift_state") or "").strip().lower()
+        state = str(ctx.get_var("run_state") or ctx.get_var("drift_state") or "").strip().lower()
         pause = ctx.pause_state()
         if state not in ("running", "paused", "stopping") and not (
             pause.requested or pause.active
         ):
             return
         parts: list[str] = []
-        index = ctx.get_var("drift_point_index")
-        total = ctx.get_var("drift_point_total")
+        index = ctx.get_var("run_point_index")
+        if index is None:
+            index = ctx.get_var("drift_point_index")
+        total = ctx.get_var("run_point_total")
+        if total is None:
+            total = ctx.get_var("drift_point_total")
         if index is not None and total is not None:
             parts.append(f"工作点 {index}/{total}")
-        point_id = str(ctx.get_var("drift_point_id") or "").strip()
+        point_id = str(ctx.get_var("run_point_id") or ctx.get_var("drift_point_id") or "").strip()
         if point_id:
             parts.append(point_id)
-        elapsed = ctx.get_var("drift_elapsed_s")
-        budget = ctx.get_var("drift_budget_s")
+        elapsed = ctx.get_var("run_elapsed_s")
+        if elapsed is None:
+            elapsed = ctx.get_var("drift_elapsed_s")
+        budget = ctx.get_var("run_budget_s")
+        if budget is None:
+            budget = ctx.get_var("drift_budget_s")
         if isinstance(elapsed, (int, float)):
             if isinstance(budget, (int, float)) and budget > 0:
                 parts.append(f"{float(elapsed):.0f}/{float(budget):.0f}s")
@@ -3137,9 +3253,9 @@ class WsRunnerWindow(QWidget):
                     self._mark_widget_clean(record.widget)
                 if record.spec.kind in LINKAGE_KINDS and self._linkage_config(record):
                     self._apply_linkage(record, value)
-            # Recipe polarity is a project-level lock, applied after every widget mirror so a
+            # Recipe/session polarity is a project-level lock, applied after every widget mirror so a
             # station switch/import can never leave the switch and the session disagreeing.
-            self._sync_recipe_polarity(values)
+            self._sync_session_locks(values)
 
     def _value_for(self, spec: WidgetSpec, values: dict[str, Any]) -> Any:
         bind = spec.bind or {}
@@ -3289,12 +3405,45 @@ class WsRunnerWindow(QWidget):
             if isinstance(widget, QLabel):
                 widget.setText("\n".join(" | ".join(row) for row in rows))
             return
+        _HEADER_LABELS = {
+            "point_id": "工作点",
+            "group": "分组",
+            "label": "名称",
+            "status": "状态",
+            "verdict": "判定",
+            "temperature_c": "温度 (°C)",
+            "temp_c": "温度 (°C)",
+            "gpol_v": "GPOL (V)",
+            "integration_us": "积分时间 (μs)",
+            "tint_us": "积分时间 (μs)",
+            "frame_rate_hz": "帧频 (Hz)",
+            "frames": "帧数",
+            "samples": "样本数",
+            "mean_dn": "均值 (DN)",
+            "rms_dn": "RMS (DN)",
+            "rms_mean_dn": "RMS (DN)",
+            "rms2_dn2": "RMS² (DN²)",
+            "p05_dn": "P05 (DN)",
+            "median_dn": "中位 (DN)",
+            "p95_dn": "P95 (DN)",
+            "bn_dn": "Bn (DN)",
+            "bn_reference_dn": "Bn 参考 (DN)",
+            "bn_residual_dn": "Bn 残差 (DN)",
+            "bn_passed": "Bn 通过",
+            "drift_dn_per_min": "漂移 (DN/min)",
+            "flicker_index": "闪变指数 (慢漂比)",
+            "well_fill_ratio": "阱填充率",
+            "saturation_gap": "饱和缺口",
+            "gap": "缺口",
+            "note": "备注",
+        }
+        display_headers = [_HEADER_LABELS.get(str(h), str(h)) for h in headers]
         previous = widget.blockSignals(True)
         try:
             widget.clear()
             widget.setColumnCount(len(headers))
             widget.setRowCount(len(rows))
-            widget.setHorizontalHeaderLabels(headers)
+            widget.setHorizontalHeaderLabels(display_headers)
             widget.verticalHeader().setVisible(False)
             widget.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
             for row_index, row in enumerate(rows):
@@ -3481,7 +3630,9 @@ class WsRunnerWindow(QWidget):
         widget = record.widget
         if kind == "kpi":
             if record.value_label is not None:
-                text = format_value(value)
+                seq = numeric_sequence(value)
+                scalar = seq[-1] if seq else value
+                text = format_value(scalar)
                 unit = str((record.spec.props or {}).get("unit") or "").strip()
                 if unit and text not in ("", "--"):
                     text = f"{text} {unit}"

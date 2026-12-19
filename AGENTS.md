@@ -1,6 +1,6 @@
 # AGENTS.md
 
-本分支（`feat/ir-test-platform`）从空分支起步构建 `ir_test_designer` 与 `ir_test_runner` 测试工程平台。开发与验证均在当前仓库根目录执行，使用 `<venv-python>` 解释器；本机路径或私有工具链覆盖应写入已被 `.gitignore` 忽略的 `AGENTS.local.md`，禁止将本机绝对路径、个人虚拟环境路径或串口号写入入库文件。
+本分支（`clean_test_plt`）在 `feat/ir-test-platform` 基础上演进 `ir_test_designer` 与 `ir_test_runner` 测试工程平台。开发与验证均在当前仓库根目录执行，使用 `<venv-python>` 解释器；本机路径或私有工具链覆盖应写入已被 `.gitignore` 忽略的 `AGENTS.local.md`，禁止将本机绝对路径、个人虚拟环境路径或串口号写入入库文件。
 
 当前阶段目标、已完成范围与明确限制见 [当前阶段说明](docs/current-phase.md)。
 
@@ -18,7 +18,7 @@
 
 1. **Core 零界面依赖**：`src/ir_test_designer/core/` 与 `src/ir_test_runner/` 禁止导入 `PySide6`、`silx` 或 `ir_test_designer.gui`。
 2. **严格区分已实现与未实现能力**：
-   - 当前已完成 P0–P2 Designer 与 P3 无 Qt 模拟串行执行（`ir_test_runner --headless`）。
+   - 当前已完成 P0–P2 Designer 与 P3 无 Qt 模拟/实机串行执行（`ir_test_runner --headless` 与双层顶栏 `WsRunnerWindow`），支持免 JSON 结构化仪器配置与只读自检、Designer 视口参考线与一键流程树跳转，以及纯计算 `script.python` 可选 `execution_mode="isolated"` 子进程超时隔离（非 OS 级安全沙箱，且不承载硬件会话句柄）。
    - 已新增漂移/闪变长测入口 `examples/ws1000-fpa-drift-flicker`（4 页签：配方与预检 / 35→20→Bn 独立验证 / 27.5 °C 长测监控 / 全组比较与归档）及 Runner 长测三态控制；操作与边界见 [漂移闪变操作指南](docs/fpa-drift-flicker-guide.md)。该样板已完成**离线/仿真契约回归**（配方导入、阶段标定、分时槽长测、暂停/继续/停止、备注、CSV/离线 HTML），**尚未完成实机验收**：实机阈值、满阱/70% 饱和防线、观测温度与 `noise_1f/flicker_index` 判据须由 TE 确认并走人工门禁。
    - 不得将模拟节点或预览模式表述为已具备脚本隔离进程、冻结 SDK 硬件控制、供电联锁或实机测量验收能力；长测暂停只在节点/槽安全边界生效，`flow.parallel` 分支不得做长时间设备采集。
 3. **边界约束**：

@@ -11,6 +11,7 @@ from PySide6.QtGui import QColor, QDrag, QPainter, QPen, QUndoStack
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
+    QLabel,
     QMenu,
     QMessageBox,
     QRubberBand,
@@ -193,6 +194,14 @@ class PageCanvas(QWidget):
         self.setAcceptDrops(True)
         self.setMinimumSize(*CANVAS_MIN_SIZE)
         self.setStyleSheet("PageCanvas { background: #ffffff; border: 1px solid #cbd5e1; }")
+        self._geom_badge = QLabel(self)
+        self._geom_badge.setObjectName("canvasGeomBadge")
+        self._geom_badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._geom_badge.setStyleSheet(
+            "QLabel#canvasGeomBadge { background: rgba(30, 58, 138, 232); color: #ffffff;"
+            " border-radius: 3px; padding: 1px 6px; font-size: 8pt; font-weight: 600; }"
+        )
+        self._geom_badge.hide()
 
     @property
     def page_id(self) -> str:
@@ -309,6 +318,7 @@ class PageCanvas(QWidget):
         if not self._design_mode:
             for ov in self._overlays.values():
                 ov.hide()
+            self._geom_badge.hide()
             return
         for wid in list(self._overlays.keys()):
             if wid not in self.selected_ids or wid not in self._items:
@@ -325,6 +335,19 @@ class PageCanvas(QWidget):
                 ov.handle_released.connect(self._on_handle_released)
                 self._overlays[wid] = ov
             ov.sync_to_rect(item.geometry(), is_primary=(wid == self.selected_id))
+        pri_item = self._items.get(self.selected_id) if self.selected_id else None
+        if pri_item is not None:
+            geom = pri_item.geometry()
+            self._geom_badge.setText(f"({geom.x()}, {geom.y()})  {geom.width()}×{geom.height()}")
+            self._geom_badge.adjustSize()
+            bw, bh = self._geom_badge.width(), self._geom_badge.height()
+            bx = max(2, min(geom.x(), max(2, self.width() - bw - 2)))
+            by = geom.y() - bh - 3 if geom.y() >= bh + 5 else geom.bottom() + 4
+            self._geom_badge.move(bx, by)
+            self._geom_badge.show()
+            self._geom_badge.raise_()
+        else:
+            self._geom_badge.hide()
         self.update()
 
     def select_widget(self, widget_id: str | None) -> None:
@@ -878,6 +901,23 @@ class PageCanvas(QWidget):
         for x in range(step, w, step):
             for y in range(step, h, step):
                 painter.drawPoint(x, y)
+
+        # Industrial viewport boundary guides (1024x680 standard + 1536x680 wide workbench)
+        guide_pen = QPen(QColor("#94a3b8"), 1, Qt.PenStyle.DashLine)
+        painter.setPen(guide_pen)
+        painter.drawRect(QRect(0, 0, 1040, 700))
+        small_font = painter.font()
+        small_font.setPointSize(8)
+        painter.setFont(small_font)
+        painter.setPen(QColor("#64748b"))
+        painter.drawText(16, 696, "WS-1000 标准视口 (1024×680)")
+        max_right = max((it.geometry().right() for it in self._items.values()), default=0)
+        if max_right > 1040:
+            painter.setPen(guide_pen)
+            painter.drawRect(QRect(0, 0, 1552, 700))
+            painter.setPen(QColor("#64748b"))
+            painter.drawText(1048, 696, "双栏扩展视口 (1536×680)")
+
         # Draw crisp selection borders (overlay is masked to 8 handle rects)
         for wid in self.selected_ids:
             it = self._items.get(wid)

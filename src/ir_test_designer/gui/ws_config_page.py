@@ -336,8 +336,13 @@ def create_ws_module_registry() -> ModuleRegistry:
     for spec in _EXTRA_MODULES:
         if not registry.has(spec.module_id):
             registry.register(spec)
+    from ir_test_runner.direct_hardware import create_runner_registry
     from ir_test_runner.drift_modules import register_drift_modules
 
+    runner_reg = create_runner_registry()
+    for spec in runner_reg.list_all():
+        if not registry.has(spec.module_id):
+            registry.register(spec)
     register_drift_modules(registry)
     return registry
 
@@ -2142,6 +2147,10 @@ class ResourcePage(QWidget):
         btn_row.setSpacing(6)
         self.btn_add = QPushButton("添加仪器", self)
         self.btn_delete = QPushButton("删除仪器", self)
+        self.btn_auto_match = QPushButton("自动匹配本机资源", self)
+        self.btn_auto_match.setToolTip(
+            "按类别为未绑定的逻辑仪器填入本机工位/VISA/COM 候选（不覆盖已绑定项，绝不上电）"
+        )
         self.btn_check = QPushButton("检查连接", self)
         self.btn_check.setToolTip(
             "对照本机 COM / VISA / 工位枚举标记连接状态（只提示，不阻断编辑或运行）"
@@ -2149,6 +2158,7 @@ class ResourcePage(QWidget):
         self.btn_save = QPushButton("保存", self)
         btn_row.addWidget(self.btn_add)
         btn_row.addWidget(self.btn_delete)
+        btn_row.addWidget(self.btn_auto_match)
         btn_row.addWidget(self.btn_check)
         btn_row.addStretch(1)
         btn_row.addWidget(self.btn_save)
@@ -2156,6 +2166,7 @@ class ResourcePage(QWidget):
 
         self.btn_add.clicked.connect(self.add_resource)
         self.btn_delete.clicked.connect(self.delete_resource)
+        self.btn_auto_match.clicked.connect(self.auto_match_resources)
         self.btn_check.clicked.connect(self.check_connections)
         self.btn_save.clicked.connect(self.save_requested.emit)
         self.table.itemChanged.connect(self._on_item_changed)
@@ -2353,6 +2364,58 @@ class ResourcePage(QWidget):
             self._syncing = previous
         self.last_check_results = results
         return results
+
+    def auto_match_resources(self) -> dict[str, str]:
+        """Auto-fill unbound rows from discovered station roles/VISA/COM (read-only, never powers on)."""
+        self.refresh_address_options()
+        used = {
+            self.resource_address(self._spec_at(row))
+            for row in range(self.table.rowCount())
+            if self.resource_address(self._spec_at(row))
+        }
+        serial_candidates = [port for port, _desc in self._connections.serial_ports]
+        visa_candidates = list(self._connections.visa_resources)
+        station_by_kind: dict[str, list[str]] = {}
+        for dev_id, dev_kind in self._connections.station_devices:
+            station_by_kind.setdefault(dev_kind.lower(), []).append(f"工位:{dev_id}")
+        role_hints: dict[str, tuple[str, ...]] = {
+            "power_supply": ("detector_power", "cooler_power", "power"),
+            "detector": ("detector", "detector_serial"),
+            "camera": ("camera", "capture", "fx3"),
+            "dmm": ("dmm", "multimeter"),
+            "blackbody": ("blackbody",),
+            "serial": ("serial",),
+        }
+        matched: dict[str, str] = {}
+        for row in range(self.table.rowCount()):
+            spec = self._spec_at(row)
+            if spec is None or self.resource_address(spec):
+                continue
+            chosen = ""
+            for role in role_hints.get(spec.kind, ()):
+                cand = f"工位:{role}"
+                if role in self._connections.station_roles and cand not in used:
+                    chosen = cand
+                    break
+            if not chosen:
+                for cand in station_by_kind.get(spec.kind.lower(), ()):
+                    if cand not in used:
+                        chosen = cand
+                        break
+            if not chosen and spec.kind in ("power_supply", "dmm", "blackbody"):
+                chosen = next((v for v in visa_candidates if v not in used), "")
+            if not chosen and spec.kind in ("detector", "serial", "blackbody", "power_supply"):
+                chosen = next((p for p in serial_candidates if p not in used), "")
+            if chosen:
+                used.add(chosen)
+                combo = self.table.cellWidget(row, 2)
+                if isinstance(combo, QComboBox):
+                    self._fill_address_combo(combo, chosen)
+                self._on_address_changed(row, chosen)
+                matched[spec.id] = chosen
+        if matched:
+            self.check_connections()
+        return matched
 
     # ------------------------------------------------------------------ 增删改
     def add_resource(self) -> None:

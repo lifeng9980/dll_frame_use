@@ -1,1760 +1,1987 @@
 {
- "project_id": "ws1000-fpa-drift-flicker",
- "name": "WS-1000 FPA 漂移与闪变离线长测",
- "schema_version": 1,
- "description": "WS-1000 FPA 漂移/闪变长测样板（4 页签，1008 px 栅格）：① 配方与预检——导入 JSONC 配方、显示离散工作点与 5 h 时间预算、只读预检供电/温度/目录并锁配方极性；② 35→20→Bn 独立验证——35 °C 高点/20 °C 低点两点标定，再单独做 20 °C 独立 Bn 复验，每组独立判定；③ 长测监控——begin_hold + 分时槽循环，暂停/继续/停止直通 RunContext 协作暂停（安全边界生效，取消优先），备注在下一安全边界落盘，右侧显示最近批均值/RMS 图；④ 全组比较与归档——全组比较表 + 单组指标 XY/缺口（gap = 实测 − 限值，>0 超出）→ CSV / 单文件离线 HTML，run_* 目录永不覆盖。全部节点为真实 drift.* 编排模块 + 零 Qt 示例脚本，仿真/离线数据不会被表述为实机测量。",
- "pages": [
-  {
-   "id": "page_df_recipe",
-   "title": "配方与预检",
-   "widgets": [
-    {
-     "id": "w_df_guide_1",
-     "kind": "label",
-     "title": "【第 1/4 步】配方与预检 ▶ 导入配方 JSONC → 核对离散工作点/时间预算 → 预检通过后再做 35→20→Bn 验证",
-     "x": 16,
-     "y": 12,
-     "w": 1008,
-     "h": 28,
-     "props": {
-      "role": "step-guide",
-      "step": 1,
-      "steps": 4,
-      "current": true
-     },
-     "bind": {}
-    },
-    {
-     "id": "w_df_recipe_path",
-     "kind": "text_input",
-     "title": "配方 JSONC 路径",
-     "x": 16,
-     "y": 48,
-     "w": 540,
-     "h": 40,
-     "props": {},
-     "bind": {
-      "param_id": "prm_df_recipe_path"
-     }
-    },
-    {
-     "id": "w_df_btn_import",
-     "kind": "button",
-     "title": "导入配方并预检",
-     "x": 568,
-     "y": 48,
-     "w": 220,
-     "h": 40,
-     "props": {
-      "variant": "primary"
-     },
-     "bind": {
-      "flow_id": "flow_df_import_preflight"
-     }
-    },
-    {
-     "id": "w_df_output_dir",
-     "kind": "text_input",
-     "title": "输出目录",
-     "x": 800,
-     "y": 48,
-     "w": 224,
-     "h": 40,
-     "props": {},
-     "bind": {
-      "param_id": "prm_df_output_dir"
-     }
-    },
-    {
-     "id": "w_df_kpi_budget",
-     "kind": "kpi",
-     "title": "长测预算",
-     "x": 16,
-     "y": 100,
-     "w": 243,
-     "h": 68,
-     "props": {
-      "unit": "s"
-     },
-     "bind": {
-      "source": "drift_budget_s"
-     }
-    },
-    {
-     "id": "w_df_kpi_slots",
-     "kind": "kpi",
-     "title": "分时槽数",
-     "x": 271,
-     "y": 100,
-     "w": 243,
-     "h": 68,
-     "props": {
-      "unit": "槽"
-     },
-     "bind": {
-      "source": "drift_slot_count"
-     }
-    },
-    {
-     "id": "w_df_kpi_preflight",
-     "kind": "kpi",
-     "title": "预检状态",
-     "x": 526,
-     "y": 100,
-     "w": 243,
-     "h": 68,
-     "props": {},
-     "bind": {
-      "source": "drift_preflight_ok"
-     }
-    },
-    {
-     "id": "w_df_kpi_clock",
-     "kind": "kpi",
-     "title": "时钟来源",
-     "x": 781,
-     "y": 100,
-     "w": 243,
-     "h": 68,
-     "props": {},
-     "bind": {
-      "source": "drift_clock_source"
-     }
-    },
-    {
-     "id": "w_df_led_preflight",
-     "kind": "status_led",
-     "title": "预检灯",
-     "x": 16,
-     "y": 180,
-     "w": 240,
-     "h": 36,
-     "props": {
-      "state": "idle"
-     },
-     "bind": {
-      "source": "drift_preflight_ok"
-     }
-    },
-    {
-     "id": "w_df_label_issues",
-     "kind": "label",
-     "title": "预检问题",
-     "x": 268,
-     "y": 180,
-     "w": 756,
-     "h": 36,
-     "props": {},
-     "bind": {
-      "source": "drift_preflight_issues"
-     }
-    },
-    {
-     "id": "w_df_table_points",
-     "kind": "table",
-     "title": "离散工作点（温度 / GPOL / 积分时间 / 帧数）",
-     "x": 16,
-     "y": 228,
-     "w": 1008,
-     "h": 224,
-     "props": {},
-     "bind": {
-      "source": "drift_work_points"
-     }
-    },
-    {
-     "id": "w_df_plot_points",
-     "kind": "plot1d",
-     "title": "工作点积分时间分布",
-     "x": 16,
-     "y": 464,
-     "w": 496,
-     "h": 200,
-     "props": {
-      "x_field": "temperature_c",
-      "y_field": "integration_us",
-      "x_label": "温度 (°C)",
-      "y_label": "积分时间 (μs)"
-     },
-     "bind": {
-      "source": "drift_work_points"
-     }
-    },
-    {
-     "id": "w_df_log_preflight",
-     "kind": "log",
-     "title": "预检日志",
-     "x": 524,
-     "y": 464,
-     "w": 500,
-     "h": 200,
-     "props": {},
-     "bind": {
-      "source": "drift_preflight_issues"
-     }
-    }
-   ]
-  },
-  {
-   "id": "page_df_verify",
-   "title": "35→20→Bn 独立验证",
-   "widgets": [
-    {
-     "id": "w_df_guide_2",
-     "kind": "label",
-     "title": "【第 2/4 步】35→20→Bn 独立验证 ▶ ① 35 °C 高点标定 → ② 20 °C 低点标定（复用高点）→ ③ Bn 独立验证；每组独立判定，不累计",
-     "x": 16,
-     "y": 12,
-     "w": 1008,
-     "h": 28,
-     "props": {
-      "role": "step-guide",
-      "step": 2,
-      "steps": 4,
-      "current": true
-     },
-     "bind": {}
-    },
-    {
-     "id": "w_df_btn_stage_35",
-     "kind": "button",
-     "title": "① 35 °C 高点标定",
-     "x": 16,
-     "y": 48,
-     "w": 192,
-     "h": 40,
-     "props": {
-      "variant": "primary"
-     },
-     "bind": {
-      "flow_id": "flow_df_stage_35"
-     }
-    },
-    {
-     "id": "w_df_btn_stage_20",
-     "kind": "button",
-     "title": "② 20 °C 低点标定",
-     "x": 216,
-     "y": 48,
-     "w": 192,
-     "h": 40,
-     "props": {
-      "variant": "primary"
-     },
-     "bind": {
-      "flow_id": "flow_df_stage_20"
-     }
-    },
-    {
-     "id": "w_df_btn_stage_bn",
-     "kind": "button",
-     "title": "③ Bn 独立验证",
-     "x": 416,
-     "y": 48,
-     "w": 192,
-     "h": 40,
-     "props": {
-      "variant": "primary"
-     },
-     "bind": {
-      "flow_id": "flow_df_stage_bn"
-     }
-    },
-    {
-     "id": "w_df_btn_verify_bn",
-     "kind": "button",
-     "title": "④ Bn 复验",
-     "x": 616,
-     "y": 48,
-     "w": 192,
-     "h": 40,
-     "props": {},
-     "bind": {
-      "flow_id": "flow_df_verify_bn"
-     }
-    },
-    {
-     "id": "w_df_btn_stop",
-     "kind": "button",
-     "title": "停止",
-     "x": 816,
-     "y": 48,
-     "w": 192,
-     "h": 40,
-     "props": {
-      "variant": "danger",
-      "gate_action": "cancel"
-     },
-     "bind": {}
-    },
-    {
-     "id": "w_df_kpi_stage",
-     "kind": "kpi",
-     "title": "当前阶段",
-     "x": 16,
-     "y": 100,
-     "w": 243,
-     "h": 68,
-     "props": {},
-     "bind": {
-      "source": "drift_stage"
-     }
-    },
-    {
-     "id": "w_df_kpi_stage_ok",
-     "kind": "kpi",
-     "title": "阶段完成",
-     "x": 271,
-     "y": 100,
-     "w": 243,
-     "h": 68,
-     "props": {},
-     "bind": {
-      "source": "drift_stage_complete"
-     }
-    },
-    {
-     "id": "w_df_kpi_cal_ok",
-     "kind": "kpi",
-     "title": "Bn/K-B 完成",
-     "x": 526,
-     "y": 100,
-     "w": 243,
-     "h": 68,
-     "props": {},
-     "bind": {
-      "source": "drift_calibration_ok"
-     }
-    },
-    {
-     "id": "w_df_kpi_failures",
-     "kind": "kpi",
-     "title": "失败项",
-     "x": 781,
-     "y": 100,
-     "w": 243,
-     "h": 68,
-     "props": {},
-     "bind": {
-      "source": "drift_verify_failures"
-     }
-    },
-    {
-     "id": "w_df_xy_35",
-     "kind": "plot1d",
-     "title": "35 °C 标定指标 XY（均值 vs RMS）",
-     "x": 16,
-     "y": 180,
-     "w": 328,
-     "h": 180,
-     "props": {
-      "x_field": "mean_dn",
-      "y_field": "rms_dn",
-      "x_label": "均值 (DN)",
-      "y_label": "RMS (DN)"
-     },
-     "bind": {
-      "source": "drift_series_35"
-     }
-    },
-    {
-     "id": "w_df_xy_20",
-     "kind": "plot1d",
-     "title": "20 °C 低点指标 XY（均值 vs RMS）",
-     "x": 356,
-     "y": 180,
-     "w": 328,
-     "h": 180,
-     "props": {
-      "x_field": "mean_dn",
-      "y_field": "rms_dn",
-      "x_label": "均值 (DN)",
-      "y_label": "RMS (DN)"
-     },
-     "bind": {
-      "source": "drift_series_20"
-     }
-    },
-    {
-     "id": "w_df_xy_bn",
-     "kind": "plot1d",
-     "title": "Bn 独立验证指标 XY（均值 vs RMS）",
-     "x": 696,
-     "y": 180,
-     "w": 328,
-     "h": 180,
-     "props": {
-      "x_field": "mean_dn",
-      "y_field": "rms_dn",
-      "x_label": "均值 (DN)",
-      "y_label": "RMS (DN)"
-     },
-     "bind": {
-      "source": "drift_series_bn"
-     }
-    },
-    {
-     "id": "w_df_table_cal",
-     "kind": "table",
-     "title": "35 / 20 / Bn 阶段标定行（温度 / 组合 / 状态 / 残差）",
-     "x": 16,
-     "y": 372,
-     "w": 496,
-     "h": 140,
-     "props": {},
-     "bind": {
-      "source": "drift_verify_rows"
-     }
-    },
-    {
-     "id": "w_df_table_bn",
-     "kind": "table",
-     "title": "Bn 复验行（参考值 / 残差 / 通过）",
-     "x": 524,
-     "y": 372,
-     "w": 500,
-     "h": 140,
-     "props": {},
-     "bind": {
-      "source": "drift_bn_rows"
-     }
-    },
-    {
-     "id": "w_df_log_verify",
-     "kind": "log",
-     "title": "验证日志",
-     "x": 16,
-     "y": 524,
-     "w": 1008,
-     "h": 140,
-     "props": {},
-     "bind": {}
-    }
-   ]
-  },
-  {
-   "id": "page_df_long",
-   "title": "长测监控",
-   "widgets": [
-    {
-     "id": "w_df_guide_3",
-     "kind": "label",
-     "title": "【第 3/4 步】长测监控 ▶ 启动后可用 暂停/继续/停止；备注在下一安全边界落盘；右侧显示最近批均值/RMS 图",
-     "x": 16,
-     "y": 12,
-     "w": 1008,
-     "h": 28,
-     "props": {
-      "role": "step-guide",
-      "step": 3,
-      "steps": 4,
-      "current": true
-     },
-     "bind": {}
-    },
-    {
-     "id": "w_df_btn_long_start",
-     "kind": "button",
-     "title": "启动长测（begin_hold + 分时槽循环）",
-     "x": 16,
-     "y": 48,
-     "w": 328,
-     "h": 40,
-     "props": {
-      "variant": "primary"
-     },
-     "bind": {
-      "flow_id": "flow_df_long_run"
-     }
-    },
-    {
-     "id": "w_df_btn_pause",
-     "kind": "button",
-     "title": "暂停",
-     "x": 356,
-     "y": 48,
-     "w": 155,
-     "h": 40,
-     "props": {
-      "drift_action": "pause"
-     },
-     "bind": {}
-    },
-    {
-     "id": "w_df_btn_resume",
-     "kind": "button",
-     "title": "继续",
-     "x": 521,
-     "y": 48,
-     "w": 155,
-     "h": 40,
-     "props": {
-      "drift_action": "resume"
-     },
-     "bind": {}
-    },
-    {
-     "id": "w_df_btn_stop_run",
-     "kind": "button",
-     "title": "停止",
-     "x": 686,
-     "y": 48,
-     "w": 155,
-     "h": 40,
-     "props": {
-      "variant": "danger",
-      "drift_action": "stop"
-     },
-     "bind": {}
-    },
-    {
-     "id": "w_df_btn_note",
-     "kind": "button",
-     "title": "记录备注",
-     "x": 851,
-     "y": 48,
-     "w": 173,
-     "h": 40,
-     "props": {
-      "drift_action": "note",
-      "drift_note_source": "w_df_note"
-     },
-     "bind": {}
-    },
-    {
-     "id": "w_df_note",
-     "kind": "text_input",
-     "title": "运行备注（导出会带上）",
-     "x": 16,
-     "y": 96,
-     "w": 828,
-     "h": 36,
-     "props": {
-      "drift_note_input": true
-     },
-     "bind": {
-      "param_id": "prm_df_note"
-     }
-    },
-    {
-     "id": "w_df_kpi_state",
-     "kind": "kpi",
-     "title": "长测状态",
-     "x": 16,
-     "y": 140,
-     "w": 243,
-     "h": 64,
-     "props": {},
-     "bind": {
-      "source": "drift_state"
-     }
-    },
-    {
-     "id": "w_df_kpi_elapsed",
-     "kind": "kpi",
-     "title": "已运行",
-     "x": 271,
-     "y": 140,
-     "w": 243,
-     "h": 64,
-     "props": {
-      "unit": "s"
-     },
-     "bind": {
-      "source": "drift_elapsed_s"
-     }
-    },
-    {
-     "id": "w_df_kpi_point",
-     "kind": "kpi",
-     "title": "当前工作点",
-     "x": 526,
-     "y": 140,
-     "w": 243,
-     "h": 64,
-     "props": {},
-     "bind": {
-      "source": "drift_point_id"
-     }
-    },
-    {
-     "id": "w_df_kpi_missed",
-     "kind": "kpi",
-     "title": "漏槽",
-     "x": 781,
-     "y": 140,
-     "w": 243,
-     "h": 64,
-     "props": {},
-     "bind": {
-      "source": "drift_missed_slots"
-     }
-    },
-    {
-     "id": "w_df_kpi_last",
-     "kind": "kpi",
-     "title": "最近提交",
-     "x": 16,
-     "y": 212,
-     "w": 310,
-     "h": 60,
-     "props": {},
-     "bind": {
-      "source": "drift_last_committed"
-     }
-    },
-    {
-     "id": "w_df_kpi_sampled_until",
-     "kind": "kpi",
-     "title": "最后采样时刻",
-     "x": 334,
-     "y": 212,
-     "w": 180,
-     "h": 60,
-     "props": {
-      "unit": "s"
-     },
-     "bind": {
-      "source": "drift_sampled_until_s"
-     }
-    },
-    {
-     "id": "w_df_kpi_power",
-     "kind": "kpi",
-     "title": "供电确认",
-     "x": 522,
-     "y": 212,
-     "w": 240,
-     "h": 60,
-     "props": {},
-     "bind": {
-      "source": "drift_power_ok"
-     }
-    },
-    {
-     "id": "w_df_kpi_clock_run",
-     "kind": "kpi",
-     "title": "时钟来源",
-     "x": 770,
-     "y": 212,
-     "w": 254,
-     "h": 60,
-     "props": {},
-     "bind": {
-      "source": "drift_clock_source"
-     }
-    },
-    {
-     "id": "w_df_plot_trend",
-     "kind": "plot1d",
-     "title": "长测漂移趋势 (DN/min)",
-     "x": 16,
-     "y": 280,
-     "w": 496,
-     "h": 180,
-     "props": {
-      "x_field": "elapsed_s",
-      "y_field": "drift_dn_per_min",
-      "x_label": "已运行 (s)",
-      "y_label": "漂移 (DN/min)"
-     },
-     "bind": {
-      "source": "drift_series_hold"
-     }
-    },
-    {
-     "id": "w_df_plot_mean",
-     "kind": "plot2d",
-     "title": "最近批均值图",
-     "x": 524,
-     "y": 280,
-     "w": 248,
-     "h": 180,
-     "props": {},
-     "bind": {
-      "source": "drift_last_mean_image"
-     }
-    },
-    {
-     "id": "w_df_plot_rms",
-     "kind": "plot2d",
-     "title": "最近批 RMS 图",
-     "x": 780,
-     "y": 280,
-     "w": 244,
-     "h": 180,
-     "props": {},
-     "bind": {
-      "source": "drift_last_rms_image"
-     }
-    },
-    {
-     "id": "w_df_table_recent",
-     "kind": "table",
-     "title": "已提交全组比较行（实测 − 限值；>0 超出）",
-     "x": 16,
-     "y": 468,
-     "w": 1008,
-     "h": 196,
-     "props": {},
-     "bind": {
-      "source": "drift_rows"
-     }
-    }
-   ]
-  },
-  {
-   "id": "page_df_compare",
-   "title": "全组比较与归档",
-   "widgets": [
-    {
-     "id": "w_df_guide_4",
-     "kind": "label",
-     "title": "【第 4/4 步】全组比较与归档 ▶ 全组比较表 + 观测组(27.5 °C)指标 XY/缺口 + Bn 残差缺口 → CSV / 单文件离线 HTML（永不覆盖）",
-     "x": 16,
-     "y": 12,
-     "w": 1008,
-     "h": 28,
-     "props": {
-      "role": "step-guide",
-      "step": 4,
-      "steps": 4,
-      "current": true
-     },
-     "bind": {}
-    },
-    {
-     "id": "w_df_btn_csv",
-     "kind": "button",
-     "title": "导出全组 CSV",
-     "x": 16,
-     "y": 48,
-     "w": 220,
-     "h": 40,
-     "props": {
-      "variant": "primary"
-     },
-     "bind": {
-      "flow_id": "flow_df_export_csv"
-     }
-    },
-    {
-     "id": "w_df_btn_html",
-     "kind": "button",
-     "title": "生成离线 HTML",
-     "x": 248,
-     "y": 48,
-     "w": 220,
-     "h": 40,
-     "props": {
-      "variant": "primary"
-     },
-     "bind": {
-      "flow_id": "flow_df_export_html"
-     }
-    },
-    {
-     "id": "w_df_btn_refresh2",
-     "kind": "button",
-     "title": "刷新全组缺口",
-     "x": 480,
-     "y": 48,
-     "w": 220,
-     "h": 40,
-     "props": {},
-     "bind": {
-      "flow_id": "flow_df_refresh_compare"
-     }
-    },
-    {
-     "id": "w_df_label_csv",
-     "kind": "label",
-     "title": "CSV 路径",
-     "x": 712,
-     "y": 46,
-     "w": 312,
-     "h": 20,
-     "props": {},
-     "bind": {
-      "source": "drift_csv_path"
-     }
-    },
-    {
-     "id": "w_df_label_html",
-     "kind": "label",
-     "title": "HTML 路径",
-     "x": 712,
-     "y": 68,
-     "w": 312,
-     "h": 20,
-     "props": {},
-     "bind": {
-      "source": "drift_html_path"
-     }
-    },
-    {
-     "id": "w_df_table_all",
-     "kind": "table",
-     "title": "全组比较表（所有工作点；samples=0 表示仅标定/未进入长测）",
-     "x": 16,
-     "y": 96,
-     "w": 1008,
-     "h": 200,
-     "props": {},
-     "bind": {
-      "source": "drift_rows"
-     }
-    },
-    {
-     "id": "w_df_label_hold_xy",
-     "kind": "label",
-     "title": "观测组 27.5 °C 指标 XY（均值 vs RMS）",
-     "x": 16,
-     "y": 304,
-     "w": 496,
-     "h": 24,
-     "props": {},
-     "bind": {}
-    },
-    {
-     "id": "w_df_xy_hold",
-     "kind": "plot1d",
-     "title": "27.5 °C 观测组指标 XY（均值 vs RMS）",
-     "x": 16,
-     "y": 332,
-     "w": 496,
-     "h": 140,
-     "props": {
-      "x_field": "mean_dn",
-      "y_field": "rms_dn",
-      "x_label": "均值 (DN)",
-      "y_label": "RMS (DN)"
-     },
-     "bind": {
-      "source": "drift_series_hold"
-     }
-    },
-    {
-     "id": "w_df_kpi_gap_hold",
-     "kind": "kpi",
-     "title": "观测组缺口（实测 − 限值；>0 超出）",
-     "x": 16,
-     "y": 480,
-     "w": 243,
-     "h": 56,
-     "props": {},
-     "bind": {
-      "source": "drift_gap_hold"
-     }
-    },
-    {
-     "id": "w_df_kpi_verdict_hold",
-     "kind": "kpi",
-     "title": "观测组判定",
-     "x": 271,
-     "y": 480,
-     "w": 241,
-     "h": 56,
-     "props": {},
-     "bind": {
-      "source": "drift_verdict_hold"
-     }
-    },
-    {
-     "id": "w_df_label_bn_xy",
-     "kind": "label",
-     "title": "Bn 组指标 XY（均值 vs RMS）",
-     "x": 520,
-     "y": 304,
-     "w": 504,
-     "h": 24,
-     "props": {},
-     "bind": {}
-    },
-    {
-     "id": "w_df_xy4_bn",
-     "kind": "plot1d",
-     "title": "Bn 组指标 XY（均值 vs RMS）",
-     "x": 520,
-     "y": 332,
-     "w": 504,
-     "h": 140,
-     "props": {
-      "x_field": "mean_dn",
-      "y_field": "rms_dn",
-      "x_label": "均值 (DN)",
-      "y_label": "RMS (DN)"
-     },
-     "bind": {
-      "source": "drift_series_bn"
-     }
-    },
-    {
-     "id": "w_df_kpi_gap_bn",
-     "kind": "kpi",
-     "title": "Bn 残差缺口（>0 超容差）",
-     "x": 520,
-     "y": 480,
-     "w": 248,
-     "h": 56,
-     "props": {},
-     "bind": {
-      "source": "drift_gap_bn"
-     }
-    },
-    {
-     "id": "w_df_kpi_verdict_bn",
-     "kind": "kpi",
-     "title": "Bn 判定",
-     "x": 776,
-     "y": 480,
-     "w": 248,
-     "h": 56,
-     "props": {},
-     "bind": {
-      "source": "drift_verdict_bn"
-     }
-    },
-    {
-     "id": "w_df_table_group_summary",
-     "kind": "table",
-     "title": "分组汇总（样本 / 缺口 / 判定）",
-     "x": 16,
-     "y": 544,
-     "w": 1008,
-     "h": 136,
-     "props": {},
-     "bind": {
-      "source": "drift_group_summary"
-     }
-    }
-   ]
-  }
- ],
- "flows": [
-  {
-   "id": "flow_df_import_preflight",
-   "name": "① 导入配方与只读预检",
-   "group": "配方与预检",
-   "nodes": [
-    {
-     "id": "n_df_plan",
-     "module_id": "drift.plan",
-     "name": "解析配方 / 校验工作点与时间预算",
-     "params": {
-      "recipe_path": "${df_recipe_path}",
-      "output_dir": "${df_output_dir}",
-      "power_resource_id": "res_detector_power",
-      "power_channel": 1,
-      "_output_to_vars": {
-       "plan_fingerprint": "drift_plan_fingerprint",
-       "plan_id": "drift_plan_id",
-       "work_points": "drift_work_points",
-       "hold_points": "drift_hold_points",
-       "slot_count": "drift_slot_count",
-       "clock_source": "drift_clock_source",
-       "budget_s": "drift_budget_s",
-       "output_dir": "drift_output_dir",
-       "summary": "drift_budget_summary"
-      }
-     }
-    },
-    {
-     "id": "n_df_polarity",
-     "module_id": "script.python",
-     "name": "只读配方极性（锁定像素反转）",
-     "params": {
-      "script_id": "scr_df_recipe_polarity",
-      "recipe_path": "${df_recipe_path}",
-      "_output_to_vars": {
-       "recipe_id": "drift_recipe_id",
-       "recipe_polarity": "recipe_polarity",
-       "recipe_polarity_locked": "recipe_polarity_locked",
-       "polarity_source": "drift_polarity_source"
-      }
-     }
-    },
-    {
-     "id": "n_df_preflight",
-     "module_id": "drift.preflight",
-     "name": "长测预检（只读供电/温度/目录）",
-     "params": {
-      "recipe_path": "${df_recipe_path}",
-      "output_dir": "${df_output_dir}",
-      "power_resource_id": "res_detector_power",
-      "power_channel": 1,
-      "_output_to_vars": {
-       "preflight_ok": "drift_preflight_ok",
-       "issues": "drift_preflight_issues",
-       "warnings": "drift_preflight_warnings",
-       "power_ok": "drift_power_ok",
-       "temp_ok": "drift_temp_ok",
-       "actual_c": "drift_temp_c",
-       "clock_source": "drift_clock_source",
-       "work_points": "drift_work_points",
-       "budget": "drift_budget_summary"
-      }
-     }
-    },
-    {
-     "id": "n_df_preflight_guard",
-     "module_id": "script.python",
-     "name": "预检硬门槛（失败即 FAILED，不显示完成）",
-     "params": {
-      "script_id": "scr_df_preflight_guard",
-      "ok": "${drift_preflight_ok}",
-      "issues": "${drift_preflight_issues}",
-      "warnings": "${drift_preflight_warnings}"
-     }
-    }
-   ]
-  },
-  {
-   "id": "flow_df_stage_35",
-   "name": "② 35 °C 高点标定",
-   "group": "独立验证",
-   "nodes": [
-    {
-     "id": "n_df_35_plan",
-     "module_id": "drift.plan",
-     "name": "解析配方 / 校验工作点与时间预算",
-     "params": {
-      "recipe_path": "${df_recipe_path}",
-      "output_dir": "${df_output_dir}",
-      "power_resource_id": "res_detector_power",
-      "power_channel": 1,
-      "_output_to_vars": {
-       "plan_fingerprint": "drift_plan_fingerprint",
-       "plan_id": "drift_plan_id",
-       "work_points": "drift_work_points",
-       "hold_points": "drift_hold_points",
-       "slot_count": "drift_slot_count",
-       "clock_source": "drift_clock_source",
-       "budget_s": "drift_budget_s",
-       "output_dir": "drift_output_dir",
-       "summary": "drift_budget_summary"
-      }
-     }
-    },
-    {
-     "id": "n_df_35_preflight",
-     "module_id": "drift.preflight",
-     "name": "阶段前只读预检",
-     "params": {
-      "recipe_path": "${df_recipe_path}",
-      "output_dir": "${df_output_dir}",
-      "power_resource_id": "res_detector_power",
-      "power_channel": 1,
-      "_output_to_vars": {
-       "preflight_ok": "drift_preflight_ok",
-       "issues": "drift_preflight_issues",
-       "warnings": "drift_preflight_warnings",
-       "power_ok": "drift_power_ok",
-       "temp_ok": "drift_temp_ok",
-       "actual_c": "drift_temp_c",
-       "clock_source": "drift_clock_source"
-      }
-     }
-    },
-    {
-     "id": "n_df_35_guard",
-     "module_id": "script.python",
-     "name": "预检硬门槛（失败即 FAILED，不显示完成）",
-     "params": {
-      "script_id": "scr_df_preflight_guard",
-      "ok": "${drift_preflight_ok}",
-      "issues": "${drift_preflight_issues}",
-      "warnings": "${drift_preflight_warnings}"
-     }
-    },
-    {
-     "id": "n_df_stage_35",
-     "module_id": "drift.calibrate",
-     "name": "35 °C 高点标定（gp_high 阶段）",
-     "params": {
-      "recipe_path": "${df_recipe_path}",
-      "output_dir": "${df_output_dir}",
-      "power_resource_id": "res_detector_power",
-      "power_channel": 1,
-      "stage": "high",
-      "soak": true,
-      "require_bn_pass": true,
-      "_output_to_vars": {
-       "calibration_ok": "drift_calibration_ok",
-       "stage": "drift_stage",
-       "stage_complete": "drift_stage_complete",
-       "calibration_ids": "drift_calibration_ids",
-       "point_count": "drift_point_count",
-       "group_count": "drift_group_count",
-       "failures": "drift_verify_failures",
-       "rows": "drift_verify_rows",
-       "verify": "drift_verify_summary",
-       "clock_source": "drift_clock_source"
-      }
-     }
-    },
-    {
-     "id": "n_df_35_gaps",
-     "module_id": "script.python",
-     "name": "聚合全组缺口（实测 − 限值）",
-     "params": {
-      "script_id": "scr_df_group_gaps",
-      "rows": "${drift_rows}",
-      "verify_rows": "${drift_verify_rows}",
-      "bn_rows": "${drift_bn_rows}",
-      "series_hold": "${drift_series_hold}",
-      "series_bn": "${drift_series_bn}",
-      "min_samples": 1,
-      "bn_abs_tolerance_dn": 0.75,
-      "bn_rel_tolerance": 0.15,
-      "_output_to_vars": {
-       "gap_hold": "drift_gap_hold",
-       "verdict_hold": "drift_verdict_hold",
-       "gap_bn": "drift_gap_bn",
-       "verdict_bn": "drift_verdict_bn",
-       "drift_group_summary": "drift_group_summary"
-      }
-     }
-    }
-   ]
-  },
-  {
-   "id": "flow_df_stage_20",
-   "name": "③ 20 °C 低点标定",
-   "group": "独立验证",
-   "nodes": [
-    {
-     "id": "n_df_20_plan",
-     "module_id": "drift.plan",
-     "name": "解析配方 / 校验工作点与时间预算",
-     "params": {
-      "recipe_path": "${df_recipe_path}",
-      "output_dir": "${df_output_dir}",
-      "power_resource_id": "res_detector_power",
-      "power_channel": 1,
-      "_output_to_vars": {
-       "plan_fingerprint": "drift_plan_fingerprint",
-       "plan_id": "drift_plan_id",
-       "work_points": "drift_work_points",
-       "hold_points": "drift_hold_points",
-       "slot_count": "drift_slot_count",
-       "clock_source": "drift_clock_source",
-       "budget_s": "drift_budget_s",
-       "output_dir": "drift_output_dir",
-       "summary": "drift_budget_summary"
-      }
-     }
-    },
-    {
-     "id": "n_df_20_preflight",
-     "module_id": "drift.preflight",
-     "name": "阶段前只读预检",
-     "params": {
-      "recipe_path": "${df_recipe_path}",
-      "output_dir": "${df_output_dir}",
-      "power_resource_id": "res_detector_power",
-      "power_channel": 1,
-      "_output_to_vars": {
-       "preflight_ok": "drift_preflight_ok",
-       "issues": "drift_preflight_issues",
-       "warnings": "drift_preflight_warnings",
-       "power_ok": "drift_power_ok",
-       "temp_ok": "drift_temp_ok",
-       "actual_c": "drift_temp_c",
-       "clock_source": "drift_clock_source"
-      }
-     }
-    },
-    {
-     "id": "n_df_20_guard",
-     "module_id": "script.python",
-     "name": "预检硬门槛（失败即 FAILED，不显示完成）",
-     "params": {
-      "script_id": "scr_df_preflight_guard",
-      "ok": "${drift_preflight_ok}",
-      "issues": "${drift_preflight_issues}",
-      "warnings": "${drift_preflight_warnings}"
-     }
-    },
-    {
-     "id": "n_df_stage_20",
-     "module_id": "drift.calibrate",
-     "name": "20 °C 低点标定（复用 35 °C 阶段数据）",
-     "params": {
-      "recipe_path": "${df_recipe_path}",
-      "output_dir": "${df_output_dir}",
-      "power_resource_id": "res_detector_power",
-      "power_channel": 1,
-      "stage": "low",
-      "soak": true,
-      "require_bn_pass": true,
-      "_output_to_vars": {
-       "calibration_ok": "drift_calibration_ok",
-       "stage": "drift_stage",
-       "stage_complete": "drift_stage_complete",
-       "calibration_ids": "drift_calibration_ids",
-       "point_count": "drift_point_count",
-       "group_count": "drift_group_count",
-       "failures": "drift_verify_failures",
-       "rows": "drift_verify_rows",
-       "verify": "drift_verify_summary",
-       "clock_source": "drift_clock_source"
-      }
-     }
-    },
-    {
-     "id": "n_df_20_gaps",
-     "module_id": "script.python",
-     "name": "聚合全组缺口（实测 − 限值）",
-     "params": {
-      "script_id": "scr_df_group_gaps",
-      "rows": "${drift_rows}",
-      "verify_rows": "${drift_verify_rows}",
-      "bn_rows": "${drift_bn_rows}",
-      "series_hold": "${drift_series_hold}",
-      "series_bn": "${drift_series_bn}",
-      "min_samples": 1,
-      "bn_abs_tolerance_dn": 0.75,
-      "bn_rel_tolerance": 0.15,
-      "_output_to_vars": {
-       "gap_hold": "drift_gap_hold",
-       "verdict_hold": "drift_verdict_hold",
-       "gap_bn": "drift_gap_bn",
-       "verdict_bn": "drift_verdict_bn",
-       "drift_group_summary": "drift_group_summary"
-      }
-     }
-    }
-   ]
-  },
-  {
-   "id": "flow_df_stage_bn",
-   "name": "④ Bn 独立验证",
-   "group": "独立验证",
-   "nodes": [
-    {
-     "id": "n_df_bn_plan",
-     "module_id": "drift.plan",
-     "name": "解析配方 / 校验工作点与时间预算",
-     "params": {
-      "recipe_path": "${df_recipe_path}",
-      "output_dir": "${df_output_dir}",
-      "power_resource_id": "res_detector_power",
-      "power_channel": 1,
-      "_output_to_vars": {
-       "plan_fingerprint": "drift_plan_fingerprint",
-       "plan_id": "drift_plan_id",
-       "work_points": "drift_work_points",
-       "hold_points": "drift_hold_points",
-       "slot_count": "drift_slot_count",
-       "clock_source": "drift_clock_source",
-       "budget_s": "drift_budget_s",
-       "output_dir": "drift_output_dir",
-       "summary": "drift_budget_summary"
-      }
-     }
-    },
-    {
-     "id": "n_df_bn_preflight",
-     "module_id": "drift.preflight",
-     "name": "阶段前只读预检",
-     "params": {
-      "recipe_path": "${df_recipe_path}",
-      "output_dir": "${df_output_dir}",
-      "power_resource_id": "res_detector_power",
-      "power_channel": 1,
-      "_output_to_vars": {
-       "preflight_ok": "drift_preflight_ok",
-       "issues": "drift_preflight_issues",
-       "warnings": "drift_preflight_warnings",
-       "power_ok": "drift_power_ok",
-       "temp_ok": "drift_temp_ok",
-       "actual_c": "drift_temp_c",
-       "clock_source": "drift_clock_source"
-      }
-     }
-    },
-    {
-     "id": "n_df_bn_guard",
-     "module_id": "script.python",
-     "name": "预检硬门槛（失败即 FAILED，不显示完成）",
-     "params": {
-      "script_id": "scr_df_preflight_guard",
-      "ok": "${drift_preflight_ok}",
-      "issues": "${drift_preflight_issues}",
-      "warnings": "${drift_preflight_warnings}"
-     }
-    },
-    {
-     "id": "n_df_stage_bn",
-     "module_id": "drift.calibrate",
-     "name": "Bn 独立验证（生成 K/B 与 calibration_ids）",
-     "params": {
-      "recipe_path": "${df_recipe_path}",
-      "output_dir": "${df_output_dir}",
-      "power_resource_id": "res_detector_power",
-      "power_channel": 1,
-      "stage": "bn",
-      "soak": true,
-      "require_bn_pass": true,
-      "_output_to_vars": {
-       "calibration_ok": "drift_calibration_ok",
-       "stage": "drift_stage",
-       "stage_complete": "drift_stage_complete",
-       "calibration_ids": "drift_calibration_ids",
-       "point_count": "drift_point_count",
-       "group_count": "drift_group_count",
-       "failures": "drift_verify_failures",
-       "rows": "drift_verify_rows",
-       "verify": "drift_verify_summary",
-       "clock_source": "drift_clock_source"
-      }
-     }
-    },
-    {
-     "id": "n_df_bn_gaps",
-     "module_id": "script.python",
-     "name": "聚合全组缺口（实测 − 限值）",
-     "params": {
-      "script_id": "scr_df_group_gaps",
-      "rows": "${drift_rows}",
-      "verify_rows": "${drift_verify_rows}",
-      "bn_rows": "${drift_bn_rows}",
-      "series_hold": "${drift_series_hold}",
-      "series_bn": "${drift_series_bn}",
-      "min_samples": 1,
-      "bn_abs_tolerance_dn": 0.75,
-      "bn_rel_tolerance": 0.15,
-      "_output_to_vars": {
-       "gap_hold": "drift_gap_hold",
-       "verdict_hold": "drift_verdict_hold",
-       "gap_bn": "drift_gap_bn",
-       "verdict_bn": "drift_verdict_bn",
-       "drift_group_summary": "drift_group_summary"
-      }
-     }
-    }
-   ]
-  },
-  {
-   "id": "flow_df_verify_bn",
-   "name": "③ 20 °C 独立 Bn 复验",
-   "group": "独立验证",
-   "nodes": [
-    {
-     "id": "n_df_bn_plan",
-     "module_id": "drift.plan",
-     "name": "解析配方 / 校验工作点与时间预算",
-     "params": {
-      "recipe_path": "${df_recipe_path}",
-      "output_dir": "${df_output_dir}",
-      "power_resource_id": "res_detector_power",
-      "power_channel": 1,
-      "_output_to_vars": {
-       "plan_fingerprint": "drift_plan_fingerprint",
-       "plan_id": "drift_plan_id",
-       "work_points": "drift_work_points",
-       "hold_points": "drift_hold_points",
-       "slot_count": "drift_slot_count",
-       "clock_source": "drift_clock_source",
-       "budget_s": "drift_budget_s",
-       "output_dir": "drift_output_dir",
-       "summary": "drift_budget_summary"
-      }
-     }
-    },
-    {
-     "id": "n_df_verify_bn",
-     "module_id": "drift.verify_bn",
-     "name": "20 °C 独立 Bn 复验（失败阻断长测）",
-     "params": {
-      "recipe_path": "${df_recipe_path}",
-      "output_dir": "${df_output_dir}",
-      "power_resource_id": "res_detector_power",
-      "power_channel": 1,
-      "_output_to_vars": {
-       "passed": "drift_bn_passed",
-       "failures": "drift_bn_failures",
-       "rows": "drift_bn_rows",
-       "bn_dn": "drift_bn_dn",
-       "clock_source": "drift_clock_source"
-      }
-     }
-    },
-    {
-     "id": "n_df_bn_gaps",
-     "module_id": "script.python",
-     "name": "聚合全组缺口（实测 − 限值）",
-     "params": {
-      "script_id": "scr_df_group_gaps",
-      "rows": "${drift_rows}",
-      "verify_rows": "${drift_verify_rows}",
-      "bn_rows": "${drift_bn_rows}",
-      "series_hold": "${drift_series_hold}",
-      "series_bn": "${drift_series_bn}",
-      "min_samples": 1,
-      "bn_abs_tolerance_dn": 0.75,
-      "bn_rel_tolerance": 0.15,
-      "_output_to_vars": {
-       "gap_hold": "drift_gap_hold",
-       "verdict_hold": "drift_verdict_hold",
-       "gap_bn": "drift_gap_bn",
-       "verdict_bn": "drift_verdict_bn",
-       "drift_group_summary": "drift_group_summary"
-      }
-     }
-    }
-   ]
-  },
-  {
-   "id": "flow_df_long_run",
-   "name": "④ 长测（预热 + 分时槽循环 + 归档）",
-   "group": "长测监控",
-   "nodes": [
-    {
-     "id": "n_df_long_plan",
-     "module_id": "drift.plan",
-     "name": "解析配方 / 校验工作点与时间预算",
-     "params": {
-      "recipe_path": "${df_recipe_path}",
-      "output_dir": "${df_output_dir}",
-      "power_resource_id": "res_detector_power",
-      "power_channel": 1,
-      "_output_to_vars": {
-       "plan_fingerprint": "drift_plan_fingerprint",
-       "plan_id": "drift_plan_id",
-       "work_points": "drift_work_points",
-       "hold_points": "drift_hold_points",
-       "slot_count": "drift_slot_count",
-       "clock_source": "drift_clock_source",
-       "budget_s": "drift_budget_s",
-       "output_dir": "drift_output_dir",
-       "summary": "drift_budget_summary"
-      }
-     }
-    },
-    {
-     "id": "n_df_long_preflight",
-     "module_id": "drift.preflight",
-     "name": "长测预检（只读供电/温度/目录）",
-     "params": {
-      "recipe_path": "${df_recipe_path}",
-      "output_dir": "${df_output_dir}",
-      "power_resource_id": "res_detector_power",
-      "power_channel": 1,
-      "_output_to_vars": {
-       "preflight_ok": "drift_preflight_ok",
-       "issues": "drift_preflight_issues",
-       "warnings": "drift_preflight_warnings",
-       "power_ok": "drift_power_ok",
-       "temp_ok": "drift_temp_ok",
-       "actual_c": "drift_temp_c",
-       "clock_source": "drift_clock_source",
-       "work_points": "drift_work_points",
-       "budget": "drift_budget_summary"
-      }
-     }
-    },
-    {
-     "id": "n_df_long_guard",
-     "module_id": "script.python",
-     "name": "预检硬门槛（失败即 FAILED，不显示完成）",
-     "params": {
-      "script_id": "scr_df_preflight_guard",
-      "ok": "${drift_preflight_ok}",
-      "issues": "${drift_preflight_issues}",
-      "warnings": "${drift_preflight_warnings}"
-     }
-    },
-    {
-     "id": "n_df_begin_hold",
-     "module_id": "drift.begin_hold",
-     "name": "控温到 hold 温度并预热",
-     "params": {
-      "recipe_path": "${df_recipe_path}",
-      "output_dir": "${df_output_dir}",
-      "power_resource_id": "res_detector_power",
-      "power_channel": 1,
-      "soak": true,
-      "_output_to_vars": {
-       "hold_started": "drift_hold_started",
-       "hold_started_at": "drift_hold_started_at",
-       "slot_count": "drift_slot_count",
-       "next_slot": "drift_next_slot",
-       "missed_slots": "drift_missed_slots",
-       "temp_c": "drift_temp_c",
-       "power_ok": "drift_power_ok",
-       "clock_source": "drift_clock_source"
-      }
-     }
-    },
-    {
-     "id": "n_df_slot_loop",
-     "module_id": "flow.loop",
-     "name": "按时槽循环采样（每槽原子提交）",
-     "params": {
-      "mode": "count",
-      "count": "${drift_slot_count}",
-      "var_name": "drift_loop_slot"
-     },
-     "children": [
-      {
-       "id": "n_df_sample_slot",
-       "module_id": "drift.sample_slot",
-       "name": "分时采样槽（安全边界暂停/取消）",
-       "params": {
-        "recipe_path": "${df_recipe_path}",
-        "output_dir": "${df_output_dir}",
-        "power_resource_id": "res_detector_power",
-        "power_channel": 1,
-        "slot_index": "${drift_loop_slot}",
-        "wait": true,
-        "_output_to_vars": {
-         "slot_index": "drift_slot_index",
-         "status": "drift_slot_status",
-         "committed": "drift_committed_slot",
-         "failed_points": "drift_failed_points",
-         "late_by_s": "drift_late_by_s",
-         "missed_slots": "drift_missed_slots",
-         "rows": "drift_slot_rows",
-         "batch_refs": "drift_batch_refs",
-         "elapsed_s": "drift_elapsed_s",
-         "remaining_s": "drift_remaining_s",
-         "last_mean_image": "drift_last_mean_image",
-         "last_rms_image": "drift_last_rms_image",
-         "clock_source": "drift_clock_source"
+  "project_id": "ws1000-fpa-drift-flicker",
+  "name": "WS-1000 FPA 漂移与闪变离线长测",
+  "schema_version": 1,
+  "description": "WS-1000 FPA 漂移/闪变长测样板（4 页签，1008 px 栅格）：① 配方与预检——导入 JSONC 配方、显示离散工作点与 5 h 时间预算、只读预检供电/温度/目录并锁配方极性；② 35→20→Bn 独立验证——35 °C 高点/20 °C 低点两点标定，再单独做 20 °C 独立 Bn 复验，每组独立判定；③ 长测监控——begin_hold + 分时槽循环，暂停/继续/停止直通 RunContext 协作暂停（安全边界生效，取消优先），备注在下一安全边界落盘，右侧显示最近批均值/RMS 图；④ 全组比较与归档——全组比较表 + 单组指标 XY/缺口（gap = 实测 − 限值，>0 超出）→ CSV / 单文件离线 HTML，run_* 目录永不覆盖。全部节点为真实 drift.* 编排模块 + 零 Qt 示例脚本，仿真/离线数据不会被表述为实机测量。",
+  "pages": [
+    {
+      "id": "page_df_recipe",
+      "title": "配方与预检",
+      "widgets": [
+        {
+          "id": "w_df_guide_1",
+          "kind": "label",
+          "title": "【第 1/4 步】配方与预检 ▶ 导入配方 JSONC → 核对离散工作点/时间预算 → 预检通过后再做 35→20→Bn 验证",
+          "x": 16,
+          "y": 12,
+          "w": 1008,
+          "h": 28,
+          "parent_id": "",
+          "props": {
+            "role": "step-guide",
+            "step": 1,
+            "steps": 4,
+            "current": true
+          },
+          "bind": {}
+        },
+        {
+          "id": "w_df_recipe_path",
+          "kind": "text_input",
+          "title": "配方 JSONC 路径",
+          "x": 16,
+          "y": 48,
+          "w": 540,
+          "h": 40,
+          "parent_id": "",
+          "props": {},
+          "bind": {
+            "param_id": "prm_df_recipe_path"
+          }
+        },
+        {
+          "id": "w_df_btn_import",
+          "kind": "button",
+          "title": "导入配方并预检",
+          "x": 568,
+          "y": 48,
+          "w": 220,
+          "h": 40,
+          "parent_id": "",
+          "props": {
+            "variant": "primary"
+          },
+          "bind": {
+            "flow_id": "flow_df_import_preflight"
+          }
+        },
+        {
+          "id": "w_df_output_dir",
+          "kind": "text_input",
+          "title": "输出目录",
+          "x": 800,
+          "y": 48,
+          "w": 224,
+          "h": 40,
+          "parent_id": "",
+          "props": {},
+          "bind": {
+            "param_id": "prm_df_output_dir"
+          }
+        },
+        {
+          "id": "w_df_kpi_budget",
+          "kind": "kpi",
+          "title": "长测预算",
+          "x": 16,
+          "y": 100,
+          "w": 243,
+          "h": 68,
+          "parent_id": "",
+          "props": {
+            "unit": "s"
+          },
+          "bind": {
+            "source": "drift_budget_s"
+          }
+        },
+        {
+          "id": "w_df_kpi_slots",
+          "kind": "kpi",
+          "title": "分时槽数",
+          "x": 271,
+          "y": 100,
+          "w": 243,
+          "h": 68,
+          "parent_id": "",
+          "props": {
+            "unit": "槽"
+          },
+          "bind": {
+            "source": "drift_slot_count"
+          }
+        },
+        {
+          "id": "w_df_kpi_preflight",
+          "kind": "kpi",
+          "title": "预检状态",
+          "x": 526,
+          "y": 100,
+          "w": 243,
+          "h": 68,
+          "parent_id": "",
+          "props": {},
+          "bind": {
+            "source": "drift_preflight_ok"
+          }
+        },
+        {
+          "id": "w_df_kpi_clock",
+          "kind": "kpi",
+          "title": "时钟来源",
+          "x": 781,
+          "y": 100,
+          "w": 243,
+          "h": 68,
+          "parent_id": "",
+          "props": {},
+          "bind": {
+            "source": "drift_clock_source"
+          }
+        },
+        {
+          "id": "w_df_led_preflight",
+          "kind": "status_led",
+          "title": "预检灯",
+          "x": 16,
+          "y": 180,
+          "w": 240,
+          "h": 36,
+          "parent_id": "",
+          "props": {
+            "state": "idle"
+          },
+          "bind": {
+            "source": "drift_preflight_ok"
+          }
+        },
+        {
+          "id": "w_df_label_issues",
+          "kind": "label",
+          "title": "预检问题",
+          "x": 268,
+          "y": 180,
+          "w": 756,
+          "h": 36,
+          "parent_id": "",
+          "props": {},
+          "bind": {
+            "source": "drift_preflight_issues"
+          }
+        },
+        {
+          "id": "w_df_table_points",
+          "kind": "table",
+          "title": "离散工作点（温度 / GPOL / 积分时间 / 帧数）",
+          "x": 16,
+          "y": 228,
+          "w": 1008,
+          "h": 224,
+          "parent_id": "",
+          "props": {
+            "columns": [
+              "工作点",
+              "温度 (°C)",
+              "GPOL (V)",
+              "积分时间 (μs)"
+            ]
+          },
+          "bind": {
+            "source": "drift_work_points"
+          }
+        },
+        {
+          "id": "w_df_plot_points",
+          "kind": "plot1d",
+          "title": "工作点积分时间分布",
+          "x": 16,
+          "y": 464,
+          "w": 496,
+          "h": 200,
+          "parent_id": "",
+          "props": {
+            "x_field": "temperature_c",
+            "y_field": "integration_us",
+            "x_label": "温度 (°C)",
+            "y_label": "积分时间 (μs)"
+          },
+          "bind": {
+            "source": "drift_work_points"
+          }
+        },
+        {
+          "id": "w_df_log_preflight",
+          "kind": "log",
+          "title": "预检日志",
+          "x": 524,
+          "y": 464,
+          "w": 500,
+          "h": 200,
+          "parent_id": "",
+          "props": {},
+          "bind": {
+            "source": "drift_preflight_issues"
+          }
         }
-       }
-      }
-     ]
+      ],
+      "layout_mode": ""
     },
     {
-     "id": "n_df_long_gaps",
-     "module_id": "script.python",
-     "name": "聚合全组缺口（实测 − 限值）",
-     "params": {
-      "script_id": "scr_df_group_gaps",
-      "rows": "${drift_rows}",
-      "verify_rows": "${drift_verify_rows}",
-      "bn_rows": "${drift_bn_rows}",
-      "series_hold": "${drift_series_hold}",
-      "series_bn": "${drift_series_bn}",
-      "min_samples": 1,
-      "bn_abs_tolerance_dn": 0.75,
-      "bn_rel_tolerance": 0.15,
-      "_output_to_vars": {
-       "gap_hold": "drift_gap_hold",
-       "verdict_hold": "drift_verdict_hold",
-       "gap_bn": "drift_gap_bn",
-       "verdict_bn": "drift_verdict_bn",
-       "drift_group_summary": "drift_group_summary"
-      }
-     }
+      "id": "page_df_verify",
+      "title": "35→20→Bn 独立验证",
+      "widgets": [
+        {
+          "id": "w_df_guide_2",
+          "kind": "label",
+          "title": "【第 2/4 步】35→20→Bn 独立验证 ▶ ① 35 °C 高点标定 → ② 20 °C 低点标定（复用高点）→ ③ Bn 独立验证；每组独立判定，不累计",
+          "x": 16,
+          "y": 12,
+          "w": 1008,
+          "h": 28,
+          "parent_id": "",
+          "props": {
+            "role": "step-guide",
+            "step": 2,
+            "steps": 4,
+            "current": true
+          },
+          "bind": {}
+        },
+        {
+          "id": "w_df_btn_stage_35",
+          "kind": "button",
+          "title": "① 35 °C 高点标定",
+          "x": 16,
+          "y": 48,
+          "w": 192,
+          "h": 40,
+          "parent_id": "",
+          "props": {
+            "variant": "primary"
+          },
+          "bind": {
+            "flow_id": "flow_df_stage_35"
+          }
+        },
+        {
+          "id": "w_df_btn_stage_20",
+          "kind": "button",
+          "title": "② 20 °C 低点标定",
+          "x": 216,
+          "y": 48,
+          "w": 192,
+          "h": 40,
+          "parent_id": "",
+          "props": {
+            "variant": "primary"
+          },
+          "bind": {
+            "flow_id": "flow_df_stage_20"
+          }
+        },
+        {
+          "id": "w_df_btn_stage_bn",
+          "kind": "button",
+          "title": "③ Bn 独立验证",
+          "x": 416,
+          "y": 48,
+          "w": 192,
+          "h": 40,
+          "parent_id": "",
+          "props": {
+            "variant": "info"
+          },
+          "bind": {
+            "flow_id": "flow_df_stage_bn"
+          }
+        },
+        {
+          "id": "w_df_btn_verify_bn",
+          "kind": "button",
+          "title": "④ Bn 复验",
+          "x": 616,
+          "y": 48,
+          "w": 192,
+          "h": 40,
+          "parent_id": "",
+          "props": {
+            "variant": "default"
+          },
+          "bind": {
+            "flow_id": "flow_df_verify_bn"
+          }
+        },
+        {
+          "id": "w_df_btn_stop",
+          "kind": "button",
+          "title": "停止",
+          "x": 816,
+          "y": 48,
+          "w": 192,
+          "h": 40,
+          "parent_id": "",
+          "props": {
+            "variant": "danger",
+            "gate_action": "cancel"
+          },
+          "bind": {}
+        },
+        {
+          "id": "w_df_kpi_stage",
+          "kind": "kpi",
+          "title": "当前阶段",
+          "x": 16,
+          "y": 100,
+          "w": 243,
+          "h": 68,
+          "parent_id": "",
+          "props": {},
+          "bind": {
+            "source": "drift_stage"
+          }
+        },
+        {
+          "id": "w_df_kpi_stage_ok",
+          "kind": "kpi",
+          "title": "阶段完成",
+          "x": 271,
+          "y": 100,
+          "w": 243,
+          "h": 68,
+          "parent_id": "",
+          "props": {},
+          "bind": {
+            "source": "drift_stage_complete"
+          }
+        },
+        {
+          "id": "w_df_kpi_cal_ok",
+          "kind": "kpi",
+          "title": "Bn/K-B 完成",
+          "x": 526,
+          "y": 100,
+          "w": 243,
+          "h": 68,
+          "parent_id": "",
+          "props": {},
+          "bind": {
+            "source": "drift_calibration_ok"
+          }
+        },
+        {
+          "id": "w_df_kpi_failures",
+          "kind": "kpi",
+          "title": "失败项",
+          "x": 781,
+          "y": 100,
+          "w": 243,
+          "h": 68,
+          "parent_id": "",
+          "props": {},
+          "bind": {
+            "source": "drift_verify_failures"
+          }
+        },
+        {
+          "id": "w_df_xy_35",
+          "kind": "plot1d",
+          "title": "35 °C 指标 XY",
+          "x": 16,
+          "y": 180,
+          "w": 328,
+          "h": 180,
+          "parent_id": "",
+          "props": {
+            "x_field": "mean_dn",
+            "y_field": "rms_dn",
+            "x_label": "均值 (DN)",
+            "y_label": "RMS (DN)"
+          },
+          "bind": {
+            "source": "drift_series_35"
+          }
+        },
+        {
+          "id": "w_df_xy_20",
+          "kind": "plot1d",
+          "title": "20 °C 指标 XY",
+          "x": 356,
+          "y": 180,
+          "w": 328,
+          "h": 180,
+          "parent_id": "",
+          "props": {
+            "x_field": "mean_dn",
+            "y_field": "rms_dn",
+            "x_label": "均值 (DN)",
+            "y_label": "RMS (DN)"
+          },
+          "bind": {
+            "source": "drift_series_20"
+          }
+        },
+        {
+          "id": "w_df_xy_bn",
+          "kind": "plot1d",
+          "title": "Bn 复验 XY",
+          "x": 696,
+          "y": 180,
+          "w": 328,
+          "h": 180,
+          "parent_id": "",
+          "props": {
+            "x_field": "mean_dn",
+            "y_field": "rms_dn",
+            "x_label": "均值 (DN)",
+            "y_label": "RMS (DN)"
+          },
+          "bind": {
+            "source": "drift_series_bn"
+          }
+        },
+        {
+          "id": "w_df_table_cal",
+          "kind": "table",
+          "title": "35 / 20 / Bn 阶段标定行（温度 / 组合 / 状态 / 残差）",
+          "x": 16,
+          "y": 372,
+          "w": 496,
+          "h": 140,
+          "parent_id": "",
+          "props": {
+            "columns": [
+              "工作点",
+              "分组",
+              "状态",
+              "均值 (DN)",
+              "RMS (DN)",
+              "Bn 残差 (DN)"
+            ]
+          },
+          "bind": {
+            "source": "drift_verify_rows"
+          }
+        },
+        {
+          "id": "w_df_table_bn",
+          "kind": "table",
+          "title": "Bn 复验行（参考值 / 残差 / 通过）",
+          "x": 524,
+          "y": 372,
+          "w": 500,
+          "h": 140,
+          "parent_id": "",
+          "props": {
+            "columns": [
+              "工作点",
+              "Bn 参考 (DN)",
+              "Bn 残差 (DN)",
+              "Bn 通过"
+            ]
+          },
+          "bind": {
+            "source": "drift_bn_rows"
+          }
+        },
+        {
+          "id": "w_df_log_verify",
+          "kind": "log",
+          "title": "验证日志",
+          "x": 16,
+          "y": 524,
+          "w": 1008,
+          "h": 140,
+          "parent_id": "",
+          "props": {},
+          "bind": {}
+        }
+      ],
+      "layout_mode": ""
     },
     {
-     "id": "n_df_export_html",
-     "module_id": "drift.export_report",
-     "name": "导出单文件离线 HTML（内嵌 SVG）",
-     "params": {
-      "recipe_path": "${df_recipe_path}",
-      "output_dir": "${df_output_dir}",
-      "power_resource_id": "res_detector_power",
-      "power_channel": 1,
-      "format": "html",
-      "_output_to_vars": {
-       "ok": "drift_html_ok",
-       "path": "drift_html_path",
-       "row_count": "drift_html_rows",
-       "format": "drift_html_format"
-      }
-     }
+      "id": "page_df_long",
+      "title": "长测监控",
+      "widgets": [
+        {
+          "id": "w_df_guide_3",
+          "kind": "label",
+          "title": "【第 3/4 步】长测监控 ▶ 启动后可用 暂停/继续/停止；备注在下一安全边界落盘；右侧显示最近批均值/RMS 图",
+          "x": 16,
+          "y": 12,
+          "w": 1008,
+          "h": 28,
+          "parent_id": "",
+          "props": {
+            "role": "step-guide",
+            "step": 3,
+            "steps": 4,
+            "current": true
+          },
+          "bind": {}
+        },
+        {
+          "id": "w_df_btn_long_start",
+          "kind": "button",
+          "title": "启动长测",
+          "x": 16,
+          "y": 48,
+          "w": 328,
+          "h": 40,
+          "parent_id": "",
+          "props": {
+            "variant": "success"
+          },
+          "bind": {
+            "flow_id": "flow_df_long_run"
+          }
+        },
+        {
+          "id": "w_df_btn_pause",
+          "kind": "button",
+          "title": "暂停",
+          "x": 356,
+          "y": 48,
+          "w": 155,
+          "h": 40,
+          "parent_id": "",
+          "props": {
+            "drift_action": "pause",
+            "variant": "warning"
+          },
+          "bind": {}
+        },
+        {
+          "id": "w_df_btn_resume",
+          "kind": "button",
+          "title": "继续",
+          "x": 521,
+          "y": 48,
+          "w": 155,
+          "h": 40,
+          "parent_id": "",
+          "props": {
+            "drift_action": "resume",
+            "variant": "info"
+          },
+          "bind": {}
+        },
+        {
+          "id": "w_df_btn_stop_run",
+          "kind": "button",
+          "title": "停止",
+          "x": 686,
+          "y": 48,
+          "w": 155,
+          "h": 40,
+          "parent_id": "",
+          "props": {
+            "variant": "danger",
+            "drift_action": "stop"
+          },
+          "bind": {}
+        },
+        {
+          "id": "w_df_btn_note",
+          "kind": "button",
+          "title": "记录备注",
+          "x": 851,
+          "y": 48,
+          "w": 173,
+          "h": 40,
+          "parent_id": "",
+          "props": {
+            "drift_action": "note",
+            "drift_note_source": "w_df_note",
+            "variant": "default"
+          },
+          "bind": {}
+        },
+        {
+          "id": "w_df_note",
+          "kind": "text_input",
+          "title": "运行备注（导出会带上）",
+          "x": 16,
+          "y": 96,
+          "w": 828,
+          "h": 36,
+          "parent_id": "",
+          "props": {
+            "drift_note_input": true
+          },
+          "bind": {
+            "param_id": "prm_df_note"
+          }
+        },
+        {
+          "id": "w_df_kpi_state",
+          "kind": "kpi",
+          "title": "长测状态",
+          "x": 16,
+          "y": 140,
+          "w": 243,
+          "h": 64,
+          "parent_id": "",
+          "props": {},
+          "bind": {
+            "source": "drift_state"
+          }
+        },
+        {
+          "id": "w_df_kpi_elapsed",
+          "kind": "kpi",
+          "title": "已运行",
+          "x": 271,
+          "y": 140,
+          "w": 243,
+          "h": 64,
+          "parent_id": "",
+          "props": {
+            "unit": "s"
+          },
+          "bind": {
+            "source": "drift_elapsed_s"
+          }
+        },
+        {
+          "id": "w_df_kpi_point",
+          "kind": "kpi",
+          "title": "当前工作点",
+          "x": 526,
+          "y": 140,
+          "w": 243,
+          "h": 64,
+          "parent_id": "",
+          "props": {},
+          "bind": {
+            "source": "drift_point_id"
+          }
+        },
+        {
+          "id": "w_df_kpi_missed",
+          "kind": "kpi",
+          "title": "漏槽",
+          "x": 781,
+          "y": 140,
+          "w": 243,
+          "h": 64,
+          "parent_id": "",
+          "props": {},
+          "bind": {
+            "source": "drift_missed_slots"
+          }
+        },
+        {
+          "id": "w_df_kpi_last",
+          "kind": "kpi",
+          "title": "最近提交",
+          "x": 16,
+          "y": 212,
+          "w": 310,
+          "h": 60,
+          "parent_id": "",
+          "props": {},
+          "bind": {
+            "source": "drift_last_committed"
+          }
+        },
+        {
+          "id": "w_df_kpi_sampled_until",
+          "kind": "kpi",
+          "title": "最后采样时刻",
+          "x": 334,
+          "y": 212,
+          "w": 180,
+          "h": 60,
+          "parent_id": "",
+          "props": {
+            "unit": "s"
+          },
+          "bind": {
+            "source": "drift_sampled_until_s"
+          }
+        },
+        {
+          "id": "w_df_kpi_power",
+          "kind": "kpi",
+          "title": "供电确认",
+          "x": 522,
+          "y": 212,
+          "w": 240,
+          "h": 60,
+          "parent_id": "",
+          "props": {},
+          "bind": {
+            "source": "drift_power_ok"
+          }
+        },
+        {
+          "id": "w_df_kpi_clock_run",
+          "kind": "kpi",
+          "title": "时钟来源",
+          "x": 770,
+          "y": 212,
+          "w": 254,
+          "h": 60,
+          "parent_id": "",
+          "props": {},
+          "bind": {
+            "source": "drift_clock_source"
+          }
+        },
+        {
+          "id": "w_df_plot_trend",
+          "kind": "plot1d",
+          "title": "长测漂移趋势 (DN/min)",
+          "x": 16,
+          "y": 280,
+          "w": 496,
+          "h": 180,
+          "parent_id": "",
+          "props": {
+            "x_field": "elapsed_s",
+            "y_field": "drift_dn_per_min",
+            "x_label": "已运行 (s)",
+            "y_label": "漂移 (DN/min)"
+          },
+          "bind": {
+            "source": "drift_series_hold"
+          }
+        },
+        {
+          "id": "w_df_plot_mean",
+          "kind": "plot2d",
+          "title": "最近批均值图",
+          "x": 524,
+          "y": 280,
+          "w": 248,
+          "h": 180,
+          "parent_id": "",
+          "props": {},
+          "bind": {
+            "source": "drift_last_mean_image"
+          }
+        },
+        {
+          "id": "w_df_plot_rms",
+          "kind": "plot2d",
+          "title": "最近批 RMS 图",
+          "x": 780,
+          "y": 280,
+          "w": 244,
+          "h": 180,
+          "parent_id": "",
+          "props": {},
+          "bind": {
+            "source": "drift_last_rms_image"
+          }
+        },
+        {
+          "id": "w_df_table_recent",
+          "kind": "table",
+          "title": "已提交全组比较行（实测 − 限值；>0 超出）",
+          "x": 16,
+          "y": 468,
+          "w": 1008,
+          "h": 196,
+          "parent_id": "",
+          "props": {
+            "columns": [
+              "工作点",
+              "样本数",
+              "均值 (DN)",
+              "RMS (DN)",
+              "漂移 (DN/min)",
+              "判定"
+            ]
+          },
+          "bind": {
+            "source": "drift_rows"
+          }
+        }
+      ],
+      "layout_mode": ""
     },
     {
-     "id": "n_df_export_csv",
-     "module_id": "drift.export_report",
-     "name": "导出全组 CSV（UTF-8-SIG）",
-     "params": {
-      "recipe_path": "${df_recipe_path}",
-      "output_dir": "${df_output_dir}",
-      "power_resource_id": "res_detector_power",
-      "power_channel": 1,
-      "format": "csv",
-      "_output_to_vars": {
-       "ok": "drift_csv_ok",
-       "path": "drift_csv_path",
-       "row_count": "drift_csv_rows",
-       "format": "drift_csv_format"
-      }
-     }
+      "id": "page_df_compare",
+      "title": "全组比较与归档",
+      "widgets": [
+        {
+          "id": "w_df_guide_4",
+          "kind": "label",
+          "title": "【第 4/4 步】全组比较与归档 ▶ 全组比较表 + 观测组(27.5 °C)指标 XY/缺口 + Bn 残差缺口 → CSV / 单文件离线 HTML（永不覆盖）",
+          "x": 16,
+          "y": 12,
+          "w": 1008,
+          "h": 28,
+          "parent_id": "",
+          "props": {
+            "role": "step-guide",
+            "step": 4,
+            "steps": 4,
+            "current": true
+          },
+          "bind": {}
+        },
+        {
+          "id": "w_df_btn_csv",
+          "kind": "button",
+          "title": "导出全组 CSV",
+          "x": 16,
+          "y": 48,
+          "w": 220,
+          "h": 40,
+          "parent_id": "",
+          "props": {
+            "variant": "default"
+          },
+          "bind": {
+            "flow_id": "flow_df_export_csv"
+          }
+        },
+        {
+          "id": "w_df_btn_html",
+          "kind": "button",
+          "title": "生成离线 HTML",
+          "x": 248,
+          "y": 48,
+          "w": 220,
+          "h": 40,
+          "parent_id": "",
+          "props": {
+            "variant": "primary"
+          },
+          "bind": {
+            "flow_id": "flow_df_export_html"
+          }
+        },
+        {
+          "id": "w_df_btn_refresh2",
+          "kind": "button",
+          "title": "刷新全组缺口",
+          "x": 480,
+          "y": 48,
+          "w": 220,
+          "h": 40,
+          "parent_id": "",
+          "props": {
+            "variant": "default"
+          },
+          "bind": {
+            "flow_id": "flow_df_refresh_compare"
+          }
+        },
+        {
+          "id": "w_df_label_csv",
+          "kind": "label",
+          "title": "CSV 路径",
+          "x": 712,
+          "y": 46,
+          "w": 312,
+          "h": 20,
+          "parent_id": "",
+          "props": {},
+          "bind": {
+            "source": "drift_csv_path"
+          }
+        },
+        {
+          "id": "w_df_label_html",
+          "kind": "label",
+          "title": "HTML 路径",
+          "x": 712,
+          "y": 68,
+          "w": 312,
+          "h": 20,
+          "parent_id": "",
+          "props": {},
+          "bind": {
+            "source": "drift_html_path"
+          }
+        },
+        {
+          "id": "w_df_table_all",
+          "kind": "table",
+          "title": "全组比较表（所有工作点；samples=0 表示仅标定/未进入长测）",
+          "x": 16,
+          "y": 96,
+          "w": 1008,
+          "h": 200,
+          "parent_id": "",
+          "props": {
+            "columns": [
+              "工作点",
+              "分组",
+              "温度 (°C)",
+              "样本数",
+              "均值 (DN)",
+              "漂移 (DN/min)",
+              "闪变指数 (慢漂比)",
+              "判定"
+            ]
+          },
+          "bind": {
+            "source": "drift_rows"
+          }
+        },
+        {
+          "id": "w_df_label_hold_xy",
+          "kind": "label",
+          "title": "判据：drift / flicker 实测 − 限值，≤ 0 为安全余量",
+          "x": 16,
+          "y": 304,
+          "w": 496,
+          "h": 24,
+          "parent_id": "",
+          "props": {},
+          "bind": {}
+        },
+        {
+          "id": "w_df_xy_hold",
+          "kind": "plot1d",
+          "title": "27.5 °C 观测组指标 XY（均值 vs RMS）",
+          "x": 16,
+          "y": 332,
+          "w": 496,
+          "h": 140,
+          "parent_id": "",
+          "props": {
+            "x_field": "mean_dn",
+            "y_field": "rms_dn",
+            "x_label": "均值 (DN)",
+            "y_label": "RMS (DN)"
+          },
+          "bind": {
+            "source": "drift_series_hold"
+          }
+        },
+        {
+          "id": "w_df_kpi_gap_hold",
+          "kind": "kpi",
+          "title": "观测组缺口（实测 − 限值；>0 超出）",
+          "x": 16,
+          "y": 480,
+          "w": 243,
+          "h": 56,
+          "parent_id": "",
+          "props": {},
+          "bind": {
+            "source": "drift_gap_hold"
+          }
+        },
+        {
+          "id": "w_df_kpi_verdict_hold",
+          "kind": "kpi",
+          "title": "观测组判定",
+          "x": 271,
+          "y": 480,
+          "w": 241,
+          "h": 56,
+          "parent_id": "",
+          "props": {},
+          "bind": {
+            "source": "drift_verdict_hold"
+          }
+        },
+        {
+          "id": "w_df_label_bn_xy",
+          "kind": "label",
+          "title": "判据：|Bn 残差| − 容差，≤ 0 为安全余量",
+          "x": 520,
+          "y": 304,
+          "w": 504,
+          "h": 24,
+          "parent_id": "",
+          "props": {},
+          "bind": {}
+        },
+        {
+          "id": "w_df_xy4_bn",
+          "kind": "plot1d",
+          "title": "Bn 组指标 XY（均值 vs RMS）",
+          "x": 520,
+          "y": 332,
+          "w": 504,
+          "h": 140,
+          "parent_id": "",
+          "props": {
+            "x_field": "mean_dn",
+            "y_field": "rms_dn",
+            "x_label": "均值 (DN)",
+            "y_label": "RMS (DN)"
+          },
+          "bind": {
+            "source": "drift_series_bn"
+          }
+        },
+        {
+          "id": "w_df_kpi_gap_bn",
+          "kind": "kpi",
+          "title": "Bn 残差缺口（>0 超容差）",
+          "x": 520,
+          "y": 480,
+          "w": 248,
+          "h": 56,
+          "parent_id": "",
+          "props": {},
+          "bind": {
+            "source": "drift_gap_bn"
+          }
+        },
+        {
+          "id": "w_df_kpi_verdict_bn",
+          "kind": "kpi",
+          "title": "Bn 判定",
+          "x": 776,
+          "y": 480,
+          "w": 248,
+          "h": 56,
+          "parent_id": "",
+          "props": {},
+          "bind": {
+            "source": "drift_verdict_bn"
+          }
+        },
+        {
+          "id": "w_df_table_group_summary",
+          "kind": "table",
+          "title": "分组汇总（样本 / 缺口 / 判定）",
+          "x": 16,
+          "y": 544,
+          "w": 1008,
+          "h": 136,
+          "parent_id": "",
+          "props": {
+            "columns": [
+              "分组",
+              "样本数",
+              "最大缺口",
+              "判定"
+            ]
+          },
+          "bind": {
+            "source": "drift_group_summary"
+          }
+        }
+      ],
+      "layout_mode": ""
     }
-   ]
-  },
-  {
-   "id": "flow_df_export_csv",
-   "name": "⑤ 导出全组 CSV",
-   "group": "归档",
-   "nodes": [
+  ],
+  "flows": [
     {
-     "id": "n_df_csv",
-     "module_id": "drift.export_report",
-     "name": "导出全组 CSV（UTF-8-SIG）",
-     "params": {
-      "recipe_path": "${df_recipe_path}",
-      "output_dir": "${df_output_dir}",
-      "power_resource_id": "res_detector_power",
-      "power_channel": 1,
-      "format": "csv",
-      "_output_to_vars": {
-       "ok": "drift_csv_ok",
-       "path": "drift_csv_path",
-       "row_count": "drift_csv_rows"
-      }
-     }
-    }
-   ]
-  },
-  {
-   "id": "flow_df_export_html",
-   "name": "⑥ 生成单文件离线 HTML",
-   "group": "归档",
-   "nodes": [
+      "id": "flow_df_import_preflight",
+      "name": "① 导入配方与只读预检",
+      "group": "配方与预检",
+      "nodes": [
+        {
+          "id": "n_df_plan",
+          "module_id": "drift.plan",
+          "name": "解析配方 / 校验工作点与时间预算",
+          "params": {
+            "recipe_path": "${df_recipe_path}",
+            "output_dir": "${df_output_dir}",
+            "power_resource_id": "res_detector_power",
+            "power_channel": 1,
+            "_output_to_vars": {
+              "plan_fingerprint": "drift_plan_fingerprint",
+              "plan_id": "drift_plan_id",
+              "work_points": "drift_work_points",
+              "hold_points": "drift_hold_points",
+              "slot_count": "drift_slot_count",
+              "clock_source": "drift_clock_source",
+              "budget_s": "drift_budget_s",
+              "output_dir": "drift_output_dir",
+              "summary": "drift_budget_summary"
+            }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        },
+        {
+          "id": "n_df_polarity",
+          "module_id": "script.python",
+          "name": "只读配方极性（锁定像素反转）",
+          "params": {
+            "script_id": "scr_df_recipe_polarity",
+            "recipe_path": "${df_recipe_path}",
+            "_output_to_vars": {
+              "recipe_id": "drift_recipe_id",
+              "recipe_polarity": "recipe_polarity",
+              "recipe_polarity_locked": "recipe_polarity_locked",
+              "polarity_source": "drift_polarity_source"
+            }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        },
+        {
+          "id": "n_df_preflight",
+          "module_id": "drift.preflight",
+          "name": "长测预检（只读供电/温度/目录）",
+          "params": {
+            "recipe_path": "${df_recipe_path}",
+            "output_dir": "${df_output_dir}",
+            "power_resource_id": "res_detector_power",
+            "power_channel": 1,
+            "_output_to_vars": {
+              "preflight_ok": "drift_preflight_ok",
+              "issues": "drift_preflight_issues",
+              "warnings": "drift_preflight_warnings",
+              "power_ok": "drift_power_ok",
+              "temp_ok": "drift_temp_ok",
+              "actual_c": "drift_temp_c",
+              "clock_source": "drift_clock_source",
+              "work_points": "drift_work_points",
+              "budget": "drift_budget_summary"
+            }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        },
+        {
+          "id": "n_df_preflight_guard",
+          "module_id": "script.python",
+          "name": "预检硬门槛（失败即 FAILED，不显示完成）",
+          "params": {
+            "script_id": "scr_df_preflight_guard",
+            "ok": "${drift_preflight_ok}",
+            "issues": "${drift_preflight_issues}",
+            "warnings": "${drift_preflight_warnings}"
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        }
+      ]
+    },
     {
-     "id": "n_df_html",
-     "module_id": "drift.export_report",
-     "name": "导出单文件离线 HTML（零外链）",
-     "params": {
-      "recipe_path": "${df_recipe_path}",
-      "output_dir": "${df_output_dir}",
-      "power_resource_id": "res_detector_power",
-      "power_channel": 1,
-      "format": "html",
-      "_output_to_vars": {
-       "ok": "drift_html_ok",
-       "path": "drift_html_path",
-       "row_count": "drift_html_rows"
-      }
-     }
-    }
-   ]
-  },
-  {
-   "id": "flow_df_refresh_compare",
-   "name": "⑦ 刷新全组缺口",
-   "group": "归档",
-   "nodes": [
+      "id": "flow_df_stage_35",
+      "name": "② 35 °C 高点标定",
+      "group": "独立验证",
+      "nodes": [
+        {
+          "id": "n_df_35_plan",
+          "module_id": "drift.plan",
+          "name": "解析配方 / 校验工作点与时间预算",
+          "params": {
+            "recipe_path": "${df_recipe_path}",
+            "output_dir": "${df_output_dir}",
+            "power_resource_id": "res_detector_power",
+            "power_channel": 1,
+            "_output_to_vars": {
+              "plan_fingerprint": "drift_plan_fingerprint",
+              "plan_id": "drift_plan_id",
+              "work_points": "drift_work_points",
+              "hold_points": "drift_hold_points",
+              "slot_count": "drift_slot_count",
+              "clock_source": "drift_clock_source",
+              "budget_s": "drift_budget_s",
+              "output_dir": "drift_output_dir",
+              "summary": "drift_budget_summary"
+            }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        },
+        {
+          "id": "n_df_35_preflight",
+          "module_id": "drift.preflight",
+          "name": "阶段前只读预检",
+          "params": {
+            "recipe_path": "${df_recipe_path}",
+            "output_dir": "${df_output_dir}",
+            "power_resource_id": "res_detector_power",
+            "power_channel": 1,
+            "_output_to_vars": {
+              "preflight_ok": "drift_preflight_ok",
+              "issues": "drift_preflight_issues",
+              "warnings": "drift_preflight_warnings",
+              "power_ok": "drift_power_ok",
+              "temp_ok": "drift_temp_ok",
+              "actual_c": "drift_temp_c",
+              "clock_source": "drift_clock_source"
+            }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        },
+        {
+          "id": "n_df_35_guard",
+          "module_id": "script.python",
+          "name": "预检硬门槛（失败即 FAILED，不显示完成）",
+          "params": {
+            "script_id": "scr_df_preflight_guard",
+            "ok": "${drift_preflight_ok}",
+            "issues": "${drift_preflight_issues}",
+            "warnings": "${drift_preflight_warnings}"
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        },
+        {
+          "id": "n_df_stage_35",
+          "module_id": "drift.calibrate",
+          "name": "35 °C 高点标定（gp_high 阶段）",
+          "params": {
+            "recipe_path": "${df_recipe_path}",
+            "output_dir": "${df_output_dir}",
+            "power_resource_id": "res_detector_power",
+            "power_channel": 1,
+            "stage": "high",
+            "soak": true,
+            "require_bn_pass": true,
+            "_output_to_vars": {
+              "calibration_ok": "drift_calibration_ok",
+              "stage": "drift_stage",
+              "stage_complete": "drift_stage_complete",
+              "calibration_ids": "drift_calibration_ids",
+              "point_count": "drift_point_count",
+              "group_count": "drift_group_count",
+              "failures": "drift_verify_failures",
+              "rows": "drift_verify_rows",
+              "verify": "drift_verify_summary",
+              "clock_source": "drift_clock_source"
+            }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        },
+        {
+          "id": "n_df_35_gaps",
+          "module_id": "script.python",
+          "name": "聚合全组缺口（实测 − 限值）",
+          "params": {
+            "script_id": "scr_df_group_gaps",
+            "rows": "${drift_rows}",
+            "verify_rows": "${drift_verify_rows}",
+            "bn_rows": "${drift_bn_rows}",
+            "series_hold": "${drift_series_hold}",
+            "series_bn": "${drift_series_bn}",
+            "min_samples": 1,
+            "bn_abs_tolerance_dn": 0.75,
+            "bn_rel_tolerance": 0.15,
+            "_output_to_vars": {
+              "gap_hold": "drift_gap_hold",
+              "verdict_hold": "drift_verdict_hold",
+              "gap_bn": "drift_gap_bn",
+              "verdict_bn": "drift_verdict_bn",
+              "drift_group_summary": "drift_group_summary"
+            }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        }
+      ]
+    },
     {
-     "id": "n_df_refresh_gaps",
-     "module_id": "script.python",
-     "name": "聚合全组缺口（实测 − 限值）",
-     "params": {
-      "script_id": "scr_df_group_gaps",
-      "rows": "${drift_rows}",
-      "verify_rows": "${drift_verify_rows}",
-      "bn_rows": "${drift_bn_rows}",
-      "series_hold": "${drift_series_hold}",
-      "series_bn": "${drift_series_bn}",
-      "min_samples": 1,
-      "bn_abs_tolerance_dn": 0.75,
-      "bn_rel_tolerance": 0.15,
-      "_output_to_vars": {
-       "gap_hold": "drift_gap_hold",
-       "verdict_hold": "drift_verdict_hold",
-       "gap_bn": "drift_gap_bn",
-       "verdict_bn": "drift_verdict_bn",
-       "drift_group_summary": "drift_group_summary"
-      }
-     }
+      "id": "flow_df_stage_20",
+      "name": "③ 20 °C 低点标定",
+      "group": "独立验证",
+      "nodes": [
+        {
+          "id": "n_df_20_plan",
+          "module_id": "drift.plan",
+          "name": "解析配方 / 校验工作点与时间预算",
+          "params": {
+            "recipe_path": "${df_recipe_path}",
+            "output_dir": "${df_output_dir}",
+            "power_resource_id": "res_detector_power",
+            "power_channel": 1,
+            "_output_to_vars": {
+              "plan_fingerprint": "drift_plan_fingerprint",
+              "plan_id": "drift_plan_id",
+              "work_points": "drift_work_points",
+              "hold_points": "drift_hold_points",
+              "slot_count": "drift_slot_count",
+              "clock_source": "drift_clock_source",
+              "budget_s": "drift_budget_s",
+              "output_dir": "drift_output_dir",
+              "summary": "drift_budget_summary"
+            }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        },
+        {
+          "id": "n_df_20_preflight",
+          "module_id": "drift.preflight",
+          "name": "阶段前只读预检",
+          "params": {
+            "recipe_path": "${df_recipe_path}",
+            "output_dir": "${df_output_dir}",
+            "power_resource_id": "res_detector_power",
+            "power_channel": 1,
+            "_output_to_vars": {
+              "preflight_ok": "drift_preflight_ok",
+              "issues": "drift_preflight_issues",
+              "warnings": "drift_preflight_warnings",
+              "power_ok": "drift_power_ok",
+              "temp_ok": "drift_temp_ok",
+              "actual_c": "drift_temp_c",
+              "clock_source": "drift_clock_source"
+            }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        },
+        {
+          "id": "n_df_20_guard",
+          "module_id": "script.python",
+          "name": "预检硬门槛（失败即 FAILED，不显示完成）",
+          "params": {
+            "script_id": "scr_df_preflight_guard",
+            "ok": "${drift_preflight_ok}",
+            "issues": "${drift_preflight_issues}",
+            "warnings": "${drift_preflight_warnings}"
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        },
+        {
+          "id": "n_df_stage_20",
+          "module_id": "drift.calibrate",
+          "name": "20 °C 低点标定（复用 35 °C 阶段数据）",
+          "params": {
+            "recipe_path": "${df_recipe_path}",
+            "output_dir": "${df_output_dir}",
+            "power_resource_id": "res_detector_power",
+            "power_channel": 1,
+            "stage": "low",
+            "soak": true,
+            "require_bn_pass": true,
+            "_output_to_vars": {
+              "calibration_ok": "drift_calibration_ok",
+              "stage": "drift_stage",
+              "stage_complete": "drift_stage_complete",
+              "calibration_ids": "drift_calibration_ids",
+              "point_count": "drift_point_count",
+              "group_count": "drift_group_count",
+              "failures": "drift_verify_failures",
+              "rows": "drift_verify_rows",
+              "verify": "drift_verify_summary",
+              "clock_source": "drift_clock_source"
+            }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        },
+        {
+          "id": "n_df_20_gaps",
+          "module_id": "script.python",
+          "name": "聚合全组缺口（实测 − 限值）",
+          "params": {
+            "script_id": "scr_df_group_gaps",
+            "rows": "${drift_rows}",
+            "verify_rows": "${drift_verify_rows}",
+            "bn_rows": "${drift_bn_rows}",
+            "series_hold": "${drift_series_hold}",
+            "series_bn": "${drift_series_bn}",
+            "min_samples": 1,
+            "bn_abs_tolerance_dn": 0.75,
+            "bn_rel_tolerance": 0.15,
+            "_output_to_vars": {
+              "gap_hold": "drift_gap_hold",
+              "verdict_hold": "drift_verdict_hold",
+              "gap_bn": "drift_gap_bn",
+              "verdict_bn": "drift_verdict_bn",
+              "drift_group_summary": "drift_group_summary"
+            }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        }
+      ]
+    },
+    {
+      "id": "flow_df_stage_bn",
+      "name": "④ Bn 独立验证",
+      "group": "独立验证",
+      "nodes": [
+        {
+          "id": "n_df_bn_plan",
+          "module_id": "drift.plan",
+          "name": "解析配方 / 校验工作点与时间预算",
+          "params": {
+            "recipe_path": "${df_recipe_path}",
+            "output_dir": "${df_output_dir}",
+            "power_resource_id": "res_detector_power",
+            "power_channel": 1,
+            "_output_to_vars": {
+              "plan_fingerprint": "drift_plan_fingerprint",
+              "plan_id": "drift_plan_id",
+              "work_points": "drift_work_points",
+              "hold_points": "drift_hold_points",
+              "slot_count": "drift_slot_count",
+              "clock_source": "drift_clock_source",
+              "budget_s": "drift_budget_s",
+              "output_dir": "drift_output_dir",
+              "summary": "drift_budget_summary"
+            }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        },
+        {
+          "id": "n_df_bn_preflight",
+          "module_id": "drift.preflight",
+          "name": "阶段前只读预检",
+          "params": {
+            "recipe_path": "${df_recipe_path}",
+            "output_dir": "${df_output_dir}",
+            "power_resource_id": "res_detector_power",
+            "power_channel": 1,
+            "_output_to_vars": {
+              "preflight_ok": "drift_preflight_ok",
+              "issues": "drift_preflight_issues",
+              "warnings": "drift_preflight_warnings",
+              "power_ok": "drift_power_ok",
+              "temp_ok": "drift_temp_ok",
+              "actual_c": "drift_temp_c",
+              "clock_source": "drift_clock_source"
+            }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        },
+        {
+          "id": "n_df_bn_guard",
+          "module_id": "script.python",
+          "name": "预检硬门槛（失败即 FAILED，不显示完成）",
+          "params": {
+            "script_id": "scr_df_preflight_guard",
+            "ok": "${drift_preflight_ok}",
+            "issues": "${drift_preflight_issues}",
+            "warnings": "${drift_preflight_warnings}"
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        },
+        {
+          "id": "n_df_stage_bn",
+          "module_id": "drift.calibrate",
+          "name": "Bn 独立验证（生成 K/B 与 calibration_ids）",
+          "params": {
+            "recipe_path": "${df_recipe_path}",
+            "output_dir": "${df_output_dir}",
+            "power_resource_id": "res_detector_power",
+            "power_channel": 1,
+            "stage": "bn",
+            "soak": true,
+            "require_bn_pass": true,
+            "_output_to_vars": {
+              "calibration_ok": "drift_calibration_ok",
+              "stage": "drift_stage",
+              "stage_complete": "drift_stage_complete",
+              "calibration_ids": "drift_calibration_ids",
+              "point_count": "drift_point_count",
+              "group_count": "drift_group_count",
+              "failures": "drift_verify_failures",
+              "rows": "drift_verify_rows",
+              "verify": "drift_verify_summary",
+              "clock_source": "drift_clock_source"
+            }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        },
+        {
+          "id": "n_df_bn_gaps",
+          "module_id": "script.python",
+          "name": "聚合全组缺口（实测 − 限值）",
+          "params": {
+            "script_id": "scr_df_group_gaps",
+            "rows": "${drift_rows}",
+            "verify_rows": "${drift_verify_rows}",
+            "bn_rows": "${drift_bn_rows}",
+            "series_hold": "${drift_series_hold}",
+            "series_bn": "${drift_series_bn}",
+            "min_samples": 1,
+            "bn_abs_tolerance_dn": 0.75,
+            "bn_rel_tolerance": 0.15,
+            "_output_to_vars": {
+              "gap_hold": "drift_gap_hold",
+              "verdict_hold": "drift_verdict_hold",
+              "gap_bn": "drift_gap_bn",
+              "verdict_bn": "drift_verdict_bn",
+              "drift_group_summary": "drift_group_summary"
+            }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        }
+      ]
+    },
+    {
+      "id": "flow_df_verify_bn",
+      "name": "③ 20 °C 独立 Bn 复验",
+      "group": "独立验证",
+      "nodes": [
+        {
+          "id": "n_df_bn_plan",
+          "module_id": "drift.plan",
+          "name": "解析配方 / 校验工作点与时间预算",
+          "params": {
+            "recipe_path": "${df_recipe_path}",
+            "output_dir": "${df_output_dir}",
+            "power_resource_id": "res_detector_power",
+            "power_channel": 1,
+            "_output_to_vars": {
+              "plan_fingerprint": "drift_plan_fingerprint",
+              "plan_id": "drift_plan_id",
+              "work_points": "drift_work_points",
+              "hold_points": "drift_hold_points",
+              "slot_count": "drift_slot_count",
+              "clock_source": "drift_clock_source",
+              "budget_s": "drift_budget_s",
+              "output_dir": "drift_output_dir",
+              "summary": "drift_budget_summary"
+            }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        },
+        {
+          "id": "n_df_verify_bn",
+          "module_id": "drift.verify_bn",
+          "name": "20 °C 独立 Bn 复验（失败阻断长测）",
+          "params": {
+            "recipe_path": "${df_recipe_path}",
+            "output_dir": "${df_output_dir}",
+            "power_resource_id": "res_detector_power",
+            "power_channel": 1,
+            "_output_to_vars": {
+              "passed": "drift_bn_passed",
+              "failures": "drift_bn_failures",
+              "rows": "drift_bn_rows",
+              "bn_dn": "drift_bn_dn",
+              "clock_source": "drift_clock_source"
+            }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        },
+        {
+          "id": "n_df_bn_gaps",
+          "module_id": "script.python",
+          "name": "聚合全组缺口（实测 − 限值）",
+          "params": {
+            "script_id": "scr_df_group_gaps",
+            "rows": "${drift_rows}",
+            "verify_rows": "${drift_verify_rows}",
+            "bn_rows": "${drift_bn_rows}",
+            "series_hold": "${drift_series_hold}",
+            "series_bn": "${drift_series_bn}",
+            "min_samples": 1,
+            "bn_abs_tolerance_dn": 0.75,
+            "bn_rel_tolerance": 0.15,
+            "_output_to_vars": {
+              "gap_hold": "drift_gap_hold",
+              "verdict_hold": "drift_verdict_hold",
+              "gap_bn": "drift_gap_bn",
+              "verdict_bn": "drift_verdict_bn",
+              "drift_group_summary": "drift_group_summary"
+            }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        }
+      ]
+    },
+    {
+      "id": "flow_df_long_run",
+      "name": "④ 长测（预热 + 分时槽循环 + 归档）",
+      "group": "长测监控",
+      "nodes": [
+        {
+          "id": "n_df_long_plan",
+          "module_id": "drift.plan",
+          "name": "解析配方 / 校验工作点与时间预算",
+          "params": {
+            "recipe_path": "${df_recipe_path}",
+            "output_dir": "${df_output_dir}",
+            "power_resource_id": "res_detector_power",
+            "power_channel": 1,
+            "_output_to_vars": {
+              "plan_fingerprint": "drift_plan_fingerprint",
+              "plan_id": "drift_plan_id",
+              "work_points": "drift_work_points",
+              "hold_points": "drift_hold_points",
+              "slot_count": "drift_slot_count",
+              "clock_source": "drift_clock_source",
+              "budget_s": "drift_budget_s",
+              "output_dir": "drift_output_dir",
+              "summary": "drift_budget_summary"
+            }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        },
+        {
+          "id": "n_df_long_preflight",
+          "module_id": "drift.preflight",
+          "name": "长测预检（只读供电/温度/目录）",
+          "params": {
+            "recipe_path": "${df_recipe_path}",
+            "output_dir": "${df_output_dir}",
+            "power_resource_id": "res_detector_power",
+            "power_channel": 1,
+            "_output_to_vars": {
+              "preflight_ok": "drift_preflight_ok",
+              "issues": "drift_preflight_issues",
+              "warnings": "drift_preflight_warnings",
+              "power_ok": "drift_power_ok",
+              "temp_ok": "drift_temp_ok",
+              "actual_c": "drift_temp_c",
+              "clock_source": "drift_clock_source",
+              "work_points": "drift_work_points",
+              "budget": "drift_budget_summary"
+            }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        },
+        {
+          "id": "n_df_long_guard",
+          "module_id": "script.python",
+          "name": "预检硬门槛（失败即 FAILED，不显示完成）",
+          "params": {
+            "script_id": "scr_df_preflight_guard",
+            "ok": "${drift_preflight_ok}",
+            "issues": "${drift_preflight_issues}",
+            "warnings": "${drift_preflight_warnings}"
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        },
+        {
+          "id": "n_df_begin_hold",
+          "module_id": "drift.begin_hold",
+          "name": "控温到 hold 温度并预热",
+          "params": {
+            "recipe_path": "${df_recipe_path}",
+            "output_dir": "${df_output_dir}",
+            "power_resource_id": "res_detector_power",
+            "power_channel": 1,
+            "soak": true,
+            "_output_to_vars": {
+              "hold_started": "drift_hold_started",
+              "hold_started_at": "drift_hold_started_at",
+              "slot_count": "drift_slot_count",
+              "next_slot": "drift_next_slot",
+              "missed_slots": "drift_missed_slots",
+              "temp_c": "drift_temp_c",
+              "power_ok": "drift_power_ok",
+              "clock_source": "drift_clock_source"
+            }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        },
+        {
+          "id": "n_df_slot_loop",
+          "module_id": "flow.loop",
+          "name": "按时槽循环采样（每槽原子提交）",
+          "params": {
+            "mode": "count",
+            "count": "${drift_slot_count}",
+            "var_name": "drift_loop_slot"
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": [
+            {
+              "id": "n_df_sample_slot",
+              "module_id": "drift.sample_slot",
+              "name": "分时采样槽（安全边界暂停/取消）",
+              "params": {
+                "recipe_path": "${df_recipe_path}",
+                "output_dir": "${df_output_dir}",
+                "power_resource_id": "res_detector_power",
+                "power_channel": 1,
+                "slot_index": "${drift_loop_slot}",
+                "wait": true,
+                "_output_to_vars": {
+                  "slot_index": "drift_slot_index",
+                  "status": "drift_slot_status",
+                  "committed": "drift_committed_slot",
+                  "failed_points": "drift_failed_points",
+                  "late_by_s": "drift_late_by_s",
+                  "missed_slots": "drift_missed_slots",
+                  "rows": "drift_slot_rows",
+                  "batch_refs": "drift_batch_refs",
+                  "elapsed_s": "drift_elapsed_s",
+                  "remaining_s": "drift_remaining_s",
+                  "last_mean_image": "drift_last_mean_image",
+                  "last_rms_image": "drift_last_rms_image",
+                  "clock_source": "drift_clock_source"
+                }
+              },
+              "execution": "on_prev_success",
+              "result": "self",
+              "children": []
+            }
+          ]
+        },
+        {
+          "id": "n_df_long_gaps",
+          "module_id": "script.python",
+          "name": "聚合全组缺口（实测 − 限值）",
+          "params": {
+            "script_id": "scr_df_group_gaps",
+            "rows": "${drift_rows}",
+            "verify_rows": "${drift_verify_rows}",
+            "bn_rows": "${drift_bn_rows}",
+            "series_hold": "${drift_series_hold}",
+            "series_bn": "${drift_series_bn}",
+            "min_samples": 1,
+            "bn_abs_tolerance_dn": 0.75,
+            "bn_rel_tolerance": 0.15,
+            "_output_to_vars": {
+              "gap_hold": "drift_gap_hold",
+              "verdict_hold": "drift_verdict_hold",
+              "gap_bn": "drift_gap_bn",
+              "verdict_bn": "drift_verdict_bn",
+              "drift_group_summary": "drift_group_summary"
+            }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        },
+        {
+          "id": "n_df_export_html",
+          "module_id": "drift.export_report",
+          "name": "导出单文件离线 HTML（内嵌 SVG）",
+          "params": {
+            "recipe_path": "${df_recipe_path}",
+            "output_dir": "${df_output_dir}",
+            "power_resource_id": "res_detector_power",
+            "power_channel": 1,
+            "format": "html",
+            "_output_to_vars": {
+              "ok": "drift_html_ok",
+              "path": "drift_html_path",
+              "row_count": "drift_html_rows",
+              "format": "drift_html_format"
+            }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        },
+        {
+          "id": "n_df_export_csv",
+          "module_id": "drift.export_report",
+          "name": "导出全组 CSV（UTF-8-SIG）",
+          "params": {
+            "recipe_path": "${df_recipe_path}",
+            "output_dir": "${df_output_dir}",
+            "power_resource_id": "res_detector_power",
+            "power_channel": 1,
+            "format": "csv",
+            "_output_to_vars": {
+              "ok": "drift_csv_ok",
+              "path": "drift_csv_path",
+              "row_count": "drift_csv_rows",
+              "format": "drift_csv_format"
+            }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        }
+      ]
+    },
+    {
+      "id": "flow_df_export_csv",
+      "name": "⑤ 导出全组 CSV",
+      "group": "归档",
+      "nodes": [
+        {
+          "id": "n_df_csv",
+          "module_id": "drift.export_report",
+          "name": "导出全组 CSV（UTF-8-SIG）",
+          "params": {
+            "recipe_path": "${df_recipe_path}",
+            "output_dir": "${df_output_dir}",
+            "power_resource_id": "res_detector_power",
+            "power_channel": 1,
+            "format": "csv",
+            "_output_to_vars": {
+              "ok": "drift_csv_ok",
+              "path": "drift_csv_path",
+              "row_count": "drift_csv_rows"
+            }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        }
+      ]
+    },
+    {
+      "id": "flow_df_export_html",
+      "name": "⑥ 生成单文件离线 HTML",
+      "group": "归档",
+      "nodes": [
+        {
+          "id": "n_df_html",
+          "module_id": "drift.export_report",
+          "name": "导出单文件离线 HTML（零外链）",
+          "params": {
+            "recipe_path": "${df_recipe_path}",
+            "output_dir": "${df_output_dir}",
+            "power_resource_id": "res_detector_power",
+            "power_channel": 1,
+            "format": "html",
+            "_output_to_vars": {
+              "ok": "drift_html_ok",
+              "path": "drift_html_path",
+              "row_count": "drift_html_rows"
+            }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        }
+      ]
+    },
+    {
+      "id": "flow_df_refresh_compare",
+      "name": "⑦ 刷新全组缺口",
+      "group": "归档",
+      "nodes": [
+        {
+          "id": "n_df_refresh_gaps",
+          "module_id": "script.python",
+          "name": "聚合全组缺口（实测 − 限值）",
+          "params": {
+            "script_id": "scr_df_group_gaps",
+            "rows": "${drift_rows}",
+            "verify_rows": "${drift_verify_rows}",
+            "bn_rows": "${drift_bn_rows}",
+            "series_hold": "${drift_series_hold}",
+            "series_bn": "${drift_series_bn}",
+            "min_samples": 1,
+            "bn_abs_tolerance_dn": 0.75,
+            "bn_rel_tolerance": 0.15,
+            "_output_to_vars": {
+              "gap_hold": "drift_gap_hold",
+              "verdict_hold": "drift_verdict_hold",
+              "gap_bn": "drift_gap_bn",
+              "verdict_bn": "drift_verdict_bn",
+              "drift_group_summary": "drift_group_summary"
+            }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        }
+      ]
     }
-   ]
+  ],
+  "subflows": [],
+  "scripts": [
+    {
+      "id": "scr_df_recipe_polarity",
+      "name": "配方极性只读提取",
+      "path": "scripts/drift_recipe_polarity.py",
+      "entry": "run"
+    },
+    {
+      "id": "scr_df_group_gaps",
+      "name": "全组缺口聚合",
+      "path": "scripts/drift_group_gaps.py",
+      "entry": "run"
+    },
+    {
+      "id": "scr_df_preflight_guard",
+      "name": "预检硬门槛",
+      "path": "scripts/preflight_assert.py",
+      "entry": "run"
+    }
+  ],
+  "resources": [
+    {
+      "id": "res_detector_power",
+      "name": "探测器电源",
+      "kind": "power_supply",
+      "role": "detector_power",
+      "params": {}
+    },
+    {
+      "id": "res_cooler_power",
+      "name": "制冷机电源",
+      "kind": "power_supply",
+      "role": "cooler_power",
+      "params": {}
+    },
+    {
+      "id": "res_blackbody",
+      "name": "黑体",
+      "kind": "blackbody",
+      "role": "blackbody_source",
+      "params": {}
+    },
+    {
+      "id": "res_detector",
+      "name": "探测器控制",
+      "kind": "detector",
+      "role": "detector_ctrl",
+      "params": {}
+    },
+    {
+      "id": "res_fx3",
+      "name": "FX3 采集卡",
+      "kind": "camera",
+      "role": "capture_source",
+      "params": {}
+    }
+  ],
+  "parameters": [
+    {
+      "id": "prm_df_recipe_path",
+      "name": "df_recipe_path",
+      "type": "str",
+      "default": "recipe/drift_flicker.recipe.jsonc",
+      "unit": "",
+      "description": "配方 JSONC 路径（相对工程目录）；离线联调可改为 recipe/drift_flicker.sim.recipe.jsonc"
+    },
+    {
+      "id": "prm_df_output_dir",
+      "name": "df_output_dir",
+      "type": "str",
+      "default": "output",
+      "unit": "",
+      "description": "输出基目录（相对工程目录）；每次长测自动创建 run_* 子目录且永不覆盖"
+    },
+    {
+      "id": "prm_df_note",
+      "name": "df_note",
+      "type": "str",
+      "default": "",
+      "unit": "",
+      "description": "操作员备注（点“记录备注”后进入 drift_note_requests，下一安全边界落盘）"
+    }
+  ],
+  "dut_profile": {
+    "name": "ws1000_fpa_drift_flicker",
+    "detector": "TC002A",
+    "config_path": "",
+    "notes": ""
   }
- ],
- "subflows": [],
- "scripts": [
-  {
-   "id": "scr_df_recipe_polarity",
-   "name": "配方极性只读提取",
-   "path": "scripts/drift_recipe_polarity.py",
-   "entry": "run"
-  },
-  {
-   "id": "scr_df_group_gaps",
-   "name": "全组缺口聚合",
-   "path": "scripts/drift_group_gaps.py",
-   "entry": "run"
-  },
-  {
-   "id": "scr_df_preflight_guard",
-   "name": "预检硬门槛",
-   "path": "scripts/preflight_assert.py",
-   "entry": "run"
-  }
- ],
- "resources": [
-  {
-   "id": "res_detector_power",
-   "name": "探测器电源",
-   "kind": "power_supply",
-   "role": "detector_power",
-   "params": {}
-  },
-  {
-   "id": "res_cooler_power",
-   "name": "制冷机电源",
-   "kind": "power_supply",
-   "role": "cooler_power",
-   "params": {}
-  },
-  {
-   "id": "res_blackbody",
-   "name": "黑体",
-   "kind": "blackbody",
-   "role": "blackbody_source",
-   "params": {}
-  },
-  {
-   "id": "res_detector",
-   "name": "探测器控制",
-   "kind": "detector",
-   "role": "detector_ctrl",
-   "params": {}
-  },
-  {
-   "id": "res_fx3",
-   "name": "FX3 采集卡",
-   "kind": "camera",
-   "role": "capture_source",
-   "params": {}
-  }
- ],
- "parameters": [
-  {
-   "id": "prm_df_recipe_path",
-   "name": "df_recipe_path",
-   "type": "str",
-   "default": "recipe/drift_flicker.recipe.jsonc",
-   "unit": "",
-   "description": "配方 JSONC 路径（相对工程目录）；离线联调可改为 recipe/drift_flicker.sim.recipe.jsonc"
-  },
-  {
-   "id": "prm_df_output_dir",
-   "name": "df_output_dir",
-   "type": "str",
-   "default": "output",
-   "unit": "",
-   "description": "输出基目录（相对工程目录）；每次长测自动创建 run_* 子目录且永不覆盖"
-  },
-  {
-   "id": "prm_df_note",
-   "name": "df_note",
-   "type": "str",
-   "default": "",
-   "unit": "",
-   "description": "操作员备注（点“记录备注”后进入 drift_note_requests，下一安全边界落盘）"
-  }
- ],
- "dut_profile": {
-  "name": "ws1000_fpa_drift_flicker",
-  "detector": "TC002A",
-  "config_path": ""
- }
 }

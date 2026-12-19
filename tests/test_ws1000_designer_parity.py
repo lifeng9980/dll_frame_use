@@ -432,7 +432,7 @@ def test_property_view_matches_qpropertyview_metrics_and_groups() -> None:
         assert rows[GROUP_BASIC][:3] == ["唯一标识", "控件类型", "所属容器"]
         assert rows[GROUP_GEOMETRY] == ["X", "Y", "宽度", "高度"]
         assert rows[GROUP_BINDING] == ["绑定流程", "绑定模块"]
-        assert rows[FPA_METADATA_GROUP] == ["人工判定动作", "后台遥测动作"]
+        assert rows[FPA_METADATA_GROUP] == ["人工判定动作", "后台遥测动作", "运行控制动作"]
         # 行为保留：混合值与编辑回写仍走原撤销栈
         assert tree._editors["title"].text() == widget.title
         assert tree._editors["gate_action"].currentData() == ""
