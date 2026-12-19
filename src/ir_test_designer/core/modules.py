@@ -377,8 +377,19 @@ def create_default_registry() -> ModuleRegistry:
             module_id="script.python",
             name="Python 脚本节点",
             category="扩展",
-            description="调用工程内 Python 脚本 run(ctx, inputs, params)",
-            params=(ParamDef("script_id", "str", "", description="脚本 ID"),),
+            description="调用工程内 Python 脚本 run(ctx, inputs, params)；纯计算脚本可选 execution_mode=isolated 隔离子进程",
+            params=(
+                ParamDef("script_id", "str", "", description="脚本 ID"),
+                ParamDef(
+                    "execution_mode",
+                    "enum",
+                    "in_process",
+                    "",
+                    choices=("in_process", "isolated"),
+                    description="执行模式（in_process=主进程；isolated=独立子进程超时/崩溃隔离，不含硬件句柄）",
+                ),
+                ParamDef("timeout_s", "float", 10.0, "s", description="isolated 模式超时秒数"),
+            ),
         ),
     )
     for spec in builtins:

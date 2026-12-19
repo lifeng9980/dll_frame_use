@@ -352,6 +352,40 @@ def _plan_script_removals(
     return planned
 
 
+def _reject_unknown_fields(data: Any, allowed: frozenset[str], path: str) -> None:
+    """Fail loudly when a project manifest object carries unknown/typo keys."""
+    if not isinstance(data, Mapping) or not all(isinstance(k, str) for k in data):
+        raise ValueError(f"{path} 必须为 JSON 对象")
+    unknown = sorted(set(data.keys()) - allowed)
+    if unknown:
+        raise ValueError(f"{path} 包含未知字段: {', '.join(unknown)}")
+
+
+_WIDGET_FIELDS = frozenset({"id", "kind", "title", "x", "y", "w", "h", "parent_id", "props", "bind"})
+_PAGE_FIELDS = frozenset({"id", "title", "widgets", "layout_mode"})
+_FLOW_NODE_FIELDS = frozenset({"id", "module_id", "name", "params", "execution", "result", "children"})
+_FLOW_FIELDS = frozenset({"id", "name", "group", "nodes"})
+_SCRIPT_FIELDS = frozenset({"id", "name", "path", "entry", "content"})
+_RESOURCE_FIELDS = frozenset({"id", "name", "kind", "role", "params", "config"})
+_PARAM_FIELDS = frozenset({"id", "name", "type", "default", "unit", "description"})
+_DUT_PROFILE_FIELDS = frozenset({"name", "detector", "config_path", "notes"})
+_PROJECT_FIELDS = frozenset(
+    {
+        "project_id",
+        "name",
+        "schema_version",
+        "description",
+        "pages",
+        "flows",
+        "subflows",
+        "scripts",
+        "resources",
+        "parameters",
+        "dut_profile",
+    }
+)
+
+
 @dataclass
 class WidgetSpec:
     id: str
@@ -367,6 +401,7 @@ class WidgetSpec:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> WidgetSpec:
+        _reject_unknown_fields(data, _WIDGET_FIELDS, "widget")
         return cls(
             id=str(data.get("id") or new_id("w")),
             kind=str(data.get("kind") or "label"),
@@ -386,13 +421,16 @@ class PageSpec:
     id: str
     title: str
     widgets: list[WidgetSpec] = field(default_factory=list)
+    layout_mode: str = ""
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> PageSpec:
+        _reject_unknown_fields(data, _PAGE_FIELDS, "page")
         return cls(
             id=str(data.get("id") or new_id("page")),
             title=str(data.get("title") or "未命名页面"),
             widgets=[WidgetSpec.from_dict(w) for w in (data.get("widgets") or [])],
+            layout_mode=str(data.get("layout_mode") or ""),
         )
 
 
@@ -408,6 +446,7 @@ class FlowNodeSpec:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> FlowNodeSpec:
+        _reject_unknown_fields(data, _FLOW_NODE_FIELDS, "flow.node")
         return cls(
             id=str(data.get("id") or new_id("node")),
             module_id=str(data.get("module_id") or ""),
@@ -428,6 +467,7 @@ class FlowSpec:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> FlowSpec:
+        _reject_unknown_fields(data, _FLOW_FIELDS, "flow")
         return cls(
             id=str(data.get("id") or new_id("flow")),
             name=str(data.get("name") or "未命名流程"),
@@ -446,7 +486,12 @@ class ScriptSpec:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any], *, base_dir: Path | None = None) -> ScriptSpec:
+        _reject_unknown_fields(data, _SCRIPT_FIELDS, "script")
         rel_path = str(data.get("path") or f"scripts/{data.get('id', 'script')}.py")
+        if base_dir is not None and "content" in data:
+            raise ValueError(
+                f"工程清单脚本项不应包含内联 content（请写入外部文件）: {rel_path}"
+            )
         content = data.get("content")
         if content is None and base_dir is not None:
             candidate = _resolve_script_path(base_dir.resolve(), rel_path)
@@ -472,12 +517,16 @@ class ResourceSpec:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ResourceSpec:
+        _reject_unknown_fields(data, _RESOURCE_FIELDS, "resource")
+        raw_params = data.get("params")
+        if raw_params is None:
+            raw_params = data.get("config")
         return cls(
             id=str(data.get("id") or new_id("res")),
             name=str(data.get("name") or "未命名资源"),
             kind=str(data.get("kind") or "power_supply"),
             role=str(data.get("role") or ""),
-            params=dict(data.get("params") or {}),
+            params=dict(raw_params or {}),
         )
 
 
@@ -492,6 +541,7 @@ class ParamSpec:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ParamSpec:
+        _reject_unknown_fields(data, _PARAM_FIELDS, "parameter")
         return cls(
             id=str(data.get("id") or new_id("prm")),
             name=str(data.get("name") or "param"),
@@ -507,13 +557,16 @@ class DutProfileSpec:
     name: str = "default_dut"
     detector: str = "TC002A"
     config_path: str = ""
+    notes: str = ""
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> DutProfileSpec:
+        _reject_unknown_fields(data, _DUT_PROFILE_FIELDS, "dut_profile")
         return cls(
             name=str(data.get("name") or "default_dut"),
             detector=str(data.get("detector") or "TC002A"),
             config_path=str(data.get("config_path") or ""),
+            notes=str(data.get("notes") or ""),
         )
 
 
@@ -540,9 +593,14 @@ class ProjectSpec:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any], *, base_dir: Path | None = None) -> ProjectSpec:
-        ver = int(data.get("schema_version") or SCHEMA_VERSION)
-        if ver != SCHEMA_VERSION:
-            raise ValueError(f"不支持的工程 schema_version: {ver}")
+        _reject_unknown_fields(data, _PROJECT_FIELDS, "project")
+        if "schema_version" in data:
+            raw_ver = data["schema_version"]
+            if isinstance(raw_ver, bool) or not isinstance(raw_ver, int) or raw_ver != SCHEMA_VERSION:
+                raise ValueError(f"不支持的工程 schema_version: {raw_ver!r}")
+            ver = raw_ver
+        else:
+            ver = SCHEMA_VERSION
         return cls(
             project_id=str(data.get("project_id") or new_id("proj")),
             name=str(data.get("name") or "未命名工程"),

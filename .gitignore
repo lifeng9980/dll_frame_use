@@ -14,3 +14,4 @@ drivers/*/build*/
 /output/
 /config/station.local.jsonc
 /tmp/
+*output/

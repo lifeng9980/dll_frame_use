@@ -759,6 +759,119 @@ class RunnerEngine:
         """Run one direct ``flow.parallel`` child as an independent single-node sequence."""
         return self._exec_node_list([child], project, ctx, subflow_stack)
 
+    def _exec_script_isolated(
+        self,
+        scr: Any,
+        inputs: dict[str, Any],
+        params: dict[str, Any],
+        ctx: RunContext,
+        *,
+        timeout_s: float = 10.0,
+    ) -> dict[str, Any]:
+        """Run a trusted pure-compute script in a fresh ``python -I -B -X utf8`` child.
+
+        Provides crash/hang/timeout/cancel isolation (no hardware handles, no Qt).
+        This is **not** an OS-level security sandbox; inputs/params must be JSON-safe.
+        """
+        import json
+        import subprocess
+        import sys
+        import tempfile
+        import time
+
+        bootstrap = r"""
+import json, sys, traceback
+payload = json.load(sys.stdin)
+ns = {}
+exec(compile(payload["code"], payload["filename"], "exec"), ns)
+fn = ns.get(payload["entry"])
+if not callable(fn):
+    raise RuntimeError(f"脚本缺少可调用入口 {payload['entry']}()")
+class _IsoCtx:
+    def __init__(self, vars_dict):
+        self.vars = dict(vars_dict)
+    def get_var(self, k, default=None):
+        return self.vars.get(k, default)
+    def set_var(self, k, v):
+        self.vars[k] = v
+    def is_stopped(self):
+        return False
+    def log(self, _msg):
+        pass
+    def progress(self, *_a, **_kw):
+        pass
+result = fn(_IsoCtx(payload["inputs"]), payload["inputs"], payload["params"])
+out = result if isinstance(result, dict) else {"result": result}
+with open(payload["result_path"], "w", encoding="utf-8") as fh:
+    json.dump({"ok": True, "outputs": out}, fh, ensure_ascii=False)
+"""
+
+        def _jsonable(value: Any) -> Any:
+            if value is None or isinstance(value, (bool, int, float, str)):
+                return value
+            if isinstance(value, Path):
+                return str(value)
+            if isinstance(value, dict):
+                return {str(k): _jsonable(v) for k, v in value.items()}
+            if isinstance(value, (list, tuple)):
+                return [_jsonable(v) for v in value]
+            tolist = getattr(value, "tolist", None)
+            if callable(tolist):
+                try:
+                    return _jsonable(tolist())
+                except Exception:
+                    pass
+            item = getattr(value, "item", None)
+            if callable(item):
+                try:
+                    return _jsonable(item())
+                except Exception:
+                    pass
+            return str(value)
+
+        with tempfile.TemporaryDirectory(prefix="ws_iso_script_") as tmp_dir:
+            res_path = Path(tmp_dir) / "result.json"
+            payload = {
+                "code": scr.content.removeprefix("\ufeff"),
+                "filename": scr.path,
+                "entry": scr.entry,
+                "inputs": _jsonable(inputs),
+                "params": _jsonable(params),
+                "result_path": str(res_path),
+            }
+            proc = subprocess.Popen(
+                [sys.executable, "-I", "-B", "-X", "utf8", "-c", bootstrap],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=tmp_dir,
+                text=True,
+                encoding="utf-8",
+            )
+            assert proc.stdin is not None
+            proc.stdin.write(json.dumps(payload, ensure_ascii=False))
+            proc.stdin.close()
+            deadline = time.monotonic() + max(0.1, float(timeout_s))
+            while proc.poll() is None:
+                if ctx.is_stopped():
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+                    raise RuntimeError(f"隔离脚本 {scr.path} 已按取消请求终止")
+                if time.monotonic() >= deadline:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+                    raise TimeoutError(f"隔离脚本 {scr.path} 执行超时（>{timeout_s:g}s）")
+                time.sleep(0.01)
+            stderr_text = proc.stderr.read() if proc.stderr is not None else ""
+            if proc.returncode != 0:
+                detail = stderr_text.strip().splitlines()[-1] if stderr_text.strip() else f"exit={proc.returncode}"
+                raise RuntimeError(f"隔离脚本 {scr.path} 执行失败：{detail}")
+            if not res_path.is_file():
+                raise RuntimeError(f"隔离脚本 {scr.path} 未写出结果文件")
+            data = json.loads(res_path.read_text(encoding="utf-8"))
+            outputs = data.get("outputs")
+            return dict(outputs) if isinstance(outputs, dict) else {"result": outputs}
+
     def _exec_script(self, project: ProjectSpec, script_id: str, ctx: RunContext, params: dict[str, Any]) -> dict[str, Any]:
         scr = next((s for s in project.scripts if s.id == script_id), None)
         if scr is None:
@@ -769,6 +882,17 @@ class RunnerEngine:
             or ctx.get_var("$project_dir")
         )
         base_dir = Path(raw_base).resolve() if raw_base else None
+        inputs = ctx.snapshot_vars()
+        if base_dir is not None and not inputs.get("$project_dir"):
+            inputs["$project_dir"] = str(base_dir)
+        exec_mode = str(params.get("execution_mode") or "in_process").strip().lower()
+        if exec_mode == "isolated":
+            timeout_raw = params.get("timeout_s", 10.0)
+            try:
+                timeout_s = float(timeout_raw)
+            except (TypeError, ValueError):
+                timeout_s = 10.0
+            return self._exec_script_isolated(scr, inputs, params, ctx, timeout_s=timeout_s)
         ns: dict[str, Any] = {}
         filename = scr.path
         if base_dir is not None:
@@ -779,9 +903,6 @@ class RunnerEngine:
         fn = ns.get(scr.entry)
         if not callable(fn):
             raise RuntimeError(f"脚本 {scr.path} 缺少可调用入口 {scr.entry}()")
-        inputs = ctx.snapshot_vars()
-        if base_dir is not None and not inputs.get("$project_dir"):
-            inputs["$project_dir"] = str(base_dir)
         res = fn(ctx, inputs, params)
         return dict(res) if isinstance(res, dict) else {"result": res}
 
