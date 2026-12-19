@@ -46,6 +46,8 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from ir_test_runner.context import CriticalFaultError
+from ir_test_runner import drift_report as _drift_report
+from ir_test_runner import drift_storage as _drift_storage
 
 try:  # numpy is a declared dependency; keep the module importable without it.
     import numpy as np
@@ -598,6 +600,7 @@ class DriftPlan:
     max_calibration_maps: int = 8
     persist_calibration_maps: bool = True
     publish_images: bool = True
+    save_raw_batches: bool = False
     export_csv_name: str = "drift_points.csv"
     export_html_name: str = "drift_report.html"
     identity: dict[str, Any] = field(default_factory=dict)
@@ -737,6 +740,7 @@ class DriftPlan:
             "fail_fast",
             "persist_calibration_maps",
             "publish_images",
+            "save_raw_batches",
         )
         for key in bool_fields:
             if key in data:
@@ -794,6 +798,7 @@ class DriftPlan:
             "max_calibration_maps": int(self.max_calibration_maps),
             "persist_calibration_maps": bool(self.persist_calibration_maps),
             "publish_images": bool(self.publish_images),
+            "save_raw_batches": bool(self.save_raw_batches),
             "export_csv_name": self.export_csv_name,
             "export_html_name": self.export_html_name,
             "identity": _jsonable(self.identity),
@@ -1365,13 +1370,8 @@ class DriftHooks:
 # --------------------------------------------------------------------------- journal
 
 
-class DriftJournal:
-    """Single JSON journal rewritten atomically on every committed point.
-
-    Rewriting the whole (small, summary-only) document is what makes a per-point commit
-    atomic without a second write-ahead log: a crash leaves either the previous or the
-    new complete document, never a torn row.
-    """
+class DriftJournal(_drift_storage.DriftJournal):
+    """Atomic JSON journal bound to :mod:`ir_test_runner.drift_service` error types."""
 
     def __init__(
         self,
@@ -1384,181 +1384,35 @@ class DriftJournal:
         now_iso: Callable[[], str] | None = None,
         existing: Mapping[str, Any] | None = None,
     ) -> None:
-        self.path = Path(path)
-        self.plan = plan
-        self.clock_source = clock_source
-        self.time_base_epoch = float(time_base_epoch)
-        self._write_text = write_text or _atomic_write_text
-        self._now_iso = now_iso or _utc_now_iso
-        if existing is not None:
-            self.data = json.loads(_canonical_json(existing))
-        else:
-            created = _iso_from_epoch(self.time_base_epoch)
-            self.data = {
-                "schema": SCHEMA,
-                "plan": plan.to_dict(include_runtime=True),
-                "plan_fingerprint": plan.fingerprint(),
-                "time_base_epoch": self.time_base_epoch,
-                "clock_source": clock_source,
-                "created_at": created,
-                "updated_at": created,
-                "state": "idle",
-                "phase": "idle",
-                "error": "",
-                "hold_started_at": "",
-                "hold_start_epoch": None,
-                "next_slot": 0,
-                "rows": [],
-                "calibration_rows": [],
-                "missed": [],
-                "events": [],
-                "notes": [],
-                "exports": {},
-                "calibration_ids": [],
-                "paused_total_s": 0.0,
-            }
+        super().__init__(
+            path,
+            plan,
+            clock_source=clock_source,
+            time_base_epoch=time_base_epoch,
+            write_text=write_text or _atomic_write_text,
+            now_iso=now_iso or _utc_now_iso,
+            existing=existing,
+        )
 
     @classmethod
     def load(cls, path: Path, plan: DriftPlan) -> "DriftJournal":
-        try:
-            payload = json.loads(Path(path).read_text(encoding="utf-8-sig"))
-        except OSError as exc:
-            raise DriftCommitError(f"读取长测日志失败 {path}: {exc}") from exc
-        except json.JSONDecodeError as exc:
-            raise DriftCommitError(f"长测日志损坏 {path}: {exc}") from exc
-        if not isinstance(payload, Mapping) or payload.get("schema") != SCHEMA:
-            raise DriftConfigError(f"不是长测日志: {path}")
-        journal = cls(
-            Path(path),
+        loaded = _drift_storage.DriftJournal.load(
+            path,
             plan,
-            clock_source=str(payload.get("clock_source") or "wall"),
-            time_base_epoch=float(payload.get("time_base_epoch") or 0.0),
-            existing=payload,
+            commit_error_cls=DriftCommitError,
+            config_error_cls=DriftConfigError,
         )
-        stored = str(payload.get("plan_fingerprint") or "")
-        if stored and stored != plan.fingerprint():
-            raise DriftConfigError(
-                "长测日志的配方/计划指纹与当前计划不一致，拒绝恢复（不会覆盖已有结果）"
-            )
-        return journal
-
-    @property
-    def rows(self) -> list[dict[str, Any]]:
-        rows = self.data.get("rows")
-        return rows if isinstance(rows, list) else []
-
-    @property
-    def calibration_rows(self) -> list[dict[str, Any]]:
-        rows = self.data.get("calibration_rows")
-        return rows if isinstance(rows, list) else []
-
-    @property
-    def missed(self) -> list[dict[str, Any]]:
-        rows = self.data.get("missed")
-        return rows if isinstance(rows, list) else []
-
-    @property
-    def events(self) -> list[dict[str, Any]]:
-        rows = self.data.get("events")
-        return rows if isinstance(rows, list) else []
-
-    @property
-    def notes(self) -> list[dict[str, Any]]:
-        rows = self.data.get("notes")
-        return rows if isinstance(rows, list) else []
-
-    @property
-    def next_slot(self) -> int:
-        return max(0, _as_int(self.data.get("next_slot"), 0))
-
-    def set_state(self, state: str, *, phase: str | None = None, error: str = "") -> None:
-        self.data["state"] = str(state)
-        if phase is not None:
-            self.data["phase"] = str(phase)
-        if error or state in {"finished", "failed", "stopped"}:
-            self.data["error"] = str(error)
-        self.save()
-
-    def set_hold_start(self, epoch: float) -> None:
-        self.data["hold_start_epoch"] = float(epoch)
-        self.data["hold_started_at"] = _iso_from_epoch(epoch)
-        self.save()
-
-    def append_point_row(self, row: Mapping[str, Any]) -> None:
-        # Deliberately does NOT advance ``next_slot``: a slot with several work points is
-        # only finished after every point has a row.  A crash in the middle leaves
-        # ``next_slot`` on that slot so resume can record the missing points explicitly.
-        self.rows.append(_jsonable(dict(row)))
-        self.save()
-
-    def finish_slot(self, slot_index: int) -> None:
-        """Mark one slot complete after every planned point has a committed/missed row."""
-        slot = int(slot_index)
-        if slot < 0:
-            return
-        self.data["next_slot"] = max(self.next_slot, slot + 1)
-        self.save()
-
-    def rows_for_slot(self, slot_index: int) -> list[dict[str, Any]]:
-        slot = int(slot_index)
-        return [row for row in self.rows if _as_int(row.get("slot_index"), -1) == slot]
-
-    def append_calibration_row(self, row: Mapping[str, Any]) -> None:
-        self.calibration_rows.append(_jsonable(dict(row)))
-        self.save()
-
-    def record_missed(self, slot_index: int, reason: str, *, at: str = "") -> None:
-        slot = int(slot_index)
-        if any(_as_int(item.get("slot_index"), -1) == slot for item in self.missed):
-            return
-        self.missed.append(
-            {
-                "slot_index": slot,
-                "reason": str(reason or "missed"),
-                "at": at or self._now_iso(),
-            }
+        return cls(
+            loaded.path,
+            plan,
+            clock_source=loaded.clock_source,
+            time_base_epoch=loaded.time_base_epoch,
+            existing=loaded.data,
         )
-        self.data["next_slot"] = max(self.next_slot, slot + 1)
-        self.save()
-
-    def event(self, message: str, *, level: str = "info", phase: str = "", slot_index: int = -1) -> None:
-        at = self._now_iso()
-        item = {
-            "at": at,
-            "level": str(level),
-            "message": str(message),
-            "phase": str(phase or self.data.get("phase") or ""),
-            "slot_index": int(slot_index),
-        }
-        limit = max(10, int(self.plan.max_log_lines))
-        self.events.append(item)
-        if len(self.events) > limit:
-            del self.events[: len(self.events) - limit]
-        note = {"at": at, "level": item["level"], "message": item["message"]}
-        self.notes.append(note)
-        if len(self.notes) > limit:
-            del self.notes[: len(self.notes) - limit]
-
-    def set_exports(self, exports: Mapping[str, Any]) -> None:
-        self.data["exports"] = {str(k): str(v) for k, v in exports.items()}
-        self.save()
-
-    def set_paused_total(self, seconds: float) -> None:
-        self.data["paused_total_s"] = max(0.0, float(seconds))
-
-    def save(self) -> None:
-        self.data["updated_at"] = self._now_iso()
-        try:
-            self._write_text(self.path, json.dumps(self.data, ensure_ascii=False, indent=2))
-        except OSError as exc:
-            raise DriftCommitError(f"原子提交长测日志失败 {self.path}: {exc}") from exc
 
 
-# --------------------------------------------------------------------------- calibration index
-
-
-class CalibrationIndex:
-    """Per-work-point K/B + independent Bₙ records, atomically persisted."""
+class CalibrationIndex(_drift_storage.CalibrationIndex):
+    """Per-work-point K/B + independent Bₙ index delegated to :mod:`drift_storage`."""
 
     def __init__(
         self,
@@ -1568,79 +1422,12 @@ class CalibrationIndex:
         write_text: Callable[[Path, str], None] | None = None,
         now_iso: Callable[[], str] | None = None,
     ) -> None:
-        self.path = Path(path)
-        self.plan = plan
-        self._write_text = write_text or _atomic_write_text
-        self._now_iso = now_iso or _utc_now_iso
-        self.records: list[dict[str, Any]] = []
-        self.updated_at = ""
-        if self.path.exists():
-            try:
-                payload = json.loads(self.path.read_text(encoding="utf-8-sig"))
-            except (OSError, json.JSONDecodeError) as exc:
-                raise DriftCommitError(f"读取标定索引失败 {self.path}: {exc}") from exc
-            if isinstance(payload, Mapping):
-                stored = payload.get("records")
-                if isinstance(stored, list):
-                    self.records = [dict(item) for item in stored if isinstance(item, Mapping)]
-                self.updated_at = str(payload.get("updated_at") or "")
-
-    def find(self, point: DriftWorkPoint) -> dict[str, Any] | None:
-        key = point.calibration_key(self.plan)
-        for record in self.records:
-            if str(record.get("calibration_key") or "") == key:
-                return record
-        return None
-
-    def require(self, points: Sequence[DriftWorkPoint]) -> list[dict[str, Any]]:
-        found: list[dict[str, Any]] = []
-        missing: list[str] = []
-        failed: list[str] = []
-        for point in points:
-            record = self.find(point)
-            if record is None:
-                missing.append(point.point_id)
-                continue
-            if _as_bool(record.get("bn_passed"), False) is not True:
-                failed.append(point.point_id)
-                continue
-            found.append(record)
-        if missing or failed:
-            detail = []
-            if missing:
-                detail.append(f"缺少标定: {', '.join(missing)}")
-            if failed:
-                detail.append(f"独立 Bₙ 验证未通过: {', '.join(failed)}")
-            raise DriftCalibrationError("；".join(detail))
-        return found
-
-    def record(self, record: Mapping[str, Any]) -> None:
-        item = _jsonable(dict(record))
-        key = str(item.get("calibration_key") or "")
-        calibration_id = str(item.get("calibration_id") or "")
-        self.records = [
-            existing
-            for existing in self.records
-            if str(existing.get("calibration_key") or "") != key
-            and str(existing.get("calibration_id") or "") != calibration_id
-        ]
-        self.records.append(item)
-        self.updated_at = self._now_iso()
-        self.save()
-
-    def save(self) -> None:
-        payload = {
-            "schema": CALIBRATION_INDEX_SCHEMA,
-            "recipe_id": self.plan.recipe_id,
-            "recipe_version": self.plan.recipe_version,
-            "plan_fingerprint": self.plan.fingerprint(),
-            "updated_at": self.updated_at or _utc_now_iso(),
-            "records": self.records,
-        }
-        try:
-            self._write_text(self.path, json.dumps(payload, ensure_ascii=False, indent=2))
-        except OSError as exc:
-            raise DriftCommitError(f"原子提交标定索引失败 {self.path}: {exc}") from exc
+        super().__init__(
+            path,
+            plan,
+            write_text=write_text or _atomic_write_text,
+            now_iso=now_iso or _utc_now_iso,
+        )
 
 
 # --------------------------------------------------------------------------- status
@@ -2362,7 +2149,30 @@ class DriftService:
                 evidence = hook(point, self.plan, slot, ctx) if hook is not None else self._default_acquire(point, slot)
                 if evidence is None:
                     evidence = self._default_acquire(point, slot)
-                return self._validate_batch(evidence, point, frames)
+                validated = self._validate_batch(evidence, point, frames)
+                if bool(self.plan.save_raw_batches) and getattr(self, "output_dir", None) is not None:
+                    batch_label = f"s{slot:04d}_{point.point_id}_{validated.batch_ref or 'batch'}" if slot >= 0 else f"cal_{point.point_id}_{validated.batch_ref or 'batch'}"
+                    try:
+                        _drift_report.save_raw_batch_bundle(
+                            self.output_dir,
+                            validated.frames,
+                            label=batch_label,
+                            metadata={
+                                "point_id": point.point_id,
+                                "slot_index": slot,
+                                "temperature_c": float(point.temperature_c),
+                                "gpol_v": float(point.gpol_v),
+                                "integration_us": int(point.integration_us),
+                                "batch_ref": validated.batch_ref,
+                                "source": validated.source,
+                                "pixel_inverted": validated.pixel_inverted,
+                                "clock_source": self.clock_source,
+                                "calibration_id": self._calibration_id_for(point),
+                            },
+                        )
+                    except Exception as raw_exc:
+                        self.log(f"保存 RAW 批次包失败（{batch_label}）：{raw_exc}", level="warning")
+                return validated
             except DriftBatchMismatch:
                 raise
             except (DriftStopped, CriticalFaultError):
@@ -3797,11 +3607,24 @@ class DriftService:
                     row[f"metrics_{key}"] = value
             saturation = float(point.saturation_dn) if float(point.saturation_dn) > 0 else 0.0
             if saturation > 0:
-                fill = float(metric.mean_dn) / saturation
                 guard = float(self.plan.saturation_guard_ratio)
-                row["well_fill_ratio"] = fill
-                row["saturation_gap"] = fill - guard if guard > 0 else None
-                row["well_fill_gap"] = row["saturation_gap"]
+                metrics_api = _drift_metrics_api()
+                if metrics_api is not None and hasattr(metrics_api, "evaluate_well_fill_scalar"):
+                    wf = metrics_api.evaluate_well_fill_scalar(
+                        metric.mean_dn,
+                        saturation,
+                        guard_ratio=guard,
+                        saturated_ratio=_as_float(row.get("saturated_ratio"), None),
+                        max_saturated_ratio=float(self.plan.max_saturated_ratio),
+                    )
+                    row["well_fill_ratio"] = wf["well_fill_ratio"]
+                    row["saturation_gap"] = wf["saturation_gap"]
+                    row["well_fill_gap"] = wf["well_fill_gap"]
+                else:
+                    fill = float(metric.mean_dn) / saturation
+                    row["well_fill_ratio"] = fill
+                    row["saturation_gap"] = fill - guard if guard > 0 else None
+                    row["well_fill_gap"] = row["saturation_gap"]
         return row
 
     def _calibration_row(
@@ -4122,6 +3945,7 @@ class DriftService:
                     "flicker_nuc_pixels": _as_float(((last or {}).get("flicker_nuc") or {}).get("post_spatial_flicker_count"), None),
                     "drift_dn_per_min": slope,
                     "flicker_index": flicker,
+                    "slow_drift_flicker_ratio": flicker,
                     "noise_1f": noise,
                     "drift_limit": drift_limit,
                     "flicker_limit": flicker_limit,
@@ -4993,109 +4817,8 @@ def render_series_svg(
     width: int = 760,
     height: int = 250,
 ) -> str:
-    rows = [row for row in series if _as_float(row.get("mean_dn"), None) is not None]
-    if not rows:
-        return f'<p class="muted">暂无数据：{html.escape(title)}</p>'
-    x_values = [_as_float(row.get("elapsed_s"), 0.0) or 0.0 for row in rows]
-    if len({round(value, 6) for value in x_values}) < 2:
-        x_values = [float(index) for index in range(len(rows))]
-        x_label = "样本序号"
-    else:
-        x_label = "时间 (s)"
-    y_values = [float(_as_float(row.get("mean_dn"), 0.0) or 0.0) for row in rows]
-    x_min, x_max = min(x_values), max(x_values)
-    y_min, y_max = min(y_values), max(y_values)
-    if x_max - x_min <= 1e-9:
-        x_max = x_min + 1.0
-    if y_max - y_min <= 1e-9:
-        y_max = y_min + 1.0
-    pad_left, pad_right, pad_top, pad_bottom = 58, 16, 30, 38
-    plot_w = max(10, width - pad_left - pad_right)
-    plot_h = max(10, height - pad_top - pad_bottom)
-
-    def sx(value: float) -> float:
-        return pad_left + (value - x_min) / (x_max - x_min) * plot_w
-
-    def sy(value: float) -> float:
-        return pad_top + (y_max - value) / (y_max - y_min) * plot_h
-
-    colors = ("#2f7ed8", "#d9534f", "#2ca02c", "#9467bd", "#e377c2", "#8c564b")
-    by_point: dict[str, list[tuple[int, Mapping[str, Any], float]]] = {}
-    for index, (row, x_value) in enumerate(zip(rows, x_values)):
-        by_point.setdefault(str(row.get("point_id") or "point"), []).append((index, row, x_value))
-    parts: list[str] = []
-    for series_index, (point_id, items) in enumerate(by_point.items()):
-        color = colors[series_index % len(colors)]
-        segment: list[tuple[float, float]] = []
-        segments: list[list[tuple[float, float]]] = []
-        previous: Mapping[str, Any] | None = None
-        for _index, row, x_value in items:
-            y_value = float(_as_float(row.get("mean_dn"), 0.0) or 0.0)
-            if previous is not None:
-                prev_slot = _as_int(previous.get("slot_index"), -1)
-                slot = _as_int(row.get("slot_index"), -1)
-                prev_x = float(_as_float(previous.get("elapsed_s"), 0.0) or 0.0)
-                gap = (
-                    (prev_slot >= 0 and slot >= 0 and slot - prev_slot > 1)
-                    or abs(x_value - prev_x) > max(1.5 * float(plan.slot_s), 1.0)
-                )
-                if gap:
-                    segments.append(segment)
-                    segment = []
-            segment.append((sx(x_value), sy(y_value)))
-            previous = row
-        if segment:
-            segments.append(segment)
-        for segment_points in segments:
-            if len(segment_points) >= 2:
-                path = " ".join(f"{x:.1f},{y:.1f}" for x, y in segment_points)
-                parts.append(
-                    f'<polyline fill="none" stroke="{color}" stroke-width="1.8" points="{path}" />'
-                )
-            for x, y in (segment_points if len(segment_points) <= 60 else segment_points[:60]):
-                parts.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="2.2" fill="{color}" />')
-        label_x = pad_left + 8 + (series_index % 4) * 150
-        label_y = pad_top + 14 + (series_index // 4) * 14
-        parts.append(
-            f'<rect x="{label_x - 6}" y="{label_y - 9}" width="8" height="8" fill="{color}" />'
-            f'<text x="{label_x + 4}" y="{label_y}" font-size="10" fill="#333">{html.escape(point_id)}</text>'
-        )
-    if missed:
-        hold_start_elapsed = 0.0
-        for item in missed:
-            slot = _as_int(item.get("slot_index"), -1)
-            if slot < 0:
-                continue
-            x_value = slot * float(plan.slot_s) - hold_start_elapsed
-            if x_min <= x_value <= x_max:
-                x = sx(x_value)
-                parts.append(
-                    f'<line x1="{x:.1f}" y1="{pad_top}" x2="{x:.1f}" y2="{pad_top + plot_h}" '
-                    'stroke="#d9534f" stroke-width="1" stroke-dasharray="3,3" opacity="0.7" />'
-                )
-    ticks: list[str] = []
-    for index in range(4):
-        value = y_min + (y_max - y_min) * index / 3.0
-        y = sy(value)
-        ticks.append(
-            f'<line x1="{pad_left}" y1="{y:.1f}" x2="{pad_left + plot_w}" y2="{y:.1f}" stroke="#e5e5e5" />'
-            f'<text x="{pad_left - 6}" y="{y + 3:.1f}" font-size="10" text-anchor="end" fill="#555">{_fmt(value, 1)}</text>'
-        )
-    for index in range(4):
-        value = x_min + (x_max - x_min) * index / 3.0
-        x = sx(value)
-        ticks.append(
-            f'<text x="{x:.1f}" y="{pad_top + plot_h + 16}" font-size="10" text-anchor="middle" fill="#555">{_fmt(value, 1)}</text>'
-        )
-    return (
-        f'<figure class="chart"><figcaption>{html.escape(title)}</figcaption>'
-        f'<svg viewBox="0 0 {width} {height}" role="img">'
-        f'<rect x="0" y="0" width="{width}" height="{height}" fill="#fff" />'
-        + "".join(ticks)
-        + f'<text x="{pad_left + plot_w / 2:.0f}" y="{height - 6}" font-size="10" text-anchor="middle" fill="#555">{html.escape(x_label)}</text>'
-        + f'<text x="12" y="{pad_top + plot_h / 2:.0f}" font-size="10" text-anchor="middle" fill="#555" transform="rotate(-90 12 {pad_top + plot_h / 2:.0f})">均值 (DN)</text>'
-        + "".join(parts)
-        + "</svg></figure>"
+    return _drift_report.render_series_svg(
+        series, title, plan, missed, width=width, height=height
     )
 
 
@@ -5112,235 +4835,20 @@ def render_report_html(
     metrics_source: str,
     output_dir: str,
 ) -> str:
-    """Single-file offline HTML: summary + per-point/calibration detail + charts.
-
-    No script, no external link, no image file: charts are inline SVG and all CSS
-    is embedded.  The per-point detail table uses :data:`UI_ROW_FIELDS` (the same
-    machine contract as CSV) so the report carries the real ORG four / NUC three
-    terms, fixed-reference NETD mK, blind-pixel counts, raw/NUC flicker (px and %),
-    true Bn and the separately named differential noise.  A stopped/failed run is
-    always banner-flagged with its error; it is never rendered as finished.
-    """
-
-    generated = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    numeric = {
-        "temp_c", "gpol_v", "frames", "samples", "mean_dn", "rms_dn", "bn_dn",
-        "bn_reference_dn", "bn_residual_dn", "vn_dn", "diff_noise_dn",
-        "noise3d_org_T", "noise3d_org_TI", "noise3d_org_TJ", "noise3d_org_TIJ",
-        "noise3d_org_total_dn", "noise3d_nuc_IJ", "noise3d_nuc_I", "noise3d_nuc_J",
-        "netd_mk", "blind_rate", "blind_total_bad_count", "blind_valid_ratio",
-        "flicker_org_pixels", "flicker_org_ratio_percent", "flicker_org_temporal_pixels",
-        "flicker_nuc_pixels", "flicker_nuc_ratio_percent", "flicker_nuc_temporal_pixels",
-        "well_fill_ratio", "saturation_gap", "well_fill_gap", "saturation_guard_ratio",
-        "drift_dn_per_min", "flicker_index", "noise_1f", "drift_limit", "flicker_limit",
-        "drift_gap", "flicker_gap", "tint_us", "elapsed_s", "slot_index", "discard",
-        "frame_count", "bn_hold_s", "bn_hold_interval_s",
-    }
-    labels = {
-        "point_id": "工作点",
-        "slot_index": "槽号",
-        "group": "分组",
-        "status": "采样状态",
-        "run_state": "运行状态",
-        "temp_c": "温度 (°C)",
-        "hold_c": "hold (°C)",
-        "gpol_v": "GPOL (V)",
-        "tint_us": "Tint (μs)",
-        "frames": "计划帧数",
-        "discard": "丢弃帧",
-        "frame_count": "实际帧数",
-        "samples": "样本/槽数",
-        "sampled_at": "采样时间",
-        "elapsed_s": "已运行 (s)",
-        "committed_at": "提交时间",
-        "clock_source": "时钟",
-        "calibration_id": "标定 ID",
-        "bn_hold_s": "Bn 保持设定 (s)",
-        "bn_hold_interval_s": "Bn 实际间隔 (s)",
-        "metrics_source": "指标来源",
-        "mean_dn": "均值 mean_dn (DN)",
-        "rms_dn": "RMS (DN)",
-        "bn_dn": "真实 Bn 偏置 (DN)",
-        "bn_reference_dn": "Bn 参考 (DN)",
-        "bn_residual_dn": "Bn 残差 (DN)",
-        "vn_dn": "Vn 时域 σ (DN)",
-        "diff_noise_dn": "差分噪声 (DN)",
-        "noise3d_org_T": "ORG σ_t (DN)",
-        "noise3d_org_TI": "ORG σ_tv (DN)",
-        "noise3d_org_TJ": "ORG σ_th (DN)",
-        "noise3d_org_TIJ": "ORG σ_tvh (DN)",
-        "noise3d_org_total_dn": "ORG 总噪声 (DN)",
-        "noise3d_nuc_IJ": "NUC σ_vh (DN)",
-        "noise3d_nuc_I": "NUC σ_v (DN)",
-        "noise3d_nuc_J": "NUC σ_h (DN)",
-        "netd_mk": "NETD (mK, 固定参考)",
-        "blind_rate": "盲元率 (%)",
-        "blind_total_bad_count": "盲元数 (px)",
-        "blind_valid_ratio": "有效像元比 (ratio)",
-        "flicker_org_pixels": "原始闪元 (px)",
-        "flicker_org_ratio_percent": "原始闪元率 (%)",
-        "flicker_org_temporal_pixels": "原始时间跳变 (px)",
-        "flicker_nuc_pixels": "NUC 闪元 (px)",
-        "flicker_nuc_ratio_percent": "NUC 闪元率 (%)",
-        "flicker_nuc_temporal_pixels": "NUC 时间跳变 (px)",
-        "well_fill_ratio": "阱填充率 (ratio)",
-        "saturation_gap": "饱和缺口 (ratio)",
-        "well_fill_gap": "阱填充缺口 (ratio)",
-        "saturation_guard_ratio": "饱和防线 (ratio)",
-        "drift_dn_per_min": "漂移 (DN/min)",
-        "flicker_index": "闪变指数",
-        "noise_1f": "1/f 噪声 (DN)",
-        "drift_limit": "漂移限值 (DN/min)",
-        "flicker_limit": "闪变限值",
-        "drift_gap": "漂移缺口 (DN/min)",
-        "flicker_gap": "闪变缺口",
-        "verdict": "判定",
-        "note": "备注",
-    }
-
-    def label(key: str) -> str:
-        return labels.get(key, key)
-
-    def cell(key: str, value: Any) -> str:
-        if key in numeric:
-            return _fmt(value)
-        if isinstance(value, bool):
-            return "是" if value else "否"
-        return html.escape(str(value if value is not None else "—"))
-
-    def table(header: Sequence[str], rows: Sequence[Mapping[str, Any]], empty: str) -> str:
-        return (
-            "<table><thead><tr>"
-            + "".join(f"<th>{html.escape(label(key))}</th>" for key in header)
-            + "</tr></thead><tbody>"
-            + (
-                "".join(
-                    "<tr" + (f' class="verdict-{html.escape(str(row.get("verdict") or ""))}"' if row.get("verdict") else "") + ">"
-                    + "".join(f"<td>{cell(key, row.get(key))}</td>" for key in header)
-                    + "</tr>"
-                    for row in rows
-                )
-                or f'<tr><td colspan="{max(1, len(header))}">{html.escape(empty)}</td></tr>'
-            )
-            + "</tbody></table>"
-        )
-
-    compare_header = (
-        "point_id", "slot_index", "group", "status", "temp_c", "gpol_v", "tint_us",
-        "samples", "mean_dn", "rms_dn", "bn_dn", "vn_dn", "diff_noise_dn", "netd_mk",
-        "blind_rate", "flicker_org_pixels", "flicker_nuc_pixels", "drift_dn_per_min",
-        "flicker_index", "verdict", "note",
-    )
-    comparison = table(compare_header, ui_rows, "无已提交工作点")
-    # every (slot_index, point_id) from the journal, not one collapsed row/point
-    sample_detail = table(UI_ROW_FIELDS, sample_rows, "journal 中没有采样行")
-    detail = table(UI_ROW_FIELDS, ui_rows, "无逐点明细")
-    calibration_header = (
-        "point_id", "group", "status", "sampled_at", "mean_dn", "rms_dn", "bn_dn",
-        "bn_reference_dn", "bn_residual_dn", "vn_dn", "diff_noise_dn", "noise3d_org_T",
-        "noise3d_org_TI", "noise3d_org_TJ", "noise3d_org_TIJ", "noise3d_nuc_IJ",
-        "noise3d_nuc_I", "noise3d_nuc_J", "netd_mk", "blind_total_bad_count",
-        "flicker_org_pixels", "flicker_nuc_pixels", "calibration_id",
-        "bn_hold_s", "bn_hold_interval_s", "note",
-    )
-    calibration = table(calibration_header, calibration_rows, "无标定记录")
-    charts = "".join(
-        render_series_svg(series.get(key, ()), title, plan, missed)
-        for key, title in (
-            ("35", "35 °C 标定序列"),
-            ("hold", f"hold {plan.hold_c:g} °C 长测序列"),
-            ("20", "20 °C 独立 Bn 参考序列"),
-            ("bn", "独立 Bn 复验序列"),
-        )
-    )
-    note_items = "".join(f"<li>{html.escape(str(item))}</li>" for item in notes) or "<li>无</li>"
-    missed_items = "".join(
-        f"<li>槽 {_as_int(item.get('slot_index'), -1)}: {html.escape(str(item.get('reason') or ''))}"
-        f" @ {html.escape(str(item.get('at') or ''))}</li>"
-        for item in missed
-    ) or "<li>无</li>"
-    banners: list[str] = []
-    if status.state != "finished":
-        detail_text = {
-            "stopped": "操作员停止/中断：已提交点保留，未采槽不补采，本报告不是完整长测归档。",
-            "failed": "长测失败并收尾：已提交点保留，失败原因见下方 error，本报告不是完整长测归档。",
-        }.get(status.state, f"运行状态 {status.state}：报告不完整。")
-        banners.append(
-            f'<p class="warn"><strong>未完成长测（{html.escape(status.state)}）</strong>：'
-            f"{html.escape(detail_text)}"
-            + (f" 错误：{html.escape(status.error)}" if status.error else "")
-            + "</p>"
-        )
-    if status.clock_source == "virtual":
-        banners.append(
-            '<p class="warn"><strong>虚拟/离线时钟</strong>：本报告时间由 virtual 时钟推进，'
-            "不得作为实机长测计时证据。</p>"
-        )
-    if metrics_source == "drift_metrics":
-        source_note = "指标来源：drift_metrics（纯算法，已对齐 C++ 黄金向量）。"
-    else:
-        source_note = (
-            f"指标来源：{metrics_source or '未知'}"
-            "（临时/非 drift_metrics）— noise_1f / flicker_index 为临时定义，"
-            "不能作为 GJB 结论。"
-        )
-    style = (
-        "body{font-family:Segoe UI,Microsoft YaHei,sans-serif;margin:24px;color:#222;background:#fff}"
-        "h1{font-size:20px}h2{font-size:15px;margin-top:28px;border-bottom:1px solid #ddd;padding-bottom:4px}"
-        "table{border-collapse:collapse;width:100%;font-size:12px;margin-top:8px}"
-        "th,td{border:1px solid #ddd;padding:4px 6px;text-align:left;white-space:nowrap}"
-        "th{background:#f6f6f6}tr.verdict-pass td{background:#f2fbf2}tr.verdict-fail td{background:#fdf2f2}"
-        "tr.verdict-invalid td{color:#777}.muted{color:#777}.warn{background:#fff6e5;border-left:4px solid #e0a000;padding:8px}"
-        ".chart{margin:12px 0}.chart figcaption{font-size:12px;color:#444;margin-bottom:4px}"
-        "svg{width:100%;height:auto;border:1px solid #eee}footer{margin-top:28px;font-size:11px;color:#777}"
-    )
-    summary = (
-        "<table><tbody>"
-        f"<tr><th>状态</th><td>{html.escape(status.state)} / {html.escape(status.phase)}</td></tr>"
-        f"<tr><th>消息</th><td>{html.escape(status.message)}</td></tr>"
-        f"<tr><th>错误</th><td>{html.escape(status.error or '—')}</td></tr>"
-        f"<tr><th>时钟来源</th><td>{html.escape(status.clock_source)}</td></tr>"
-        f"<tr><th>计划</th><td>hold {plan.hold_c:g}°C；{plan.slot_count} 槽 × {plan.slot_s:g}s；"
-        f"预算 {plan.duration_s:g}s</td></tr>"
-        f"<tr><th>已提交点 / 错过槽 / 总槽</th><td>{status.committed_points} / "
-        f"{status.missed_slots} / {status.slot_count}</td></tr>"
-        f"<tr><th>运行/覆盖/采样至 (s)</th><td>{float(status.elapsed_s):.3f} / "
-        f"{float(status.coverage_s):.3f} / {float(status.sampled_until_s):.3f}</td></tr>"
-        f"<tr><th>完成说明</th><td>{html.escape(status.completion_note or '—')}</td></tr>"
-        f"<tr><th>标定 ID</th><td>{html.escape(', '.join(status.calibration_ids) or '—')}</td></tr>"
-        "</tbody></table>"
-    )
-    return (
-        '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
-        f"<title>FPA 长测报告 {html.escape(plan.recipe_id)}</title><style>{style}</style></head><body>"
-        f"<h1>FPA 长测报告 — {html.escape(plan.recipe_id)} v{html.escape(plan.recipe_version)}</h1>"
-        f'<p class="muted">生成时间 (UTC): {html.escape(generated)}；导出时间戳以本行为准；'
-        f"运行目录：<code>{html.escape(output_dir)}</code></p>"
-        + "".join(banners)
-        + f'<p class="warn">{html.escape(source_note)}</p>'
-        f"<p class=\"muted\">{html.escape(EXPORT_UNIT_LEGEND)}</p>"
-        + "<h2>运行摘要</h2>"
-        + summary
-        + "<h2>全工作点比较（组汇总/可读）</h2>"
-        + comparison
-        + f"<h2>逐槽采样明细（journal 全量：{len(sample_rows)} 行，slot × point）</h2>"
-        + sample_detail
-        + "<h2>逐点明细（真实 Bn / Vn / 差分噪声 / ORG 四 / NUC 三 / NETD / 盲元 / 闪元）</h2>"
-        + detail
-        + "<h2>标定与独立 Bn 验证</h2>"
-        + calibration
-        + "<h2>趋势</h2>"
-        + charts
-        + "<h2>错过/暂停跨槽</h2><ul>"
-        + missed_items
-        + "</ul>"
-        + "<h2>备注</h2><ul>"
-        + note_items
-        + "</ul>"
-        + "<footer>限制：未接真实硬件时本报告为离线/仿真结果；"
-        "真实 Bn 为固定参考偏置（非时域差分），时域噪声单列 Vn，差分估计单列 diff_noise_dn；"
-        "供电只读确认，服务不会自动上电；温度稳定性依赖工位控温回读；"
-        "HTML 单文件离线（内嵌 SVG，无脚本、无外链）。</footer></body></html>"
+    """Delegate offline HTML rendering to :mod:`ir_test_runner.drift_report`."""
+    return _drift_report.render_report_html(
+        plan=plan,
+        status=status,
+        ui_rows=ui_rows,
+        calibration_rows=calibration_rows,
+        series=series,
+        missed=missed,
+        sample_rows=sample_rows,
+        notes=notes,
+        metrics_source=metrics_source,
+        output_dir=output_dir,
+        ui_row_fields=UI_ROW_FIELDS,
+        unit_legend=EXPORT_UNIT_LEGEND,
     )
 
 

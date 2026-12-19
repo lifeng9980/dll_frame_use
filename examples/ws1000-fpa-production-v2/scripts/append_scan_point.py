@@ -43,6 +43,10 @@
 from __future__ import annotations
 
 import math
+import os
+from pathlib import Path
+import struct
+import tempfile
 from typing import Any, Mapping
 
 
@@ -153,6 +157,102 @@ def _band_values(
     }
 
 
+def _write_tiff_f32(path: Path, image: Any) -> str:
+    """Write a minimal uncompressed single-page little-endian float32 TIFF (zero Qt)."""
+    try:
+        import numpy as np
+
+        arr = np.ascontiguousarray(image, dtype="<f4")
+        if arr.ndim != 2 or arr.size == 0 or not np.all(np.isfinite(arr)):
+            return ""
+        height, width = int(arr.shape[0]), int(arr.shape[1])
+        pixels = arr.tobytes()
+    except Exception:  # pragma: no cover - pure stdlib fallback not needed with numpy
+        return ""
+
+    entries = [
+        (256, 4, 1, struct.pack("<I", width)),
+        (257, 4, 1, struct.pack("<I", height)),
+        (258, 3, 1, struct.pack("<HH", 32, 0)),
+        (259, 3, 1, struct.pack("<HH", 1, 0)),
+        (262, 3, 1, struct.pack("<HH", 1, 0)),
+        (273, 4, 1, struct.pack("<I", 8 + 2 + 12 * 10 + 4)),
+        (277, 3, 1, struct.pack("<HH", 1, 0)),
+        (278, 4, 1, struct.pack("<I", height)),
+        (279, 4, 1, struct.pack("<I", len(pixels))),
+        (339, 3, 1, struct.pack("<HH", 3, 0)),
+    ]
+    header = struct.pack("<2sHI", b"II", 42, 8)
+    ifd = struct.pack("<H", len(entries))
+    for tag, typ, cnt, val in entries:
+        ifd += struct.pack("<HHII", tag, typ, cnt, struct.unpack("<I", val)[0])
+    ifd += struct.pack("<I", 0)
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(header + ifd + pixels)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return str(path)
+
+
+def _resolve_tiff_dir(ctx: Any, raw_dir: Any) -> Path | None:
+    text = str(raw_dir or "").strip()
+    if not text:
+        return None
+    target = Path(text)
+    if target.is_absolute():
+        return target
+    if ".." in target.parts:
+        raise ValueError(f"tiff_dir 不允许包含 '..' 越界路径: {text}")
+    proj_dir = None
+    getter = getattr(ctx, "get_var", None)
+    if callable(getter):
+        proj_dir = getter("$project_dir")
+    base = Path(str(proj_dir)) if proj_dir else Path.cwd()
+    return (base / target).resolve()
+
+
+def _maybe_save_2d_tiffs(
+    ctx: Any,
+    params: Mapping[str, Any],
+    inputs: Mapping[str, Any],
+    entry: Mapping[str, Any],
+    index: int,
+) -> dict[str, str]:
+    """Opt-in per-step float32 mean/RMS TIFF archive for health-card / vignetting analysis."""
+    if not bool(params.get("save_2d_tiff", False)):
+        return {}
+    out_dir = _resolve_tiff_dir(ctx, params.get("tiff_dir") or "output/scan_tiffs")
+    if out_dir is None:
+        return {}
+    tag = (
+        f"idx{index:03d}_g{float(entry.get('gpol_v') or 0.0):.3f}"
+        f"_t{int(entry.get('integration_us') or 0)}us"
+    )
+    saved: dict[str, str] = {}
+    mean_img = _pick(params, inputs, "mean_image")
+    if mean_img is not None:
+        p = _write_tiff_f32(out_dir / f"{tag}_mean.tiff", mean_img)
+        if p:
+            saved["mean_tiff_path"] = p
+    rms_img = _pick(params, inputs, "rms_image")
+    if rms_img is not None:
+        p = _write_tiff_f32(out_dir / f"{tag}_rms.tiff", rms_img)
+        if p:
+            saved["rms_tiff_path"] = p
+    return saved
+
+
 def _list_var(params: Mapping[str, Any]) -> str:
     name = str(params.get("list_var") or "").strip()
     return name or "scan_points"
@@ -185,6 +285,8 @@ def run(ctx: Any, inputs: Mapping[str, Any] | None, params: Mapping[str, Any] | 
     # 分位带是"按节点显式开启"的：GPOL 扫描节点会传 p05_dn/median_dn/p95_dn 三个键
     if any(key in params for key in BAND_KEYS):
         entry.update(_band_values(params, inputs))
+    # 可选逐档 2D float32 TIFF 落盘（供去渐晕 V90/V50 与 20 °C plat1 新版四联体检卡使用）
+    entry.update(_maybe_save_2d_tiffs(ctx, params, inputs, entry, len(points)))
     points.append(entry)
     return {
         list_var: points,

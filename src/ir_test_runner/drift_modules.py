@@ -92,6 +92,7 @@ _PLAN_PARAMS: tuple[ParamDef, ...] = (
     ParamDef("power_channel", "int", 1, "", description="只读供电确认通道"),
     ParamDef("power_min_voltage_v", "float", 0.0, "V", description="供电确认最低电压（0=只要求已开启）"),
     ParamDef("power_min_current_a", "float", 0.0, "A", description="供电确认最低电流"),
+    ParamDef("save_raw_batches", "bool", False, "", description="是否按批次原子落盘原始 RAW 帧立方体与 meta.json（供外部复算/ISP 回放）"),
 )
 
 _PLAN_OUTPUTS: tuple[OutputPortDef, ...] = (
@@ -115,6 +116,7 @@ DRIFT_MODULE_IDS = (
     "drift.begin_hold",
     "drift.sample_slot",
     "drift.analyze",
+    "drift.nearstate_check",
     "drift.run",
     "drift.export_report",
 )
@@ -309,6 +311,34 @@ DRIFT_MODULES: tuple[ModuleSpec, ...] = (
             OutputPortDef("output_dir", "str"),
         ),
     ),
+    ModuleSpec(
+        module_id="drift.nearstate_check",
+        name="近态双账单与双温盲元分析",
+        category="长测与漂移",
+        description="按 self_b/split_b/external_b 解耦纯时域闪元（Bill A）与 FPN 慢漂固残（Bill B），可选对比单/双温盲元掩膜",
+        required_resource_kind="",
+        params=_PLAN_PARAMS + (
+            ParamDef("frames_var", "str", "frames", description="三维帧栈变量名 (N, H, W)"),
+            ParamDef("b_mode", "enum", "indep_b", "", choices=("indep_b", "split_b", "self_b", "external_b"), description="基准 B 模式（默认 indep_b，防 self_b 漏检慢 RTS）"),
+            ParamDef("b_frames", "int", 100, "frames", description="indep_b 模式前段基准帧数（默认 100）"),
+            ParamDef("external_b_var", "str", "", description="external_b 模式使用的二维基准 B 变量名"),
+            ParamDef("blind_mask_var", "str", "", description="盲元掩膜变量名（非零=盲元）"),
+            ParamDef("vn_low_var", "str", "", description="可选：低温 Vn 图变量名（用于双温盲元对比）"),
+            ParamDef("vn_high_var", "str", "", description="可选：高温 Vn 图变量名（用于双温盲元对比）"),
+            ParamDef("dead_mask_var", "str", "", description="可选：死像元掩膜变量名（非零=死像元）"),
+            ParamDef("threshold_factor", "float", 2.0, "", description="双温过噪倍数阈值（默认 2×mean）"),
+        ),
+        outputs=(
+            OutputPortDef("b_mode", "str"),
+            OutputPortDef("valid_pixels", "int"),
+            OutputPortDef("blind_pixels", "int"),
+            OutputPortDef("bill_a_temporal", "object"),
+            OutputPortDef("bill_b_fpn_drift", "object"),
+            OutputPortDef("combined_dn_exceedance", "object"),
+            OutputPortDef("dual_temp_mask_summary", "object"),
+            OutputPortDef("warnings", "array"),
+        ),
+    ),
 )
 
 
@@ -441,7 +471,7 @@ def _overlay_plan_params(
             overrides[key] = str(raw).strip()
     for key in (
         "block_on_temp_unstable", "fail_fast", "persist_calibration_maps",
-        "publish_images", "power_allow_cache_source",
+        "publish_images", "power_allow_cache_source", "save_raw_batches",
     ):
         if key in params:
             overrides[key] = _as_bool(params[key], bool(getattr(plan, key)))
@@ -1184,6 +1214,69 @@ def build_drift_handlers(session: Any = None) -> dict[str, NodeHandler]:
             "exported_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
 
+    def nearstate_check_handler(ctx: RunContext, params: dict[str, Any]) -> dict[str, Any]:
+        from ir_test_runner import drift_metrics
+
+        frames_var = _as_text(params.get("frames_var"), "frames")
+        frames = ctx.get_var(frames_var)
+        if frames is None:
+            raise DriftConfigError(f"drift.nearstate_check 缺少帧栈变量: {frames_var}")
+        b_mode = _as_text(params.get("b_mode"), "split_b").lower()
+        ext_var = _as_text(params.get("external_b_var"))
+        ext_b = ctx.get_var(ext_var) if ext_var else None
+        blind_var = _as_text(params.get("blind_mask_var"))
+        blind_mask = ctx.get_var(blind_var) if blind_var else None
+
+        vn_low_var = _as_text(params.get("vn_low_var"))
+        vn_high_var = _as_text(params.get("vn_high_var"))
+        dual_summary: dict[str, Any] | None = None
+        if vn_low_var and vn_high_var:
+            vn_low = ctx.get_var(vn_low_var)
+            vn_high = ctx.get_var(vn_high_var)
+            if vn_low is None or vn_high is None:
+                raise DriftConfigError("双温盲元对比缺少 vn_low / vn_high 变量")
+            dead_var = _as_text(params.get("dead_mask_var"))
+            dead_mask = ctx.get_var(dead_var) if dead_var else None
+            dual = drift_metrics.build_dual_temp_blind_mask(
+                dead_mask,
+                vn_low,
+                vn_high,
+                threshold_factor=float(_as_float(params.get("threshold_factor"), 2.0) or 2.0),
+            )
+            if blind_mask is None:
+                blind_mask = dual["dual_blind_mask"]
+            dual_summary = {
+                k: v
+                for k, v in dual.items()
+                if not k.endswith("_mask")
+            }
+
+        report = drift_metrics.compute_nearstate_flicker_report(
+            frames,
+            b_mode=b_mode,
+            b_frames=int(_as_int(params.get("b_frames"), 100)),
+            external_b=ext_b,
+            blind_mask=blind_mask,
+        )
+        out = {
+            "b_mode": report["b_mode"],
+            "valid_pixels": report["valid_pixels"],
+            "blind_pixels": report["blind_pixels"],
+            "bill_a_temporal": report["bill_a_temporal"],
+            "bill_b_fpn_drift": report["bill_b_fpn_drift"],
+            "combined_dn_exceedance": report["combined_dn_exceedance"],
+            "dual_temp_mask_summary": dual_summary,
+            "warnings": report.get("warnings", []),
+        }
+        ctx.update_vars(
+            {
+                "nearstate_report": out,
+                "nearstate_bill_a": out["bill_a_temporal"],
+                "nearstate_bill_b": out["bill_b_fpn_drift"],
+            }
+        )
+        return out
+
     return {
         "drift.plan": plan_handler,
         "drift.preflight": preflight_handler,
@@ -1192,6 +1285,7 @@ def build_drift_handlers(session: Any = None) -> dict[str, NodeHandler]:
         "drift.begin_hold": begin_hold_handler,
         "drift.sample_slot": sample_slot_handler,
         "drift.analyze": analyze_handler,
+        "drift.nearstate_check": nearstate_check_handler,
         "drift.run": run_handler,
         "drift.export_report": export_handler,
     }
