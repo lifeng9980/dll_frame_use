@@ -103,6 +103,7 @@ _OUTPUT_ONLY_POWER_KINDS = frozenset({"dp100", "external-power", "udp6730"})
 #: unreadable/missing ``device_kind``) is switched without writing setpoints.
 _SETPOINT_POWER_KINDS = frozenset({"it6332a"})
 _BLACKBODY_KINDS = frozenset({"pcn7-lt", "dcn1000"})
+_PYTHON_BLACKBODY_KINDS = frozenset({"sr800n", "arui200"})
 _DMM_KINDS = frozenset({"dmm6500"})
 _ERROR_BYTES = 2048
 _IR_BUSY = 9
@@ -834,6 +835,7 @@ STATION_OVERRIDE_KEYS: tuple[str, ...] = (
     "manual_power_confirmed",
     "dmm_resource",
     "fx3_device",
+    "blackbody_driver",
     "blackbody_host",
     "blackbody_port",
 )
@@ -1062,18 +1064,26 @@ def merge_station_overrides(
             capture = _section_of(document, "capture")
             _set_or_drop(capture, "device", fx3_device)
 
-    if "blackbody_host" in data or "blackbody_port" in data:
+    if "blackbody_driver" in data or "blackbody_host" in data or "blackbody_port" in data:
+        driver_text = _override_text(data.get("blackbody_driver")).lower()
         host_text = _override_text(data.get("blackbody_host"))
         port_text = _override_text(data.get("blackbody_port"))
-        if host_text or port_text or _as_dict(document.get("blackbody")):
+        if driver_text or host_text or port_text or _as_dict(document.get("blackbody")):
             blackbody = _section_of(document, "blackbody")
+            if "blackbody_driver" in data:
+                _set_or_drop(blackbody, "driver", driver_text)
             connection = dict(_as_dict(blackbody.get("connection")))
             if "blackbody_host" in data:
                 _set_or_drop(connection, "host", host_text)
+                if driver_text == "sr800n" or str(blackbody.get("driver") or "").lower() == "sr800n":
+                    _set_or_drop(connection, "port", host_text)
             if "blackbody_port" in data:
                 if port_text.isdigit():
                     connection["port"] = int(port_text)
-                else:
+                elif not (
+                    driver_text == "sr800n"
+                    or str(blackbody.get("driver") or "").lower() == "sr800n"
+                ):
                     _set_or_drop(connection, "port", port_text)
             if connection:
                 blackbody["connection"] = connection
@@ -1875,6 +1885,8 @@ class DirectHardwareSession:
         self._batch_polarity: dict[str, bool] = {}
         self._dmm_driver: Any | None = None
         self._dmm_key: tuple[str, int] | None = None
+        self._blackbody_driver: Any | None = None
+        self._blackbody_key: tuple[Any, ...] | None = None
         self.resource_meta: dict[str, dict[str, Any]] = {}
         self.resource_roles: dict[str, str] = {}
         if station_path is not None:
@@ -2119,10 +2131,18 @@ class DirectHardwareSession:
     def close(self) -> None:
         """Release every driver (FX3 streaming, DMM, detector, power); safe to call twice."""
         with self._lock:
-            drivers = (self._fx3, self._dmm_driver, self._detector_driver, self._power_driver)
+            drivers = (
+                self._fx3,
+                self._dmm_driver,
+                self._blackbody_driver,
+                self._detector_driver,
+                self._power_driver,
+            )
             self._fx3 = None
             self._dmm_driver = None
             self._dmm_key = None
+            self._blackbody_driver = None
+            self._blackbody_key = None
             self._detector_driver = None
             self._detector_checked = False
             self._power_driver = None
@@ -2559,8 +2579,15 @@ class DirectHardwareSession:
                 dmm.get("visa_resource") or dmm.get("address") or dmm.get("resource")
             ),
             "fx3_device": _override_text(capture.get("device")),
-            "blackbody_host": _override_text(blackbody_connection.get("host")),
-            "blackbody_port": _override_text(blackbody_connection.get("port")),
+            "blackbody_driver": _override_text(blackbody.get("driver")).lower(),
+            "blackbody_host": _override_text(
+                blackbody_connection.get("host") or blackbody_connection.get("port")
+            ),
+            "blackbody_port": _override_text(
+                ""
+                if _override_text(blackbody.get("driver")).lower() == "sr800n"
+                else blackbody_connection.get("port")
+            ),
         }
 
     @contextmanager
@@ -2690,11 +2717,15 @@ class DirectHardwareSession:
             dmm = self._dmm_driver
             self._dmm_driver = None
             self._dmm_key = None
+            blackbody = self._blackbody_driver
+            self._blackbody_driver = None
+            self._blackbody_key = None
             capture = self._fx3
             self._fx3 = None
             self._capture_info = {}
             self._capture.update({"opened": False})
         _release_driver(dmm)
+        _release_driver(blackbody)
         _release_driver(capture)
 
     def _manual_power_confirmed(self) -> bool:
@@ -3277,6 +3308,64 @@ class DirectHardwareSession:
                 "source": "cache",
             }
     # -- blackbody / dmm ---------------------------------------------------
+    def _ensure_python_blackbody(self, params: dict[str, Any]) -> Any | None:
+        """Create/reuse a pure-Python blackbody driver for ``sr800n`` / ``arui200``."""
+        section = dict(self._section("blackbody"))
+        kind = str(params.get("driver") or section.get("driver") or section.get("kind") or "").strip().lower()
+        if kind not in _PYTHON_BLACKBODY_KINDS:
+            return None
+        connection = dict(_as_dict(section.get("connection")))
+        timeout_s = max(0.2, _as_float(params.get("timeout_s") or connection.get("timeout_s"), 2.0))
+        if kind == "sr800n":
+            port = str(
+                params.get("port")
+                or connection.get("port")
+                or connection.get("host")
+                or section.get("location")
+                or ""
+            ).strip()
+            head = int(_as_float(params.get("head") if "head" in params else connection.get("head"), -1))
+            baud_rate = int(_as_float(connection.get("baud_rate") or connection.get("baudrate"), 115200))
+            key: tuple[Any, ...] = ("sr800n", port, head, baud_rate)
+            with self._lock:
+                if self._blackbody_driver is not None and self._blackbody_key == key:
+                    return self._blackbody_driver
+                previous = self._blackbody_driver
+                self._blackbody_driver = None
+                self._blackbody_key = None
+            _release_driver(previous)
+            from ir_test_runner.blackbody_drivers import Sr800nBlackbodyDriver
+
+            driver = Sr800nBlackbodyDriver(
+                port,
+                head=head,
+                baud_rate=baud_rate,
+                timeout_s=timeout_s,
+            )
+        else:
+            host = str(params.get("host") or connection.get("host") or "").strip()
+            raw_port = params.get("tcp_port") or params.get("port") or connection.get("tcp_port") or connection.get("port") or 2101
+            tcp_port = int(_as_float(raw_port, 2101))
+            key = ("arui200", host, tcp_port)
+            with self._lock:
+                if self._blackbody_driver is not None and self._blackbody_key == key:
+                    return self._blackbody_driver
+                previous = self._blackbody_driver
+                self._blackbody_driver = None
+                self._blackbody_key = None
+            _release_driver(previous)
+            from ir_test_runner.blackbody_drivers import Arui200BlackbodyDriver
+
+            driver = Arui200BlackbodyDriver(
+                host,
+                port=tcp_port,
+                timeout_s=timeout_s,
+            )
+        with self._lock:
+            self._blackbody_driver = driver
+            self._blackbody_key = key
+        return driver
+
     def blackbody_wait_stable(self, ctx: RunContext, params: dict[str, Any]) -> dict[str, Any]:
         """Set the blackbody target temperature and wait for a stable window."""
         with self._lock:
@@ -3284,20 +3373,38 @@ class DirectHardwareSession:
             tolerance = _as_float(params.get("tolerance_c"), 0.1)
             window = int(_as_float(params.get("stable_window_ms"), 3000))
             timeout = int(_as_float(params.get("timeout_ms"), 60000))
-        sdk = self._ensure_sdk() if self.mode == "hardware" else None
-        if sdk is not None:
+        cancel_ev = None
+        if ctx is not None:
+            getter = getattr(ctx, "cancel_event", None)
+            if callable(getter):
+                cancel_ev = getter()
+        py_driver = self._ensure_python_blackbody(params) if self.mode == "hardware" else None
+        if py_driver is not None:
             try:
-                outputs = sdk.blackbody_wait_stable(target, tolerance, window, timeout)
+                outputs = py_driver.wait_stable(
+                    target,
+                    tolerance,
+                    window,
+                    timeout,
+                    cancel_event=cancel_ev,
+                )
             except Exception as exc:
                 raise RuntimeError(f"黑体控温失败 (目标 {target:g}℃): {exc}") from exc
         else:
-            self._require_real_hardware("黑体")
-            outputs = {
-                "actual_c": target,
-                "setpoint_c": target,
-                "target_readback_c": target,
-                "stable": True,
-            }
+            sdk = self._ensure_sdk() if self.mode == "hardware" else None
+            if sdk is not None:
+                try:
+                    outputs = sdk.blackbody_wait_stable(target, tolerance, window, timeout)
+                except Exception as exc:
+                    raise RuntimeError(f"黑体控温失败 (目标 {target:g}℃): {exc}") from exc
+            else:
+                self._require_real_hardware("黑体")
+                outputs = {
+                    "actual_c": target,
+                    "setpoint_c": target,
+                    "target_readback_c": target,
+                    "stable": True,
+                }
         with self._lock:
             self._blackbody.update(
                 {"target_c": target, "actual_c": outputs["actual_c"], "stable": bool(outputs["stable"])}

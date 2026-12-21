@@ -84,6 +84,7 @@ FIELD_DETECTOR_PROFILE = "detector_profile"
 FIELD_MANUAL_POWER = "manual_power_confirmed"
 FIELD_DMM_RESOURCE = "dmm_resource"
 FIELD_FX3_DEVICE = "fx3_device"
+FIELD_BLACKBODY_DRIVER = "blackbody_driver"
 FIELD_BLACKBODY_HOST = "blackbody_host"
 FIELD_BLACKBODY_PORT = "blackbody_port"
 
@@ -680,18 +681,25 @@ class StationConfigDialog(QDialog):
         fx3_form.addRow("FX3 设备", self.fx3_device_combo)
         body.addWidget(fx3_box)
 
-        # 5) blackbody TCP (optional)
-        blackbody_box = QGroupBox("黑体 TCP（可选）", self)
+        # 5) blackbody (optional: SDK pcn7-lt/dcn1000 or Python sr800n/arui200)
+        blackbody_box = QGroupBox("黑体（可选）", self)
         blackbody_form = QFormLayout(blackbody_box)
         blackbody_form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+        self.blackbody_driver_combo = QComboBox(self)
+        self.blackbody_driver_combo.setObjectName(FIELD_BLACKBODY_DRIVER)
+        self.blackbody_driver_combo.addItems(["", "pcn7-lt", "dcn1000", "sr800n", "arui200"])
+        self.blackbody_driver_combo.setToolTip(
+            "留空沿用工位默认；sr800n(RS232) 与 arui200(TCP) 走纯 Python 驱动，不改冻结 SDK"
+        )
+        blackbody_form.addRow("黑体类型", self.blackbody_driver_combo)
         self.blackbody_host_edit = QLineEdit(self)
         self.blackbody_host_edit.setObjectName(FIELD_BLACKBODY_HOST)
-        self.blackbody_host_edit.setPlaceholderText("例如 192.168.1.50（留空表示不连黑体）")
-        blackbody_form.addRow("黑体 IP", self.blackbody_host_edit)
+        self.blackbody_host_edit.setPlaceholderText("TCP 填 IP 或 sr800n 填 COM 口（留空表示不连黑体）")
+        blackbody_form.addRow("IP / 串口", self.blackbody_host_edit)
         self.blackbody_port_edit = QLineEdit(self)
         self.blackbody_port_edit.setObjectName(FIELD_BLACKBODY_PORT)
-        self.blackbody_port_edit.setPlaceholderText("例如 5000")
-        blackbody_form.addRow("黑体端口", self.blackbody_port_edit)
+        self.blackbody_port_edit.setPlaceholderText("例如 2101（sr800n 留空）")
+        blackbody_form.addRow("TCP 端口", self.blackbody_port_edit)
         body.addWidget(blackbody_box)
 
         self.status_label = QLabel("", self)
@@ -778,6 +786,9 @@ class StationConfigDialog(QDialog):
         self._load_power_configuration(data)
         self.dmm_resource_combo.setCurrentText(str(data.get(FIELD_DMM_RESOURCE) or ""))
         self.fx3_device_combo.setCurrentText(str(data.get(FIELD_FX3_DEVICE) or ""))
+        driver_text = str(data.get(FIELD_BLACKBODY_DRIVER) or "").strip().lower()
+        idx = self.blackbody_driver_combo.findText(driver_text)
+        self.blackbody_driver_combo.setCurrentIndex(idx if idx >= 0 else 0)
         self.blackbody_host_edit.setText(str(data.get(FIELD_BLACKBODY_HOST) or ""))
         self.blackbody_port_edit.setText(str(data.get(FIELD_BLACKBODY_PORT) or ""))
         previous = self.manual_power_check.blockSignals(True)
@@ -799,6 +810,7 @@ class StationConfigDialog(QDialog):
             FIELD_MANUAL_POWER: bool(self.manual_power_check.isChecked()),
             FIELD_DMM_RESOURCE: self.dmm_resource_combo.currentText().strip(),
             FIELD_FX3_DEVICE: self.fx3_device_combo.currentText().strip(),
+            FIELD_BLACKBODY_DRIVER: self.blackbody_driver_combo.currentText().strip().lower(),
             FIELD_BLACKBODY_HOST: self.blackbody_host_edit.text().strip(),
             FIELD_BLACKBODY_PORT: self.blackbody_port_edit.text().strip(),
         }
@@ -826,6 +838,7 @@ class StationConfigDialog(QDialog):
                 FIELD_MANUAL_POWER,
                 FIELD_DMM_RESOURCE,
                 FIELD_FX3_DEVICE,
+                FIELD_BLACKBODY_DRIVER,
                 FIELD_BLACKBODY_HOST,
                 FIELD_BLACKBODY_PORT,
             )
