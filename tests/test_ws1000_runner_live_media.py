@@ -296,3 +296,438 @@ def test_plot1d_diode_curve_records_exact_points_and_centers_y_axis() -> None:
         assert (y_max - y_min) < 0.05
     finally:
         window.close()
+
+
+# --------------------------------------------------------------------------- PR2 live feedback
+V2_EXAMPLE_DIR = Path(__file__).resolve().parents[1] / "examples" / "ws1000-fpa-production-v2"
+
+
+def _v2_window() -> WsRunnerWindow:
+    return WsRunnerWindow(load_project(V2_EXAMPLE_DIR), simulation=True)
+
+
+def _by_id(window: WsRunnerWindow, widget_id: str):
+    return next(record for record in window.bound_widgets if record.spec.id == widget_id)
+
+
+def _kpi_text(window: WsRunnerWindow, widget_id: str) -> str:
+    record = _by_id(window, widget_id)
+    assert record.value_label is not None
+    return record.value_label.text()
+
+
+def test_live_kpi_follows_new_frame_after_apply_gpol_and_keeps_report_snapshot() -> None:
+    """Real button: mean 1234 -> 下发 GPOL -> new frame 4321 must update the visible KPI."""
+    _app()
+    window = _v2_window()
+    try:
+        holder = {"frame": np.full((256, 320), 1234, dtype=np.uint16)}
+        window.session.pop_latest_display_frame = lambda: holder["frame"]  # type: ignore[method-assign]
+        window.session.runtime_vars["live_view_on"] = True
+
+        window._poll_timer.timeout.emit()
+        assert _kpi_text(window, "w_v2_kpi_live_mean_scan") == "1234 DN"
+
+        apply_btn = _by_id(window, "w_v2_btn_apply_gpol").widget
+        apply_btn.click()
+        assert window.wait_for_idle(15000) is True
+        assert window.last_report is not None
+        assert window.last_report.state == RunnerState.COMPLETED, window.last_report.error
+        assert _kpi_text(window, "w_v2_kpi_live_gpol_scan") == "2.75 V"
+
+        # Confirmed GPOL is a finished-flow report snapshot; live mean belongs to the stream.
+        holder["frame"] = np.full((256, 320), 4321, dtype=np.uint16)
+        window._poll_timer.timeout.emit()
+        assert _kpi_text(window, "w_v2_kpi_live_mean_scan") == "4321 DN"
+        assert window.session.runtime_vars["live_mean_dn"] == pytest.approx(4321.0)
+        assert window.session.runtime_vars["live_delta_dn"] == pytest.approx(3087.0)
+        holder["frame"] = np.full((256, 320), 4322, dtype=np.uint16)
+        window._poll_timer.timeout.emit()
+        assert window.session.runtime_vars["live_delta_dn"] == pytest.approx(3088.0)
+        assert _kpi_text(window, "w_v2_kpi_live_gpol_scan") == "2.75 V"
+        assert window.session.runtime_vars["live_stream_status"] == "稳定"
+        assert window.session.runtime_vars["live_stat_scope"].startswith("抽样")
+    finally:
+        window.close()
+
+
+def test_live_kpi_follows_new_frame_after_integration_button_and_pause() -> None:
+    _app()
+    window = _v2_window()
+    try:
+        holder = {"frame": np.full((64, 80), 1500, dtype=np.uint16)}
+        window.session.pop_latest_display_frame = lambda: holder["frame"]  # type: ignore[method-assign]
+        window.session.runtime_vars["live_view_on"] = True
+        window._poll_timer.timeout.emit()
+        assert _kpi_text(window, "w_v2_kpi_live_mean_scan") == "1500 DN"
+
+        timing_btn = _by_id(window, "w_v2_btn_apply_timing").widget
+        timing_btn.click()
+        assert window.wait_for_idle(15000) is True
+        assert window.last_report is not None
+        assert window.last_report.state == RunnerState.COMPLETED, window.last_report.error
+        assert _kpi_text(window, "w_v2_kpi_live_tint_scan") == "5000 us"
+
+        holder["frame"] = np.full((64, 80), 2600, dtype=np.uint16)
+        window._poll_timer.timeout.emit()
+        assert _kpi_text(window, "w_v2_kpi_live_mean_scan") == "2600 DN"
+        assert _kpi_text(window, "w_v2_kpi_live_tint_scan") == "5000 us"
+
+        # Pause action is represented by a live RunContext; polling must keep live KPIs fresh.
+        from ir_test_runner.context import RunContext
+
+        window._ctx = RunContext(initial_vars={})
+        window._running = True
+        window._ctx.request_pause("test")
+        holder["frame"] = np.full((64, 80), 3100, dtype=np.uint16)
+        window._poll_live_values()
+        assert _kpi_text(window, "w_v2_kpi_live_mean_scan") == "3100 DN"
+    finally:
+        window.close()
+
+
+def test_live_freshness_rejects_late_and_stale_frames_and_marks_stabilizing() -> None:
+    import time
+
+    _app()
+    window = _v2_window()
+    try:
+        import ir_test_runner.ws_runner_window as runner_window
+
+        holder: dict[str, object] = {}
+        window.session.pop_latest_display_frame = lambda: holder.get("frame")  # type: ignore[method-assign]
+        window.session.runtime_vars["live_view_on"] = True
+
+        now = time.monotonic()
+        holder["frame"] = {
+            "frame": np.full((64, 80), 1234, dtype=np.uint16),
+            "frame_no": 1,
+            "timestamp": now,
+            "stream_generation": window._live_stream_generation,
+        }
+        window._poll_live_frame()
+        assert window.session.runtime_vars["live_mean_dn"] == pytest.approx(1234.0)
+        assert window.session.runtime_vars["live_stream_status"] == "稳定"
+
+        apply_btn = _by_id(window, "w_v2_btn_apply_gpol").widget
+        apply_btn.click()
+        assert window.wait_for_idle(15000) is True
+        assert window.session.runtime_vars["live_stream_status"] == "待稳定"
+
+        # A buffered frame captured before the command confirmation is not proof of the new config.
+        late_ts = min(now, (window._live_command_confirmed_at or now) - 0.05)
+        holder["frame"] = {
+            "frame": np.full((64, 80), 999, dtype=np.uint16),
+            "frame_no": 2,
+            "timestamp": late_ts,
+            "stream_generation": window._live_stream_generation,
+        }
+        window._poll_live_frame()
+        assert window.session.runtime_vars["live_mean_dn"] == pytest.approx(1234.0)
+        assert window.session.runtime_vars["live_stream_status"] == "待稳定"
+
+        # Fresh post-confirmation frame updates metrics and clears stabilizing.
+        holder["frame"] = {
+            "frame": np.full((64, 80), 4321, dtype=np.uint16),
+            "frame_no": 3,
+            "timestamp": time.monotonic(),
+            "stream_generation": window._live_stream_generation,
+        }
+        window._poll_live_frame()
+        assert window.session.runtime_vars["live_mean_dn"] == pytest.approx(4321.0)
+        assert window.session.runtime_vars["live_stream_status"] == "稳定"
+
+        # A frame tagged for an older stream generation (old session/station) is ignored.
+        holder["frame"] = {
+            "frame": np.full((64, 80), 888, dtype=np.uint16),
+            "frame_no": 9,
+            "timestamp": time.monotonic(),
+            "stream_generation": window._live_stream_generation - 1,
+        }
+        window._poll_live_frame()
+        assert window.session.runtime_vars["live_mean_dn"] == pytest.approx(4321.0)
+
+        # Duplicate frame number and stale latency are ignored; old value stays visible.
+        holder["frame"] = {
+            "frame": np.full((64, 80), 555, dtype=np.uint16),
+            "frame_no": 3,
+            "timestamp": time.monotonic(),
+            "stream_generation": window._live_stream_generation,
+        }
+        window._poll_live_frame()
+        assert window.session.runtime_vars["live_mean_dn"] == pytest.approx(4321.0)
+
+        holder["frame"] = {
+            "frame": np.full((64, 80), 777, dtype=np.uint16),
+            "frame_no": 4,
+            "timestamp": time.monotonic() - runner_window.LIVE_FRAME_MAX_AGE_S * 2.0,
+            "stream_generation": window._live_stream_generation,
+        }
+        window._poll_live_frame()
+        assert window.session.runtime_vars["live_mean_dn"] == pytest.approx(4321.0)
+    finally:
+        window.close()
+
+
+def test_live_unproven_drain_stays_stabilizing_without_updating_metrics() -> None:
+    _app()
+    window = _v2_window()
+    try:
+        calls = {"n": 0}
+
+        class _FlakyDrainCapture:
+            def pop_latest_display_frame(self):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    return np.full((64, 80), 1234, dtype=np.uint16)
+                if calls["n"] == 2:  # confirmation drain fails: ownership not proven
+                    raise RuntimeError("drain failed")
+                return np.full((64, 80), 4321, dtype=np.uint16)
+
+            def stop(self) -> None:
+                pass
+
+            def close(self) -> None:
+                pass
+
+        window.session._fx3 = _FlakyDrainCapture()
+        window.session.runtime_vars["live_view_on"] = True
+        window._poll_live_frame()
+        assert window.session.runtime_vars["live_mean_dn"] == pytest.approx(1234.0)
+
+        apply_btn = _by_id(window, "w_v2_btn_apply_gpol").widget
+        apply_btn.click()
+        assert window.wait_for_idle(15000) is True
+        assert window.session.runtime_vars["live_stream_status"] == "待稳定"
+
+        window._poll_live_frame()
+        assert window.session.runtime_vars["live_mean_dn"] == pytest.approx(1234.0)
+        assert window.session.runtime_vars["live_stream_status"] == "待稳定"
+        assert _kpi_text(window, "w_v2_kpi_live_mean_scan") == "1234 DN"
+    finally:
+        window.close()
+
+
+def test_live_nak_preserves_last_successful_confirmed_value_and_retry_recovers() -> None:
+    _app()
+    window = _v2_window()
+    try:
+        holder = {"frame": np.full((64, 80), 2000, dtype=np.uint16)}
+        window.session.pop_latest_display_frame = lambda: holder["frame"]  # type: ignore[method-assign]
+        window.session.runtime_vars["live_view_on"] = True
+        window._poll_live_frame()
+
+        # First successful command records the confirmed value.
+        apply_btn = _by_id(window, "w_v2_btn_apply_gpol").widget
+        apply_btn.click()
+        assert window.wait_for_idle(15000) is True
+        assert _kpi_text(window, "w_v2_kpi_live_gpol_scan") == "2.75 V"
+
+        original_handlers = window.session.handlers
+        failing = original_handlers()
+        failing["detector.set_gpol"] = lambda ctx, params: {
+            "ack_ok": False,
+            "mode": "sim",
+            "voltage_v": 3.3,
+        }
+        window.session.handlers = lambda: failing  # type: ignore[method-assign]
+        apply_btn.click()
+        assert window.wait_for_idle(15000) is True
+        # NAK must not replace the last successful confirmed value with the requested 3.3 V.
+        assert _kpi_text(window, "w_v2_kpi_live_gpol_scan") == "2.75 V"
+        assert "NAK" in window.session.runtime_vars["live_stream_status"] or "未确认" in window.session.runtime_vars["live_stream_status"]
+        assert window.session.runtime_vars["gpol_applied_v"] == pytest.approx(2.75)
+
+        # Retry with a successful handler recovers and updates both confirmed and live fields.
+        window.session.handlers = original_handlers  # type: ignore[method-assign]
+        param = next(p for p in window.project.parameters if p.name == "cmax_gpol_v")
+        param.default = 2.8
+        holder["frame"] = np.full((64, 80), 2800, dtype=np.uint16)
+        apply_btn.click()
+        assert window.wait_for_idle(15000) is True
+        assert _kpi_text(window, "w_v2_kpi_live_gpol_scan") == "2.8 V"
+        window._poll_timer.timeout.emit()
+        assert _kpi_text(window, "w_v2_kpi_live_mean_scan") == "2800 DN"
+        assert window.session.runtime_vars["live_stream_status"] == "稳定"
+    finally:
+        window.close()
+
+
+def test_live_stop_stream_clears_image_and_metrics_and_blocks_late_frame() -> None:
+    _app()
+    window = _v2_window()
+    try:
+        holder = {"frame": np.full((64, 80), 1700, dtype=np.uint16)}
+        window.session.pop_latest_display_frame = lambda: holder["frame"]  # type: ignore[method-assign]
+        window.session.runtime_vars["live_view_on"] = True
+        window._poll_live_frame()
+        assert _kpi_text(window, "w_v2_kpi_live_mean_scan") == "1700 DN"
+        plot = _by_id(window, "w_v2_plot_live_fx3_scan")
+        assert plot.widget.getImage() is not None
+
+        stop_btn = _by_id(window, "w_v2_btn_live_stop_scan").widget
+        stop_btn.click()
+        assert window.wait_for_idle(15000) is True
+        assert window.last_report is not None
+        assert window.last_report.state == RunnerState.COMPLETED, window.last_report.error
+        assert plot.widget.getImage() is None
+        assert _kpi_text(window, "w_v2_kpi_live_mean_scan") == "--"
+        assert "停止" in window.session.runtime_vars["live_stream_status"]
+
+        # A late frame still sitting in the old stream must not repaint or overwrite KPIs.
+        window._poll_live_frame()
+        assert plot.widget.getImage() is None
+        assert _kpi_text(window, "w_v2_kpi_live_mean_scan") == "--"
+    finally:
+        window.close()
+
+
+def test_live_canvas_fixed_lut_delta_and_sampled_vs_full_statistics_scope() -> None:
+    from ir_test_designer.gui.live_image_canvas import LiveImageCanvas
+
+    app = _app()
+    canvas = LiveImageCanvas()
+    try:
+        canvas.resize(320, 240)
+        canvas.show()
+        app.processEvents()
+        canvas.set_fixed_levels(0.0, 65535.0)
+        canvas.set_simulation_mode(True)
+
+        frame_a = np.full((64, 80), 1000, dtype=np.uint16)
+        canvas.submit_raw_frame(frame_a, invert_uint16=True, frame_seq=1)
+        canvas.repaint()
+        app.processEvents()
+        stats_a = canvas.getStats()
+        assert canvas.getLevels() == (0.0, 65535.0)
+        assert stats_a["sample_scope"].startswith("抽样")
+        assert stats_a["sample_pixels"] < stats_a["total_pixels"]
+        assert stats_a["mean_dn"] == pytest.approx(65535.0 - 1000.0)
+        gray_a = int(canvas.grab().toImage().pixelColor(80, 80).red())
+
+        frame_b = np.full((64, 80), 2000, dtype=np.uint16)
+        canvas.submit_raw_frame(frame_b, invert_uint16=True, frame_seq=2)
+        canvas.repaint()
+        app.processEvents()
+        stats_b = canvas.getStats()
+        assert canvas.getLevels() == (0.0, 65535.0), "fixed range must not auto-rescale"
+        assert stats_b["delta_dn"] == pytest.approx(-1000.0)
+        assert stats_b["mean_dn"] == pytest.approx(65535.0 - 2000.0)
+        gray_b = int(canvas.grab().toImage().pixelColor(80, 80).red())
+        assert gray_a > gray_b, "inverted fixed LUT: smaller raw value is brighter"
+
+        canvas.set_statistics_mode("full")
+        canvas.submit_raw_frame(frame_b, invert_uint16=True, frame_seq=3)
+        canvas.repaint()
+        app.processEvents()
+        stats_full = canvas.getStats()
+        assert stats_full["sample_scope"].startswith("全阵列")
+        assert stats_full["sample_pixels"] == stats_full["total_pixels"] == 64 * 80
+        assert stats_full["mean_dn"] == pytest.approx(65535.0 - 2000.0)
+        assert canvas.is_simulation_mode() is True
+        assert "仿真无响应模型" in canvas.getSimulationNote()
+    finally:
+        canvas.close()
+
+
+def test_live_canvas_preview_keeps_only_latest_frame_and_rejects_stale_sequence() -> None:
+    from ir_test_designer.gui.live_image_canvas import LiveImageCanvas
+
+    app = _app()
+    canvas = LiveImageCanvas()
+    try:
+        canvas.resize(320, 240)
+        canvas.show()
+        app.processEvents()
+        canvas.set_statistics_mode("full")
+        canvas.set_stream_generation(3)
+        first = np.full((32, 40), 1000, dtype=np.uint16)
+        latest = np.full((32, 40), 2000, dtype=np.uint16)
+        canvas.submit_raw_frame(first, invert_uint16=False, frame_seq=1, stream_generation=3)
+        canvas.submit_raw_frame(latest, invert_uint16=False, frame_seq=2, stream_generation=3)
+        canvas.repaint()
+        app.processEvents()
+        stats = canvas.getStats()
+        assert stats["frame_seq"] == 2
+        assert stats["frame_no"] == 1, "only one painted frame after coalescing the pending slot"
+        assert stats["mean_dn"] == pytest.approx(2000.0)
+        assert canvas.getPreviewDroppedFrames() == 1
+
+        stale = np.full((32, 40), 900, dtype=np.uint16)
+        canvas.submit_raw_frame(stale, invert_uint16=False, frame_seq=1, stream_generation=3)
+        canvas.repaint()
+        app.processEvents()
+        assert canvas.getStats()["mean_dn"] == pytest.approx(2000.0)
+
+        # Switching replay material (new stream generation) drops the previous material's frame.
+        canvas.submit_raw_frame(stale, invert_uint16=False, frame_seq=1, stream_generation=4)
+        canvas.repaint()
+        app.processEvents()
+        switched = canvas.getStats()
+        assert switched["stream_generation"] == 4
+        assert switched["mean_dn"] == pytest.approx(900.0)
+        assert switched["delta_dn"] is None
+    finally:
+        canvas.close()
+
+
+def test_live_disconnect_watchdog_marks_no_signal_and_recovers_on_new_frame() -> None:
+    import time
+
+    _app()
+    window = _v2_window()
+    try:
+        holder = {"frame": np.full((64, 80), 2000, dtype=np.uint16)}
+        window.session.pop_latest_display_frame = lambda: holder["frame"]  # type: ignore[method-assign]
+        window.session.runtime_vars["live_view_on"] = True
+        window.session.runtime_vars["detector_on"] = False
+        window._poll_live_frame()
+        assert _kpi_text(window, "w_v2_kpi_live_mean_scan") == "2000 DN"
+        assert window.session.runtime_vars["live_stream_status"] == "稳定"
+
+        # No new frame for longer than the watchdog window: mark disconnect clearly.
+        holder["frame"] = None
+        window.presenter._last_frame_at = time.monotonic() - 5.0
+        window._poll_live_values()
+        assert window.session.runtime_vars["live_stream_status"] == "断流（无新帧）"
+        assert "断流" in window.status_label.text()
+        assert any(token in window.status_label.text() for token in ("无信号", "未上电"))
+        assert _kpi_text(window, "w_v2_kpi_live_mean_scan") == "2000 DN"
+
+        # New frame after reconnect clears the disconnect state and updates the visible KPI.
+        window.session.runtime_vars["detector_on"] = True
+        holder["frame"] = np.full((64, 80), 2500, dtype=np.uint16)
+        window._poll_live_values()
+        assert window.session.runtime_vars["live_stream_status"] == "稳定"
+        assert _kpi_text(window, "w_v2_kpi_live_mean_scan") == "2500 DN"
+    finally:
+        window.close()
+
+
+def test_scan_workspace_fits_standard_width_and_locks_levels():
+    app = _app()
+    window = _v2_window()
+    try:
+        window.show()
+        window.tab_widget.tab_buttons()[1].click()
+        window.resize(1073, 796)
+        app.processEvents()
+        assert window.tab_widget.pages.currentWidget().horizontalScrollBar().maximum() == 0
+        canvas = _by_id(window, "w_v2_plot_live_fx3_scan").widget
+        frame = np.arange(256 * 320, dtype=np.uint16).reshape(256, 320)
+        window.session.pop_latest_display_frame = lambda: frame
+        window.session.runtime_vars["live_view_on"] = True
+        window._poll_timer.timeout.emit()
+        canvas.repaint()
+        app.processEvents()
+        stats = canvas.getStats()
+        assert stats["mean_dn"] == window.session.runtime_vars["live_mean_dn"]
+        assert stats["sample_scope"] == window.session.runtime_vars["live_stat_scope"]
+        canvas._lock_btn.click()
+        levels = canvas.getLevels()
+        canvas.addImage(np.full((32, 32), 1234, dtype=np.uint16))
+        assert canvas.getLevels() == levels
+        canvas._autoscale_btn.click()
+        assert not canvas._lock_btn.isChecked()
+    finally:
+        window.close()

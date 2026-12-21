@@ -1,5 +1,30 @@
 # WS-1000 FPA 漂移 / 闪变离线长测操作指南
 
+## 无黑体时的试运行
+
+显式选择仿真工位，按下文预检与标定步骤操作。使用 `recipe/warmup_10x100.sim.recipe.jsonc` 时，只有观测前执行一次 3600 秒虚拟预热，35℃ 和 20℃ 标定仍检查温稳。进入观测后每 120 秒一个时槽，单工作点每槽 100 帧，10 组共 1200 秒，最后一组从第 1080 秒开始。默认不保存 RAW。万帧复核单独执行。
+
+### 用现有帧文件做离线诊断
+
+准备同极性、同量程、同工作点的数值型 NPY 文件，形状为帧数 × 高 × 宽。参考图与掩膜均为高 × 宽。参考图取独立批次的逐像元均值，不能填校正截距。掩膜非零为盲元，未提供时按全有效处理。NPY 本身无法确认帧号连续或参考图来源，运行前要核对采集记录。
+
+```powershell
+<venv-python> -m ir_test_runner.fpa_replay frames200.npy near.json --threshold-dn 70 --min-hits 5 --blind-mask blind.npy
+<venv-python> -m ir_test_runner.fpa_replay burst10000.npy long.json --reference reference.npy --threshold-dn 70 --min-hits 5 --blind-mask blind.npy
+```
+
+第一条要求恰好 200 帧，前 100 帧求 B，后 100 帧评价。第二条内存映射读取已有序列，分块两遍计算，全部帧参与评价。已有输出文件不会覆盖。70 DN 和 5 帧仅为示例。诊断不产生放行判定。
+
+| 字段 | 定义 |
+|---|---|
+| fixed_pixels | 评价均值与 B 的绝对差大于阈值的有效像元数 |
+| temporal_pixels | 逐帧相对本像元评价均值的绝对偏差大于阈值，次数至少为 min-hits 的有效像元数 |
+| reference_exceed_pixels | 同一批评价帧改用 B 作参考的超限像元数 |
+| intersection_pixels | 同时满足固定偏移和时域条件的像元数 |
+| transition_count | 所有有效像元在相邻帧间进入或离开时域超限状态的总次数，含块边界 |
+
+长序列去自身均值可能削弱慢跳变，须结合独立 B 的结果观察。CLI 诊断和工程内的标准计算分别记录，计数规则不可混用。`drift.nearstate_check` 的标准独立 B 节点默认要求 100+100 帧。已有批次通过 `service_batch_ref` 引用，失效拒绝重采。只有显式设置 `capture.nearstate_mode` 为 `split_b` 才在日常采样中附加前后半段探索统计。缺少真实 ISP 输出时记录 unavailable。
+
 本指南对应样板工程 `examples/ws1000-fpa-drift-flicker`，覆盖 **配方与预检 → 35→20→Bn 独立验证 → 27.5 °C 观测长测 → 全组比较与归档** 四个 Runner 页签。所有按钮都绑定真实的 `drift.*` 编排节点（`ir_test_runner/drift_modules.py`）和零 Qt 示例脚本，UI 不生成任何测量值。
 
 > **能力边界（先读）**
@@ -25,10 +50,11 @@
 
 | 控件 | 绑定 | 说明 |
 |---|---|---|
-| 配方 JSONC 路径 | 参数 `df_recipe_path` | 相对工程目录解析；实机默认 `recipe/drift_flicker.recipe.jsonc`，离线联调可改 `recipe/drift_flicker.sim.recipe.jsonc` |
-| 导入配方并预检 | 流程 `flow_df_import_preflight` | 节点：`drift.plan` → 极性只读脚本 → `drift.preflight` |
+| 配方 JSONC 路径 | 参数 `df_recipe_path` | 相对工程目录解析；支持标准长测配方或二类工程导出的 `ws1000.workpoint_handoff` JSON 与 JSONC 文件 |
+| 导入配方并预检 | 流程 `flow_df_import_preflight` | 节点：`drift.plan` → 极性只读脚本 → `drift.preflight`（完成后置 `ready` 就绪态，不产生设备写入） |
 | 输出目录 | 参数 `df_output_dir` | 相对工程目录；实际产物写入 `<output_dir>/run_*/`，永不覆盖历史实验 |
-| 离散工作点表 | `drift_work_points` | 温度 × GPOL × 积分时间的全部组合 |
+| 离散工作点确认表 | `drift_work_points` | 展示工作点、温度、GPOL、积分时间、帧频、读出模式、来源与预检标定状态 |
+| 预检与 SOP 核对日志 | `drift_preflight_log` | 同步展示阻断项及器件编号差异、候选规则未签批等 SOP 核对提示，并写入 `journal` 与离线 HTML 报告 |
 | 预算/槽数/预检/时钟 KPI | `drift_budget_s` / `drift_slot_count` / `drift_preflight_ok` / `drift_clock_source` | 预算来自配方 `duration_s`，槽数为 `ceil(duration_s / slot_s)` |
 
 ### 2.1 配方结构（JSONC，允许整行 `//` 注释）

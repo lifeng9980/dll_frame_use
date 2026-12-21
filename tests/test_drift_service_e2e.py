@@ -608,3 +608,272 @@ def test_single_bad_calibration_pixel_is_masked_everywhere(tmp_path: Path) -> No
     reopened._map_masks.clear()
     reloaded = reopened._calibration_valid_mask(low)
     assert reloaded is not None and bool(reloaded[0, 0]) is False
+
+
+# --------------------------------------------------------------------------- PR4 nearstate / e2e
+
+
+def test_zero_response_calibration_fails_closed(tmp_path: Path) -> None:
+    low = DriftWorkPoint("low", 20.0, 0.0, 0, frames=4, discard=0, height=8, width=8)
+    high = DriftWorkPoint("high", 35.0, 0.0, 0, frames=4, discard=0, height=8, width=8)
+    plan = DriftPlan(
+        work_points=(high, low),
+        duration_s=300.0,
+        slot_s=300.0,
+        calib_frames=6,
+        sample_frames=4,
+        discard=0,
+        preheat_s=0.0,
+        clock_source="virtual",
+    ).normalized()
+    calls: list[int] = []
+
+    def acquire(point, _plan, slot, _ctx):  # noqa: ANN001
+        calls.append(int(slot))
+        rng = np.random.default_rng(1)
+        frames = (1000.0 + rng.normal(0.0, 1.0, (6, 8, 8))).astype("float32")
+        return BatchEvidence(
+            frames=frames,
+            batch_ref=f"zero-{len(calls)}",
+            source="test",
+            frames_count=6,
+            shape=frames.shape,
+        )
+
+    hooks = DriftHooks(
+        confirm_power=lambda *_a: PowerEvidence(True, "test", True, 12.0, 0.5),
+        set_temperature=lambda target, *_a: TemperatureEvidence(target, target, True, "test"),
+        read_temperature=lambda target, *_a: TemperatureEvidence(target, target, True, "test"),
+        acquire=acquire,
+    )
+    service = DriftService(plan, output_dir=tmp_path, create_run_subdir=False, hooks=hooks)
+    service.preflight()
+    with pytest.raises((CriticalFaultError, DriftCalibrationError)):
+        service.calibrate(soak=False)
+    assert service.state == "failed"
+    with pytest.raises((DriftStateError, DriftCalibrationError)):
+        service.begin_hold(soak=False)
+
+
+def test_nearstate_mask_polarity_reference_images_and_cache_reload(tmp_path: Path) -> None:
+    low = DriftWorkPoint("low", 20.0, 0.0, 0, frames=4, discard=0, height=16, width=16)
+    high = DriftWorkPoint("high", 35.0, 0.0, 0, frames=4, discard=0, height=16, width=16)
+    plan = DriftPlan(
+        work_points=(high, low),
+        duration_s=300.0,
+        slot_s=300.0,
+        calib_frames=6,
+        sample_frames=4,
+        discard=0,
+        preheat_s=0.0,
+        clock_source="virtual",
+        persist_calibration_maps=True,
+        max_calibration_maps=1,
+    ).normalized()
+
+    holder = type("_Holder", (), {"mode": "simulation", "strict_hardware": False, "clock_source": "virtual", "_batches": {}})()
+
+    def acquire(point, _plan, slot, _ctx):  # noqa: ANN001
+        count = 6 if slot < 0 else 4
+        base = 5000.0 if slot == -1 else 3200.0
+        rng = np.random.default_rng(70 + slot)
+        frames = base + rng.normal(0.0, 1.0, (count, 16, 16))
+        if slot == -1:
+            frames[:, 0, 0] = 65000.0
+        ref = f"polarity-{slot}"
+        holder._batches[ref] = frames
+        return BatchEvidence(
+            frames=frames,
+            batch_ref=ref,
+            source="test",
+            frames_count=count,
+            shape=frames.shape,
+        )
+
+    hooks = DriftHooks(
+        confirm_power=lambda *_a: PowerEvidence(True, "test", True, 12.0, 0.5),
+        set_temperature=lambda target, *_a: TemperatureEvidence(target, target, True, "test"),
+        read_temperature=lambda target, *_a: TemperatureEvidence(target, target, True, "test"),
+        acquire=acquire,
+    )
+    service = DriftService(plan, output_dir=tmp_path, create_run_subdir=False, hooks=hooks)
+    service.session = holder
+    result = service.run()
+    assert result.state == "finished", result.error
+    valid_mask = service._calibration_valid_mask(low)
+    assert valid_mask is not None and bool(valid_mask[0, 0]) is False
+    committed = next(row for row in service.journal.rows if row["status"] == "committed")
+
+    # Near-state auto mask must invert calibration's True=valid into nonzero=blind.
+    expected_valid = int(np.asarray(valid_mask, dtype=bool).sum())
+    expected_blind = 16 * 16 - expected_valid
+    assert expected_blind >= 1
+    ns = service.nearstate_report(batch_ref=committed["batch_ref"], point_id=low.point_id)
+    assert ns["blind_pixels"] == expected_blind
+    assert ns["valid_pixels"] == expected_valid == committed["valid_pixels"]
+    assert ns["mask_polarity"] == "calibration_valid_inverted_to_blind"
+    assert ns["batch_view"]["batch_ref"] == committed["batch_ref"]
+    assert "frames" not in ns["batch_view"]
+
+    # Same batch view is read-only and never resamples or embeds the stack in trace.
+    from ir_test_runner.drift_service import DriftBatchMismatch
+    wrong = high if committed["point_id"] == low.point_id else low
+    with pytest.raises(DriftBatchMismatch):
+        service.current_batch_view(committed["batch_ref"], wrong.point_id)
+    view = service.current_batch_view(committed["batch_ref"], committed["point_id"])
+    from ir_test_runner.drift_modules import build_drift_handlers
+    from ir_test_runner.context import RunContext
+    holder._drift_service = service
+    check = build_drift_handlers(holder)["drift.nearstate_check"]
+    replayed = check(RunContext(), {"service_batch_ref": committed["batch_ref"],
+                                    "b_mode": "split_b", "mode": "explore"})
+    assert replayed["blind_pixels"] == expected_blind
+    assert view.frames.flags.writeable is False
+    assert view.frame_count == 4 and view.units == "DN"
+    assert "frames" not in view.summary()
+    assert "frames_stack" not in committed
+    assert not any(isinstance(v, np.ndarray) for v in committed.values())
+
+    # Reference images carry explicit units and separate raw/K/B domains.
+    refs = service.reference_images(low.point_id)
+    assert {
+        key: refs["units"][key]
+        for key in ("raw_mean_dn", "k_corrected_reference_dn", "b_intercept_dn")
+    } == {
+        "raw_mean_dn": "DN",
+        "k_corrected_reference_dn": "DN",
+        "b_intercept_dn": "DN",
+    }
+    assert refs["read_only"] is True
+    for key in ("raw_mean_dn", "k_corrected_reference_dn", "b_intercept_dn"):
+        image = refs["images"][key]
+        assert image.shape == (16, 16) and image.flags.writeable is False
+    np.testing.assert_allclose(
+        refs["images"]["corrected_reference_dn"],
+        refs["images"]["k_corrected_reference_dn"] + refs["images"]["b_intercept_dn"],
+        equal_nan=True,
+    )
+
+    # Missing reference/batch fails directly without acquiring a new batch.
+    with pytest.raises((DriftConfigError, DriftCalibrationError, Exception)):
+        service.nearstate_report(batch_ref="does-not-exist", b_mode="external_b", external_b=refs["images"]["b_intercept_dn"])
+    # Calibration cache eviction reloads mask + K/B from npz on demand.
+    service._maps.clear()
+    service._map_masks.clear()
+    reloaded_view = service.current_batch_view(committed["batch_ref"], low.point_id)
+    assert reloaded_view.shape == (4, 16, 16)
+    assert service._calibration_valid_mask(low) is not None
+    reloaded_refs = service.reference_images(low.point_id)
+    assert reloaded_refs["images"]["b_intercept_dn"].shape == (16, 16)
+
+
+def test_same_batch_isp_alignment_and_separate_unverified_metrics(tmp_path: Path) -> None:
+    low = DriftWorkPoint("low", 20.0, 0.0, 0, frames=4, discard=0, height=8, width=8)
+    high = DriftWorkPoint("high", 35.0, 0.0, 0, frames=4, discard=0, height=8, width=8)
+    plan = DriftPlan(
+        work_points=(high, low),
+        capture={"nearstate_mode": "split_b"},
+        duration_s=300.0,
+        slot_s=300.0,
+        calib_frames=6,
+        sample_frames=4,
+        discard=0,
+        preheat_s=0.0,
+        clock_source="virtual",
+    ).normalized()
+
+    holder = type("_Holder", (), {"mode": "simulation", "strict_hardware": False, "clock_source": "virtual", "_batches": {}})()
+
+    def acquire(point, _plan, slot, _ctx):  # noqa: ANN001
+        count = 6 if slot < 0 else 4
+        base = 5000.0 if slot == -1 else 3200.0
+        rng = np.random.default_rng(123 + slot)
+        frames = base + rng.normal(0.0, 1.0, (count, 8, 8))
+        ref = f"isp-{slot}"
+        holder._batches[ref] = frames
+        return BatchEvidence(
+            frames=frames, batch_ref=ref, source="test",
+            frames_count=count, shape=frames.shape,
+        )
+
+    hooks = DriftHooks(
+        confirm_power=lambda *_a: PowerEvidence(True, "test", True, 12.0, 0.5),
+        set_temperature=lambda target, *_a: TemperatureEvidence(target, target, True, "test"),
+        read_temperature=lambda target, *_a: TemperatureEvidence(target, target, True, "test"),
+        acquire=acquire,
+    )
+    service = DriftService(plan, output_dir=tmp_path, create_run_subdir=False, hooks=hooks)
+    service.session = holder
+    result = service.run()
+    assert result.state == "finished", result.error
+    row = next(row for row in service.journal.rows if row["status"] == "committed")
+    assert row["isp_observations"]["shipment_standard"] is False
+    assert row["isp_observations"]["verified"] is False
+    assert row["isp_observations"]["batch_ref"] == row["batch_ref"]
+    assert row["isp_observations"]["same_batch"] is False
+    assert row["isp_observations"]["status"] == "unavailable"
+    assert row["nearstate"]["b_mode"] == "split_b"
+    assert row["nearstate"]["eval_frames"] > 0
+    assert "frames" not in row["nearstate"]
+    assert row["noise3d_org"]["sigma_t_dn"] is not None
+    assert row["noise3d_nuc"]["sigma_vh_dn"] is not None
+    assert row["netd_mk"] is not None
+    assert row["blind"]["total_bad_count"] is not None
+    assert row["flicker_org"]["pre_spatial_flicker_count"] is not None
+    assert row["flicker_nuc"]["post_spatial_flicker_count"] is not None
+
+    analyzed = service.analyze_batch(batch_ref=row["batch_ref"], apply_nuc=True)
+    assert analyzed["batch_alignment"]["same_batch"] is True
+    assert analyzed["batch_alignment"]["batch_ref"] == row["batch_ref"]
+    assert analyzed["batch_alignment"]["frame_count"] == 4
+    assert analyzed["isp_observations"]["shipment_standard"] is False
+    assert analyzed["nearstate"]["b_mode"] == "split_b"
+
+
+def test_fixed_offset_and_slow_jump_fixtures_trigger_service_diagnostics(tmp_path: Path) -> None:
+    low = DriftWorkPoint("low", 20.0, 0.0, 0, frames=4, discard=0, height=8, width=8)
+    high = DriftWorkPoint("high", 35.0, 0.0, 0, frames=4, discard=0, height=8, width=8)
+    plan = DriftPlan(
+        work_points=(high, low),
+        duration_s=300.0,
+        slot_s=300.0,
+        calib_frames=6,
+        sample_frames=4,
+        discard=0,
+        preheat_s=0.0,
+        clock_source="virtual",
+    ).normalized()
+
+    class _BatchHolder:
+        mode = "simulation"
+        strict_hardware = False
+        clock_source = "virtual"
+        project_dir = "."
+        _batches: dict[str, object] = {}
+
+    holder = _BatchHolder()
+    service = DriftService(
+        plan, session=holder, output_dir=tmp_path, create_run_subdir=False,
+        hooks=DriftHooks(confirm_power=lambda *_a: PowerEvidence(True, "test", True, 12.0, 0.5)),
+    )
+    rng = np.random.default_rng(51)
+    base = 1000.0 + rng.normal(0.0, 0.2, (8, 8))
+    noise = rng.normal(0.0, 0.8, (12, 8, 8))
+    fixed = base[None] + noise
+    fixed[:, 1, 1] += 90.0
+    jump = base[None] + noise
+    jump[6:, 2, 2] += 100.0
+    holder._batches = {"fixed": fixed, "jump": jump}
+
+    fixed_report = service.nearstate_report(
+        batch_ref="fixed", point_id=low.point_id, b_mode="external_b",
+        external_b=base, allow_partial_frames=True, dn_thresholds=(70.0,),
+    )
+    assert fixed_report["diagnostics"]["fixed_offset"]["triggered"] is True
+    assert fixed_report["diagnostics"]["slow_jump"]["triggered"] is False
+    jump_report = service.nearstate_report(
+        batch_ref="jump", point_id=low.point_id, b_mode="external_b",
+        external_b=base, allow_partial_frames=True, dn_thresholds=(70.0,),
+    )
+    assert jump_report["diagnostics"]["slow_jump"]["triggered"] is True
+    assert jump_report["diagnostics"]["fixed_offset"]["triggered"] is False

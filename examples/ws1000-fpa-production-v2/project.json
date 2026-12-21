@@ -2,7 +2,7 @@
   "project_id": "proj_ws1000_fpa_production_v2",
   "name": "WS-1000 FPA 产测 2.0（扫描选点 / 条件门 / 离线报告）",
   "schema_version": 1,
-  "description": "WS-1000 FPA 产测 2.0 样板工程（4 页签，统一 1008 px 内容栅格：x=16..1024，12 px 栏距，8 px 行距）：每个页签顶部有一条步骤引导横条，标出当前步骤与下一步操作；① 双路电源与初始化——解锁联动 → 手动开制冷机/探测器 → 探测器初始化 → FX3 实时画面 → 后台双路功耗+DMM 遥测；② 自动扫描与选点——扫描区间可配：GPOL 起/止/步长（默认 1.5→3.0 V，0.1 V 等间隔 16 点，Decimal 精确等步长，避开 1.0 V 附近早期陡降）与积分时间起/止/步长（默认 1000→17000 μs 共 9 点，2000 μs 等间隔）；「下发帧频与积分/空白」按固定帧频自动配对 blank_us（帧周期 − 积分）后走既有 0x50/0x51 编码，「切换 IWR/ITR」把下拉值规范化为 0/1 写入 0x52 的 ITR 位（走供电联锁）；GPOL 默认工作点 2.75 V：flow_scan_cmax 在扫积分时间前会先 detector.set_gpol 把探测器从关断态拉回工作点，也可用「下发 GPOL」按钮手动下发；GPOL 扫描每点额外记录 p05_dn/median_dn/p95_dn 分位带，选点拒判（fail_on_invalid=false）时曲线与分位带仍完整保留、原因写入 gpol3_invalid_reason；按物理顺序先 ① GPOL 电压扫描（1.5→3.0 V，0.1 V 等间隔 16 点，避开 1.0 V 附近早期陡降）由 gpol3_select.py 选 Gpol3，再 ② 积分时间扫描（1000…17000 μs 共 9 点，2000 μs 等间隔；二阶差分硬性要求等步长，故用 13000/15000 取代 14000 并保留 17000 上界）由 cmax_knee.py 用二阶差分最小值选 Cmax 并投影半阱/推荐帧频；扫描点由 append_scan_point.py 逐点累加，每点派生 rms2_dn2（RMS²）与 pixel_inverted，供 PTC（RMS² vs Mean）曲线直接消费；三条曲线以 props.x_field/y_field/x_label/y_label 声明坐标语义；③ 室温条件门与图像——flow.manual_gate 设置 only_when=rms_over_count > 0、allow_auto_pass=false、result=self；④ TIFF 与 HTML 报告——默认写 <output_dir>/run_YYYYMMDD_HHMMSS/（同秒冲突加 _01，永不覆盖历史实验；TIFF 与 HTML 共用同一时间戳目录），均值图默认 float32 全精度、RMS 恒 float32；HTML 为单文件离线报告（内嵌 SVG 曲线 + base64 PNG 均值/RMS 图 + PTC 卡片，零外链零脚本）。全部脚本零 Qt、零新增依赖，工程内不含任何本机路径、串口号或仪器地址；工位连接请在运行器的「切换工位」中加载本机 station.local.json。仿真模式的采集不建模探测器对积分时间/GPOL 的响应，因此仿真扫描曲线为恒定值：Cmax 仍可选出转折点，GPOL3 会如实返回「缺少明显的主下降段」并因 fail_on_invalid=true 让流程以 FAILED 结束；实机验收必须按 docs/current-phase.md 的人工门禁流程执行。",
+  "description": "WS-1000 FPA 产测 2.0 样板工程（4 页签，统一 1008 px 内容栅格：x=16..1024，12 px 栏距，8 px 行距）：每个页签顶部有一条步骤引导横条，标出当前步骤与下一步操作；① 双路电源与初始化——解锁联动 → 手动开制冷机/探测器 → 探测器初始化 → FX3 实时画面 → 后台双路功耗+DMM 遥测；② 自动扫描与选点——扫描区间可配：GPOL 起/止/步长（默认 1.5→3.0 V，0.1 V 等间隔 16 点，Decimal 精确等步长，避开 1.0 V 附近早期陡降）与积分时间起/止/步长（默认 1000→17000 μs 共 9 点，2000 μs 等间隔）；「下发帧频与积分/空白」按固定帧频自动配对 blank_us（帧周期 − 积分）后走既有 0x50/0x51 编码，「切换 IWR/ITR」把下拉值规范化为 0/1 写入 0x52 的 ITR 位（走供电联锁）；GPOL 默认工作点 2.75 V：flow_scan_cmax 在扫积分时间前会先 detector.set_gpol 把探测器从关断态拉回工作点，也可用「下发 GPOL」按钮手动下发；GPOL 扫描每点额外记录 p05_dn/median_dn/p95_dn 分位带，选点拒判（fail_on_invalid=false）时曲线与分位带仍完整保留、原因写入 gpol3_invalid_reason；按物理顺序先 ① GPOL 电压扫描（1.5→3.0 V，0.1 V 等间隔 16 点，避开 1.0 V 附近早期陡降）由 gpol3_select.py 选 Gpol3，再 ② 积分时间扫描（1000…17000 μs 共 9 点，2000 μs 等间隔；二阶差分硬性要求等步长，故用 13000/15000 取代 14000 并保留 17000 上界）由 cmax_knee.py 用二阶差分最小值选 Cmax 并投影半阱/推荐帧频；扫描点由 append_scan_point.py 逐点累加，每点派生 rms2_dn2（RMS²）与 pixel_inverted，供 PTC（RMS² vs Mean）曲线直接消费；三条曲线以 props.x_field/y_field/x_label/y_label 声明坐标语义；③ 室温条件门与图像——flow.manual_gate 设置 only_when=rms_over_count > 0、allow_auto_pass=false、result=self；④ TIFF 与 HTML 报告——默认写 <output_dir>/run_YYYYMMDD_HHMMSS/（同秒冲突加 _01，永不覆盖历史实验；TIFF 与 HTML 共用同一时间戳目录），均值图默认 float32 全精度、RMS 恒 float32；HTML 为单文件离线报告（内嵌 SVG 曲线 + base64 PNG 均值/RMS 图 + PTC 卡片，零外链零脚本）。全部脚本零 Qt、零新增依赖，工程内不含任何本机路径、串口号或仪器地址；工位连接请在运行器的「切换工位」中加载本机 station.local.json。仿真模式的采集不建模探测器对积分时间/GPOL 的响应，因此仿真扫描曲线为恒定值：Cmax 仍可选出转折点，GPOL3 会如实返回「缺少明显的主下降段」，保留实测曲线并清空推荐值；实机验收必须按 docs/current-phase.md 的人工门禁流程执行。",
   "pages": [
     {
       "id": "page_v2_power",
@@ -177,7 +177,7 @@
         {
           "id": "w_v2_kpi_cooler_w",
           "kind": "kpi",
-          "title": "制冷机功耗 (UDP6730)",
+          "title": "制冷机功耗",
           "x": 16,
           "y": 140,
           "w": 192,
@@ -209,7 +209,7 @@
         {
           "id": "w_v2_kpi_det_w",
           "kind": "kpi",
-          "title": "探测器功耗 (DP100)",
+          "title": "探测器功耗",
           "x": 424,
           "y": 140,
           "w": 192,
@@ -343,7 +343,7 @@
         {
           "id": "w_v2_guide_scan",
           "kind": "label",
-          "title": "【第 2/4 步】自动扫描与选点 ▶ ① GPOL 扫描(5%–95%带) → ② 积分/Cmax+PTC（支持手动下发 GPOL 2.75V）",
+          "title": "【第 2/4 步】自动扫描与选点 ▶  橙色为待应用。锁色阶后比较 ΔDN。GPOL 拒判时保留曲线。",
           "x": 16,
           "y": 12,
           "w": 1008,
@@ -360,11 +360,11 @@
         {
           "id": "w_v2_btn_scan_gpol3",
           "kind": "button",
-          "title": "① GPOL 电压扫描 → 自动选 Gpol3",
+          "title": "① GPOL 扫描 · 选点",
           "x": 16,
           "y": 48,
-          "w": 328,
-          "h": 40,
+          "w": 217,
+          "h": 36,
           "parent_id": "",
           "props": {
             "variant": "primary"
@@ -376,11 +376,11 @@
         {
           "id": "w_v2_btn_scan_cmax",
           "kind": "button",
-          "title": "② 积分时间扫描 → 选 Cmax + PTC",
-          "x": 356,
+          "title": "② 积分扫描 · Cmax / PTC",
+          "x": 241,
           "y": 48,
-          "w": 328,
-          "h": 40,
+          "w": 217,
+          "h": 36,
           "parent_id": "",
           "props": {
             "variant": "primary"
@@ -392,11 +392,11 @@
         {
           "id": "w_v2_btn_stop",
           "kind": "button",
-          "title": "停止",
-          "x": 696,
+          "title": "停止流程",
+          "x": 466,
           "y": 48,
-          "w": 328,
-          "h": 40,
+          "w": 218,
+          "h": 36,
           "parent_id": "",
           "props": {
             "variant": "danger",
@@ -409,15 +409,17 @@
           "kind": "number_input",
           "title": "帧频(Hz)",
           "x": 16,
-          "y": 96,
-          "w": 158,
-          "h": 52,
+          "y": 90,
+          "w": 127,
+          "h": 44,
           "parent_id": "",
           "props": {
             "value": 50,
             "min_val": 1,
             "max_val": 100,
-            "step": 1
+            "step": 1,
+            "stepper": true,
+            "confirmed_source": "applied_frame_hz"
           },
           "bind": {
             "param_id": "prm_cmax_frame_hz"
@@ -426,17 +428,19 @@
         {
           "id": "w_v2_in_gpol_tint",
           "kind": "number_input",
-          "title": "积分时间(us)",
-          "x": 186,
-          "y": 96,
-          "w": 158,
-          "h": 52,
+          "title": "积分 μs",
+          "x": 151,
+          "y": 90,
+          "w": 127,
+          "h": 44,
           "parent_id": "",
           "props": {
             "value": 5000,
             "min_val": 100,
             "max_val": 19500,
-            "step": 100
+            "step": 100,
+            "stepper": true,
+            "confirmed_source": "applied_integration_us"
           },
           "bind": {
             "param_id": "prm_gpol_tint_us"
@@ -445,11 +449,11 @@
         {
           "id": "w_v2_kpi_blank_us",
           "kind": "kpi",
-          "title": "自动空白(us)",
-          "x": 356,
-          "y": 96,
-          "w": 158,
-          "h": 52,
+          "title": "上次计算空白 μs",
+          "x": 286,
+          "y": 90,
+          "w": 127,
+          "h": 44,
           "parent_id": "",
           "props": {
             "unit": "us"
@@ -461,11 +465,11 @@
         {
           "id": "w_v2_btn_apply_timing",
           "kind": "button",
-          "title": "下发帧频与积分/空白",
-          "x": 526,
-          "y": 96,
-          "w": 158,
-          "h": 52,
+          "title": "应用帧频和积分",
+          "x": 421,
+          "y": 90,
+          "w": 127,
+          "h": 44,
           "parent_id": "",
           "props": {
             "variant": "primary"
@@ -478,13 +482,17 @@
           "id": "w_v2_combo_itr_mode",
           "kind": "combo",
           "title": "IWR / ITR",
-          "x": 696,
-          "y": 96,
-          "w": 158,
-          "h": 52,
+          "x": 354,
+          "y": 140,
+          "w": 161,
+          "h": 44,
           "parent_id": "",
           "props": {
-            "items": "0 (IWR/默认),1 (ITR)"
+            "items": "0 (IWR/默认),1 (ITR)",
+            "segments": [
+              "IWR",
+              "ITR"
+            ]
           },
           "bind": {
             "param_id": "prm_itr_mode"
@@ -493,11 +501,11 @@
         {
           "id": "w_v2_btn_switch_itr",
           "kind": "button",
-          "title": "切换 IWR/ITR",
-          "x": 866,
-          "y": 96,
-          "w": 158,
-          "h": 52,
+          "title": "应用读出模式",
+          "x": 523,
+          "y": 140,
+          "w": 161,
+          "h": 44,
           "parent_id": "",
           "props": {
             "variant": "default"
@@ -511,9 +519,9 @@
           "kind": "text_input",
           "title": "GPOL 起(V)",
           "x": 16,
-          "y": 156,
-          "w": 158,
-          "h": 36,
+          "y": 190,
+          "w": 104,
+          "h": 44,
           "parent_id": "",
           "props": {},
           "bind": {
@@ -524,10 +532,10 @@
           "id": "w_v2_in_gpol_stop",
           "kind": "text_input",
           "title": "GPOL 止(V)",
-          "x": 186,
-          "y": 156,
-          "w": 158,
-          "h": 36,
+          "x": 128,
+          "y": 190,
+          "w": 105,
+          "h": 44,
           "parent_id": "",
           "props": {},
           "bind": {
@@ -538,10 +546,10 @@
           "id": "w_v2_in_gpol_step",
           "kind": "text_input",
           "title": "GPOL 步长(V)",
-          "x": 356,
-          "y": 156,
-          "w": 158,
-          "h": 36,
+          "x": 241,
+          "y": 190,
+          "w": 105,
+          "h": 44,
           "parent_id": "",
           "props": {},
           "bind": {
@@ -551,17 +559,18 @@
         {
           "id": "w_v2_in_cmax_start",
           "kind": "number_input",
-          "title": "积分 起(us)",
-          "x": 526,
-          "y": 156,
-          "w": 158,
-          "h": 36,
+          "title": "起 μs",
+          "x": 354,
+          "y": 190,
+          "w": 104,
+          "h": 44,
           "parent_id": "",
           "props": {
             "value": 1000,
             "min_val": 1,
             "max_val": 20000,
-            "step": 100
+            "step": 100,
+            "stepper": true
           },
           "bind": {
             "param_id": "prm_cmax_start_us"
@@ -570,17 +579,18 @@
         {
           "id": "w_v2_in_cmax_stop",
           "kind": "number_input",
-          "title": "积分 止(us)",
-          "x": 696,
-          "y": 156,
-          "w": 158,
-          "h": 36,
+          "title": "止 μs",
+          "x": 466,
+          "y": 190,
+          "w": 105,
+          "h": 44,
           "parent_id": "",
           "props": {
             "value": 17000,
             "min_val": 1,
             "max_val": 20000,
-            "step": 100
+            "step": 100,
+            "stepper": true
           },
           "bind": {
             "param_id": "prm_cmax_stop_us"
@@ -589,17 +599,18 @@
         {
           "id": "w_v2_in_cmax_step",
           "kind": "number_input",
-          "title": "积分 步长(us)",
-          "x": 866,
-          "y": 156,
-          "w": 158,
-          "h": 36,
+          "title": "步 μs",
+          "x": 579,
+          "y": 190,
+          "w": 105,
+          "h": 44,
           "parent_id": "",
           "props": {
             "value": 2000,
             "min_val": 1,
             "max_val": 20000,
-            "step": 100
+            "step": 100,
+            "stepper": true
           },
           "bind": {
             "param_id": "prm_cmax_step_us"
@@ -610,9 +621,9 @@
           "kind": "kpi",
           "title": "Cmax 积分时间",
           "x": 16,
-          "y": 200,
-          "w": 158,
-          "h": 64,
+          "y": 240,
+          "w": 161,
+          "h": 50,
           "parent_id": "",
           "props": {
             "unit": "us"
@@ -625,10 +636,10 @@
           "id": "w_v2_kpi_half_well",
           "kind": "kpi",
           "title": "半阱积分时间",
-          "x": 186,
-          "y": 200,
-          "w": 158,
-          "h": 64,
+          "x": 185,
+          "y": 240,
+          "w": 161,
+          "h": 50,
           "parent_id": "",
           "props": {
             "unit": "us"
@@ -641,10 +652,10 @@
           "id": "w_v2_kpi_gpol3",
           "kind": "kpi",
           "title": "GPOL3 电压",
-          "x": 356,
-          "y": 200,
-          "w": 158,
-          "h": 64,
+          "x": 354,
+          "y": 240,
+          "w": 161,
+          "h": 50,
           "parent_id": "",
           "props": {
             "unit": "V"
@@ -657,10 +668,10 @@
           "id": "w_v2_kpi_recommended_hz",
           "kind": "kpi",
           "title": "推荐帧频",
-          "x": 526,
-          "y": 200,
-          "w": 158,
-          "h": 64,
+          "x": 523,
+          "y": 240,
+          "w": 161,
+          "h": 50,
           "parent_id": "",
           "props": {
             "unit": "Hz"
@@ -673,16 +684,17 @@
           "id": "w_v2_in_scan_frames",
           "kind": "number_input",
           "title": "每点帧数",
-          "x": 696,
-          "y": 200,
-          "w": 158,
-          "h": 64,
+          "x": 556,
+          "y": 90,
+          "w": 128,
+          "h": 44,
           "parent_id": "",
           "props": {
             "value": 40,
             "min_val": 2,
             "max_val": 500,
-            "step": 2
+            "step": 2,
+            "stepper": true
           },
           "bind": {
             "param_id": "prm_scan_frames"
@@ -691,11 +703,11 @@
         {
           "id": "w_v2_in_cmax_gpol_v",
           "kind": "text_input",
-          "title": "Cmax GPOL(V)",
-          "x": 866,
-          "y": 200,
-          "w": 66,
-          "h": 64,
+          "title": "工作 GPOL (V)",
+          "x": 16,
+          "y": 140,
+          "w": 161,
+          "h": 44,
           "parent_id": "",
           "props": {},
           "bind": {
@@ -707,9 +719,9 @@
           "kind": "plot1d",
           "title": "GPOL 电压扫描曲线",
           "x": 16,
-          "y": 272,
-          "w": 328,
-          "h": 220,
+          "y": 396,
+          "w": 330,
+          "h": 200,
           "parent_id": "",
           "props": {
             "unit": "DN",
@@ -729,10 +741,10 @@
           "id": "w_v2_plot_cmax",
           "kind": "plot1d",
           "title": "Cmax 积分时间扫描曲线",
-          "x": 356,
-          "y": 272,
-          "w": 328,
-          "h": 220,
+          "x": 354,
+          "y": 396,
+          "w": 331,
+          "h": 200,
           "parent_id": "",
           "props": {
             "unit": "DN",
@@ -749,10 +761,10 @@
           "id": "w_v2_plot_ptc",
           "kind": "plot1d",
           "title": "PTC 曲线 (RMS²-均值)",
-          "x": 696,
-          "y": 272,
-          "w": 328,
-          "h": 220,
+          "x": 693,
+          "y": 396,
+          "w": 331,
+          "h": 200,
           "parent_id": "",
           "props": {
             "unit": "DN²",
@@ -770,9 +782,9 @@
           "kind": "table",
           "title": "扫描点汇总（积分时间 / GPOL / 均值 / RMS）",
           "x": 16,
-          "y": 500,
+          "y": 602,
           "w": 1008,
-          "h": 180,
+          "h": 78,
           "parent_id": "",
           "props": {
             "columns": [
@@ -791,10 +803,10 @@
           "id": "w_v2_btn_apply_gpol",
           "kind": "button",
           "title": "下发 GPOL",
-          "x": 938,
-          "y": 200,
-          "w": 86,
-          "h": 64,
+          "x": 185,
+          "y": 140,
+          "w": 161,
+          "h": 44,
           "parent_id": "",
           "props": {
             "variant": "default"
@@ -807,10 +819,10 @@
           "id": "w_v2_btn_live_scan",
           "kind": "button",
           "title": "开启实时画面",
-          "x": 1040,
+          "x": 696,
           "y": 48,
-          "w": 240,
-          "h": 40,
+          "w": 160,
+          "h": 36,
           "parent_id": "",
           "props": {
             "variant": "primary"
@@ -823,10 +835,10 @@
           "id": "w_v2_btn_live_stop_scan",
           "kind": "button",
           "title": "停止实时画面",
-          "x": 1296,
+          "x": 864,
           "y": 48,
-          "w": 240,
-          "h": 40,
+          "w": 160,
+          "h": 36,
           "parent_id": "",
           "props": {
             "variant": "default"
@@ -838,11 +850,11 @@
         {
           "id": "w_v2_kpi_live_gpol_scan",
           "kind": "kpi",
-          "title": "最近确认 GPOL",
-          "x": 1040,
-          "y": 96,
-          "w": 243,
-          "h": 64,
+          "title": "确认 GPOL (V)",
+          "x": 16,
+          "y": 346,
+          "w": 212,
+          "h": 44,
           "parent_id": "",
           "props": {
             "unit": "V"
@@ -854,11 +866,11 @@
         {
           "id": "w_v2_kpi_live_tint_scan",
           "kind": "kpi",
-          "title": "最近确认积分时间",
-          "x": 1293,
-          "y": 96,
-          "w": 243,
-          "h": 64,
+          "title": "确认积分 (μs)",
+          "x": 236,
+          "y": 346,
+          "w": 212,
+          "h": 44,
           "parent_id": "",
           "props": {
             "unit": "us"
@@ -870,11 +882,11 @@
         {
           "id": "w_v2_plot_live_fx3_scan",
           "kind": "plot2d",
-          "title": "实时 FPA 图像 · 调参反馈",
-          "x": 1040,
-          "y": 168,
-          "w": 496,
-          "h": 288,
+          "title": "实时图像",
+          "x": 696,
+          "y": 90,
+          "w": 328,
+          "h": 200,
           "parent_id": "",
           "props": {
             "colormap": "gray"
@@ -887,10 +899,10 @@
           "id": "w_v2_kpi_live_mean_scan",
           "kind": "kpi",
           "title": "画面均值",
-          "x": 1040,
-          "y": 464,
-          "w": 158,
-          "h": 64,
+          "x": 580,
+          "y": 296,
+          "w": 144,
+          "h": 44,
           "parent_id": "",
           "props": {
             "unit": "DN"
@@ -903,10 +915,10 @@
           "id": "w_v2_kpi_live_p05_scan",
           "kind": "kpi",
           "title": "P05",
-          "x": 1209,
-          "y": 464,
-          "w": 158,
-          "h": 64,
+          "x": 730,
+          "y": 296,
+          "w": 144,
+          "h": 44,
           "parent_id": "",
           "props": {
             "unit": "DN"
@@ -919,10 +931,10 @@
           "id": "w_v2_kpi_live_p95_scan",
           "kind": "kpi",
           "title": "P95",
-          "x": 1378,
-          "y": 464,
-          "w": 158,
-          "h": 64,
+          "x": 880,
+          "y": 296,
+          "w": 144,
+          "h": 44,
           "parent_id": "",
           "props": {
             "unit": "DN"
@@ -935,15 +947,71 @@
           "id": "w_v2_label_live_scan_hint",
           "kind": "label",
           "title": "实时响应",
-          "x": 1040,
-          "y": 536,
-          "w": 496,
-          "h": 48,
+          "x": 412,
+          "y": 296,
+          "w": 160,
+          "h": 44,
           "parent_id": "",
           "props": {
-            "text": "应用 GPOL 或积分时间后观察新帧与 DN 分位数。仿真画面不代表真实探测器响应。"
+            "text": "仿真无响应模型"
           },
           "bind": {}
+        },
+        {
+          "id": "w_v2_kpi_scan_reason",
+          "kind": "kpi",
+          "title": "GPOL 拒判原因",
+          "x": 16,
+          "y": 296,
+          "w": 388,
+          "h": 44,
+          "parent_id": "",
+          "props": {},
+          "bind": {
+            "source": "gpol3_invalid_reason"
+          }
+        },
+        {
+          "id": "w_v2_kpi_live_delta_dn",
+          "kind": "kpi",
+          "title": "ΔDN",
+          "x": 460,
+          "y": 346,
+          "w": 130,
+          "h": 44,
+          "parent_id": "",
+          "props": {},
+          "bind": {
+            "source": "live_delta_dn"
+          }
+        },
+        {
+          "id": "w_v2_kpi_live_stream_status",
+          "kind": "kpi",
+          "title": "帧状态",
+          "x": 598,
+          "y": 346,
+          "w": 224,
+          "h": 44,
+          "parent_id": "",
+          "props": {},
+          "bind": {
+            "source": "live_stream_status"
+          }
+        },
+        {
+          "id": "w_v2_kpi_live_stat_scope",
+          "kind": "kpi",
+          "title": "统计范围",
+          "x": 830,
+          "y": 346,
+          "w": 194,
+          "h": 44,
+          "parent_id": "",
+          "props": {},
+          "bind": {
+            "source": "live_stat_scope"
+          }
         }
       ],
       "layout_mode": ""
@@ -1481,7 +1549,7 @@
   "flows": [
     {
       "id": "flow_cooler_on",
-      "name": "开启制冷机电源 (UDP6730)",
+      "name": "开启制冷机电源",
       "group": "电源与初始化",
       "nodes": [
         {
@@ -1490,7 +1558,6 @@
           "name": "开启制冷机电源输出",
           "params": {
             "resource_id": "res_cooler_power",
-            "channel": 1,
             "enabled": true,
             "_output_to_vars": {
               "voltage_v": "cooler_voltage_v",
@@ -1506,7 +1573,7 @@
     },
     {
       "id": "flow_cooler_off",
-      "name": "关闭制冷机电源 (UDP6730)",
+      "name": "关闭制冷机电源",
       "group": "电源与初始化",
       "nodes": [
         {
@@ -1515,7 +1582,6 @@
           "name": "关闭制冷机电源输出",
           "params": {
             "resource_id": "res_cooler_power",
-            "channel": 1,
             "enabled": false,
             "_output_to_vars": {
               "voltage_v": "cooler_voltage_v",
@@ -1531,7 +1597,7 @@
     },
     {
       "id": "flow_det_on",
-      "name": "开启探测器电源 (DP100)",
+      "name": "开启探测器电源",
       "group": "电源与初始化",
       "nodes": [
         {
@@ -1540,7 +1606,6 @@
           "name": "开启探测器电源输出",
           "params": {
             "resource_id": "res_detector_power",
-            "channel": 1,
             "enabled": true,
             "_output_to_vars": {
               "voltage_v": "det_voltage_v",
@@ -1556,7 +1621,7 @@
     },
     {
       "id": "flow_det_off",
-      "name": "关闭探测器电源 (DP100)",
+      "name": "关闭探测器电源",
       "group": "电源与初始化",
       "nodes": [
         {
@@ -1565,7 +1630,6 @@
           "name": "关闭探测器电源输出（自动释放串口）",
           "params": {
             "resource_id": "res_detector_power",
-            "channel": 1,
             "enabled": false,
             "_output_to_vars": {
               "voltage_v": "det_voltage_v",
@@ -2332,6 +2396,20 @@
       "name": "工位万用表",
       "kind": "dmm",
       "role": "dmm_diode",
+      "params": {}
+    },
+    {
+      "id": "res_38938e7a",
+      "name": "黑体",
+      "kind": "blackbody",
+      "role": "",
+      "params": {}
+    },
+    {
+      "id": "res_b6bf25e8",
+      "name": "工位串口",
+      "kind": "serial",
+      "role": "",
       "params": {}
     }
   ],

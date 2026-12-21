@@ -1,0 +1,808 @@
+{
+  "project_id": "proj_fpa_class_ii",
+  "name": "二类 FPA · 工作点复核",
+  "schema_version": 1,
+  "description": "单轮 CSV 回放，离线比较 RMS 峰值与二阶差分候选，验证 20℃ 半阱。",
+  "pages": [
+    {
+      "id": "page_review",
+      "title": "双 GPOL 半阱复核",
+      "widgets": [
+        {
+          "id": "title",
+          "kind": "label",
+          "title": "二类 FPA   /   关断参考 → 70 ℃ 双档扫描 → 20 ℃ 半阱复测    ·    改文件或口径后请重新复核    ·    离线，不控制设备",
+          "x": 16,
+          "y": 12,
+          "w": 1008,
+          "h": 32,
+          "parent_id": "",
+          "props": {
+            "role": "step-guide",
+            "step": 1,
+            "steps": 1,
+            "current": true
+          },
+          "bind": {}
+        },
+        {
+          "id": "input",
+          "kind": "text_input",
+          "title": "批次 CSV",
+          "x": 16,
+          "y": 54,
+          "w": 426,
+          "h": 44,
+          "parent_id": "",
+          "props": {},
+          "bind": {
+            "param_id": "prm_csv_path"
+          }
+        },
+        {
+          "id": "criterion",
+          "kind": "combo",
+          "title": "Cmax 口径",
+          "x": 452,
+          "y": 54,
+          "w": 238,
+          "h": 44,
+          "parent_id": "",
+          "props": {
+            "items": "RMS 峰值,二阶差分",
+            "segments": [
+              "RMS 峰值",
+              "二阶差分"
+            ]
+          },
+          "bind": {
+            "param_id": "prm_method"
+          }
+        },
+        {
+          "id": "review",
+          "kind": "button",
+          "title": "复核两档工作点",
+          "x": 700,
+          "y": 54,
+          "w": 324,
+          "h": 44,
+          "parent_id": "",
+          "props": {
+            "variant": "primary"
+          },
+          "bind": {
+            "flow_id": "flow_review"
+          }
+        },
+        {
+          "id": "k_dataset",
+          "kind": "kpi",
+          "title": "来源",
+          "x": 16,
+          "y": 108,
+          "w": 144,
+          "h": 60,
+          "parent_id": "",
+          "props": {},
+          "bind": {
+            "source": "dataset"
+          }
+        },
+        {
+          "id": "k_cmin_ref",
+          "kind": "kpi",
+          "title": "关断批次",
+          "x": 170,
+          "y": 108,
+          "w": 144,
+          "h": 60,
+          "parent_id": "",
+          "props": {},
+          "bind": {
+            "source": "cmin_ref"
+          }
+        },
+        {
+          "id": "k_cmin_dn",
+          "kind": "kpi",
+          "title": "关断 Cmin · DN",
+          "x": 324,
+          "y": 108,
+          "w": 148,
+          "h": 60,
+          "parent_id": "",
+          "props": {},
+          "bind": {
+            "source": "cmin_dn"
+          }
+        },
+        {
+          "id": "k_used_method",
+          "kind": "kpi",
+          "title": "已计算口径",
+          "x": 482,
+          "y": 108,
+          "w": 126,
+          "h": 60,
+          "parent_id": "",
+          "props": {},
+          "bind": {
+            "source": "used_method"
+          }
+        },
+        {
+          "id": "k_hit_count",
+          "kind": "kpi",
+          "title": "命中档数 / 2",
+          "x": 618,
+          "y": 108,
+          "w": 126,
+          "h": 60,
+          "parent_id": "",
+          "props": {},
+          "bind": {
+            "source": "hit_count"
+          }
+        },
+        {
+          "id": "k_review_status",
+          "kind": "kpi",
+          "title": "复核状态",
+          "x": 754,
+          "y": 108,
+          "w": 270,
+          "h": 60,
+          "parent_id": "",
+          "props": {},
+          "bind": {
+            "source": "review_status"
+          }
+        },
+        {
+          "id": "mean",
+          "kind": "plot1d",
+          "title": "均值 · 蓝 G0 / 红 G1",
+          "x": 16,
+          "y": 178,
+          "w": 498,
+          "h": 232,
+          "parent_id": "",
+          "props": {
+            "unit": "DN",
+            "x_field": "us",
+            "y_field": "mean0",
+            "x_label": "积分时间 (μs)",
+            "y_label": "均值 (DN)",
+            "extra_y_fields": "mean1:G1 均值"
+          },
+          "bind": {
+            "source": "curve"
+          }
+        },
+        {
+          "id": "rms",
+          "kind": "plot1d",
+          "title": "RMS · 蓝 G0 / 红 G1",
+          "x": 526,
+          "y": 178,
+          "w": 498,
+          "h": 232,
+          "parent_id": "",
+          "props": {
+            "unit": "DN",
+            "x_field": "us",
+            "y_field": "rms0",
+            "x_label": "积分时间 (μs)",
+            "y_label": "RMS (DN)",
+            "extra_y_fields": "rms1:G1 RMS"
+          },
+          "bind": {
+            "source": "curve"
+          }
+        },
+        {
+          "id": "points",
+          "kind": "table",
+          "title": "半阱回测",
+          "x": 16,
+          "y": 420,
+          "w": 1008,
+          "h": 128,
+          "parent_id": "",
+          "props": {
+            "columns": [
+              "档位",
+              "峰值 μs",
+              "拐点 μs",
+              "半阱 DN",
+              "帧频 Hz",
+              "积分 μs",
+              "误差 DN",
+              "复核"
+            ]
+          },
+          "bind": {
+            "source": "points"
+          }
+        },
+        {
+          "id": "output",
+          "kind": "text_input",
+          "title": "报告目录",
+          "x": 16,
+          "y": 558,
+          "w": 684,
+          "h": 42,
+          "parent_id": "",
+          "props": {},
+          "bind": {
+            "param_id": "prm_output_dir"
+          }
+        },
+        {
+          "id": "export",
+          "kind": "button",
+          "title": "导出本次复核 JSON",
+          "x": 710,
+          "y": 558,
+          "w": 314,
+          "h": 42,
+          "parent_id": "",
+          "props": {
+            "variant": "default"
+          },
+          "bind": {
+            "flow_id": "flow_export"
+          }
+        },
+        {
+          "id": "report_path",
+          "kind": "kpi",
+          "title": "最近导出文件",
+          "x": 16,
+          "y": 610,
+          "w": 1008,
+          "h": 60,
+          "parent_id": "",
+          "props": {},
+          "bind": {
+            "source": "saved_path"
+          }
+        }
+      ],
+      "layout_mode": ""
+    },
+    {
+      "id": "page_stage_select",
+      "title": "120℃/70℃ 选点与交接",
+      "widgets": [
+        {
+          "id": "st_title",
+          "kind": "label",
+          "title": "120 ℃ 三档缺档复核 → 70 ℃ GPOL0/1 双规则并排预览 → 功耗积分恢复与交接清单预填    ·    离线，不控制设备",
+          "x": 16,
+          "y": 12,
+          "w": 1008,
+          "h": 32,
+          "parent_id": "",
+          "props": {
+            "role": "step-guide",
+            "step": 2,
+            "steps": 2,
+            "current": true
+          },
+          "bind": {}
+        },
+        {
+          "id": "st_input",
+          "kind": "text_input",
+          "title": "选点 CSV",
+          "x": 16,
+          "y": 54,
+          "w": 412,
+          "h": 44,
+          "parent_id": "",
+          "props": {},
+          "bind": {
+            "param_id": "prm_stage_csv_path"
+          }
+        },
+        {
+          "id": "st_profile",
+          "kind": "combo",
+          "title": "三档容差",
+          "x": 438,
+          "y": 54,
+          "w": 272,
+          "h": 44,
+          "parent_id": "",
+          "props": {
+            "items": "FPA改 (±1000 DN),组件 (±500 DN)",
+            "segments": [
+              "FPA改 (±1000 DN)",
+              "组件 (±500 DN)"
+            ]
+          },
+          "bind": {
+            "param_id": "prm_stage_profile"
+          }
+        },
+        {
+          "id": "st_review_btn",
+          "kind": "button",
+          "title": "复核 120℃/70℃ 选点与守卫",
+          "x": 720,
+          "y": 54,
+          "w": 304,
+          "h": 44,
+          "parent_id": "",
+          "props": {
+            "variant": "primary"
+          },
+          "bind": {
+            "flow_id": "flow_stage_review"
+          }
+        },
+        {
+          "id": "st_k_dataset",
+          "kind": "kpi",
+          "title": "来源",
+          "x": 16,
+          "y": 108,
+          "w": 124,
+          "h": 60,
+          "parent_id": "",
+          "props": {},
+          "bind": {
+            "source": "stage_dataset"
+          }
+        },
+        {
+          "id": "st_k_gpol3",
+          "kind": "kpi",
+          "title": "120℃ GPOL3",
+          "x": 150,
+          "y": 108,
+          "w": 134,
+          "h": 60,
+          "parent_id": "",
+          "props": {},
+          "bind": {
+            "source": "stage_gpol3_mv"
+          }
+        },
+        {
+          "id": "st_k_bands",
+          "kind": "kpi",
+          "title": "120℃ 三档命中",
+          "x": 294,
+          "y": 108,
+          "w": 134,
+          "h": 60,
+          "parent_id": "",
+          "props": {},
+          "bind": {
+            "source": "stage_band_hits"
+          }
+        },
+        {
+          "id": "st_k_rule_a",
+          "kind": "kpi",
+          "title": "候选A (减150mV)",
+          "x": 438,
+          "y": 108,
+          "w": 154,
+          "h": 60,
+          "parent_id": "",
+          "props": {},
+          "bind": {
+            "source": "stage_rule_a"
+          }
+        },
+        {
+          "id": "st_k_rule_b",
+          "kind": "kpi",
+          "title": "候选B (拟合±50mV)",
+          "x": 602,
+          "y": 108,
+          "w": 160,
+          "h": 60,
+          "parent_id": "",
+          "props": {},
+          "bind": {
+            "source": "stage_rule_b"
+          }
+        },
+        {
+          "id": "st_k_status",
+          "kind": "kpi",
+          "title": "选点与规则状态",
+          "x": 772,
+          "y": 108,
+          "w": 252,
+          "h": 60,
+          "parent_id": "",
+          "props": {},
+          "bind": {
+            "source": "stage_status"
+          }
+        },
+        {
+          "id": "st_curve_120",
+          "kind": "plot1d",
+          "title": "120℃ GPOL 下降曲线 · 35k 参考线",
+          "x": 16,
+          "y": 178,
+          "w": 498,
+          "h": 212,
+          "parent_id": "",
+          "props": {
+            "unit": "DN",
+            "x_field": "gpol_mv",
+            "y_field": "mean_dn",
+            "x_label": "GPOL (mV)",
+            "y_label": "120℃ 均值 (DN)",
+            "extra_y_fields": "target_35k:35000 DN"
+          },
+          "bind": {
+            "source": "stage_curve_120c"
+          }
+        },
+        {
+          "id": "st_curve_70",
+          "kind": "plot1d",
+          "title": "70℃ GPOL 响应曲线 · 30k 拟合线",
+          "x": 526,
+          "y": 178,
+          "w": 498,
+          "h": 212,
+          "parent_id": "",
+          "props": {
+            "unit": "DN",
+            "x_field": "gpol_mv",
+            "y_field": "mean_dn",
+            "x_label": "GPOL (mV)",
+            "y_label": "70℃ 均值 (DN)",
+            "extra_y_fields": "target_30k:30000 DN"
+          },
+          "bind": {
+            "source": "stage_curve_70c"
+          }
+        },
+        {
+          "id": "st_table",
+          "kind": "table",
+          "title": "三档缺档、双规则候选与安全守卫明细",
+          "x": 16,
+          "y": 400,
+          "w": 1008,
+          "h": 148,
+          "parent_id": "",
+          "props": {
+            "columns": [
+              "检查项",
+              "设定 / 候选",
+              "均值 DN",
+              "偏差 / 说明",
+              "批次",
+              "判定"
+            ]
+          },
+          "bind": {
+            "source": "stage_rows"
+          }
+        },
+        {
+          "id": "st_handoff_rule",
+          "kind": "combo",
+          "title": "预填规则",
+          "x": 16,
+          "y": 558,
+          "w": 360,
+          "h": 42,
+          "parent_id": "",
+          "props": {
+            "items": "候选A · GPOL3 减 150/300 mV,候选B · 70℃ 30k拟合 ±50 mV"
+          },
+          "bind": {
+            "param_id": "prm_handoff_rule"
+          }
+        },
+        {
+          "id": "st_output_dir",
+          "kind": "text_input",
+          "title": "清单目录",
+          "x": 386,
+          "y": 558,
+          "w": 324,
+          "h": 42,
+          "parent_id": "",
+          "props": {},
+          "bind": {
+            "param_id": "prm_handoff_output_dir"
+          }
+        },
+        {
+          "id": "st_export_btn",
+          "kind": "button",
+          "title": "导出版本化交接清单 JSON",
+          "x": 720,
+          "y": 558,
+          "w": 304,
+          "h": 42,
+          "parent_id": "",
+          "props": {
+            "variant": "default"
+          },
+          "bind": {
+            "flow_id": "flow_export_handoff"
+          }
+        },
+        {
+          "id": "st_handoff_path",
+          "kind": "kpi",
+          "title": "最近交接清单文件 (可读 JSON · 仅供空闲长测预填)",
+          "x": 16,
+          "y": 610,
+          "w": 1008,
+          "h": 60,
+          "parent_id": "",
+          "props": {},
+          "bind": {
+            "source": "handoff_saved_path"
+          }
+        }
+      ],
+      "layout_mode": ""
+    }
+  ],
+  "flows": [
+    {
+      "id": "flow_review",
+      "name": "双档复核",
+      "group": "离线复核",
+      "nodes": [
+        {
+          "id": "node_clear",
+          "module_id": "script.python",
+          "name": "清除上次结果",
+          "params": {
+            "script_id": "scr_review",
+            "action": "clear",
+            "execution_mode": "isolated",
+            "timeout_s": 15,
+            "_output_to_vars": {
+              "points": "points",
+              "curve": "curve",
+              "cmin_dn": "cmin_dn",
+              "cmin_ref": "cmin_ref",
+              "hit_count": "hit_count",
+              "dataset": "dataset",
+              "review_id": "review_id",
+              "used_method": "used_method",
+              "review_status": "review_status",
+              "saved_path": "saved_path"
+            }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        },
+        {
+          "id": "node_review",
+          "module_id": "script.python",
+          "name": "复核关断及扫描批次",
+          "params": {
+            "script_id": "scr_review",
+            "action": "review",
+            "execution_mode": "isolated",
+            "timeout_s": 15,
+            "_output_to_vars": {
+              "points": "points",
+              "curve": "curve",
+              "cmin_dn": "cmin_dn",
+              "cmin_ref": "cmin_ref",
+              "hit_count": "hit_count",
+              "dataset": "dataset",
+              "review_id": "review_id",
+              "used_method": "used_method",
+              "review_status": "review_status"
+            }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        }
+      ]
+    },
+    {
+      "id": "flow_export",
+      "name": "导出复核记录",
+      "group": "离线复核",
+      "nodes": [
+        {
+          "id": "node_export",
+          "module_id": "script.python",
+          "name": "校验数据并导出",
+          "params": {
+            "script_id": "scr_review",
+            "action": "export",
+            "execution_mode": "isolated",
+            "timeout_s": 15,
+            "_output_to_vars": {
+              "saved_path": "saved_path"
+            }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        }
+      ]
+    },
+    {
+      "id": "flow_stage_review",
+      "name": "120℃与70℃选点复核",
+      "group": "离线复核",
+      "nodes": [
+        {
+          "id": "node_stage_clear",
+          "module_id": "script.python",
+          "name": "清空上次选点结果",
+          "params": {
+            "script_id": "scr_stage_review",
+            "action": "clear",
+            "execution_mode": "isolated",
+            "timeout_s": 15,
+            "_output_to_vars": {
+              "stage_dataset": "stage_dataset",
+              "stage_gpol3_mv": "stage_gpol3_mv",
+              "stage_band_hits": "stage_band_hits",
+              "stage_rule_a": "stage_rule_a",
+              "stage_rule_b": "stage_rule_b",
+              "stage_status": "stage_status",
+              "stage_curve_120c": "stage_curve_120c",
+              "stage_curve_70c": "stage_curve_70c",
+              "stage_rows": "stage_rows",
+              "stage_review_id": "stage_review_id",
+              "handoff_saved_path": "handoff_saved_path"
+            }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        },
+        {
+          "id": "node_stage_review",
+          "module_id": "script.python",
+          "name": "复核三档缺档与双候选规则",
+          "params": {
+            "script_id": "scr_stage_review",
+            "action": "review",
+            "execution_mode": "isolated",
+            "timeout_s": 15,
+            "_output_to_vars": {
+              "stage_dataset": "stage_dataset",
+              "stage_gpol3_mv": "stage_gpol3_mv",
+              "stage_band_hits": "stage_band_hits",
+              "stage_rule_a": "stage_rule_a",
+              "stage_rule_b": "stage_rule_b",
+              "stage_status": "stage_status",
+              "stage_curve_120c": "stage_curve_120c",
+              "stage_curve_70c": "stage_curve_70c",
+              "stage_rows": "stage_rows",
+              "stage_review_id": "stage_review_id"
+            }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        }
+      ]
+    },
+    {
+      "id": "flow_export_handoff",
+      "name": "导出工作点交接清单",
+      "group": "离线复核",
+      "nodes": [
+        {
+          "id": "node_export_handoff",
+          "module_id": "script.python",
+          "name": "封印并导出候选工作点清单",
+          "params": {
+            "script_id": "scr_stage_review",
+            "action": "export_handoff",
+            "execution_mode": "isolated",
+            "timeout_s": 15,
+            "_output_to_vars": {
+              "handoff_saved_path": "handoff_saved_path"
+            }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        }
+      ]
+    }
+  ],
+  "subflows": [],
+  "scripts": [
+    {
+      "id": "scr_review",
+      "name": "工作点复核",
+      "path": "scripts/review.py",
+      "entry": "run"
+    },
+    {
+      "id": "scr_stage_review",
+      "name": "120℃与70℃选点复核",
+      "path": "scripts/stage_select_review.py",
+      "entry": "run"
+    }
+  ],
+  "resources": [],
+  "parameters": [
+    {
+      "id": "prm_csv_path",
+      "name": "csv_path",
+      "type": "string",
+      "default": "demo.csv",
+      "unit": "",
+      "description": "批次汇总文件"
+    },
+    {
+      "id": "prm_method",
+      "name": "method",
+      "type": "string",
+      "default": "RMS 峰值",
+      "unit": "",
+      "description": "候选 Cmax 计算方法"
+    },
+    {
+      "id": "prm_output_dir",
+      "name": "output_dir",
+      "type": "string",
+      "default": "output",
+      "unit": "",
+      "description": "导出文件夹"
+    },
+    {
+      "id": "prm_stage_csv_path",
+      "name": "stage_csv_path",
+      "type": "string",
+      "default": "demo_stage_select.csv",
+      "unit": "",
+      "description": "120℃/70℃ 选点批次汇总 CSV"
+    },
+    {
+      "id": "prm_stage_profile",
+      "name": "stage_profile",
+      "type": "string",
+      "default": "FPA改 (±1000 DN)",
+      "unit": "",
+      "description": "120℃ 三档容差口径"
+    },
+    {
+      "id": "prm_handoff_rule",
+      "name": "handoff_rule",
+      "type": "string",
+      "default": "候选A · GPOL3 减 150/300 mV",
+      "unit": "",
+      "description": "用于导出预填交接清单的候选规则"
+    },
+    {
+      "id": "prm_handoff_output_dir",
+      "name": "handoff_output_dir",
+      "type": "string",
+      "default": "output_handoff",
+      "unit": "",
+      "description": "工作点交接清单输出目录"
+    }
+  ],
+  "dut_profile": {
+    "name": "fpa_class_ii",
+    "detector": "",
+    "config_path": "",
+    "notes": ""
+  }
+}

@@ -210,7 +210,7 @@
   ],
   "notes": [
     "仅限离线/仿真联调：3 个 2 s 分时槽、2×2 候选组合，约 6 s 跑完。",
-    "真实硬件会拒绝 virtual 时钟；本配方使用 auto，仿真解析为 wall/短时槽。"
+    "显式使用 virtual 时钟，仅供仿真。真实硬件拒绝加载。"
   ],
   "polarity": "normal",
   "polarity_locked": true

@@ -350,6 +350,7 @@ class StationTelemetryMonitor:
         return (now - self.power_updated_at) * 1000.0 > self.stale_ms
 
     def _power_loop(self, stop_event: threading.Event, interval: float) -> None:
+        consecutive_errors = 0
         while not stop_event.is_set():
             with self._lock:
                 multi = self._multi_mode
@@ -363,7 +364,15 @@ class StationTelemetryMonitor:
                 break
             if payload is not None:
                 self._deliver_power(payload)
-            stop_event.wait(interval)
+            with self._lock:
+                has_error = bool(self.power_error)
+            if has_error and interval >= 0.5:
+                consecutive_errors = min(consecutive_errors + 1, 4)
+                wait_s = min(interval * (2 ** consecutive_errors), 15.0)
+            else:
+                consecutive_errors = 0
+                wait_s = interval
+            stop_event.wait(wait_s)
 
     def _poll_single_channel_once(self) -> dict[str, Any]:
         """One legacy detector-supply read; always returns the snapshot to deliver."""

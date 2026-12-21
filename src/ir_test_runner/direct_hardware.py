@@ -65,12 +65,14 @@ _CAPTURE_PATH_KEYS = (
 _POWER_ROLE_ALIASES = {
     "res_det_pwr": "detector",
     "res_detector_pwr": "detector",
+    "res_detector_power": "detector",
     "detector_power": "detector",
     "detector_pwr": "detector",
     "det_pwr": "detector",
     "det_power": "detector",
     "detector": "detector",
     "res_cooler_pwr": "cooler",
+    "res_cooler_power": "cooler",
     "cooler_power": "cooler",
     "cooler_pwr": "cooler",
     "tec_power": "cooler",
@@ -94,6 +96,7 @@ _SDK_DEVICE_KINDS = {
     "external-power": 10,
 }
 _POWER_KINDS = frozenset({"it6332a", "udp6730", "external-power", "dp100"})
+_POWER_CHANNELS = {"it6332a": (1, 2, 3), "udp6730": (1,), "dp100": (1,), "external-power": (1,)}
 #: Power kinds that only toggle their output; the driver rejects setpoint writes for them.
 _OUTPUT_ONLY_POWER_KINDS = frozenset({"dp100", "external-power", "udp6730"})
 #: Power kinds that explicitly accept a V/I setpoint. Anything else (including an
@@ -148,6 +151,47 @@ def _as_channel(value: Any, default: int = 1) -> int:
     except (TypeError, ValueError):
         return default
     return channel if channel >= 1 else default
+
+
+def _optional_float(value: Any) -> float | None:
+    """Return a finite float for an explicitly configured value, else ``None`` (never invent)."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            value = float(text)
+        except ValueError:
+            return None
+    if isinstance(value, (int, float)) and math.isfinite(float(value)):
+        return float(value)
+    return None
+
+
+def _strict_power_channel(value: Any, label: str = "电源通道") -> int:
+    """Parse a declared power channel strictly (no silent fallback to channel 1)."""
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"{label}不能为空或布尔值")
+    if isinstance(value, int):
+        channel = value
+    elif isinstance(value, str) and value.strip().isdigit():
+        channel = int(value.strip())
+    else:
+        raise ValueError(f"{label}必须是整数：{value!r}")
+    if channel < 1:
+        raise ValueError(f"{label}必须是正整数：{value!r}")
+    return channel
+
+
+def _power_channel_for_kind(kind: str, channel: int, label: str = "电源通道") -> int:
+    allowed = _POWER_CHANNELS.get(kind)
+    if allowed is None:
+        raise ValueError(f"电源型号不支持或未知：{kind or '空'}")
+    if channel not in allowed:
+        raise ValueError(f"{label}越界：{kind} 只允许 {list(allowed)}，收到 {channel}")
+    return channel
 
 
 def _as_bool(value: Any, default: bool) -> bool:
@@ -225,10 +269,11 @@ def _normalize_role(value: Any) -> str:
     alias = _POWER_ROLE_ALIASES.get(text)
     if alias:
         return alias
-    if "cool" in text or "tec" in text:
-        return "cooler"
+    # Check detector before cooler: the word "detector" itself contains "tec".
     if "det" in text:
         return "detector"
+    if "cool" in text or "tec" in text:
+        return "cooler"
     return text
 
 
@@ -663,16 +708,27 @@ def _power_outputs(
     if reported is None:
         reported = _reading_value(result, ("output_enabled", "enabled", "output", "on"), None)
     detail = _reading_dict(result)
-    v_val = _as_float(measured_v, voltage if enabled else 0.0)
+    default_v = voltage if enabled and voltage is not None else (0.0 if enabled else 0.0)
+    v_val = _as_float(measured_v, default_v)
     a_val = _as_float(measured_a, fallback_current)
+    v_power = v_val if isinstance(v_val, (int, float)) and not isinstance(v_val, bool) else 0.0
+    a_power = a_val if isinstance(a_val, (int, float)) and not isinstance(a_val, bool) else 0.0
+    setpoint_default = voltage
+    limit_default = limit
     outputs: dict[str, Any] = {
         "output_enabled": bool(reported) if reported is not None else enabled,
         "voltage_v": v_val,
         "current_a": a_val,
-        "power_w": round(v_val * a_val, 4),
-        "setpoint_v": _as_float(detail.get("setpoint_v", detail.get("setpoint")), voltage),
-        "current_limit_a": _as_float(
-            detail.get("current_limit_a", detail.get("current_limit")), limit
+        "power_w": round(float(v_power) * float(a_power), 4),
+        "setpoint_v": (
+            _optional_float(detail.get("setpoint_v", detail.get("setpoint")))
+            if detail.get("setpoint_v", detail.get("setpoint")) is not None
+            else setpoint_default
+        ),
+        "current_limit_a": (
+            _optional_float(detail.get("current_limit_a", detail.get("current_limit")))
+            if detail.get("current_limit_a", detail.get("current_limit")) is not None
+            else limit_default
         ),
         "channel": channel,
     }
@@ -983,9 +1039,12 @@ def merge_station_overrides(
         detector_binding = roles.get("detector")
         if detector_binding:
             detector_power.update(detector_binding)
+            for key in ("kind", "driver", "device", "connection", "device_cfg"):
+                detector_power.pop(key, None)
             detector["power"] = detector_power
         else:
             detector.pop("power", None)
+        _validate_detector_power_binding(document)
 
     if "manual_power_confirmed" in data:
         # Explicit, auditable acknowledgement: only ``True`` relaxes the CC interlock.
@@ -1021,6 +1080,57 @@ def merge_station_overrides(
             else:
                 blackbody.pop("connection", None)
     return document
+
+
+def _validate_detector_power_binding(document: Mapping[str, Any]) -> None:
+    """Reject a dangling detector interlock binding; legacy inline config is kept."""
+    detector_power = _as_dict(_as_dict(document.get("detector")).get("power"))
+    if not detector_power:
+        return
+    device_id = str(detector_power.get("device_id") or "").strip()
+    devices = _as_dict(document.get("devices"))
+    inline_kind = next(
+        (
+            str(detector_power.get(key) or "").strip().lower()
+            for key in ("kind", "driver", "device")
+            if str(detector_power.get(key) or "").strip().lower() in _POWER_KINDS
+        ),
+        "",
+    )
+    if device_id and device_id not in devices:
+        if not inline_kind:
+            raise ValueError(f"detector.power 引用了不存在的电源设备：{device_id}")
+        bundle: dict[str, Any] = {}
+    else:
+        bundle = _as_dict(devices.get(device_id)) if device_id else {}
+    kind = inline_kind or next(
+        (
+            str(bundle.get(key) or "").strip().lower()
+            for key in ("kind", "driver")
+            if str(bundle.get(key) or "").strip().lower() in _POWER_KINDS
+        ),
+        "",
+    )
+    if kind not in _POWER_KINDS:
+        raise ValueError(f"detector.power 电源型号不支持或未知：{kind or '空'}")
+    raw_channel = detector_power.get("channel", 1)
+    channel = _strict_power_channel(raw_channel, "detector.power 通道")
+    _power_channel_for_kind(kind, channel, "detector.power 通道")
+    for key in ("detector",):
+        power_binding = _as_dict(_as_dict(document.get("power")).get(key))
+        if not power_binding:
+            continue
+        binding_device = str(power_binding.get("device_id") or "").strip()
+        if binding_device and device_id and binding_device != device_id:
+            raise ValueError(
+                f"detector.power 设备 {device_id} 与 power.detector 设备 {binding_device} 冲突"
+            )
+        if power_binding.get("channel") is not None:
+            other = _strict_power_channel(power_binding.get("channel"), "power.detector 通道")
+            if other != channel:
+                raise ValueError(
+                    f"detector.power 通道 {channel} 与 power.detector 通道 {other} 冲突"
+                )
 
 
 def _station_power_snapshot(
@@ -1094,6 +1204,7 @@ def _validate_power_devices(value: Any) -> dict[str, dict[str, Any]]:
     if not isinstance(value, Mapping):
         raise ValueError("电源设备必须是设备 ID 到设备配置的映射")
     devices: dict[str, dict[str, Any]] = {}
+    seen_connections: dict[str, str] = {}
     for raw_id, raw_config in value.items():
         device_id = str(raw_id).strip()
         if not device_id or device_id in devices:
@@ -1162,6 +1273,17 @@ def _validate_power_devices(value: Any) -> dict[str, dict[str, Any]]:
             json.dumps(config, ensure_ascii=False, allow_nan=False)
         except (TypeError, ValueError) as exc:
             raise ValueError(f"电源设备 {device_id} 配置不是有效 JSON：{exc}") from exc
+        fingerprint = json.dumps(
+            {"kind": kind, "connection": connection},
+            ensure_ascii=False,
+            allow_nan=False,
+            sort_keys=True,
+        )
+        if fingerprint in seen_connections:
+            raise ValueError(
+                f"电源设备标识重复：{device_id} 与 {seen_connections[fingerprint]} 指向同一连接"
+            )
+        seen_connections[fingerprint] = device_id
         devices[device_id] = config
     return devices
 
@@ -1170,7 +1292,8 @@ def _validate_power_roles(value: Any, devices: Mapping[str, Any]) -> dict[str, d
     if not isinstance(value, Mapping):
         raise ValueError("电源用途映射必须是对象")
     result: dict[str, dict[str, Any]] = {}
-    allowed_channels = {"it6332a": (1, 2, 3), "udp6730": (1,), "dp100": (1,), "external-power": (1,)}
+    allowed_channels = _POWER_CHANNELS
+    used_outputs: dict[tuple[str, int], str] = {}
     for role in ("detector", "cooler"):
         raw = value.get(role)
         if raw in (None, ""):
@@ -1182,10 +1305,19 @@ def _validate_power_roles(value: Any, devices: Mapping[str, Any]) -> dict[str, d
             continue
         if device_id not in devices:
             raise ValueError(f"{role} 用途引用了不存在的电源设备：{device_id}")
-        kind = str(_as_dict(devices[device_id]).get("kind") or "")
+        kind = str(_as_dict(devices[device_id]).get("kind") or "").strip().lower()
+        if kind not in allowed_channels:
+            raise ValueError(f"{role} 用途的电源型号不支持或未知：{kind or '空'}")
         channel = raw.get("channel", 1)
         if type(channel) is not int or channel not in allowed_channels[kind]:
             raise ValueError(f"{role} 用途的 {kind} 通道必须是 {list(allowed_channels[kind])}")
+        output_key = (device_id, channel)
+        if output_key in used_outputs:
+            raise ValueError(
+                f"{used_outputs[output_key]} 与 {role} 不能共用同一电源输出 "
+                f"{device_id} 通道 {channel}"
+            )
+        used_outputs[output_key] = role
         result[role] = {"device_id": device_id, "channel": channel}
     return result
 
@@ -1557,10 +1689,25 @@ class _IrStationSdk:
         return action
 
     def power_set_output(
-        self, channel: int, enabled: bool, voltage: float, current_limit: float
+        self,
+        channel: int,
+        enabled: bool,
+        voltage: float | None,
+        current_limit: float | None,
     ) -> dict[str, Any]:
         kind, _connection = self._kind_and_connection("power", "it6332a")
-        setpoint = (voltage, current_limit) if enabled else None
+        if kind not in _POWER_KINDS:
+            raise ValueError(f"电源设备型号不支持或未知：{kind or '空'}")
+        channel = _power_channel_for_kind(kind, _strict_power_channel(channel), "电源通道")
+        setpoint: tuple[float, float] | None = None
+        if enabled and kind in _SETPOINT_POWER_KINDS:
+            if (voltage is None) != (current_limit is None):
+                raise ValueError("it6332a requires voltage_v and current_limit_a together")
+            if voltage is not None and current_limit is not None:
+                setpoint = (
+                    _as_float(voltage, 0.0),
+                    _as_float(current_limit, 0.0),
+                )
         result = self._run_opened(
             "power", "it6332a", self._power_action(channel, bool(enabled), setpoint, kind)
         )
@@ -1575,6 +1722,7 @@ class _IrStationSdk:
         must never re-send V/I (a zero setpoint would silently clamp a live channel).
         """
         kind, _connection = self._kind_and_connection("power", "it6332a")
+        channel = _power_channel_for_kind(kind, _strict_power_channel(channel), "电源通道")
         enabled = self._enabled.get(("power", channel), 0)
         return self._run_opened(
             "power", "it6332a", self._power_action(channel, bool(enabled), None, kind)
@@ -1679,7 +1827,12 @@ class DirectHardwareSession:
         self.runtime_vars: dict[str, Any] = {}
         self.resource_channels: dict[str, int] = {}
         self._lock = threading.RLock()
-        self._power: dict[int, dict[str, Any]] = {}
+        self._station_version = 0
+        #: ``(station_version, device_id, channel) -> cached power shadow state``.
+        self._power: dict[tuple[int, str, int], dict[str, Any]] = {}
+        self._power_active_ops = 0
+        self._power_remap_fences = 0
+        self._power_cond = threading.Condition(self._lock)
         self._blackbody: dict[str, Any] = {"target_c": 25.0, "actual_c": 25.0, "stable": True}
         self._capture: dict[str, Any] = {"opened": False, "name": "", "frames": 0}
         self._capture_info: dict[str, Any] = {}
@@ -1776,6 +1929,8 @@ class DirectHardwareSession:
             return
         self.station = document
         self.station_path = path.resolve()
+        with self._lock:
+            self._station_version += 1
         if self.requested_simulation:
             self.load_error = "已按请求使用仿真模式"
             self.mode = "simulation"
@@ -2025,85 +2180,209 @@ class DirectHardwareSession:
         role = self._power_role(params)
         return role == "detector" or not role
 
-    def _power_device_cfg(self, params: dict[str, Any], channel: int) -> dict[str, Any]:
-        """Build the ``device_cfg`` handed to ``PowerDriver`` from the station profile."""
+    def _role_station_binding(self, role: str) -> dict[str, Any]:
+        if not role:
+            return {}
+        roles = _as_dict(self.station.get("roles"))
+        direct = _as_dict(roles.get(role))
+        if direct:
+            return direct
+        for key, value in roles.items():
+            if _normalize_role(key) == role:
+                return _as_dict(value)
+        return {}
+
+    def _resolve_power_target(
+        self, params: dict[str, Any], *, channel_override: int | None = None
+    ) -> dict[str, Any]:
+        """Resolve one station power purpose to a unique device, channel, kind and connection."""
+        params = dict(params or {})
+        role = self._power_role(params)
+        resource_id = str(params.get("resource_id") or "")
         power = self._power_section()
         devices = _as_dict(self.station.get("devices"))
-        role = self._power_role(params)
+        meta = self.resource_meta.get(resource_id) or {}
+        meta_params = _as_dict(meta.get("params"))
+        meta_device = str(meta.get("device_id") or "").strip()
+        station_binding = self._role_station_binding(role)
+        station_params = _as_dict(station_binding.get("params"))
+        role_cfg = _as_dict(power.get(role)) if role else {}
+        if role == "detector" and not role_cfg:
+            role_cfg = _as_dict(_as_dict(self.station.get("detector")).get("power"))
+
         explicit = params.get("device_cfg")
         if not isinstance(explicit, dict):
             explicit = params.get("power") if isinstance(params.get("power"), dict) else None
-        device: dict[str, Any] = {}
+        device_id = ""
         if isinstance(explicit, dict):
             device = dict(explicit)
+            role_cfg = dict(role_cfg)
         else:
-            resource_id = str(params.get("resource_id") or "")
-            role_cfg = _as_dict(power.get(role)) if role else {}
-            requested = (
-                params.get("device")
-                or params.get("device_id")
-                or role_cfg.get("device_id")
-                or role_cfg.get("device")
+            explicit_device_raw = params.get("device_id") or params.get("device")
+            explicit_device = (
+                explicit_device_raw.strip()
+                if isinstance(explicit_device_raw, str) and explicit_device_raw.strip()
+                else ""
             )
-            if not isinstance(requested, str) or not requested.strip():
-                requested = str((self.resource_meta.get(resource_id) or {}).get("device_id") or "")
-            device_id = requested.strip() if isinstance(requested, str) else ""
-            if not device_id and role:
-                device_id = str(_as_dict(_as_dict(self.station.get("roles")).get(role)).get("device_id") or "")
-            if not device_id and resource_id:
-                device_id = str(
-                    _as_dict(_as_dict(self.station.get("roles")).get(resource_id)).get("device_id") or ""
+            role_device_raw = role_cfg.get("device_id") or role_cfg.get("device")
+            role_device = (
+                role_device_raw.strip()
+                if isinstance(role_device_raw, str) and role_device_raw.strip()
+                else ""
+            )
+            binding_device_raw = station_binding.get("device_id")
+            binding_device = (
+                binding_device_raw.strip()
+                if isinstance(binding_device_raw, str) and binding_device_raw.strip()
+                else ""
+            )
+            purpose_device = role_device or meta_device or binding_device
+            if explicit_device and purpose_device and explicit_device != purpose_device:
+                raise ValueError(
+                    f"电源设备冲突：显式 {explicit_device} 与工位用途 {purpose_device} 不一致"
                 )
-            bundle = _as_dict(devices.get(device_id)) if device_id else {}
+            device_id = explicit_device or purpose_device
+            bundle: dict[str, Any] = {}
+            if device_id:
+                if device_id in devices:
+                    bundle = _as_dict(devices.get(device_id))
+                else:
+                    inline_kind = any(
+                        str(role_cfg.get(key) or "").strip().lower() in _POWER_KINDS
+                        for key in ("kind", "driver")
+                    )
+                    if not inline_kind:
+                        raise ValueError(f"电源设备引用不存在：{device_id}")
+            inline_cfg = {
+                key: copy.deepcopy(value)
+                for key, value in role_cfg.items()
+                if key != "device_id"
+            }
+            device = {**bundle, **inline_cfg}
             if not role_cfg:
-                for key, value in power.items():
-                    if isinstance(value, dict) and _normalize_role(key) == role:
-                        role_cfg = dict(value)
-                        break
-            device = {**bundle, **role_cfg}
-            if not device:
-                device = {
+                flat = {
                     key: value
                     for key, value in power.items()
-                    if not isinstance(value, dict) or key not in ("detector", "cooler")
+                    if not (
+                        isinstance(value, dict)
+                        and key in ("detector", "cooler", "channels")
+                    )
                 }
+                device = {**flat, **device}
             if device_id:
-                device.setdefault("device_id", device_id)
-            kind_candidates = [
-                device.get("kind"), device.get("driver"), role_cfg.get("kind"),
-                role_cfg.get("driver"), role_cfg.get("device"), power.get("kind"),
-            ]
-            kind = next(
-                (str(candidate).strip().lower() for candidate in kind_candidates
-                 if str(candidate or "").strip().lower() in _POWER_KINDS),
+                device["device_id"] = device_id
+
+        candidates = [
+            device.get("kind"),
+            device.get("driver"),
+            device.get("sdk_kind"),
+            device.get("model"),
+            device.get("device"),
+            role_cfg.get("kind"),
+            role_cfg.get("driver"),
+            role_cfg.get("device"),
+            power.get("kind"),
+        ]
+        kind = next(
+            (
+                str(candidate).strip().lower().replace("_", "-")
+                for candidate in candidates
+                if str(candidate or "").strip().lower().replace("_", "-") in _POWER_KINDS
+            ),
+            "",
+        )
+        if not kind:
+            raw_kind = next(
+                (
+                    str(candidate).strip()
+                    for candidate in candidates
+                    if isinstance(candidate, str) and candidate.strip()
+                    and str(candidate).strip().lower() != "power_supply"
+                ),
                 "",
             )
-            if kind in _POWER_KINDS:
-                device["kind"] = kind
-            elif kind:
-                device.setdefault("kind", kind)
+            if raw_kind:
+                raise ValueError(f"电源设备型号不支持或未知：{raw_kind}")
+            if self.mode == "hardware":
+                raise ValueError("电源设备型号未知，拒绝操作")
+
+        channel_candidates: list[int] = []
+        if role:
+            raw_values = [
+                role_cfg.get("channel") if "channel" in role_cfg else None,
+                station_params.get("channel") if "channel" in station_params else None,
+                meta_params.get("channel") if "channel" in meta_params else None,
+                self.resource_channels.get(resource_id) if resource_id in self.resource_channels else None,
+            ]
+            for raw in raw_values:
+                if raw is None:
+                    continue
+                parsed = _strict_power_channel(raw, "电源通道")
+                if parsed not in channel_candidates:
+                    channel_candidates.append(parsed)
+        else:
+            raw = device.get("channel", power.get("channel"))
+            if raw is not None:
+                channel_candidates.append(_strict_power_channel(raw, "电源通道"))
+        if len(channel_candidates) > 1:
+            raise ValueError(f"电源用途通道冲突：{channel_candidates}")
+        purpose_channel = channel_candidates[0] if channel_candidates else None
+        explicit_channel_raw = (
+            channel_override if channel_override is not None else params.get("channel")
+        )
+        explicit_channel = (
+            _strict_power_channel(explicit_channel_raw, "电源通道")
+            if explicit_channel_raw is not None
+            else None
+        )
+        if explicit_channel is not None:
+            if purpose_channel is not None and explicit_channel != purpose_channel:
+                raise ValueError(
+                    f"电源通道冲突：显式 {explicit_channel} 与工位用途 {purpose_channel} 不一致"
+                )
+            channel = explicit_channel
+        elif purpose_channel is not None:
+            channel = purpose_channel
+        elif role and power.get("channel") is not None:
+            channel = _strict_power_channel(power.get("channel"), "电源通道")
+        else:
+            channel = 1
+        if kind:
+            if self.mode == "hardware":
+                _power_channel_for_kind(kind, channel, "电源通道")
+            device["kind"] = kind
+        elif device.get("kind") not in (None, ""):
+            device["kind"] = kind
         base = self._station_dir()
         device = _resolved_power_device(device, base)
         dll = self._hardware_dll()
         device.setdefault("station_dir", str(base) if base is not None else "")
         device.setdefault("sdk_dll", str(dll) if dll is not None else "")
         if role:
-            device.setdefault("role", role)
-        device.setdefault("channel", channel)
-        return device
+            device["role"] = role
+        device["channel"] = channel
+        return {"device_id": device_id, "channel": channel, "kind": kind, "config": device}
+
+    def _power_device_cfg(self, params: dict[str, Any], channel: int) -> dict[str, Any]:
+        """Build the ``device_cfg`` handed to ``PowerDriver`` from the station profile."""
+        return self._resolve_power_target(params, channel_override=channel)["config"]
 
     @staticmethod
     def _power_kind(driver: Any, config: dict[str, Any]) -> str:
-        """Ask the driver which power kind it sees (``dp100``/``udp6730``/``it6332a``...)."""
+        """Ask the driver which power kind it sees (reject unreadable/unknown models)."""
         detect = getattr(type(driver), "device_kind", None) or getattr(driver, "device_kind", None)
         if callable(detect):
             try:
-                return str(detect(config) or "").strip().lower()
-            except Exception:
-                return ""
-        return (
-            str(config.get("kind") or config.get("model") or "").strip().lower().replace("_", "-")
-        )
+                kind = str(detect(config) or "").strip().lower().replace("_", "-")
+            except Exception as exc:
+                raise ValueError("无法识别电源型号，拒绝操作") from exc
+        else:
+            kind = (
+                str(config.get("kind") or config.get("model") or "").strip().lower().replace("_", "-")
+            )
+        if kind not in _POWER_KINDS:
+            raise ValueError(f"电源设备型号不支持或未知：{kind or '空'}")
+        return kind
 
     def _ensure_power_driver(self) -> Any | None:
         """Lazily create ``PowerDriver`` (or the legacy frozen SDK bridge); ``None`` = simulate."""
@@ -2231,10 +2510,13 @@ class DirectHardwareSession:
         name = _override_text(port)
         # Release the previous port *before* the new name is published: an open handle on
         # the old COM port would otherwise make IR_OpenDevice fail with IR_BUSY.
-        self.close_detector_serial()
-        with self._lock:
+        with self._detector_fence_cond:
+            if self._detector_power_off_fences or self._power_active_ops:
+                raise RuntimeError("断电联锁或电源操作正在执行，不能切换串口")
+            self.close_detector_serial()
             self.station = merge_station_overrides(self.station, {"detector_port": name})
-        return self.detector_port()
+            return self.detector_port()
+
     # -- station resource configuration (runner 工位配置… dialog) -----------
     def station_config_snapshot(self) -> dict[str, Any]:
         """Every port / resource / profile the station dialog must pre-fill.
@@ -2281,12 +2563,70 @@ class DirectHardwareSession:
             "blackbody_port": _override_text(blackbody_connection.get("port")),
         }
 
+    @contextmanager
+    def _power_operation(self, reason: str = "电源操作") -> Any:
+        """Admit one power driver operation unless a station remap is in flight."""
+        with self._lock:
+            if self._power_remap_fences > 0:
+                raise RuntimeError(f"工位配置正在重映射，拒绝{reason}")
+            self._power_active_ops += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._power_active_ops = max(0, self._power_active_ops - 1)
+                if self._power_active_ops == 0:
+                    self._power_cond.notify_all()
+
+    def _power_remap_state_check(self, station: Mapping[str, Any]) -> None:
+        """Refuse a hardware power remap when any bound output state is unknown or enabled."""
+        if self.mode != "hardware":
+            return
+        with self._lock:
+            version = self._station_version
+        devices = _as_dict(station.get("devices"))
+        power = _as_dict(station.get("power"))
+        detector_power = _as_dict(_as_dict(station.get("detector")).get("power"))
+        targets: list[tuple[str, int]] = []
+        for role in ("detector", "cooler"):
+            role_cfg = _as_dict(power.get(role))
+            if role == "detector" and not role_cfg:
+                role_cfg = detector_power
+            if not role_cfg:
+                continue
+            device_id = str(role_cfg.get("device_id") or role_cfg.get("device") or "").strip()
+            if not device_id and not any(
+                str(role_cfg.get(key) or "").strip().lower() in _POWER_KINDS
+                for key in ("kind", "driver")
+            ):
+                continue
+            if device_id and device_id not in devices:
+                continue  # a broken legacy inline mapping is not a live output
+            raw_channel = role_cfg.get("channel", 1)
+            try:
+                channel = _strict_power_channel(raw_channel, f"{role} 通道")
+            except ValueError:
+                continue
+            targets.append((device_id, channel))
+        for device_id, channel in targets:
+            with self._lock:
+                state = self._power.get((version, device_id, channel))
+            if not state or not state.get("confirmed"):
+                raise RuntimeError(
+                    f"电源 {device_id or '未标识'} 通道 {channel} 状态未知，拒绝重映射工位配置"
+                )
+            if bool(state.get("enabled")):
+                raise RuntimeError(
+                    f"电源 {device_id or '未标识'} 通道 {channel} 仍处于使能状态，拒绝重映射工位配置"
+                )
+
     def apply_station_overrides(self, overrides: Mapping[str, Any] | None) -> None:
         """Apply dialog overrides to the live station (memory only, zero Qt).
 
         Cached detector / DMM / FX3 handles are released before reopening their resources.
-        A changed power map closes only the modern driver's cached communication handles under
-        its IO lock. It never enables, disables, or writes voltage/current to a supply.
+        A changed power map closes the old driver's cached communication handles and clears the
+        powered-on shadow cache without writing any output/setpoint. In hardware mode a remap
+        is refused while the supply state is unknown/energized or another power op is active.
         """
         data = {str(key): value for key, value in dict(overrides or {}).items()}
         if not data:
@@ -2294,7 +2634,10 @@ class DirectHardwareSession:
         with self._detector_fence_cond:
             if self._detector_power_off_fences or self._detector_active_ops:
                 raise RuntimeError("探测器操作或断电联锁正在执行，暂不能修改工位配置")
+            if self._power_active_ops > 0:
+                raise RuntimeError("电源操作正在执行，暂不能重映射工位配置")
             self._detector_power_off_fences += 1
+            self._power_remap_fences += 1
             previous_station = copy.deepcopy(self.station)
         try:
             updated_station = merge_station_overrides(previous_station, data)
@@ -2304,16 +2647,22 @@ class DirectHardwareSession:
                 previous_station.get(key) != updated_station.get(key)
                 for key in ("devices", "power")
             ) or old_detector_power != new_detector_power
+            if power_config_changed:
+                self._power_remap_state_check(previous_station)
             stale_power_driver = None
             with self._power_io_lock:
                 with self._lock:
-                    if power_config_changed and not self._power_legacy:
+                    if power_config_changed:
                         stale_power_driver = self._power_driver
                         self._power_driver = None
                         self._power_driver_checked = False
-                    if power_config_changed:
-                        # Channel-numbered cache entries belong to the previous physical map.
+                        self._power_legacy = False
+                        # Legacy bridge keeps its own station/enabled cache; never reuse it.
+                        self._sdk = None
+                        self._sdk_checked = False
+                        self._sdk_error = ""
                         self._power.clear()
+                        self._station_version += 1
                     self.station = updated_station
                 # Modern PowerDriver.close() releases cached handles without changing outputs.
                 # Keep it under the IO lock so no concurrent power operation can reuse the old map.
@@ -2330,6 +2679,8 @@ class DirectHardwareSession:
         finally:
             with self._detector_fence_cond:
                 self._detector_power_off_fences = max(0, self._detector_power_off_fences - 1)
+                self._power_remap_fences = max(0, self._power_remap_fences - 1)
+                self._power_cond.notify_all()
                 self._detector_fence_cond.notify_all()
 
     def _release_io_handles(self) -> None:
@@ -2612,25 +2963,13 @@ class DirectHardwareSession:
         return self._section("power")
 
     def _channel(self, params: dict[str, Any]) -> int:
-        raw = params.get("channel")
-        if raw is not None and not isinstance(raw, bool):
-            return _as_channel(raw)
-        resource_id = str(params.get("resource_id") or "")
-        if resource_id and resource_id in self.resource_channels:
-            return self.resource_channels[resource_id]
-        power = self._power_section()
-        role = self._power_role(params)
-        if role:
-            role_cfg = _as_dict(power.get(role))
-            if role_cfg.get("channel") is not None:
-                return _as_channel(role_cfg.get("channel"))
-            channels = _as_dict(power.get("channels"))
-            if channels.get(role) is not None:
-                return _as_channel(channels.get(role))
-        return _as_channel(power.get("channel"))
+        return int(self._resolve_power_target(params)["channel"])
 
-    def _power_state(self, channel: int, params: dict[str, Any] | None = None) -> dict[str, Any]:
-        state = self._power.get(channel)
+    def _power_state(
+        self, channel: int, params: dict[str, Any] | None = None, *, device_id: str = ""
+    ) -> dict[str, Any]:
+        key = (self._station_version, device_id, channel)
+        state = self._power.get(key)
         if state is None:
             defaults = self._power_section()
             if params is not None:
@@ -2638,13 +2977,13 @@ class DirectHardwareSession:
                 if role_cfg:
                     defaults = {**defaults, **role_cfg}
             state = {
-                "setpoint_v": _as_float(defaults.get("voltage_v"), 12.0),
-                "current_limit_a": _as_float(defaults.get("current_limit_a"), 2.0),
+                "setpoint_v": _optional_float(defaults.get("voltage_v")),
+                "current_limit_a": _optional_float(defaults.get("current_limit_a")),
                 "enabled": False,
                 "voltage_v": 0.0,
                 "current_a": 0.0,
             }
-            self._power[channel] = state
+            self._power[key] = state
         return state
 
     def _load_current(self, params: dict[str, Any]) -> float:
@@ -2654,15 +2993,30 @@ class DirectHardwareSession:
 
     # -- power -------------------------------------------------------------
     def power_set_output(self, ctx: RunContext, params: dict[str, Any]) -> dict[str, Any]:
-        """Switch a power channel on/off through ``PowerDriver`` (keeping the panel setpoint)."""
-        channel = self._channel(params)
+        """Switch a power channel on/off through ``PowerDriver`` (keeping explicit setpoints)."""
+        with self._power_operation("电源输出操作"):
+            return self._power_set_output(ctx, params)
+
+    def _power_set_output(self, ctx: RunContext, params: dict[str, Any]) -> dict[str, Any]:
+        target = self._resolve_power_target(params)
+        channel = int(target["channel"])
+        device_id = str(target["device_id"])
         enabled = bool(params.get("enabled", True))
         voltage_raw = params.get("voltage_v", None)
         limit_raw = params.get("current_limit_a", None)
         with self._lock:
-            state = self._power_state(channel, params)
-            voltage = state["setpoint_v"] if voltage_raw is None else _as_float(voltage_raw, state["setpoint_v"])
-            limit = state["current_limit_a"] if limit_raw is None else _as_float(limit_raw, state["current_limit_a"])
+            state = self._power_state(channel, params, device_id=device_id)
+            state["confirmed"] = False
+            voltage = (
+                state["setpoint_v"]
+                if voltage_raw is None
+                else _optional_float(voltage_raw)
+            )
+            limit = (
+                state["current_limit_a"]
+                if limit_raw is None
+                else _optional_float(limit_raw)
+            )
         fenced_detector_off = not enabled and self._is_detector_power_role(params)
         fence_cm: Any = nullcontext()
         try:
@@ -2683,20 +3037,31 @@ class DirectHardwareSession:
             with fence_cm:
                 driver = self._ensure_power_driver() if self.mode == "hardware" else None
                 if driver is not None and not self._power_legacy:
-                    config = self._power_device_cfg(params, channel)
+                    config = target["config"]
                     kind = self._power_kind(driver, config)
                     command: dict[str, Any] = {"enabled": enabled}
-                    # Fail-closed: only an explicitly settable model receives V/I. An
-                    # unknown/unreadable kind is switched without writing setpoints.
+                    # Only IT6332A accepts V/I, and only with an explicit complete pair.
                     if enabled and kind in _SETPOINT_POWER_KINDS:
-                        command["voltage_v"] = voltage
-                        command["current_limit_a"] = limit
+                        has_voltage = voltage is not None
+                        has_limit = limit is not None
+                        if has_voltage != has_limit:
+                            raise ValueError(
+                                "it6332a requires voltage_v and current_limit_a together"
+                            )
+                        if has_voltage:
+                            command["voltage_v"] = voltage
+                            command["current_limit_a"] = limit
                     try:
                         with self._power_io_lock:
                             result = driver.set_output(config, channel, **command)
                     except Exception as exc:
                         raise RuntimeError(f"电源输出控制失败 (通道 {channel}): {exc}") from exc
-                    fallback_a = min(limit, self._load_current(params)) if enabled else 0.0
+                    if enabled and limit is not None:
+                        fallback_a = min(limit, self._load_current(params))
+                    elif enabled and kind in _OUTPUT_ONLY_POWER_KINDS:
+                        fallback_a = self._load_current(params)
+                    else:
+                        fallback_a = 0.0
                     outputs = _power_outputs(
                         result,
                         enabled=enabled,
@@ -2706,24 +3071,46 @@ class DirectHardwareSession:
                         fallback_current=fallback_a,
                     )
                 elif driver is not None:
+                    kind = str(target["kind"] or "")
+                    if not kind:
+                        kind = self._power_kind(driver, target["config"])
+                    if kind not in _POWER_KINDS:
+                        raise ValueError(f"电源设备型号不支持或未知：{kind or '空'}")
+                    legacy_voltage = voltage
+                    legacy_limit = limit
+                    if enabled and kind in _SETPOINT_POWER_KINDS:
+                        if (voltage is None) != (limit is None):
+                            raise ValueError(
+                                "it6332a requires voltage_v and current_limit_a together"
+                            )
+                    elif kind in _OUTPUT_ONLY_POWER_KINDS:
+                        legacy_voltage = None
+                        legacy_limit = None
                     try:
-                        # Legacy frozen bridge: it decides the device kind itself and never
-                        # writes V/I for DP100/UDP6730 (switch-only bridges).
-                        outputs = driver.power_set_output(channel, enabled, voltage, limit)
+                        # Legacy frozen bridge decides the kind itself and never writes
+                        # V/I for DP100/UDP6730 (switch-only bridges).
+                        outputs = driver.power_set_output(
+                            channel, enabled, legacy_voltage, legacy_limit
+                        )
                     except Exception as exc:
                         raise RuntimeError(f"电源输出控制失败 (通道 {channel}): {exc}") from exc
                 else:
                     # A station-backed real run must never fake a power transition.
                     self._require_real_hardware("电源")
-                    measured_a = min(limit, self._load_current(params)) if enabled else 0.0
+                    if enabled and limit is not None:
+                        measured_a = min(limit, self._load_current(params))
+                    else:
+                        measured_a = 0.0
                     outputs = {
                         "output_enabled": enabled,
-                        "voltage_v": voltage if enabled else 0.0,
+                        "voltage_v": voltage if enabled and voltage is not None else 0.0,
                         "current_a": measured_a,
                         "setpoint_v": voltage,
                         "current_limit_a": limit,
                         "channel": channel,
                     }
+                if outputs.get("output_enabled") != enabled:
+                    raise RuntimeError(f"电源通道 {channel} 输出状态与命令不符")
         except CriticalFaultError:
             raise
         except RuntimeError as exc:
@@ -2741,17 +3128,18 @@ class DirectHardwareSession:
                     self._detector_power_off_fences = max(0, self._detector_power_off_fences - 1)
                     self._detector_fence_cond.notify_all()
         with self._lock:
-            state = self._power_state(channel, params)
+            state = self._power_state(channel, params, device_id=device_id)
             state.update(
                 {
                     "setpoint_v": voltage,
                     "current_limit_a": limit,
                     "enabled": enabled,
+                    "confirmed": True,
                     "voltage_v": outputs["voltage_v"],
                     "current_a": outputs["current_a"],
                 }
             )
-            self._power[channel] = state
+            self._power[(self._station_version, device_id, channel)] = state
             stale_fx3 = None
             if not enabled and self._power_role(params) == "detector" and self._fx3 is not None:
                 # Detector power was cut: release the FX3 DirectShow handle so it cannot stay
@@ -2766,17 +3154,23 @@ class DirectHardwareSession:
 
     def power_read(self, ctx: RunContext, params: dict[str, Any]) -> dict[str, Any]:
         """Read the actual voltage/current/output state of one power channel."""
-        channel = self._channel(params)
+        with self._power_operation("电源读数操作"):
+            return self._power_read(ctx, params)
+
+    def _power_read(self, ctx: RunContext, params: dict[str, Any]) -> dict[str, Any]:
+        target = self._resolve_power_target(params)
+        channel = int(target["channel"])
+        device_id = str(target["device_id"])
         driver = self._ensure_power_driver() if self.mode == "hardware" else None
         if driver is not None and not self._power_legacy:
-            config = self._power_device_cfg(params, channel)
+            config = target["config"]
             try:
                 with self._power_io_lock:
                     result = driver.read(config, channel)
             except Exception as exc:
                 raise RuntimeError(f"电源读数失败 (通道 {channel}): {exc}") from exc
             with self._lock:
-                state = self._power_state(channel, params)
+                state = self._power_state(channel, params, device_id=device_id)
             outputs = _power_outputs(
                 result,
                 enabled=bool(state.get("enabled")),
@@ -2786,7 +3180,14 @@ class DirectHardwareSession:
                 fallback_current=state["current_a"],
             )
             with self._lock:
-                state.update({"voltage_v": outputs["voltage_v"], "current_a": outputs["current_a"]})
+                state.update(
+                    {
+                        "confirmed": _reading_value(result, ("output_enabled", "enabled", "output", "on"), None) is not None,
+                        "enabled": bool(outputs.get("output_enabled", state.get("enabled"))),
+                        "voltage_v": outputs["voltage_v"],
+                        "current_a": outputs["current_a"],
+                    }
+                )
             return outputs
         if driver is not None:
             try:
@@ -2796,9 +3197,9 @@ class DirectHardwareSession:
         # Real mode: no simulated readback after a missing driver.
         self._require_real_hardware("电源")
         with self._lock:
-            state = self._power_state(channel, params)
+            state = self._power_state(channel, params, device_id=device_id)
             enabled = bool(state.get("enabled"))
-            v_val = state["setpoint_v"] if enabled else 0.0
+            v_val = state["setpoint_v"] if enabled and state["setpoint_v"] is not None else 0.0
             a_val = state["current_a"] if enabled else 0.0
             return {
                 "output_enabled": enabled,
@@ -2820,17 +3221,23 @@ class DirectHardwareSession:
         current_limit_a, channel, source}``.
         """
         params = dict(params or {})
-        channel = self._channel(params)
+        with self._power_operation("电源只读确认"):
+            return self._power_status(params)
+
+    def _power_status(self, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        target = self._resolve_power_target(params)
+        channel = int(target["channel"])
+        device_id = str(target["device_id"])
         driver = self._ensure_power_driver() if self.mode == "hardware" else None
         if driver is not None and not self._power_legacy:
-            config = self._power_device_cfg(params, channel)
+            config = target["config"]
             try:
                 with self._power_io_lock:
                     result = driver.read(config, channel)
             except Exception as exc:
                 raise RuntimeError(f"电源只读确认失败 (通道 {channel}): {exc}") from exc
             with self._lock:
-                state = self._power_state(channel, params)
+                state = self._power_state(channel, params, device_id=device_id)
             outputs = _power_outputs(
                 result,
                 enabled=bool(state.get("enabled")),
@@ -2841,7 +3248,12 @@ class DirectHardwareSession:
             )
             with self._lock:
                 state.update(
-                    {"voltage_v": outputs["voltage_v"], "current_a": outputs["current_a"]}
+                    {
+                        "confirmed": _reading_value(result, ("output_enabled", "enabled", "output", "on"), None) is not None,
+                        "enabled": bool(outputs.get("output_enabled", state.get("enabled"))),
+                        "voltage_v": outputs["voltage_v"],
+                        "current_a": outputs["current_a"],
+                    }
                 )
             return {
                 **outputs,
@@ -2852,7 +3264,7 @@ class DirectHardwareSession:
         # No read-only path exists on the legacy bridge: report the cached state instead of
         # issuing ``IR_SetPowerOutput`` (and never power the channel on).
         with self._lock:
-            state = self._power_state(channel, params)
+            state = self._power_state(channel, params, device_id=device_id)
             enabled = bool(state.get("enabled"))
             return {
                 "output_enabled": enabled,
@@ -2962,7 +3374,11 @@ class DirectHardwareSession:
         scale = _as_float(dmm_section.get("scale"), 1.0)
         offset = _as_float(dmm_section.get("offset"), 0.0)
         with self._lock:
-            state = self._power.get(channel)
+            state = None
+            for (_version, _device_id, key_channel), cached in self._power.items():
+                if key_channel == channel:
+                    state = cached
+                    break
             enabled = bool(state is not None and state.get("enabled"))
             if source:
                 raw = float(state["voltage_v"]) if enabled and state is not None else 0.0

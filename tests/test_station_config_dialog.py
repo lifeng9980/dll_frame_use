@@ -821,3 +821,147 @@ def test_drift_plan_rejects_cached_power_evidence_by_default() -> None:
     assert ev is not None
     assert ev.confirmed is False
     assert "cache" in ev.detail
+
+
+# ------------------------------------------------------------ PR1 power config safety
+def test_power_roles_reject_shared_output_and_allow_distinct_channels() -> None:
+    it_device = {
+        "bench_it": {"kind": "it6332a", "connection": {"visa": "USB0::TEST::INSTR"}}
+    }
+    with pytest.raises(ValueError, match="共用|同一输出"):
+        merge_station_overrides(
+            {},
+            {
+                "power_devices": it_device,
+                "power_roles": {
+                    "detector": {"device_id": "bench_it", "channel": 1},
+                    "cooler": {"device_id": "bench_it", "channel": 1},
+                },
+            },
+        )
+    merged = merge_station_overrides(
+        {},
+        {
+            "power_devices": it_device,
+            "power_roles": {
+                "detector": {"device_id": "bench_it", "channel": 2},
+                "cooler": {"device_id": "bench_it", "channel": 3},
+            },
+        },
+    )
+    assert merged["power"]["detector"]["channel"] == 2
+    assert merged["power"]["cooler"]["channel"] == 3
+
+
+def test_power_migration_cleans_legacy_kind_and_connection_on_roles() -> None:
+    legacy = {
+        "devices": {"old": {"kind": "it6332a", "connection": {"visa": "USB0::OLD"}}},
+        "power": {
+            "detector": {
+                "kind": "it6332a",
+                "device_id": "old",
+                "channel": 1,
+                "connection": {"visa": "USB0::OLD"},
+                "device_cfg": {"kind": "it6332a"},
+            }
+        },
+        "detector": {
+            "power": {
+                "kind": "it6332a",
+                "device_id": "old",
+                "channel": 1,
+                "connection": {"visa": "USB0::OLD"},
+            }
+        },
+    }
+    merged = merge_station_overrides(
+        legacy,
+        {
+            "power_devices": {
+                "new": {"kind": "udp6730", "connection": {"host": "192.0.2.8", "port": 502}}
+            },
+            "power_roles": {"detector": {"device_id": "new", "channel": 1}},
+        },
+    )
+    for key in ("kind", "driver", "device", "connection", "device_cfg"):
+        assert key not in merged["power"]["detector"]
+        assert key not in merged["detector"]["power"]
+    assert merged["power"]["detector"] == {"device_id": "new", "channel": 1}
+    assert merged["detector"]["power"] == {"device_id": "new", "channel": 1}
+
+
+def test_station_readiness_reports_dangling_channel_shared_and_unknown_power(tmp_path: Path) -> None:
+    from ir_test_runner.station_config_dialog import validate_station_readiness
+
+    findings = validate_station_readiness(
+        {
+            "detector_port": "",
+            "detector_profile": "",
+            "power_devices": {
+                "udp": {"kind": "udp6730", "connection": {"host": "192.0.2.5", "port": 502}},
+                "mystery": {"kind": "mystery", "connection": {}},
+            },
+            "power_roles": {
+                "detector": {"device_id": "missing", "channel": 1},
+                "cooler": {"device_id": "udp", "channel": 2},
+            },
+            "manual_power_confirmed": False,
+            "dmm_resource": "",
+            "blackbody_host": "",
+            "blackbody_port": "",
+        },
+        {},
+        base_dir=tmp_path,
+    )
+    errors = [message for level, message in findings if level == "error"]
+    assert any("不存在" in msg or "悬空" in msg for msg in errors)
+    assert any("通道" in msg for msg in errors)
+    assert any("型号" in msg or "不支持" in msg for msg in errors)
+
+    shared = validate_station_readiness(
+        {
+            "detector_port": "",
+            "detector_profile": "",
+            "power_devices": {
+                "it": {"kind": "it6332a", "connection": {"visa": "USB0::TEST::INSTR"}}
+            },
+            "power_roles": {
+                "detector": {"device_id": "it", "channel": 1},
+                "cooler": {"device_id": "it", "channel": 1},
+            },
+            "manual_power_confirmed": False,
+            "dmm_resource": "",
+            "blackbody_host": "",
+            "blackbody_port": "",
+        },
+        {},
+        base_dir=tmp_path,
+    )
+    assert any("共用" in msg for level, msg in shared if level == "error")
+
+
+def test_dialog_rejects_bad_role_mapping_before_applying(tmp_path: Path) -> None:
+    dialog = _dialog(
+        tmp_path,
+        snapshot={"power_devices": {}, "power_roles": {}},
+        station_document={"detector": {}, "devices": {}, "power": {}},
+    )
+    try:
+        dialog._add_power_device()
+        dialog.power_devices_table.item(0, 0).setText("bench_it")
+        model = dialog.power_devices_table.cellWidget(0, 1)
+        assert isinstance(model, QComboBox)
+        model.setCurrentText("it6332a")
+        dialog.power_devices_table.setCurrentCell(0, 0)
+        dialog.power_connection_edit.setPlainText(json.dumps({"visa": "USB0::TEST::INSTR"}))
+        dialog._refresh_power_role_options()
+        dialog.detector_power_device_combo.setCurrentText("bench_it")
+        dialog.cooler_power_device_combo.setCurrentText("bench_it")
+        dialog.detector_power_channel.setValue(1)
+        dialog.cooler_power_channel.setValue(1)
+        dialog.apply_only_btn.click()
+        QApplication.processEvents()
+        assert dialog.apply_only is False
+        assert "配置无效" in dialog.status_label.text()
+    finally:
+        dialog.close()

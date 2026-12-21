@@ -193,7 +193,7 @@ class PageCanvas(QWidget):
         self.customContextMenuRequested.connect(self._show_context_menu)
         self.setAcceptDrops(True)
         self.setMinimumSize(*CANVAS_MIN_SIZE)
-        self.setStyleSheet("PageCanvas { background: #ffffff; border: 1px solid #cbd5e1; }")
+        self.setStyleSheet("PageCanvas { background: #e6ecf2; border: 1px solid #cbd5e1; }")
         self._geom_badge = QLabel(self)
         self._geom_badge.setObjectName("canvasGeomBadge")
         self._geom_badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
@@ -892,14 +892,24 @@ class PageCanvas(QWidget):
 
     def paintEvent(self, event) -> None:
         super().paintEvent(event)
+        painter = QPainter(self)
+        max_right, max_bottom = self.canvas_content_bounds()
+        artboard_w = 1552 if max_right > 1040 else 1040
+        artboard_h = max(700, max_bottom + 20)
+        artboard_rect = QRect(0, 0, artboard_w, artboard_h)
+        painter.fillRect(self.rect(), QColor("#e6ecf2"))
+        painter.fillRect(artboard_rect, QColor("#ffffff"))
+        painter.setPen(QPen(QColor("#cbd5e1"), 1))
+        painter.drawRect(artboard_rect)
+
         if not self._design_mode:
             return
-        painter = QPainter(self)
         painter.setPen(QPen(QColor("#cbd5e1"), 1))
         step = GRID_SIZE * 2
-        w, h = self.width(), self.height()
-        for x in range(step, w, step):
-            for y in range(step, h, step):
+        grid_w = min(self.width(), artboard_w)
+        grid_h = min(self.height(), artboard_h)
+        for x in range(step, grid_w, step):
+            for y in range(step, grid_h, step):
                 painter.drawPoint(x, y)
 
         # Industrial viewport boundary guides (1024x680 standard + 1536x680 wide workbench)
@@ -911,7 +921,6 @@ class PageCanvas(QWidget):
         painter.setFont(small_font)
         painter.setPen(QColor("#64748b"))
         painter.drawText(16, 696, "WS-1000 标准视口 (1024×680)")
-        max_right = max((it.geometry().right() for it in self._items.values()), default=0)
         if max_right > 1040:
             painter.setPen(guide_pen)
             painter.drawRect(QRect(0, 0, 1552, 700))

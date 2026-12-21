@@ -474,3 +474,30 @@ def test_recipe_polarity_change_keeps_the_plan_fingerprint(
     finally:
         window.close()
         app.processEvents()
+
+
+def test_warmup_trial_ten_virtual_slots(tmp_path: Path) -> None:
+    app = _app()
+    window = WsRunnerWindow(load_project(EXAMPLE), simulation=True, project_dir=EXAMPLE)
+    try:
+        window.show()
+        app.processEvents()
+        _power_on(window.session)
+        window.session.set_pixels_inverted(False)
+        window.session.runtime_vars.update(
+            df_recipe_path="recipe/warmup_10x100.sim.recipe.jsonc",
+            df_output_dir=str(tmp_path),
+        )
+        for flow in ("flow_df_import_preflight", "flow_df_stage_35", "flow_df_stage_20",
+                     "flow_df_stage_bn", "flow_df_long_run"):
+            window.run_flow(flow)
+            assert window.wait_for_idle(120000), flow
+            assert window.last_report.state == RunnerState.COMPLETED, window.last_report.error
+        result = window.last_report.vars
+        assert result["drift_committed_count"] == 10
+        assert result["drift_sampled_until_s"] == 1080
+        assert result["drift_elapsed_s"] == 1200
+        assert result["drift_missed_slots"] == 0
+    finally:
+        window.close()
+        app.processEvents()

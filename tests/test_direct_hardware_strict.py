@@ -325,7 +325,7 @@ def test_instrument_modules_refuse_fake_real_hardware(tmp_path: Path) -> None:
 
 
 def test_unknown_power_kind_never_receives_a_voltage_or_current_setpoint(tmp_path: Path) -> None:
-    """A broken/unreadable device_kind must fail closed (switch only, no V/I write)."""
+    """A broken/unreadable device_kind must fail closed (no switch, no V/I write)."""
 
     class BrokenKindDriver:
         device_kind = staticmethod(
@@ -353,11 +353,11 @@ def test_unknown_power_kind_never_receives_a_voltage_or_current_setpoint(tmp_pat
     session._power_driver = driver
     session._power_driver_checked = True
     session._power_legacy = False
-    session.power_set_output(
-        RunContext(), {"enabled": True, "voltage_v": 15.0, "current_limit_a": 3.0}
-    )
-    assert driver.calls
-    assert "voltage_v" not in driver.calls[0] and "current_limit_a" not in driver.calls[0]
+    with pytest.raises((RuntimeError, ValueError), match="型号|识别|未知"):
+        session.power_set_output(
+            RunContext(), {"enabled": True, "voltage_v": 15.0, "current_limit_a": 3.0}
+        )
+    assert driver.calls == []
 
 
 def test_drift_modules_are_registered_and_wired_into_session_handlers() -> None:
@@ -455,3 +455,300 @@ def test_flow_countdown_wakes_on_cancel() -> None:
     ctx.request_cancel()
     worker.join(2)
     assert result["cancelled"] is True
+
+
+# ------------------------------------------------------------ PR1 power routing safety
+
+
+def _write_power_station(root: Path, document: dict[str, Any]) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / "station.local.json"
+    path.write_text(json.dumps(document, ensure_ascii=False, indent=2), encoding="utf-8")
+    return path
+
+
+class _RecordingPowerDriver:
+    device_kind = staticmethod(
+        lambda cfg: str(cfg.get("kind") or "").strip().lower()
+    )
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+        self.reads: list[dict[str, Any]] = []
+        self.closed = 0
+
+    def set_output(self, device_cfg: dict[str, Any], channel: int, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append({"config": dict(device_cfg), "channel": channel, "kwargs": dict(kwargs)})
+        enabled = bool(kwargs.get("enabled"))
+        return {
+            "output_enabled": enabled,
+            "voltage_v": 5.0 if enabled else 0.0,
+            "current_a": 0.4 if enabled else 0.0,
+            "setpoint_v": kwargs.get("voltage_v"),
+            "current_limit_a": kwargs.get("current_limit_a"),
+        }
+
+    def read(self, device_cfg: dict[str, Any], channel: int) -> dict[str, Any]:
+        self.reads.append({"config": dict(device_cfg), "channel": channel})
+        return {
+            "output_enabled": False,
+            "voltage_v": 0.0,
+            "current_a": 0.0,
+            "setpoint_v": None,
+            "current_limit_a": None,
+        }
+
+    def close(self) -> None:
+        self.closed += 1
+
+
+def _hardware_power_session(tmp_path: Path, document: dict[str, Any], driver: Any) -> Any:
+    station = _write_power_station(tmp_path, document)
+    session = direct_hardware.DirectHardwareSession(station)
+    session._power_driver = driver
+    session._power_driver_checked = True
+    session._power_legacy = False
+    return session
+
+
+def _two_role_station() -> dict[str, Any]:
+    return {
+        "station_id": "pr1-routing",
+        "devices": {
+            "bench_it": {"kind": "it6332a", "connection": {"visa": "USB0::TEST::INSTR"}},
+            "det_udp": {"kind": "udp6730", "connection": {"host": "192.0.2.10", "port": 502}},
+            "cool_dp": {
+                "kind": "dp100",
+                "connection": {
+                    "driver_path": "drivers/dp100_bridge.dll",
+                    "driver_id": "dp100",
+                    "driver_config": {
+                        "dll_path": "drivers/dp100_bridge.dll",
+                        "serial": "DP100-1",
+                        "timeout_ms": 3000,
+                    },
+                },
+            },
+        },
+        "power": {
+            "detector": {"device_id": "bench_it", "channel": 2},
+            "cooler": {"device_id": "bench_it", "channel": 3},
+        },
+        "detector": {
+            "kind": "tc002a",
+            "power": {"device_id": "bench_it", "channel": 2},
+        },
+    }
+
+
+def test_power_roles_route_to_station_channels_and_resolved_device(tmp_path: Path) -> None:
+    driver = _RecordingPowerDriver()
+    session = _hardware_power_session(tmp_path, _two_role_station(), driver)
+    ctx = RunContext()
+
+    session.power_set_output(
+        ctx,
+        {"resource_id": "res_detector_power", "enabled": True, "voltage_v": 5.0, "current_limit_a": 0.8},
+    )
+    session.power_set_output(
+        ctx,
+        {"resource_id": "res_cooler_power", "enabled": True, "voltage_v": 12.0, "current_limit_a": 2.0},
+    )
+
+    assert [call["channel"] for call in driver.calls] == [2, 3]
+    detector_call, cooler_call = driver.calls
+    assert detector_call["config"]["device_id"] == "bench_it"
+    assert detector_call["config"]["kind"] == "it6332a"
+    assert detector_call["config"]["connection"] == {"visa": "USB0::TEST::INSTR"}
+    assert cooler_call["config"]["device_id"] == "bench_it"
+    assert cooler_call["config"]["role"] == "cooler"
+
+
+def test_explicit_channel_conflicting_with_station_purpose_is_rejected(tmp_path: Path) -> None:
+    driver = _RecordingPowerDriver()
+    session = _hardware_power_session(tmp_path, _two_role_station(), driver)
+
+    with pytest.raises((RuntimeError, ValueError), match="通道|冲突"):
+        session.power_set_output(
+            RunContext(),
+            {"resource_id": "res_detector_power", "channel": 1, "enabled": True},
+        )
+    assert driver.calls == []
+
+
+def test_two_devices_on_channel_one_keep_independent_power_state(tmp_path: Path) -> None:
+    document = {
+        "station_id": "two-ch1",
+        "devices": {
+            "det_udp": {"kind": "udp6730", "connection": {"host": "192.0.2.10", "port": 502}},
+            "cool_dp": {
+                "kind": "dp100",
+                "connection": {
+                    "driver_path": "drivers/dp100_bridge.dll",
+                    "driver_id": "dp100",
+                    "driver_config": {
+                        "dll_path": "drivers/dp100_bridge.dll",
+                        "serial": "DP100-1",
+                        "timeout_ms": 3000,
+                    },
+                },
+            },
+        },
+        "power": {
+            "detector": {"device_id": "det_udp", "channel": 1},
+            "cooler": {"device_id": "cool_dp", "channel": 1},
+        },
+        "detector": {"kind": "tc002a"},
+    }
+    station = _write_power_station(tmp_path, document)
+    session = direct_hardware.DirectHardwareSession(station, simulation=True)
+    ctx = RunContext()
+
+    session.power_set_output(ctx, {"resource_id": "res_detector_power", "enabled": True, "voltage_v": 5.0})
+    session.power_set_output(ctx, {"resource_id": "res_cooler_power", "enabled": True, "voltage_v": 12.0})
+
+    detector_status = session.power_status({"resource_id": "res_detector_power"})
+    cooler_status = session.power_status({"resource_id": "res_cooler_power"})
+    assert detector_status["enabled"] is True
+    assert cooler_status["enabled"] is True
+    assert detector_status["setpoint_v"] == pytest.approx(5.0)
+    assert cooler_status["setpoint_v"] == pytest.approx(12.0)
+
+    session.power_set_output(ctx, {"resource_id": "res_cooler_power", "enabled": False})
+    assert session.power_status({"resource_id": "res_detector_power"})["enabled"] is True
+    assert session.power_status({"resource_id": "res_cooler_power"})["enabled"] is False
+
+
+def test_it6332a_without_explicit_setpoint_pair_never_writes_voltage_or_current(tmp_path: Path) -> None:
+    document = _two_role_station()
+    driver = _RecordingPowerDriver()
+    session = _hardware_power_session(tmp_path, document, driver)
+
+    session.power_set_output(RunContext(), {"resource_id": "res_detector_power", "enabled": True})
+    assert driver.calls[0]["kwargs"] == {"enabled": True}
+
+    with pytest.raises((RuntimeError, ValueError), match="voltage_v|current_limit_a|同时"):
+        session.power_set_output(
+            RunContext(),
+            {"resource_id": "res_detector_power", "enabled": True, "voltage_v": 5.0},
+        )
+    assert len(driver.calls) == 1
+
+
+def test_unknown_power_kind_is_rejected_instead_of_switched_blindly(tmp_path: Path) -> None:
+    class BrokenKindDriver(_RecordingPowerDriver):
+        device_kind = staticmethod(
+            lambda _cfg: (_ for _ in ()).throw(ValueError("kind unreadable"))
+        )
+
+    driver = BrokenKindDriver()
+    session = _hardware_power_session(tmp_path, _two_role_station(), driver)
+
+    with pytest.raises((RuntimeError, ValueError), match="型号|识别|未知"):
+        session.power_set_output(
+            RunContext(),
+            {"resource_id": "res_detector_power", "enabled": True, "voltage_v": 5.0, "current_limit_a": 0.8},
+        )
+    assert driver.calls == []
+
+
+def test_station_override_power_remap_rejects_unknown_state_and_active_op(tmp_path: Path) -> None:
+    driver = _RecordingPowerDriver()
+    session = _hardware_power_session(tmp_path, _two_role_station(), driver)
+
+    # A brand-new hardware session has no audited supply state: refuse a remap.
+    with pytest.raises(RuntimeError, match="状态|带电|未知|拒绝"):
+        session.apply_station_overrides(
+            {
+                "power_devices": {
+                    "new_it": {"kind": "it6332a", "connection": {"visa": "USB0::NEW::INSTR"}}
+                },
+                "power_roles": {"detector": {"device_id": "new_it", "channel": 1}},
+            }
+        )
+    assert session.station["power"]["detector"]["device_id"] == "bench_it"
+
+    # Once the current output state is explicitly known/off, remap succeeds, releases the
+    # old handle and never reuses the old power cache or writes any output.
+    session.power_set_output(RunContext(), {"resource_id": "res_detector_power", "enabled": False})
+    session.power_set_output(RunContext(), {"resource_id": "res_cooler_power", "enabled": False})
+    calls_before = len(driver.calls)
+    session.apply_station_overrides(
+        {
+            "power_devices": {
+                "new_it": {"kind": "it6332a", "connection": {"visa": "USB0::NEW::INSTR"}}
+            },
+            "power_roles": {
+                "detector": {"device_id": "new_it", "channel": 1},
+                "cooler": None,
+            },
+        }
+    )
+    assert driver.calls[calls_before:] == []
+    assert driver.closed == 1
+    assert session.station["power"]["detector"]["device_id"] == "new_it"
+    assert session._power == {}
+
+    # Active op blocks a remap in flight.
+    entered = threading.Event()
+    release = threading.Event()
+
+    class BlockingDriver(_RecordingPowerDriver):
+        def set_output(self, device_cfg: dict[str, Any], channel: int, **kwargs: Any) -> dict[str, Any]:
+            entered.set()
+            release.wait(2.0)
+            return super().set_output(device_cfg, channel, **kwargs)
+
+    blocking = BlockingDriver()
+    session._power_driver = blocking
+    session._power_driver_checked = True
+    worker = threading.Thread(
+        target=lambda: session.power_set_output(
+            RunContext(), {"resource_id": "res_detector_power", "enabled": True}
+        )
+    )
+    worker.start()
+    try:
+        assert entered.wait(2.0)
+        with pytest.raises(RuntimeError, match="执行|活动|重映射|拒绝"):
+            session.apply_station_overrides({"detector_port": "COM9"})
+    finally:
+        release.set()
+        worker.join(2.0)
+    assert blocking.calls
+
+
+@pytest.mark.parametrize("action", ["power_set_output", "power_read", "power_status"])
+def test_station_cannot_change_between_power_resolution_and_io(tmp_path, monkeypatch, action):
+    driver = _RecordingPowerDriver()
+    session = _hardware_power_session(tmp_path, _two_role_station(), driver)
+    original = session._resolve_power_target
+    checked = []
+
+    def resolve(params):
+        result = original(params)
+        with pytest.raises(RuntimeError, match="电源操作正在执行"):
+            session.apply_station_overrides({"detector_port": "FAKE"})
+        checked.append(True)
+        return result
+
+    monkeypatch.setattr(session, "_resolve_power_target", resolve)
+    params = {"resource_id": "res_detector_power", "enabled": True}
+    if action == "power_status":
+        session.power_status(params)
+    else:
+        getattr(session, action)(RunContext(), params)
+    assert checked
+
+
+def test_failed_switch_cannot_certify_supply_off_for_remap(tmp_path):
+    class Opposite(_RecordingPowerDriver):
+        def set_output(self, device_cfg, channel, **kwargs):
+            return {"output_enabled": not kwargs["enabled"]}
+
+    session = _hardware_power_session(tmp_path, _two_role_station(), Opposite())
+    from ir_test_runner.context import CriticalFaultError
+    with pytest.raises(CriticalFaultError):
+        session.power_set_output(RunContext(), {"resource_id": "res_detector_power", "enabled": False})
+    with pytest.raises(RuntimeError, match="状态未知|仍处于使能"):
+        session.apply_station_overrides({"power_roles": {"detector": {"device_id": "bench_it", "channel": 1}}})

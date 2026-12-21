@@ -377,3 +377,18 @@ def test_open_silx_analysis_opens_non_modal_dialog_with_a_frozen_copy() -> None:
         assert hist_dlg not in canvas._analysis_dialogs
     finally:
         canvas.close()
+
+
+def test_band_replace_discards_invalid_old_envelope() -> None:
+    canvas = _canvas()
+    for _ in range(10):
+        canvas.addBand([3, 1, 1], [20, np.nan, 10], [5, 7, 11], legend="A")
+    assert canvas.getBands(True) == ["A"]
+    x, low, high = canvas.getBands()[0].getData()
+    assert x.tolist() == [3, 1] and low.tolist() == [5, 10] and high.tolist() == [20, 11]
+    canvas.addBand([0], [2], [3], legend="B")
+    canvas.addBand([0], [np.nan], [np.inf], legend="A")
+    assert canvas.getBands(True) == ["B"]
+    canvas.addBand([], [], [], legend="B")
+    assert not canvas.getBands()
+    canvas.close()

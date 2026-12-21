@@ -21,7 +21,7 @@ try:
 except Exception:
     pass
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QSize, QThread, QTimer, Qt, Signal
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QSize, QThread, QTimer, Qt, Signal
 from PySide6.QtGui import QFontMetrics, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -47,6 +47,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ir_test_designer.core.preview_stats import preview_stats
+from ir_test_designer.core.responsive_layout import (
+    compute_page_base_size,
+    compute_responsive_geometries,
+)
 from ir_test_designer.core.project import (
     ProjectSpec,
     WidgetSpec,
@@ -80,6 +85,9 @@ WINDOW_WIDTH = 1073
 WINDOW_HEIGHT = 796
 TITLE_BAR_HEIGHT = 40
 CONNECT_BAR_HEIGHT = 38
+RESIZE_BORDER_PX = 6
+WINDOW_MIN_WIDTH = 640
+WINDOW_MIN_HEIGHT = 480
 TAB_MIN_WIDTH = 960
 TAB_MIN_HEIGHT = 600
 POLL_INTERVAL_MS = 100
@@ -87,6 +95,33 @@ FRAME_POLL_INTERVAL_MS = 60
 PLOT_HISTORY_LIMIT = 1200
 HISTOGRAM_BINS = 64
 TABLE_ROW_LIMIT = 500
+
+#: Runtime variables owned by the current live stream (never frozen by a finished flow snapshot).
+LIVE_FRAME_METRIC_VARS: frozenset[str] = frozenset(
+    {
+        "live_mean_dn",
+        "live_p05_dn",
+        "live_p95_dn",
+        "live_delta_dn",
+        "live_saturation_ratio",
+        "live_frame_no",
+        "live_frame_age_ms",
+        "live_stat_scope",
+        "live_stream_status",
+        "live_response_note",
+    }
+)
+#: Detector configuration nodes whose confirmation starts a live-stabilization window.
+LIVE_CONFIG_MODULES: frozenset[str] = frozenset(
+    {
+        "detector.set_gpol",
+        "detector.set_integration_time",
+        "detector.set_config_field",
+        "detector.set_timing",
+    }
+)
+#: A frame older than this (by metadata timestamp/latency) is stale and never updates KPIs.
+LIVE_FRAME_MAX_AGE_S = 2.0
 
 #: Bounded history of finished run reports (newest last; the oldest is dropped first).
 MAX_LAST_REPORTS = 20
@@ -498,6 +533,39 @@ class DetectorPortCombo(QComboBox):
 
     about_to_show = Signal()
 
+    def set_active_port(self, text: str) -> None:
+        self._active_port = text
+        self.setCurrentIndex(self.findText(text))
+        self.setEditText(text)
+
+    def keyPressEvent(self, event) -> None:
+        key = event.key()
+        if event.modifiers() == Qt.KeyboardModifier.NoModifier:
+            if key in (Qt.Key.Key_Up, Qt.Key.Key_Down):
+                delta = 1 if key == Qt.Key.Key_Down else -1
+                index = self.currentIndex() + delta
+                if self.count():
+                    self.setCurrentIndex(max(0, min(self.count() - 1, index)))
+                event.accept()
+                return
+            if key == Qt.Key.Key_Escape:
+                self.set_active_port(self._active_port)
+                event.accept()
+                return
+            if key in (Qt.Key.Key_Enter, Qt.Key.Key_Return):
+                self.activated.emit(self.currentIndex())
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
+    def wheelEvent(self, event) -> None:
+        event.ignore()
+
+    def focusOutEvent(self, event) -> None:
+        if event.reason() != Qt.FocusReason.PopupFocusReason:
+            self.set_active_port(self._active_port)
+        super().focusOutEvent(event)
+
     def showPopup(self) -> None:  # noqa: N802 - Qt API
         self.about_to_show.emit()
         super().showPopup()
@@ -669,6 +737,48 @@ class FlowWorker(QObject):
         self.finished.emit(report)
 
 
+class ResponsivePageSurface(QWidget):
+    """Runner page container that keeps 1:1 blueprint geometry at 1073×796 and scales cleanly."""
+
+    def __init__(
+        self,
+        specs: list[WidgetSpec],
+        *,
+        base_width: int,
+        base_height: int,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("contentFrame")
+        self._specs = list(specs)
+        self.base_width = int(base_width)
+        self.base_height = int(base_height)
+        self._widgets_by_id: dict[str, QWidget] = {}
+        self.setMinimumSize(self.base_width, self.base_height)
+
+    def register_widget(self, widget_id: str, widget: QWidget) -> None:
+        self._widgets_by_id[widget_id] = widget
+
+    def apply_responsive_layout(self, target_w: int | None = None, target_h: int | None = None) -> None:
+        if not self._widgets_by_id:
+            return
+        geoms = compute_responsive_geometries(
+            self._specs,
+            base_width=self.base_width,
+            base_height=self.base_height,
+            target_width=self.width() if target_w is None else target_w,
+            target_height=self.height() if target_h is None else target_h,
+        )
+        for wid, (nx, ny, nw, nh) in geoms.items():
+            widget = self._widgets_by_id.get(wid)
+            if widget is not None:
+                widget.setGeometry(nx, ny, nw, nh)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        super().resizeEvent(event)
+        self.apply_responsive_layout()
+
+
 class WsRunnerWindow(QWidget):
     """Pure-canvas operator runner: title bar + ``#tabBar`` pages + live KPIs/plots."""
 
@@ -697,7 +807,15 @@ class WsRunnerWindow(QWidget):
         ``None`` keeps the in-memory behaviour (no anchor) for tests and previews.
         """
         super().__init__(parent)
+        if parent is None:
+            self.setWindowFlags(
+                Qt.WindowType.Window
+                | Qt.WindowType.FramelessWindowHint
+                | Qt.WindowType.WindowMinMaxButtonsHint
+            )
         self.setObjectName("UcsRunnerClass")
+        self.setMinimumSize(WINDOW_MIN_WIDTH, WINDOW_MIN_HEIGHT)
+        self.setMouseTracking(True)
         self.resize(WINDOW_WIDTH, WINDOW_HEIGHT)
         self.setWindowTitle(f"{project.name} - IR 测试运行器")
         self.project = project
@@ -738,6 +856,27 @@ class WsRunnerWindow(QWidget):
         self._finished_values: dict[str, Any] = {}
         self._running_flow_name = ""
         self._live_frame_count = 0
+        #: Current live-stream feedback state.  Stream generation / frame sequence / command
+        #: confirmation time together decide whether a frame may update the operator KPIs.
+        self._live_stream_generation = 0
+        self._live_last_frame_seq: int | None = None
+        self._live_last_frame_at: float | None = None
+        self._live_reference_dn: float | None = None
+        self._live_command_seq = 0
+        self._live_command_confirmed_seq = 0
+        self._live_command_confirmed_at: float | None = None
+        self._live_command_frame_seq_at_confirm: int | None = None
+        self._live_command_stabilizing = False
+        self._live_command_drained = True
+        self._live_nak = False
+        self._live_stream_stopped = False
+        self._live_confirmed_values: dict[str, Any] = {}
+        self._live_response_note = (
+            "仿真无响应模型：画面与 DN 仅验证界面链路，不代表探测器对 GPOL/积分时间的响应"
+            if getattr(self.session, "is_simulation", True)
+            else ""
+        )
+        self._live_metrics: dict[str, Any] = self._live_metric_defaults("未取流")
         #: Bumped on every project/station switch so late telemetry callbacks and queued
         #: live-frame signals from the previous project are dropped instead of leaking.
         self._project_generation = 0
@@ -755,8 +894,12 @@ class WsRunnerWindow(QWidget):
         #: crashes the process with 0xC0000409, so the window deliberately stays open.
         self._close_requested = False
         self._session_closed = False
-        #: WS-1000 title-bar drag bookkeeping (press/move/release + double-click maximize).
+        #: WS-1000 title-bar drag & 8-edge frameless resize bookkeeping.
         self._drag_offset: QPoint | None = None
+        self._resize_edges: Qt.Edge = Qt.Edge(0)
+        self._resize_press_global = QPoint()
+        self._resize_orig_geom = QRect()
+        self._cursor_overridden = False
         self._status_text = "就绪"
         #: Directory the current project was loaded from (``None`` for in-memory projects).
         self.project_dir: Path | None = Path(project_dir).resolve() if project_dir else None
@@ -804,6 +947,7 @@ class WsRunnerWindow(QWidget):
 
         central = QWidget(self)
         central.setObjectName("centralWidget")
+        central.setMouseTracking(True)
         self.central_widget = central
         central_layout = QVBoxLayout(central)
         central_layout.setContentsMargins(2, 2, 2, 2)
@@ -898,6 +1042,7 @@ class WsRunnerWindow(QWidget):
         bar = QWidget(self)
         bar.setObjectName("titleBar")
         bar.setFixedHeight(TITLE_BAR_HEIGHT)
+        bar.setMouseTracking(True)
         bar.installEventFilter(self)
         self.title_bar = bar
         layout = QHBoxLayout(bar)
@@ -977,23 +1122,20 @@ class WsRunnerWindow(QWidget):
         self.detector_port_combo = DetectorPortCombo(bar)
         self.detector_port_combo.setObjectName("detectorPortCombo")
         self.detector_port_combo.setEditable(True)
+        self.detector_port_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.detector_port_combo.setCompleter(None)
         self.detector_port_combo.setMinimumWidth(DETECTOR_PORT_COMBO_MIN_WIDTH)
         line_edit = self.detector_port_combo.lineEdit()
         if line_edit is not None:
             line_edit.setPlaceholderText("未选串口")
         self.detector_port_combo.setToolTip(
-            "探测器串口（COM 口）：切换后立即生效，下一次 CC 指令使用新端口"
+            "↑↓ 浏览串口，Enter 确认，Esc 还原。点击列表项直接确认。"
         )
         self._populate_detector_ports()
         self.detector_port_combo.about_to_show.connect(self._populate_detector_ports)
         self.detector_port_combo.activated.connect(
             lambda _index=0: self.set_detector_port(self.detector_port_combo.currentText())
         )
-        edit = self.detector_port_combo.lineEdit()
-        if edit is not None:
-            edit.editingFinished.connect(
-                lambda: self.set_detector_port(self.detector_port_combo.currentText())
-            )
         self.close_serial_btn = QPushButton("关串口", bar)
         self.close_serial_btn.setObjectName("closeSerialBtn")
         self.close_serial_btn.setToolTip("释放探测器串口长连接，便于其他工具使用或重新插拔")
@@ -1285,6 +1427,8 @@ class WsRunnerWindow(QWidget):
         self._finished_values = {}
         self._running_flow_name = ""
         self._live_frame_count = 0
+        self._reset_live_feedback_state("未取流")
+        self._live_stream_stopped = False
         self._recipe_polarity_locked = False
         self._recipe_polarity_inverted = None
         for record in self.bound_widgets:
@@ -1329,23 +1473,137 @@ class WsRunnerWindow(QWidget):
             except Exception:
                 pass
 
-    # -- title-bar drag / double-click (WS-1000 FramelessMainWnd behaviour) --
+    # -- title-bar drag / double-click / 8-edge frameless resize -----------
+    def _hit_resize_edges(self, win_pos: QPoint) -> Qt.Edge:
+        """Return active resize edge mask within ``RESIZE_BORDER_PX`` of outer frame."""
+        if self.isMaximized() or self.isFullScreen():
+            return Qt.Edge(0)
+        edges = Qt.Edge(0)
+        w, h = self.width(), self.height()
+        x, y = win_pos.x(), win_pos.y()
+        if 0 <= x < RESIZE_BORDER_PX:
+            edges |= Qt.Edge.LeftEdge
+        elif w - RESIZE_BORDER_PX <= x <= w:
+            edges |= Qt.Edge.RightEdge
+        if 0 <= y < RESIZE_BORDER_PX:
+            edges |= Qt.Edge.TopEdge
+        elif h - RESIZE_BORDER_PX <= y <= h:
+            edges |= Qt.Edge.BottomEdge
+        return edges
+
+    def _sync_resize_cursor(self, edges: Qt.Edge) -> None:
+        if edges in (
+            Qt.Edge.TopEdge | Qt.Edge.LeftEdge,
+            Qt.Edge.BottomEdge | Qt.Edge.RightEdge,
+        ):
+            self.setCursor(Qt.CursorShape.SizeFDiagCursor)
+            self._cursor_overridden = True
+        elif edges in (
+            Qt.Edge.TopEdge | Qt.Edge.RightEdge,
+            Qt.Edge.BottomEdge | Qt.Edge.LeftEdge,
+        ):
+            self.setCursor(Qt.CursorShape.SizeBDiagCursor)
+            self._cursor_overridden = True
+        elif edges in (Qt.Edge.LeftEdge, Qt.Edge.RightEdge):
+            self.setCursor(Qt.CursorShape.SizeHorCursor)
+            self._cursor_overridden = True
+        elif edges in (Qt.Edge.TopEdge, Qt.Edge.BottomEdge):
+            self.setCursor(Qt.CursorShape.SizeVerCursor)
+            self._cursor_overridden = True
+        elif self._cursor_overridden:
+            self.unsetCursor()
+            self._cursor_overridden = False
+
+    def _begin_edge_resize(self, edges: Qt.Edge, global_pos: QPoint) -> bool:
+        if not edges:
+            return False
+        handle = self.windowHandle()
+        if handle is not None:
+            try:
+                if handle.startSystemResize(edges):
+                    return True
+            except Exception:
+                pass
+        self._resize_edges = edges
+        self._resize_press_global = global_pos
+        self._resize_orig_geom = QRect(self.geometry())
+        return True
+
+    def _apply_fallback_resize(self, global_pos: QPoint) -> None:
+        if not self._resize_edges:
+            return
+        delta = global_pos - self._resize_press_global
+        orig = self._resize_orig_geom
+        left, top, right, bottom = orig.left(), orig.top(), orig.right(), orig.bottom()
+        min_w, min_h = self.minimumWidth(), self.minimumHeight()
+        if self._resize_edges & Qt.Edge.LeftEdge:
+            left = min(right - min_w + 1, left + delta.x())
+        elif self._resize_edges & Qt.Edge.RightEdge:
+            right = max(left + min_w - 1, right + delta.x())
+        if self._resize_edges & Qt.Edge.TopEdge:
+            top = min(bottom - min_h + 1, top + delta.y())
+        elif self._resize_edges & Qt.Edge.BottomEdge:
+            bottom = max(top + min_h - 1, bottom + delta.y())
+        self.setGeometry(QRect(QPoint(left, top), QPoint(right, bottom)))
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt API
+        if event.button() == Qt.MouseButton.LeftButton:
+            edges = self._hit_resize_edges(event.position().toPoint())
+            if self._begin_edge_resize(edges, event.globalPosition().toPoint()):
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802 - Qt API
+        if self._resize_edges and (event.buttons() & Qt.MouseButton.LeftButton):
+            self._apply_fallback_resize(event.globalPosition().toPoint())
+            event.accept()
+            return
+        if not event.buttons():
+            self._sync_resize_cursor(self._hit_resize_edges(event.position().toPoint()))
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802 - Qt API
+        if event.button() == Qt.MouseButton.LeftButton and self._resize_edges:
+            self._resize_edges = Qt.Edge(0)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802 - Qt API
+        if not self._resize_edges and self._cursor_overridden:
+            self.unsetCursor()
+            self._cursor_overridden = False
+        super().leaveEvent(event)
+
     def eventFilter(self, watched, event) -> bool:  # noqa: N802 - Qt API
         """Move the window when ``#titleBar`` is dragged; double-click toggles maximize."""
         if watched is getattr(self, "title_bar", None):
             event_type = event.type()
+            if event_type == QEvent.Type.MouseMove and not event.buttons() and not self._resize_edges:
+                win_pos = watched.mapTo(self, event.position().toPoint())
+                self._sync_resize_cursor(self._hit_resize_edges(win_pos))
             if (
                 event_type == QEvent.Type.MouseButtonPress
                 and event.button() == Qt.MouseButton.LeftButton
             ):
+                win_pos = watched.mapTo(self, event.position().toPoint())
+                edges = self._hit_resize_edges(win_pos)
+                if edges and self._begin_edge_resize(edges, event.globalPosition().toPoint()):
+                    return True
                 self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
                 return False
+            if event_type == QEvent.Type.MouseMove and self._resize_edges:
+                if event.buttons() & Qt.MouseButton.LeftButton:
+                    self._apply_fallback_resize(event.globalPosition().toPoint())
+                    return True
             if event_type == QEvent.Type.MouseMove and self._drag_offset is not None:
                 if event.buttons() & Qt.MouseButton.LeftButton and not self.isMaximized():
                     self.move(event.globalPosition().toPoint() - self._drag_offset)
                 return False
             if event_type == QEvent.Type.MouseButtonRelease:
                 self._drag_offset = None
+                self._resize_edges = Qt.Edge(0)
                 return False
             if (
                 event_type == QEvent.Type.MouseButtonDblClick
@@ -1387,22 +1645,32 @@ class WsRunnerWindow(QWidget):
         tab_widget: CustomTabWidget,
         records: list[BoundWidget],
     ) -> QWidget:
-        surface = QWidget()
-        surface.setObjectName("contentFrame")
-        width = max(TAB_MIN_WIDTH, max((w.x + w.w for w in page.widgets), default=0) + 24)
-        height = max(TAB_MIN_HEIGHT, max((w.y + w.h for w in page.widgets), default=0) + 24)
-        surface.setMinimumSize(width, height)
+        width, height = compute_page_base_size(
+            page.widgets,
+            min_width=TAB_MIN_WIDTH,
+            min_height=TAB_MIN_HEIGHT,
+            pad_x=12,
+            pad_y=12,
+        )
+        surface = ResponsivePageSurface(
+            list(page.widgets),
+            base_width=width,
+            base_height=height,
+        )
 
         containers: dict[str, QWidget] = {}
         for spec in sorted(page.widgets, key=lambda w: 0 if w.kind == "group_box" else 1):
             host = containers.get(spec.parent_id, surface) if spec.parent_id else surface
             widget = create_widget_instance(spec, host, design_mode=False)
             widget.setGeometry(spec.x, spec.y, spec.w, spec.h)
+            surface.register_widget(spec.id, widget)
             if spec.kind == "group_box":
                 containers[spec.id] = widget
                 widget.lower()
             widget.show()
 
+            if spec.kind == "plot2d":
+                self._configure_live_canvas(widget)
             record = BoundWidget(page_index=page_index, spec=spec, widget=widget)
             if spec.kind == "kpi":
                 labels = widget.findChildren(QLabel)
@@ -1559,6 +1827,9 @@ class WsRunnerWindow(QWidget):
             return _MISSING
         var_name = self._binding_var(record.spec)
         if var_name:
+            # A new edit supersedes only this field in the display cache. Keep the
+            # completed report and detector acknowledgements unchanged.
+            self._finished_values.pop(var_name, None)
             self.session.runtime_vars[var_name] = value
             self.tag_bus.set(var_name, value)
             record.last_render = self._render_fingerprint(value)
@@ -1652,6 +1923,13 @@ class WsRunnerWindow(QWidget):
         self.session = new_session
         self.session.map_project_resources(self.project)
         self.session.runtime_vars["live_view_on"] = False
+        self._live_response_note = (
+            "仿真无响应模型：画面与 DN 仅验证界面链路，不代表探测器对 GPOL/积分时间的响应"
+            if getattr(self.session, "is_simulation", True)
+            else ""
+        )
+        self._reset_live_feedback_state("未取流")
+        self._sync_live_canvas_modes()
         self._bind_session_frame_callback()
         # The new station may own a different polarity default / detector port: mirror both.
         self._sync_pixel_invert_check()
@@ -1839,7 +2117,7 @@ class WsRunnerWindow(QWidget):
             combo.clear()
             if ports:
                 combo.addItems(ports)
-            combo.setCurrentText(active)
+            combo.set_active_port(active)
         finally:
             combo.blockSignals(previous)
         return ports
@@ -1857,6 +2135,9 @@ class WsRunnerWindow(QWidget):
     def set_detector_port(self, port: str) -> str:
         """Switch the live session detector port and mirror it into the title-bar combo."""
         requested = str(port or "").strip()
+        if requested == self.detector_port() or not requested or self._running:
+            self.detector_port_combo.set_active_port(self.detector_port())
+            return self.detector_port()
         setter = getattr(self.session, "set_detector_port", None)
         applied = requested
         if callable(setter):
@@ -2661,16 +2942,33 @@ class WsRunnerWindow(QWidget):
             self._set_status(f"失败：{report.error or report.state.value}", error=True, hold_s=6.0)
 
         self._consume_trace_scalars(report.trace)
-        self._finished_values = dict(report.vars)
-        self._apply_values(self._values_from_report(report), skip_live_plot1d=True)
+        self._handle_live_command_report(report)
+        finished = {
+            key: value for key, value in report.vars.items() if key not in LIVE_FRAME_METRIC_VARS
+        }
+        if self._live_nak:
+            # NAK keeps the last successful config confirmation, never the rejected request.
+            finished.update(self._live_confirmed_values)
+        else:
+            for key, value in self._live_confirmed_values.items():
+                if key in report.vars or key in self.session.runtime_vars:
+                    finished[key] = value
+        self._finished_values = finished
+        values = self._values_from_report(report)
+        if self._live_nak:
+            values.update(self._live_confirmed_values)
+            self.session.runtime_vars.update(self._live_confirmed_values)
+        values.update(self._live_visible_metrics())
+        self._apply_values(values, skip_live_plot1d=True)
         self._log_flow_result(report, flow_name)
 
         # Keep live image display visibly in sync with capture / detector lifecycle flows.
         if report.state == RunnerState.COMPLETED:
             executed_modules = {item.module_id for item in report.trace}
             if "capture.stop" in executed_modules:
-                self._clear_live_plots("FX3 实时图像（已停止）")
+                self._end_live_stream("FX3 实时图像（已停止）")
             elif "capture.open" in executed_modules:
+                self._begin_live_stream()
                 state = self.presenter.on_stream_opened()
                 self._set_plot2d_titles(state.plot2d_title)
                 # The stream is open: enable the 60 ms fallback pump for missed callbacks.
@@ -2814,7 +3112,10 @@ class WsRunnerWindow(QWidget):
 
     def _values_from_report(self, report: RunReport) -> dict[str, Any]:
         values: dict[str, Any] = {param.name: param.default for param in self.project.parameters}
-        values.update(report.vars)
+        report_vars = {
+            key: value for key, value in report.vars.items() if key not in LIVE_FRAME_METRIC_VARS
+        }
+        values.update(report_vars)
         nodes = {
             node.id: node
             for flow in (*self.project.flows, *self.project.subflows)
@@ -2824,7 +3125,13 @@ class WsRunnerWindow(QWidget):
             node = nodes.get(item.node_id)
             if node is None:
                 continue
+            if item.module_id in LIVE_CONFIG_MODULES and (
+                item.status == "FAILED" or item.outputs.get("ack_ok") is False
+            ):
+                continue  # rejected configuration must not publish its requested setpoint
             for key, variable in node_output_to_vars(node).items():
+                if variable in LIVE_FRAME_METRIC_VARS:
+                    continue
                 if key in item.outputs:
                     values[variable] = item.outputs[key]
                     # Keep the per-session runtime vars in sync for attribute-style bindings.
@@ -2833,7 +3140,8 @@ class WsRunnerWindow(QWidget):
         # still holds the *last per-node* mirror (e.g. drift_elapsed_s from the final slot),
         # so it must not overwrite the finished report's elapsed/coverage values.
         values.update(self.session.runtime_vars)
-        values.update(report.vars)
+        values.update(report_vars)
+        values.update(self._live_visible_metrics())
         return values
 
     def _poll_live_values(self) -> None:
@@ -2842,7 +3150,15 @@ class WsRunnerWindow(QWidget):
         if self._ctx is not None:
             values.update(self._ctx.vars)
         if not self._running and self._finished_values:
-            values.update(self._finished_values)
+            values.update(
+                {
+                    key: value
+                    for key, value in self._finished_values.items()
+                    if key not in LIVE_FRAME_METRIC_VARS
+                }
+            )
+        # Live fields always mirror the current stream, even right after a flow finished.
+        values.update(self._live_visible_metrics())
         if self._running and self._ctx is not None:
             # A run-wide ctx snapshot still carries the parameter's *start* value; it must
             # never overwrite what the operator just typed (e.g. the long-run note box is
@@ -2970,6 +3286,64 @@ class WsRunnerWindow(QWidget):
                     pass
         self._set_plot2d_titles(state.plot2d_title)
 
+    def _begin_live_stream(self) -> None:
+        """Capture opened (or replay material switched): reset preview/metrics for the new stream."""
+        self._live_stream_generation += 1
+        self._live_stream_stopped = False
+        self._live_last_frame_seq = None
+        self._live_last_frame_at = None
+        self._live_reference_dn = None
+        self._live_command_stabilizing = False
+        self._live_command_drained = True
+        self._live_nak = False
+        self._live_metrics = self._live_metric_defaults("等待首帧")
+        self._live_metrics["live_response_note"] = self._live_response_note
+        for record in self.bound_widgets:
+            if not self._is_live_plot2d(record):
+                continue
+            record.image_ready = False
+            set_gen = getattr(record.widget, "set_stream_generation", None)
+            if callable(set_gen):
+                try:
+                    set_gen(self._live_stream_generation)
+                except Exception:
+                    pass
+            clear_fn = getattr(record.widget, "clear", None)
+            if callable(clear_fn):
+                try:
+                    clear_fn()
+                except Exception:
+                    pass
+        self._sync_live_canvas_modes()
+        self._publish_live_metrics(self._live_metrics, apply=True)
+
+    def _end_live_stream(self, title: str = "FX3 实时图像（已停止）") -> None:
+        """Capture stopped: clear image and live fields so stale values cannot look current."""
+        self._live_stream_generation += 1
+        self._live_stream_stopped = True
+        self._live_last_frame_seq = None
+        self._live_last_frame_at = None
+        self._live_command_stabilizing = False
+        self._live_nak = False
+        self._clear_live_plots(title)
+        for record in self.bound_widgets:
+            if not self._is_live_plot2d(record):
+                continue
+            set_gen = getattr(record.widget, "set_stream_generation", None)
+            if callable(set_gen):
+                try:
+                    set_gen(self._live_stream_generation)
+                except Exception:
+                    pass
+            set_status = getattr(record.widget, "set_status_text", None)
+            if callable(set_status):
+                try:
+                    set_status("流已停止")
+                except Exception:
+                    pass
+        self._reset_live_feedback_state("流已停止")
+        self._publish_live_metrics(self._live_metrics, apply=True)
+
     def _check_live_stream_watchdog(self) -> None:
         """Surface clearly when FX3 is open but no frames arrive (e.g. detector off / uninitialized)."""
         state = self.presenter.check_watchdog(
@@ -2982,8 +3356,10 @@ class WsRunnerWindow(QWidget):
             if self._is_live_plot2d(record):
                 record.image_ready = False
         self._set_plot2d_titles(state.plot2d_title)
-        if state.status_text is not None:
-            self._set_status(state.status_text)
+        self._set_live_metrics_status("断流（无新帧）")
+        self._sync_live_canvas_status()
+        base = state.status_text or "实时取流已开"
+        self._set_status(f"{base} · 断流（无新帧）")
 
     def _consume_trace_scalars(self, trace: list[Any]) -> None:
         """Append one exact point per completed trace step into bound scalar ``plot1d`` widgets."""
@@ -3041,22 +3417,26 @@ class WsRunnerWindow(QWidget):
         """Drain the newest FX3 frame (preferring the zero-alloc triple buffer) into live ``plot2d``s."""
         if np is None or not any(self._is_live_plot2d(r) for r in self.bound_widgets):
             return
+        if self._live_stream_stopped:
+            return
         pre_inverted = False
         pop_display = getattr(self.session, "pop_latest_display_frame", None)
-        if callable(pop_display) and "pop_latest_frame" not in getattr(self.session, "__dict__", {}):
-            try:
-                frame = pop_display()
+        try:
+            if callable(pop_display) and "pop_latest_frame" not in getattr(self.session, "__dict__", {}):
+                result = pop_display()
                 pre_inverted = True
-            except Exception:
-                return
-        else:
-            pop_frame = getattr(self.session, "pop_latest_frame", None)
-            if not callable(pop_frame):
-                return
-            try:
-                frame = pop_frame()
-            except Exception:
-                return
+            else:
+                pop_frame = getattr(self.session, "pop_latest_frame", None)
+                if not callable(pop_frame):
+                    return
+                result = pop_frame()
+        except Exception:
+            self._set_live_metrics_status("取流失败")
+            self._sync_live_canvas_status()
+            return
+        if result is None:
+            return
+        frame, meta = self._extract_live_frame_result(result)
         if frame is None:
             return
         try:
@@ -3065,6 +3445,72 @@ class WsRunnerWindow(QWidget):
                 return
         except Exception:
             return
+
+        # Stream generation: a frame tagged for another station/capture stream is stale.
+        meta_generation = meta.get("stream_generation", meta.get("generation"))
+        if meta_generation is not None:
+            try:
+                if int(meta_generation) != int(self._live_stream_generation):
+                    return
+            except (TypeError, ValueError):
+                pass
+
+        # Frame number: duplicate/older frames never overwrite newer feedback.
+        frame_seq = self._meta_int(
+            meta, ("frame_seq", "frame_no", "seq", "frame_index", "index")
+        )
+        if frame_seq is not None and self._live_last_frame_seq is not None:
+            if frame_seq <= self._live_last_frame_seq:
+                return
+
+        now_mono = time.monotonic()
+        frame_ts = self._meta_float(meta, ("timestamp", "captured_at", "ts", "time"))
+        age_ms = self._meta_float(meta, ("latency_ms", "age_ms"))
+        age_s: float | None = None
+        if age_ms is not None:
+            age_s = max(0.0, age_ms / 1000.0)
+        elif frame_ts is not None:
+            now_ref = time.time() if frame_ts > 1e9 else now_mono
+            age_s = max(0.0, now_ref - frame_ts)
+        if age_s is not None and age_s > LIVE_FRAME_MAX_AGE_S:
+            if self._live_command_stabilizing:
+                self._set_live_metrics_status("待稳定")
+            return
+
+        if self._live_command_stabilizing:
+            confirmed_at = self._live_command_confirmed_at
+            confirmed_seq = self._live_command_frame_seq_at_confirm
+            # Either signal can veto a frame: a pre-confirmation timestamp or a frame number that
+            # was already seen when the command was confirmed is a buffered/late frame.
+            if frame_ts is not None and confirmed_at is not None and frame_ts < confirmed_at:
+                self._set_live_metrics_status("待稳定")
+                self._sync_live_canvas_status()
+                return
+            if frame_seq is not None and confirmed_seq is not None and frame_seq <= confirmed_seq:
+                self._set_live_metrics_status("待稳定")
+                self._sync_live_canvas_status()
+                return
+            proven_fresh = False
+            if frame_ts is not None and confirmed_at is not None and frame_ts >= confirmed_at:
+                proven_fresh = True
+            if frame_seq is not None and confirmed_seq is not None and frame_seq > confirmed_seq:
+                proven_fresh = True
+            if frame_seq is None and frame_ts is None and self._live_command_drained:
+                # The confirmation path emptied the capture buffer; the next plain frame is new.
+                proven_fresh = True
+            if not proven_fresh:
+                self._set_live_metrics_status("待稳定")
+                self._sync_live_canvas_status()
+                return
+            self._live_command_stabilizing = False
+            if not self._live_nak:
+                self._set_live_metrics_status("稳定", apply=False)
+
+        if frame_seq is not None:
+            self._live_last_frame_seq = frame_seq
+        self._live_last_frame_at = now_mono
+        if not self._live_nak and str(self._live_metrics.get("live_stream_status") or "") != "稳定":
+            self._set_live_metrics_status("稳定", apply=False)
 
         height, width = int(array.shape[0]), int(array.shape[1])
         # One display-ready array per frame: ``pop_latest_display_frame`` already applied the
@@ -3076,7 +3522,16 @@ class WsRunnerWindow(QWidget):
                 display_ready = self._session_display_frame(array)
             except Exception:
                 return
-        self._publish_live_frame_metrics(display_ready)
+        frame_no = int(self._live_frame_count) + 1
+        metrics = self._publish_live_frame_metrics(
+            display_ready,
+            frame_no=frame_no,
+            frame_age_ms=None if age_s is None else age_s * 1000.0,
+            frame_seq=frame_seq,
+        )
+        if metrics:
+            metrics.update(self._live_visible_metrics())
+        status_for_canvas = str(self._live_metrics.get("live_stream_status") or "稳定")
         rendered = False
         for record in self.bound_widgets:
             if not self._is_live_plot2d(record):
@@ -3084,7 +3539,22 @@ class WsRunnerWindow(QWidget):
             submit_raw = getattr(record.widget, "submit_raw_frame", None)
             if callable(submit_raw):
                 # ``display_ready`` is already in display polarity: never invert twice.
-                submit_raw(display_ready, invert_uint16=False, legend="live")
+                submit_kwargs: dict[str, Any] = {
+                    "invert_uint16": False,
+                    "legend": "live",
+                    "stream_generation": self._live_stream_generation,
+                }
+                if frame_seq is not None:
+                    submit_kwargs["frame_seq"] = frame_seq
+                if frame_ts is not None:
+                    submit_kwargs["timestamp"] = frame_ts
+                try:
+                    submit_raw(display_ready, **submit_kwargs)
+                except TypeError:  # older canvas shim without metadata kwargs
+                    submit_raw(display_ready, invert_uint16=False, legend="live")
+                set_status = getattr(record.widget, "set_status_text", None)
+                if callable(set_status):
+                    set_status(status_for_canvas)
                 record.image_ready = True
                 rendered = True
                 continue
@@ -3100,32 +3570,257 @@ class WsRunnerWindow(QWidget):
                 running_flow_name=self._running_flow_name,
             )
             self._live_frame_count = state.frame_count
+            if self._live_metrics.get("live_frame_no") != state.frame_count:
+                self._publish_live_metrics({"live_frame_no": int(state.frame_count)}, apply=False)
             if state.plot2d_title:
                 self._set_plot2d_titles(state.plot2d_title)
             if state.status_text is not None:
-                self._set_status(state.status_text)
+                live_status = str(self._live_metrics.get("live_stream_status") or "稳定")
+                if live_status not in ("稳定", "未取流"):
+                    self._set_status(f"{state.status_text} · {live_status}")
+                else:
+                    self._set_status(state.status_text)
 
-    def _publish_live_frame_metrics(self, frame: Any) -> None:
+    @staticmethod
+    def _extract_live_frame_result(result: Any) -> tuple[Any, dict[str, Any]]:
+        """Split an optional metadata envelope from the frame array (plain arrays still work)."""
+        if isinstance(result, dict):
+            if "frame" in result or "data" in result:
+                frame = result.get("frame", result.get("data"))
+                meta = {key: value for key, value in result.items() if key not in ("frame", "data")}
+                return frame, meta
+            return None, {}
+        if (
+            isinstance(result, (tuple, list))
+            and len(result) == 2
+            and isinstance(result[1], dict)
+        ):
+            return result[0], dict(result[1])
+        return result, {}
+
+    @staticmethod
+    def _meta_int(meta: dict[str, Any], keys: tuple[str, ...]) -> int | None:
+        for key in keys:
+            if key not in meta or meta[key] is None:
+                continue
+            try:
+                return int(meta[key])
+            except (TypeError, ValueError):
+                continue
+        return None
+
+    @staticmethod
+    def _meta_float(meta: dict[str, Any], keys: tuple[str, ...]) -> float | None:
+        for key in keys:
+            if key not in meta or meta[key] is None:
+                continue
+            try:
+                value = float(meta[key])
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(value):
+                return value
+        return None
+
+    def _publish_live_frame_metrics(
+        self,
+        frame: Any,
+        *,
+        frame_no: int | None = None,
+        frame_age_ms: float | None = None,
+        frame_seq: int | None = None,
+    ) -> dict[str, Any]:
         """Publish bounded preview DN statistics for operator tuning feedback."""
         if np is None:
-            return
+            return {}
         try:
-            array = np.asarray(frame)
-            if array.ndim != 2 or array.size == 0:
-                return
-            stride = max(1, math.ceil(math.sqrt(array.size / 16384)))
-            sample = np.asarray(array[::stride, ::stride], dtype=np.float64).reshape(-1)
-            sample = sample[np.isfinite(sample)]
-            if sample.size == 0:
-                return
-            metrics = {
-                "live_mean_dn": float(np.mean(sample)),
-                "live_p05_dn": float(np.percentile(sample, 5)),
-                "live_p95_dn": float(np.percentile(sample, 95)),
+            sample = preview_stats(frame)
+            if not sample:
+                return {}
+            mean_dn = sample["mean_dn"]
+            delta = None if self._live_reference_dn is None else mean_dn - self._live_reference_dn
+            status = str(self._live_metrics.get("live_stream_status") or "稳定")
+            if self._live_nak:
+                status = str(self._live_metrics.get("live_stream_status") or "命令未确认（NAK）")
+            metrics: dict[str, Any] = {
+                "live_mean_dn": mean_dn,
+                "live_p05_dn": sample["p05_dn"],
+                "live_p95_dn": sample["p95_dn"],
+                "live_delta_dn": delta,
+                "live_saturation_ratio": sample["saturation_ratio"],
+                "live_frame_no": int(frame_no if frame_no is not None else self._live_frame_count + 1),
+                "live_frame_age_ms": frame_age_ms,
+                "live_stat_scope": sample["sample_scope"],
+                "live_stream_status": status,
+                "live_response_note": self._live_response_note,
             }
+            self._publish_live_metrics(metrics, apply=True)
+            return metrics
         except Exception:
+            return {}
+
+    # -- live feedback state helpers ---------------------------------------
+    def _live_metric_defaults(self, status: str = "未取流") -> dict[str, Any]:
+        return {
+            "live_mean_dn": None,
+            "live_p05_dn": None,
+            "live_p95_dn": None,
+            "live_delta_dn": None,
+            "live_saturation_ratio": None,
+            "live_frame_no": 0,
+            "live_frame_age_ms": None,
+            "live_stat_scope": "抽样",
+            "live_stream_status": status,
+            "live_response_note": self._live_response_note if hasattr(self, "_live_response_note") else "",
+        }
+
+    def _live_visible_metrics(self) -> dict[str, Any]:
+        return {key: self._live_metrics.get(key) for key in LIVE_FRAME_METRIC_VARS}
+
+    def _reset_live_feedback_state(self, status: str = "未取流") -> None:
+        self._live_stream_generation += 1
+        self._live_last_frame_seq = None
+        self._live_last_frame_at = None
+        self._live_reference_dn = None
+        self._live_command_stabilizing = False
+        self._live_command_drained = True
+        self._live_nak = False
+        self._live_confirmed_values = {}
+        self._live_metrics = self._live_metric_defaults(status)
+        for key in LIVE_FRAME_METRIC_VARS:
+            self.session.runtime_vars.pop(key, None)
+        self.session.runtime_vars.update(self._live_visible_metrics())
+        for record in self.bound_widgets:
+            if not self._is_live_plot2d(record):
+                continue
+            set_gen = getattr(record.widget, "set_stream_generation", None)
+            if callable(set_gen):
+                try:
+                    set_gen(self._live_stream_generation)
+                except Exception:
+                    pass
+
+    def _publish_live_metrics(self, updates: dict[str, Any], *, apply: bool = True) -> None:
+        if not isinstance(updates, dict):
             return
-        self.session.runtime_vars.update(metrics)
+        merged = dict(self._live_metrics)
+        for key, value in updates.items():
+            if key in LIVE_FRAME_METRIC_VARS:
+                merged[key] = value
+        self._live_metrics = merged
+        self.session.runtime_vars.update(self._live_visible_metrics())
+        if apply:
+            self._apply_values(self._live_visible_metrics(), skip_live_plot1d=True)
+            self._sync_live_canvas_status()
+
+    def _set_live_metrics_status(self, status: str, *, apply: bool = True) -> None:
+        self._publish_live_metrics({"live_stream_status": str(status)}, apply=apply)
+
+    def _sync_live_canvas_status(self) -> None:
+        if not hasattr(self, "bound_widgets"):
+            return
+        status = str(self._live_metrics.get("live_stream_status") or "")
+        for record in self.bound_widgets:
+            if not self._is_live_plot2d(record):
+                continue
+            set_status = getattr(record.widget, "set_status_text", None)
+            if callable(set_status):
+                try:
+                    set_status(status)
+                except Exception:
+                    pass
+
+    def _configure_live_canvas(self, widget: Any) -> None:
+        sim = getattr(self.session, "is_simulation", True)
+        note = getattr(self, "_live_response_note", "")
+        set_sim = getattr(widget, "set_simulation_mode", None)
+        if callable(set_sim):
+            try:
+                set_sim(bool(sim), note or None)
+            except Exception:
+                pass
+        set_gen = getattr(widget, "set_stream_generation", None)
+        if callable(set_gen):
+            try:
+                set_gen(int(getattr(self, "_live_stream_generation", 0)))
+            except Exception:
+                pass
+
+    def _sync_live_canvas_modes(self) -> None:
+        if not hasattr(self, "bound_widgets"):
+            return
+        for record in self.bound_widgets:
+            if self._is_live_plot2d(record):
+                self._configure_live_canvas(record.widget)
+
+    def _drain_live_frame_buffer(self) -> bool:
+        """Try to empty buffered frames at command confirmation; False means unproven."""
+        capture = getattr(self.session, "_fx3", None)
+        if capture is None:
+            # No capture backend owns a frame buffer (pure simulation / monkeypatched source).
+            return True
+        drain = getattr(self.session, "pop_latest_display_frame", None)
+        if callable(drain):
+            try:
+                drain()
+                return True
+            except Exception:
+                return False
+        for name in ("pop_latest_display_frame", "pop_latest_frame"):
+            fn = getattr(capture, name, None)
+            if callable(fn):
+                try:
+                    fn()
+                    return True
+                except Exception:
+                    return False
+        return False
+
+    def _handle_live_command_report(self, report: RunReport) -> None:
+        """Update command confirmation / NAK state from a finished detector config flow."""
+        items = [item for item in report.trace if item.module_id in LIVE_CONFIG_MODULES]
+        if not items:
+            return
+        nak = any(
+            item.status == "FAILED" or item.outputs.get("ack_ok") is False for item in items
+        )
+        error_text = str(report.error or "").lower()
+        if not nak and report.state != RunnerState.COMPLETED and any(
+            token in error_text for token in ("ack", "nak", "未收到")
+        ):
+            nak = True
+        if nak:
+            self._live_nak = True
+            for variable, value in self._live_confirmed_values.items():
+                self.session.runtime_vars[variable] = value
+            self._set_live_metrics_status("命令未确认（NAK），保留上次成功值")
+            self._set_status("探测器配置未确认（NAK），已保留上次成功值", error=True, hold_s=6.0)
+            return
+        # Successful confirmation: remember the acknowledged setpoints for NAK rollback.
+        for item in items:
+            if item.status == "FAILED" or item.outputs.get("ack_ok") is False:
+                continue
+            node = self._nodes_by_id.get(item.node_id)
+            if node is None:
+                continue
+            for key, variable in node_output_to_vars(node).items():
+                if key == "ack_ok" or variable in LIVE_FRAME_METRIC_VARS:
+                    continue
+                if key in item.outputs:
+                    self._live_confirmed_values[variable] = item.outputs[key]
+        for record in self.bound_widgets:
+            source = record.spec.props.get("confirmed_source")
+            if source in self._live_confirmed_values and hasattr(record.widget, "set_confirmed_value"):
+                record.widget.set_confirmed_value(self._live_confirmed_values[source])
+        self._live_command_seq += 1
+        self._live_command_confirmed_seq = self._live_command_seq
+        self._live_command_confirmed_at = time.monotonic()
+        self._live_command_frame_seq_at_confirm = self._live_last_frame_seq
+        self._live_command_drained = self._drain_live_frame_buffer()
+        self._live_command_stabilizing = True
+        self._live_nak = False
+        self._live_reference_dn = self._live_metrics.get("live_mean_dn")
+        self._set_live_metrics_status("待稳定")
 
     def _session_display_frame(self, frame: Any) -> Any:
         """Apply the session polarity to a raw frame exactly once (``65535 - x``).
@@ -3230,6 +3925,7 @@ class WsRunnerWindow(QWidget):
                 if (
                     skip_live_plot1d
                     and record.spec.kind == "plot1d"
+                    and not all(self._xy_spec(record))
                     and numeric_sequence(value) is None
                 ):
                     continue
@@ -3379,10 +4075,20 @@ class WsRunnerWindow(QWidget):
             rows = [[str(key), format_value(item)] for key, item in payload.items()]
         elif isinstance(payload, (list, tuple)) and payload:
             if all(isinstance(item, dict) for item in payload):
-                for item in payload:
-                    for key in item:
-                        if str(key) not in headers:
-                            headers.append(str(key))
+                raw_fields = (record.spec.props or {}).get("fields")
+                wanted_fields: list[str] = []
+                if isinstance(raw_fields, str) and raw_fields.strip():
+                    wanted_fields = [f.strip() for f in raw_fields.split(",") if f.strip()]
+                elif isinstance(raw_fields, (list, tuple)):
+                    wanted_fields = [str(f).strip() for f in raw_fields if str(f).strip()]
+                available: set[str] = {str(key) for item in payload for key in item}
+                if wanted_fields and any(f in available for f in wanted_fields):
+                    headers = [f for f in wanted_fields if f in available]
+                else:
+                    for item in payload:
+                        for key in item:
+                            if str(key) not in headers:
+                                headers.append(str(key))
                 if not headers:
                     return
                 rows = [[format_value(item.get(key, "")) for key in headers] for item in payload]
@@ -3399,6 +4105,8 @@ class WsRunnerWindow(QWidget):
             headers = ["参数", "数值"]
             rows = [[record.spec.title or record.spec.id, format_value(payload)]]
         if not headers:
+            if isinstance(payload, (list, tuple)) and not payload and isinstance(widget, QTableWidget):
+                widget.setRowCount(0)
             return
         rows = rows[:TABLE_ROW_LIMIT]
         if not isinstance(widget, QTableWidget):  # pragma: no cover - defensive fallback
@@ -3416,7 +4124,11 @@ class WsRunnerWindow(QWidget):
             "gpol_v": "GPOL (V)",
             "integration_us": "积分时间 (μs)",
             "tint_us": "积分时间 (μs)",
+            "frame_hz": "帧频 (Hz)",
             "frame_rate_hz": "帧频 (Hz)",
+            "readout_mode": "模式",
+            "source_label": "来源",
+            "confirm_status": "状态",
             "frames": "帧数",
             "samples": "样本数",
             "mean_dn": "均值 (DN)",
@@ -3788,6 +4500,10 @@ class WsRunnerWindow(QWidget):
         """Render a ``plot1d``: an XY/PTC curve when fields are declared, else history."""
         x_field, y_field = self._xy_spec(record)
         if x_field and y_field:
+            if isinstance(value, (list, tuple)) and not value:
+                record.widget.clear()
+                record.history.clear()
+                return
             rows = self._xy_rows(value)
             if rows is not None:
                 self._render_xy_curve(record, rows)

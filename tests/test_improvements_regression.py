@@ -551,3 +551,95 @@ def test_designer_studio_zero_false_errors_flow_jump_and_resource_automatch(monk
     assert matched["r_ser"] == "COM7"
 
 
+def test_frameless_runner_chrome_edge_resize_and_responsive_scaling() -> None:
+    app = _app()
+    from PySide6.QtCore import QPoint, Qt
+    from ir_test_designer.core.project import load_project
+    from ir_test_designer.gui.main_window import IrTestDesignerWindow
+    from ir_test_runner.ws_runner_window import WsRunnerWindow
+
+    root = Path(__file__).resolve().parents[1]
+    proj = load_project(root / "examples/ws1000-fpa-class-ii")
+    win = WsRunnerWindow(proj, simulation=True, project_dir=root / "examples/ws1000-fpa-class-ii")
+    try:
+        flags = win.windowFlags()
+        assert bool(flags & Qt.WindowType.FramelessWindowHint) is True
+        assert bool(flags & Qt.WindowType.WindowMinMaxButtonsHint) is True
+
+        win.show()
+        app.processEvents()
+        controls = {r.spec.id: r.widget for r in win.bound_widgets}
+        base_specs = {r.spec.id: r.spec for r in win.bound_widgets}
+
+        # At default 1073x796 size, top-level widgets preserve 1:1 blueprint geometry.
+        assert controls["mean"].geometry().width() == base_specs["mean"].w
+        assert controls["mean"].geometry().height() == base_specs["mean"].h
+        assert controls["points"].geometry().width() == base_specs["points"].w
+
+        # 8-edge hit-testing detects outer frame borders and corners (disabled when maximized).
+        assert win._hit_resize_edges(QPoint(2, 2)) == (Qt.Edge.TopEdge | Qt.Edge.LeftEdge)
+        assert win._hit_resize_edges(QPoint(win.width() - 2, win.height() - 2)) == (
+            Qt.Edge.BottomEdge | Qt.Edge.RightEdge
+        )
+        assert win._hit_resize_edges(QPoint(200, 200)) == Qt.Edge(0)
+
+        # Fallback edge resize expands the window and stretches plots/tables edge-to-edge without overlap.
+        win._resize_edges = Qt.Edge.BottomEdge | Qt.Edge.RightEdge
+        win._resize_press_global = QPoint(1073, 796)
+        win._resize_orig_geom = win.geometry()
+        win._apply_fallback_resize(QPoint(1920, 1080))
+        win._resize_edges = Qt.Edge(0)
+        app.processEvents()
+
+        assert win.width() == 1920 and win.height() == 1080
+        assert controls["mean"].width() > base_specs["mean"].w + 350
+        assert controls["rms"].width() > base_specs["rms"].w + 350
+        assert controls["mean"].height() > base_specs["mean"].h + 100
+        assert controls["points"].width() > 1750
+        assert controls["points"].height() > base_specs["points"].h + 60
+        # Buttons stay compact instead of ballooning vertically.
+        assert controls["review"].height() < base_specs["review"].h + 24
+
+        # Pairwise non-overlap across every widget on the expanded page.
+        top_rects = [
+            r.widget.geometry()
+            for r in win.bound_widgets
+            if r.page_index == 0 and not r.spec.parent_id
+        ]
+        for i, ra in enumerate(top_rects):
+            for rb in top_rects[i + 1 :]:
+                assert not ra.intersects(rb), f"Overlapping widgets after resize: {ra} vs {rb}"
+    finally:
+        win.close()
+        app.processEvents()
+
+    # Designer hides duplicate Undo/Redo buttons on ToolBar.Project while Canvas QActionToolBar is active.
+    dwin = IrTestDesignerWindow(project=proj)
+    try:
+        dwin.show()
+        app.processEvents()
+        assert dwin._tb_act_undo.isVisible() is False
+        dwin.set_mode_page(0)
+        app.processEvents()
+        assert dwin._tb_act_undo.isVisible() is True
+        dwin.set_mode_page(1)
+        app.processEvents()
+        assert dwin._tb_act_undo.isVisible() is False
+    finally:
+        dwin.close()
+        app.processEvents()
+
+    # Nested group_box children extending beyond parent nominal bounds are never clipped.
+    from ir_test_designer.core.project import WidgetSpec
+    from ir_test_designer.core.responsive_layout import compute_page_base_size
+
+    nested = [
+        WidgetSpec(id="grp", kind="group_box", title="组", x=100, y=100, w=300, h=200),
+        WidgetSpec(id="child", kind="button", title="子", x=50, y=150, w=400, h=200, parent_id="grp"),
+    ]
+    bw, bh = compute_page_base_size(nested, min_width=200, min_height=200, pad_x=12, pad_y=12)
+    assert bw == 550 + 12
+    assert bh == 450 + 12
+
+
+

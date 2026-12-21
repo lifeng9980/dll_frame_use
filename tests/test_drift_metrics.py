@@ -586,3 +586,160 @@ def test_matrices_are_external_artifacts(tmp_path: Path) -> None:
         assert "post_flicker_mask" in saved.files
     with pytest.raises(dm.DriftMetricsError):
         dm.save_flicker_masks(tmp_path / "x.npz", {})
+
+
+# --------------------------------------------------------------------------- nearstate PR4
+
+
+def _nearstate_stack(frames: int = 200, rows: int = 8, cols: int = 8) -> np.ndarray:
+    rng = np.random.default_rng(20261219)
+    stack = 1000.0 + rng.normal(0.0, 1.5, size=(frames, rows, cols))
+    return stack
+
+
+def test_nearstate_standard_frame_contract_100_199_200_and_external_b() -> None:
+    stack = _nearstate_stack(200)
+    ok = dm.compute_nearstate_flicker_report(
+        stack, b_mode="indep_b", b_frames=100, eval_frames=100
+    )
+    assert ok["split_at"] == 100
+    assert ok["eval_frames"] == 100
+    assert ok["frame_contract"]["exact"] is True
+    assert ok["split_record"]["truncated_b_frames"] == 0
+    assert not any("缩短" in item or "切分" in item for item in ok["warnings"])
+
+    with pytest.raises(dm.DriftMetricsError, match="精确|不足|禁止缩短"):
+        dm.compute_nearstate_flicker_report(
+            stack[:199], b_mode="indep_b", b_frames=100, eval_frames=100
+        )
+    with pytest.raises(dm.DriftMetricsError, match="精确|不足|禁止缩短"):
+        dm.compute_nearstate_flicker_report(
+            stack[:100], b_mode="indep_b", b_frames=100, eval_frames=100
+        )
+
+    partial_100 = dm.compute_nearstate_flicker_report(
+        stack[:100], b_mode="indep_b", b_frames=100, eval_frames=100, allow_partial_frames=True
+    )
+    assert partial_100["split_at"] == 98 and partial_100["eval_frames"] == 2
+    assert partial_100["split_record"]["truncated_b_frames"] == 2
+    assert partial_100["frame_contract"]["exact"] is False
+    assert partial_100["warnings"]
+
+    partial_199 = dm.compute_nearstate_flicker_report(
+        stack[:199], b_mode="indep_b", b_frames=100, eval_frames=100, allow_partial_frames=True
+    )
+    assert partial_199["split_at"] == 100 and partial_199["eval_frames"] == 99
+    assert partial_199["split_record"]["truncated_b_frames"] == 0
+    assert partial_199["frame_contract"]["exact"] is False
+
+    with pytest.raises(dm.DriftMetricsError, match="external_b"):
+        dm.compute_nearstate_flicker_report(stack[:100], b_mode="external_b")
+    external_b = np.full((8, 8), 1000.0)
+    external_b[2, 2] -= 90.0
+    ext = dm.compute_nearstate_flicker_report(
+        stack[:100], b_mode="external_b", external_b=external_b,
+        dn_thresholds=(50.0, 70.0), min_exceed_counts=(5,),
+    )
+    assert ext["b_mode"] == "external_b"
+    assert ext["eval_frames"] == 100
+    assert ext["bill_b_fpn_drift"]["fixed_residual_counts"]["70dn"]["net_count"] >= 1
+
+
+def test_nearstate_same_eval_comparison_diagnostics_dual_temp_and_stripes() -> None:
+    rows = cols = 12
+    rng = np.random.default_rng(41)
+    base = 1000.0 + rng.normal(0.0, 0.3, size=(rows, cols))
+    frames = base[None, :, :] + rng.normal(0.0, 1.0, size=(20, rows, cols))
+    # Fixed offset fixture: pixel (1, 1) is +90 DN in every frame.
+    frames[:, 1, 1] += 90.0
+    # Slow jump fixture: pixel (2, 2) steps +100 DN only in the last 10 frames.
+    frames[10:, 2, 2] += 100.0
+    # Overlap fixture: pixel (3, 3) has both fixed offset and slow jump.
+    frames[:, 3, 3] += 90.0
+    frames[10:, 3, 3] += 100.0
+    b_map = base.copy()
+    dead = np.zeros((rows, cols), dtype=np.uint8)
+    dead[0, 0] = 1
+    dead_count = int(dead.sum())
+    vn_low = np.full((rows, cols), 10.0)
+    vn_high = np.full((rows, cols), 10.0)
+    vn_high[4, 4] = 50.0
+
+    report = dm.compute_nearstate_flicker_report(
+        frames, b_mode="external_b", external_b=b_map, blind_mask=dead,
+        dn_thresholds=(70.0,), mad_factors=(4.0,), min_exceed_counts=(5,),
+        vn_low=vn_low, vn_high=vn_high, dead_mask=dead, threshold_factor=2.0,
+    )
+    diag = report["diagnostics"]
+    assert diag["fixed_offset"]["triggered"] is True
+    assert diag["fixed_offset"]["pixel_count"] >= 2
+    assert diag["slow_jump"]["triggered"] is True
+    assert diag["slow_jump"]["pixel_count"] >= 2
+    assert diag["blind_pixels_from_fixed_residual"] == 0
+    # fixed residual is never automatically subtracted into the blind mask
+    assert report["blind_pixels"] == dead_count
+    assert report["valid_pixels"] == rows * cols - dead_count
+
+    comparison = report["same_eval_comparison"]
+    columns = comparison["columns"]
+    assert any(col["kind"] == "fixed_dn" and col["comparator"] == ">" for col in columns)
+    assert any(col["kind"] == "full_array_sigma" for col in columns)
+    assert any(col["kind"] == "mad" for col in columns)
+    for col in columns:
+        assert col["threshold"] is not None
+        assert col["comparator"] in {">", ">="}
+        assert "exceed_frame_count" in col and "jump_count" in col
+        assert col["denominator_pixels"] > 0 and col["denominator_frames"] == 20
+    assert comparison["fixed_residual_pixels"] >= 2
+    assert comparison["temporal_anomaly_pixels"] >= 1
+    assert comparison["intersection_pixels"] >= 1
+
+    cross = report["dual_temp_cross_check"]
+    assert cross["threshold_factor"] == 2.0
+    assert cross["extra_blind_pixels"] == 1
+    assert cross["single_valid_pixels"] == rows * cols - dead_count
+    assert cross["dual_valid_pixels"] == rows * cols - dead_count - 1
+    assert "fixed_exceed_single" in cross and "fixed_exceed_dual" in cross
+    report_strict_factor = dm.compute_nearstate_flicker_report(
+        frames, b_mode="external_b", external_b=b_map, blind_mask=dead,
+        vn_low=vn_low, vn_high=vn_high, dead_mask=dead, threshold_factor=5.0,
+    )
+    assert report_strict_factor["dual_temp_cross_check"]["extra_blind_pixels"] == 0
+
+    # Row stripes are retained as noise with raw + excluded comparison, not blind pixels.
+    stripe_frames = base[None, :, :] + rng.normal(0.0, 0.5, size=(12, rows, cols))
+    stripe_frames[:, ::2, :] += 25.0
+    stripe_b = np.full((rows, cols), 1000.0)
+    stripe_report = dm.compute_nearstate_flicker_report(
+        stripe_frames, b_mode="external_b", external_b=stripe_b, blind_mask=dead,
+        dn_thresholds=(10.0,), min_exceed_counts=(5,),
+    )
+    stripes = stripe_report["stripe_analysis"]
+    assert stripes["detected"] is True and stripes["retained_as_noise"] is True
+    assert stripes["raw"]["fixed_exceed_pixels"] > 0
+    assert "excluded" in stripes and stripes["excluded"]["denominator_pixels"] < rows * cols
+    assert stripes["excluded_from_blind"] is False
+    assert stripe_report["blind_pixels"] == dead_count
+
+
+def test_nearstate_fixed_offset_and_slow_jump_triggered_separately() -> None:
+    rows = cols = 8
+    rng = np.random.default_rng(99)
+    base = 1000.0 + rng.normal(0.0, 0.2, size=(rows, cols))
+    noise = rng.normal(0.0, 0.8, size=(20, rows, cols))
+
+    fixed_frames = base[None] + noise
+    fixed_frames[:, 1, 1] += 90.0
+    fixed_report = dm.compute_nearstate_flicker_report(
+        fixed_frames, b_mode="external_b", external_b=base, dn_thresholds=(70.0,)
+    )
+    assert fixed_report["diagnostics"]["fixed_offset"]["triggered"] is True
+    assert fixed_report["diagnostics"]["slow_jump"]["triggered"] is False
+
+    jump_frames = base[None] + noise
+    jump_frames[10:, 2, 2] += 100.0
+    jump_report = dm.compute_nearstate_flicker_report(
+        jump_frames, b_mode="external_b", external_b=base, dn_thresholds=(70.0,)
+    )
+    assert jump_report["diagnostics"]["slow_jump"]["triggered"] is True
+    assert jump_report["diagnostics"]["fixed_offset"]["triggered"] is False

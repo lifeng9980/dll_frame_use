@@ -39,6 +39,7 @@ from ir_test_runner.context import CriticalFaultError, NodeHandler, RunContext
 from ir_test_runner.drift_service import (
     JOURNAL_NAME,
     BatchEvidence,
+    DriftBatchMismatch,
     DriftConfigError,
     DriftError,
     DriftHooks,
@@ -58,6 +59,11 @@ from ir_test_runner.drift_service import (
     load_recipe_json,
     unique_run_dir,
 )
+from ir_test_runner.workpoint_handoff import (
+    WorkpointHandoffError,
+    is_handoff_manifest_mapping,
+    validate_handoff_for_import,
+)
 
 try:  # numpy is a declared dependency; the adapter stays importable without it.
     import numpy as np
@@ -68,6 +74,7 @@ except Exception:  # pragma: no cover - defensive only
 #: Plan-bearing node parameter block (kept identical across drift modules for binding).
 _PLAN_PARAMS: tuple[ParamDef, ...] = (
     ParamDef("recipe_path", "str", "", description="配方 JSON/JSONC 路径（相对项目目录解析）"),
+    ParamDef("handoff_manifest_path", "str", "", description="跨工程工作点交接清单 JSON/JSONC 路径（透传帧频与读出模式，校验极性与物理时序）"),
     ParamDef("work_points_json", "str", "", description="内联工作点数组 JSON；空则用配方/GPOL×Tint 生成"),
     ParamDef("plan_json", "str", "", description="内联计划 JSON/JSONC；优先于 recipe_path"),
     ParamDef("output_dir", "str", "", description="输出基目录；默认 project_dir/output（自动创建 run_*）"),
@@ -142,6 +149,7 @@ DRIFT_MODULES: tuple[ModuleSpec, ...] = (
             OutputPortDef("preflight_ok", "bool"),
             OutputPortDef("issues", "array"),
             OutputPortDef("warnings", "array"),
+            OutputPortDef("log", "array"),
             OutputPortDef("power_ok", "bool"),
             OutputPortDef("power_source", "str"),
             OutputPortDef("temp_ok", "bool"),
@@ -319,14 +327,20 @@ DRIFT_MODULES: tuple[ModuleSpec, ...] = (
         required_resource_kind="",
         params=_PLAN_PARAMS + (
             ParamDef("frames_var", "str", "frames", description="三维帧栈变量名 (N, H, W)"),
+            ParamDef("service_batch_ref", "str", "", description="从长测服务当前批只读视图分析（禁止重采）"),
+            ParamDef("point_id", "str", "", description="service_batch_ref 模式对应工作点"),
+            ParamDef("mode", "enum", "standard", "", choices=("standard", "explore"), description="standard=强制精确帧数；explore=显式记录切分"),
             ParamDef("b_mode", "enum", "indep_b", "", choices=("indep_b", "split_b", "self_b", "external_b"), description="基准 B 模式（默认 indep_b，防 self_b 漏检慢 RTS）"),
             ParamDef("b_frames", "int", 100, "frames", description="indep_b 模式前段基准帧数（默认 100）"),
+            ParamDef("eval_frames", "int", 100, "frames", description="indep_b 标准配方后段评价帧数（默认 100，总帧数 200）"),
             ParamDef("external_b_var", "str", "", description="external_b 模式使用的二维基准 B 变量名"),
             ParamDef("blind_mask_var", "str", "", description="盲元掩膜变量名（非零=盲元）"),
             ParamDef("vn_low_var", "str", "", description="可选：低温 Vn 图变量名（用于双温盲元对比）"),
             ParamDef("vn_high_var", "str", "", description="可选：高温 Vn 图变量名（用于双温盲元对比）"),
             ParamDef("dead_mask_var", "str", "", description="可选：死像元掩膜变量名（非零=死像元）"),
+            ParamDef("stripe_mask_var", "str", "", description="可选：斜纹掩膜变量名（非零=斜纹，仅排除对照不改盲元）"),
             ParamDef("threshold_factor", "float", 2.0, "", description="双温过噪倍数阈值（默认 2×mean）"),
+            ParamDef("dn_thresholds", "str", "50,70,100", description="固定 DN 阈值列（逗号分隔）"),
         ),
         outputs=(
             OutputPortDef("b_mode", "str"),
@@ -335,7 +349,14 @@ DRIFT_MODULES: tuple[ModuleSpec, ...] = (
             OutputPortDef("bill_a_temporal", "object"),
             OutputPortDef("bill_b_fpn_drift", "object"),
             OutputPortDef("combined_dn_exceedance", "object"),
+            OutputPortDef("same_eval_comparison", "object"),
+            OutputPortDef("diagnostics", "object"),
+            OutputPortDef("stripe_analysis", "object"),
             OutputPortDef("dual_temp_mask_summary", "object"),
+            OutputPortDef("dual_temp_cross_check", "object"),
+            OutputPortDef("frame_contract", "object"),
+            OutputPortDef("split_record", "object"),
+            OutputPortDef("reference_meta", "object"),
             OutputPortDef("warnings", "array"),
         ),
     ),
@@ -389,8 +410,99 @@ def _float_list(value: Any, default: Sequence[float]) -> tuple[float, ...]:
     return tuple(float(item) for item in numbers if item is not None) or tuple(default)
 
 
+def _is_fx3_streaming(session: Any) -> bool:
+    """Return True only when an FX3 live capture stream is actively running."""
+    if session is None:
+        return False
+    fx3 = getattr(session, "_fx3", None)
+    if fx3 is None:
+        return False
+    is_st = getattr(fx3, "is_streaming", None)
+    if callable(is_st):
+        return bool(is_st())
+    if isinstance(is_st, bool):
+        return is_st
+    thread = getattr(fx3, "_thread", None)
+    if thread is not None:
+        return bool(
+            thread.is_alive()
+            and not getattr(fx3, "_stopped", False)
+            and not getattr(fx3, "_released", False)
+        )
+    return False
+
+
+def _authoritative_geometry(session: Any, data: Mapping[str, Any]) -> tuple[int, int] | None:
+    """Resolve array geometry in strict authority order: device -> station -> session -> recipe."""
+    physical: tuple[int, int] | None = None
+    if session is not None:
+        fx3 = getattr(session, "_fx3", None)
+        fx3_info = _as_dict(getattr(fx3, "_info", None))
+        for candidate in (
+            (_as_int(fx3_info.get("width"), 0), _as_int(fx3_info.get("height"), 0)),
+            (_as_int(getattr(fx3, "width", 0), 0), _as_int(getattr(fx3, "height", 0), 0)),
+            (
+                _as_int(_as_dict(_as_dict(getattr(session, "station", None)).get("capture")).get("width"), 0),
+                _as_int(_as_dict(_as_dict(getattr(session, "station", None)).get("capture")).get("height"), 0),
+            ),
+            (
+                _as_int(_as_dict(_as_dict(getattr(session, "station", None)).get("image")).get("width"), 0),
+                _as_int(_as_dict(_as_dict(getattr(session, "station", None)).get("image")).get("height"), 0),
+            ),
+            (
+                _as_int(_as_dict(getattr(session, "_detector_state", None)).get("width"), 0),
+                _as_int(_as_dict(getattr(session, "_detector_state", None)).get("height"), 0),
+            ),
+        ):
+            if candidate[0] > 0 and candidate[1] > 0:
+                physical = candidate
+                break
+
+    rec_cap = _as_dict(data.get("capture"))
+    rec_w = _as_int(rec_cap.get("width"), 0)
+    rec_h = _as_int(rec_cap.get("height"), 0)
+    recipe_geom = (rec_w, rec_h) if (rec_w > 0 and rec_h > 0) else None
+    if physical is not None:
+        if recipe_geom is not None and recipe_geom != physical:
+            raise DriftConfigError(
+                f"配方/清单声明的采集尺寸 {recipe_geom} 与当前工位物理尺寸 {physical} 冲突"
+            )
+        return physical
+    return recipe_geom
+
+
+def _authoritative_polarity(session: Any, data: Mapping[str, Any]) -> str:
+    """Resolve pixel polarity in strict authority order: station/session -> recipe expectation."""
+    physical_pol = ""
+    if session is not None:
+        station = _as_dict(getattr(session, "station", None))
+        station_inv = None
+        for sec_name in ("image", "detector"):
+            sec = _as_dict(station.get(sec_name))
+            if "pixels_inverted" in sec:
+                station_inv = bool(sec["pixels_inverted"])
+                break
+        if station_inv is not None:
+            physical_pol = "inverted" if station_inv else "normal"
+        elif hasattr(session, "pixels_inverted"):
+            physical_pol = "inverted" if bool(getattr(session, "pixels_inverted")) else "normal"
+        elif getattr(session, "_pixels_inverted", None) is not None:
+            physical_pol = "inverted" if bool(getattr(session, "_pixels_inverted")) else "normal"
+
+    req_pol = _as_text(data.get("expected_polarity")).strip().lower()
+    if physical_pol:
+        if req_pol and req_pol != physical_pol:
+            raise DriftConfigError(
+                f"配方/清单声明的 expected_polarity={req_pol!r} 与当前工位物理极性 {physical_pol!r} 冲突"
+            )
+        return physical_pol
+    return req_pol
+
+
 def _plan_mapping(
-    params: Mapping[str, Any], ctx: RunContext | None, session: Any = None
+    params: Mapping[str, Any],
+    ctx: RunContext | None,
+    session: Any = None,
 ) -> dict[str, Any]:
     data: dict[str, Any] = {}
     plan_json = _as_text(params.get("plan_json"))
@@ -417,6 +529,66 @@ def _plan_mapping(
         work_points = data.get("work_points", data.get("points"))
     if isinstance(work_points, str) and work_points.strip():
         work_points = json.loads(_strip_jsonc(work_points))
+
+    handoff_path = _as_text(params.get("handoff_manifest_path") or data.get("handoff_manifest_path"))
+    handoff_source: Any = None
+    handoff_is_root = False
+    if handoff_path:
+        handoff_source = _resolve_path(handoff_path, ctx, session)
+    elif is_handoff_manifest_mapping(data):
+        handoff_source = dict(data)
+        handoff_is_root = True
+    elif is_handoff_manifest_mapping(work_points):
+        handoff_source = work_points
+
+    if handoff_source is not None:
+        high_val = _as_float(params.get("high_c"), None)
+        if high_val is None:
+            high_val = _as_float(data.get("high_c"), 35.0) or 35.0
+        low_val = _as_float(params.get("low_c"), None)
+        if low_val is None:
+            low_val = _as_float(data.get("low_c"), 20.0) or 20.0
+        hold_val = _as_float(params.get("hold_c"), None)
+        if hold_val is None:
+            default_hold = 27.5 if handoff_is_root else 20.0
+            hold_val = _as_float(data.get("hold_c"), default_hold) or default_hold
+        target_mode = str(getattr(session, "mode", "simulation") or "simulation")
+        expected_pol = _authoritative_polarity(session, data)
+        station_doc = _as_dict(getattr(session, "station", None))
+        expected_dev = _as_text(
+            station_doc.get("dut_id")
+            or station_doc.get("device_id")
+            or data.get("expected_device_id")
+        )
+        expected_geom = _authoritative_geometry(session, data)
+        try:
+            verified = validate_handoff_for_import(
+                handoff_source,
+                runner_busy=False,
+                expected_device_id=expected_dev,
+                expected_geometry=expected_geom,
+                expected_polarity=expected_pol,
+                expected_calibration_version=_as_text(
+                    station_doc.get("calibration_version") or data.get("expected_calibration_version")
+                ),
+                target_mode=target_mode,
+                strict_identity=_as_bool(data.get("strict_handoff_identity"), False),
+                high_c=float(high_val),
+                low_c=float(low_val),
+                hold_c=float(hold_val),
+            )
+        except WorkpointHandoffError as exc:
+            raise DriftConfigError(f"工作点交接清单校验失败: {exc}") from exc
+        work_points = verified["drift_work_points"]
+        data["hold_c"] = float(hold_val)
+        data["handoff_device_id"] = verified["device_id"]
+        if verified["warnings"]:
+            notes = list(data.get("notes") or [])
+            for item in verified["warnings"]:
+                if item not in notes:
+                    notes.append(item)
+            data["notes"] = notes
+
     if work_points is not None:
         data["work_points"] = work_points
     return data
@@ -509,7 +681,9 @@ def _overlay_plan_params(
 
 
 def _plan_from_params(
-    params: Mapping[str, Any], ctx: RunContext | None = None, session: Any = None
+    params: Mapping[str, Any],
+    ctx: RunContext | None = None,
+    session: Any = None,
 ) -> DriftPlan:
     data = _plan_mapping(params, ctx, session)
     has_points = bool(data and ("work_points" in data or "points" in data))
@@ -715,14 +889,44 @@ def _session_hooks(session: Any) -> DriftHooks:
                 raise CriticalFaultError(f"工作点 {point.point_id} 的 GPOL 设置未 ACK")
         elif _strict(session):
             raise CriticalFaultError("真实硬件缺少探测器 GPOL 设置能力 detector_set_gpol()")
+        if point.readout_mode:
+            cfg_fn = getattr(session, "detector_set_config_field", None)
+            itr_bit = "1" if point.readout_mode == "ITR" else "0"
+            if callable(cfg_fn):
+                cfg_out = cfg_fn(
+                    ctx,
+                    {
+                        "field_id": "ITR",
+                        "value": itr_bit,
+                        "readout_mode": point.readout_mode,
+                    },
+                )
+                if isinstance(cfg_out, Mapping) and cfg_out.get("ack_ok") is False:
+                    raise CriticalFaultError(
+                        f"工作点 {point.point_id} 的读出模式 ({point.readout_mode}) 设置未 ACK"
+                    )
+            elif _strict(session):
+                raise CriticalFaultError(
+                    "真实硬件缺少读出模式设置能力 detector_set_config_field()"
+                )
+        resolved_hz = (
+            int(point.frame_hz)
+            if int(point.frame_hz) > 0
+            else _as_int(_as_dict(plan.capture).get("frame_hz"), 25)
+        )
         if int(point.integration_us) > 0:
+            if resolved_hz > 0 and int(point.integration_us) > (1_000_000 // resolved_hz):
+                raise DriftConfigError(
+                    f"工作点 {point.point_id} 积分时间 {point.integration_us} us 超过 "
+                    f"{resolved_hz} Hz 的帧周期 {1_000_000 // resolved_hz} us"
+                )
             tint_fn = getattr(session, "detector_set_integration_time", None)
             if callable(tint_fn):
                 tint_out = tint_fn(
                     ctx,
                     {
                         "integration_us": int(point.integration_us),
-                        "frame_hz": _as_int(_as_dict(plan.capture).get("frame_hz"), 25),
+                        "frame_hz": resolved_hz,
                     },
                 )
                 if isinstance(tint_out, Mapping) and tint_out.get("ack_ok") is False:
@@ -736,9 +940,12 @@ def _session_hooks(session: Any) -> DriftHooks:
             {
                 "frames": int(point.resolved_frames(plan)),
                 "discard": int(point.resolved_discard(plan)),
+                "frame_hz": resolved_hz,
                 "tag": f"drift_{'calib' if slot < 0 else 'slot'}_{slot}",
             }
         )
+        if point.readout_mode:
+            params["readout_mode"] = point.readout_mode
         if int(point.height) > 0:
             params["height"] = int(point.height)
         if int(point.width) > 0:
@@ -804,7 +1011,6 @@ def _session_hooks(session: Any) -> DriftHooks:
 
 
 _RUNNING_STATES = {
-    "preflight",
     "calibrating",
     "holding",
     "running",
@@ -828,8 +1034,6 @@ def _service(
     base = _output_base(params, plan, ctx, session)
     existing = getattr(session, "_drift_service", None) if session is not None else None
     if existing is not None:
-        from dataclasses import replace as _replace
-
         same_base = Path(existing.base_output_dir) == Path(base)
         if same_base and existing.plan.identity != plan.identity:
             has_data = bool(
@@ -855,13 +1059,16 @@ def _service(
         if same and not (new_run and existing.state in {"finished", "failed", "stopped"}):
             existing._ctx = ctx
             return existing
-        if existing.state in _RUNNING_STATES:
+        if existing.state in _RUNNING_STATES or _is_fx3_streaming(session):
             raise DriftConfigError(
-                "长测运行中不能更换计划/输出目录，也不能重开；请先停止并收尾 "
+                "运行、暂停、标定进行中或设备实时取流占用期间禁止导入或更换工作点计划；请先停止并收尾 "
                 f"(plan {plan.fingerprint()} vs {existing.plan.fingerprint()}, "
-                f"base {base} vs {existing.base_output_dir}, "
-                f"identity {plan.identity} vs {existing.plan.identity})"
+                f"base {base} vs {existing.base_output_dir})"
             )
+    elif _is_fx3_streaming(session):
+        raise DriftConfigError(
+            "运行、暂停、清理或设备实时取流占用期间禁止导入工作点计划；请先停止实时取流"
+        )
     service = DriftService(
         plan,
         session=session,
@@ -921,7 +1128,10 @@ def _plan_outputs(plan: DriftPlan, service: DriftService) -> dict[str, Any]:
     return {
         "plan_fingerprint": plan.fingerprint(),
         "plan_id": f"{plan.recipe_id}@{plan.recipe_version}",
-        "work_points": [point.to_dict() for point in plan.work_points],
+        "work_points": [
+            service._ui_work_point_row(point, idx)
+            for idx, point in enumerate(plan.work_points)
+        ],
         "hold_points": [point.point_id for point in plan.hold_points],
         "slot_count": plan.slot_count,
         "clock_source": service.clock_source,
@@ -933,26 +1143,33 @@ def _plan_outputs(plan: DriftPlan, service: DriftService) -> dict[str, Any]:
 
 def _publish_plan(ctx: RunContext, plan: DriftPlan, service: DriftService) -> None:
     try:
+        preflight_ok = bool(service._preflight.get("preflight_ok", False))
+        preflight_issues = list(_as_sequence(service._preflight.get("issues")))
+        preflight_warnings = list(
+            _as_sequence(service._preflight.get("warnings"))
+            or [str(n) for n in plan.notes if str(n).strip()]
+        )
+        preflight_log = list(
+            _as_sequence(service._preflight.get("log"))
+            or [f"[提示] {w}" for w in preflight_warnings]
+        )
         ctx.update_vars(
             {
-                "drift_state": "idle",
-                "drift_message": "长测计划已就绪（尚未启动）",
+                "drift_state": service.ui_state(ctx),
+                "drift_message": service._message or "长测计划已就绪（尚未启动）",
                 "drift_work_points": [
-                    {**point.to_dict(), "point_index": index, "group": plan.group_of(point)}
+                    service._ui_work_point_row(point, index)
                     for index, point in enumerate(plan.work_points)
                 ],
                 "drift_budget_summary": plan.budget_summary(),
                 "drift_saturation_guard_ratio": float(plan.saturation_guard_ratio),
-                "drift_preflight_ok": False,
-                "drift_preflight_issues": [],
+                "drift_preflight_ok": preflight_ok,
+                "drift_preflight_issues": preflight_issues,
+                "drift_preflight_warnings": preflight_warnings,
+                "drift_preflight_log": preflight_log,
                 "drift_point_total": len(plan.work_points),
                 "drift_missed_slots": 0,
                 "drift_committed_count": 0,
-                "drift_rows": [],
-                "drift_series_35": [],
-                "drift_series_20": [],
-                "drift_series_bn": [],
-                "drift_notes": [],
                 "drift_output_dir": str(service.output_dir),
                 "drift_clock_source": service.clock_source,
                 "drift_plan_id": f"{plan.recipe_id}@{plan.recipe_version}",
@@ -992,13 +1209,17 @@ def build_drift_handlers(session: Any = None) -> dict[str, NodeHandler]:
             "preflight_ok": bool(report.get("preflight_ok")),
             "issues": list(report.get("issues") or []),
             "warnings": list(report.get("warnings") or []),
+            "log": list(report.get("log") or []),
             "power_ok": bool(report.get("power_ok")),
             "power_source": str((report.get("power") or {}).get("source") or ""),
             "temp_ok": bool(report.get("temp_ok")),
             "temp_source": str((report.get("temp") or {}).get("source") or ""),
             "actual_c": _as_float((report.get("temp") or {}).get("actual_c"), None),
             "clock_source": str(report.get("clock_source") or service.clock_source),
-            "work_points": list(report.get("work_points") or []),
+            "work_points": [
+                service._ui_work_point_row(point, idx)
+                for idx, point in enumerate(service.plan.work_points)
+            ],
             "budget": dict(report.get("budget") or {}),
         }
 
@@ -1217,19 +1438,52 @@ def build_drift_handlers(session: Any = None) -> dict[str, NodeHandler]:
     def nearstate_check_handler(ctx: RunContext, params: dict[str, Any]) -> dict[str, Any]:
         from ir_test_runner import drift_metrics
 
-        frames_var = _as_text(params.get("frames_var"), "frames")
-        frames = ctx.get_var(frames_var)
-        if frames is None:
-            raise DriftConfigError(f"drift.nearstate_check 缺少帧栈变量: {frames_var}")
-        b_mode = _as_text(params.get("b_mode"), "split_b").lower()
+        mode = _as_text(params.get("mode"), "standard").lower()
+        if mode not in {"standard", "explore"}:
+            raise DriftConfigError(f"未知近态模式: {mode!r}（standard/explore）")
+        service_ref = _as_text(params.get("service_batch_ref"))
+        batch_view_summary: dict[str, Any] | None = None
+        frames: Any = None
+        if service_ref:
+            service = getattr(session, "_drift_service", None) if session is not None else None
+            if service is None or not hasattr(service, "current_batch_view"):
+                raise DriftConfigError("service_batch_ref 需要活动的 DriftService，且拒绝重采")
+            point_id = _as_text(params.get("point_id"))
+            view = service.current_batch_view(service_ref, point_id)
+            frames = view.frames
+            batch_view_summary = view.summary()
+        else:
+            frames_var = _as_text(params.get("frames_var"), "frames")
+            frames = ctx.get_var(frames_var)
+            if frames is None:
+                raise DriftConfigError(f"drift.nearstate_check 缺少帧栈变量: {frames_var}")
+        b_mode = _as_text(params.get("b_mode"), "indep_b").lower()
         ext_var = _as_text(params.get("external_b_var"))
         ext_b = ctx.get_var(ext_var) if ext_var else None
+        if b_mode == "external_b" and ext_b is None:
+            raise DriftConfigError("external_b 模式必须提供 external_b_var 且变量存在")
         blind_var = _as_text(params.get("blind_mask_var"))
         blind_mask = ctx.get_var(blind_var) if blind_var else None
+        if blind_var and blind_mask is None:
+            raise DriftConfigError(f"缺少盲元掩膜变量 {blind_var}")
+        if service_ref and view.point_id:
+            point = service.plan.point_by_id(view.point_id)
+            valid = service._calibration_valid_mask(point)
+            if valid is None:
+                raise DriftConfigError("工作点缺少有效标定掩膜，拒绝按全有效计算")
+            invalid = ~np.asarray(valid, dtype=bool)
+            if blind_mask is not None:
+                if np.shape(blind_mask) != invalid.shape:
+                    raise DriftConfigError("盲元掩膜与标定尺寸不符")
+                invalid |= np.asarray(blind_mask, dtype=bool)
+            blind_mask = invalid
+        stripe_var = _as_text(params.get("stripe_mask_var"))
+        stripe_mask = ctx.get_var(stripe_var) if stripe_var else None
 
         vn_low_var = _as_text(params.get("vn_low_var"))
         vn_high_var = _as_text(params.get("vn_high_var"))
-        dual_summary: dict[str, Any] | None = None
+        vn_low = vn_high = None
+        dead_mask = None
         if vn_low_var and vn_high_var:
             vn_low = ctx.get_var(vn_low_var)
             vn_high = ctx.get_var(vn_high_var)
@@ -1237,27 +1491,47 @@ def build_drift_handlers(session: Any = None) -> dict[str, NodeHandler]:
                 raise DriftConfigError("双温盲元对比缺少 vn_low / vn_high 变量")
             dead_var = _as_text(params.get("dead_mask_var"))
             dead_mask = ctx.get_var(dead_var) if dead_var else None
-            dual = drift_metrics.build_dual_temp_blind_mask(
-                dead_mask,
-                vn_low,
-                vn_high,
-                threshold_factor=float(_as_float(params.get("threshold_factor"), 2.0) or 2.0),
-            )
-            if blind_mask is None:
-                blind_mask = dual["dual_blind_mask"]
-            dual_summary = {
-                k: v
-                for k, v in dual.items()
-                if not k.endswith("_mask")
-            }
 
-        report = drift_metrics.compute_nearstate_flicker_report(
-            frames,
-            b_mode=b_mode,
-            b_frames=int(_as_int(params.get("b_frames"), 100)),
-            external_b=ext_b,
-            blind_mask=blind_mask,
-        )
+        raw_thresholds = _as_text(params.get("dn_thresholds"), "50,70,100")
+        thresholds = tuple(
+            float(_as_float(item, None))
+            for item in raw_thresholds.split(",")
+            if _as_text(item)
+            and _as_float(item, None) is not None
+        ) or (50.0, 70.0, 100.0)
+        allow_partial = mode == "explore"
+        eval_frames_param = params.get("eval_frames", 100)
+        try:
+            report = drift_metrics.compute_nearstate_flicker_report(
+                frames,
+                b_mode=b_mode,
+                b_frames=int(_as_int(params.get("b_frames"), 100)),
+                eval_frames=(
+                    int(_as_int(eval_frames_param, 100))
+                    if b_mode == "indep_b" and eval_frames_param not in (None, "")
+                    else None
+                ),
+                external_b=ext_b,
+                blind_mask=blind_mask,
+                dn_thresholds=thresholds,
+                allow_partial_frames=allow_partial,
+                vn_low=vn_low,
+                vn_high=vn_high,
+                dead_mask=dead_mask,
+                threshold_factor=float(_as_float(params.get("threshold_factor"), 2.0) or 2.0),
+                stripe_mask=stripe_mask,
+                reference_meta={
+                    "batch_ref": service_ref,
+                    "point_id": _as_text(params.get("point_id")),
+                    "units": {"raw_mean_dn": "DN", "k_corrected_reference_dn": "DN", "b_intercept_dn": "DN"},
+                    "mode": mode,
+                },
+            )
+        except DriftConfigError:
+            raise
+        except ValueError as exc:
+            raise DriftConfigError(f"近态分析参数/帧数错误: {exc}") from exc
+        double_summary = report.get("dual_temp_mask_summary")
         out = {
             "b_mode": report["b_mode"],
             "valid_pixels": report["valid_pixels"],
@@ -1265,7 +1539,15 @@ def build_drift_handlers(session: Any = None) -> dict[str, NodeHandler]:
             "bill_a_temporal": report["bill_a_temporal"],
             "bill_b_fpn_drift": report["bill_b_fpn_drift"],
             "combined_dn_exceedance": report["combined_dn_exceedance"],
-            "dual_temp_mask_summary": dual_summary,
+            "same_eval_comparison": report["same_eval_comparison"],
+            "diagnostics": report["diagnostics"],
+            "stripe_analysis": report["stripe_analysis"],
+            "dual_temp_mask_summary": double_summary,
+            "dual_temp_cross_check": report.get("dual_temp_cross_check"),
+            "frame_contract": report["frame_contract"],
+            "split_record": report["split_record"],
+            "reference_meta": report.get("reference_meta", {}),
+            "batch_view": batch_view_summary,
             "warnings": report.get("warnings", []),
         }
         ctx.update_vars(
@@ -1273,6 +1555,9 @@ def build_drift_handlers(session: Any = None) -> dict[str, NodeHandler]:
                 "nearstate_report": out,
                 "nearstate_bill_a": out["bill_a_temporal"],
                 "nearstate_bill_b": out["bill_b_fpn_drift"],
+                "nearstate_diagnostics": out["diagnostics"],
+                "nearstate_split": out["split_record"],
+                "nearstate_frame_contract": out["frame_contract"],
             }
         )
         return out

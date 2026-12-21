@@ -443,12 +443,14 @@ def unique_run_dir(base: Path, *, now: datetime | None = None) -> Path:
 
 @dataclass(frozen=True)
 class DriftWorkPoint:
-    """One recipe working point: temperature × GPOL × integration time."""
+    """One recipe working point: temperature × GPOL × integration time × timing/mode."""
 
     point_id: str
     temperature_c: float
     gpol_v: float = 0.0
     integration_us: int = 0
+    frame_hz: int = 0  # 0 -> plan.capture.frame_hz default
+    readout_mode: str = ""  # "" -> inherit; otherwise "IWR" or "ITR"
     frames: int = 0  # 0 -> plan.sample_frames
     discard: int = 0  # 0 -> plan.discard
     height: int = 0
@@ -469,6 +471,25 @@ class DriftWorkPoint:
             raise DriftConfigError(f"工作点 {self.point_id} GPOL 非法: {self.gpol_v!r}")
         if int(self.integration_us) < 0 or int(self.frames) < 0 or int(self.discard) < 0:
             raise DriftConfigError(f"工作点 {self.point_id} 帧数/积分时间不能为负")
+        if int(self.frame_hz) < 0:
+            raise DriftConfigError(f"工作点 {self.point_id} 帧频不能为负: {self.frame_hz!r}")
+        if int(self.frame_hz) > 0 and int(self.integration_us) > 0:
+            period_us = 1_000_000 // int(self.frame_hz)
+            if period_us <= 0 or int(self.integration_us) > period_us:
+                raise DriftConfigError(
+                    f"工作点 {self.point_id} 积分时间 {self.integration_us} us 超过 "
+                    f"{self.frame_hz} Hz 的帧周期 {period_us} us"
+                )
+        raw_mode = str(self.readout_mode or "").strip()
+        if raw_mode:
+            low = raw_mode.casefold()
+            if low in ("iwr", "0") or low.startswith("0 ") or "iwr" in low:
+                norm_mode = "IWR"
+            elif low in ("itr", "1") or low.startswith("1 ") or "itr" in low:
+                norm_mode = "ITR"
+            else:
+                raise DriftConfigError(f"工作点 {self.point_id} readout_mode 非法: {self.readout_mode!r}")
+            object.__setattr__(self, "readout_mode", norm_mode)
         if int(self.height) < 0 or int(self.width) < 0:
             raise DriftConfigError(f"工作点 {self.point_id} 图像尺寸不能为负")
 
@@ -481,6 +502,8 @@ class DriftWorkPoint:
             temperature_c=_as_float(data.get("temperature_c", data.get("temp_c")), 0.0) or 0.0,
             gpol_v=_as_float(data.get("gpol_v", data.get("gpol")), 0.0) or 0.0,
             integration_us=_as_int(data.get("integration_us", data.get("tint_us", data.get("tint"))), 0),
+            frame_hz=_as_int(data.get("frame_hz", data.get("frame_rate_hz")), 0),
+            readout_mode=_as_text(data.get("readout_mode", data.get("itr_mode"))),
             frames=_as_int(data.get("frames"), 0),
             discard=_as_int(data.get("discard"), 0),
             height=_as_int(data.get("height"), 0),
@@ -493,11 +516,13 @@ class DriftWorkPoint:
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out = {
             "point_id": self.point_id,
             "temperature_c": float(self.temperature_c),
             "gpol_v": float(self.gpol_v),
             "integration_us": int(self.integration_us),
+            "frame_hz": int(self.frame_hz),
+            "readout_mode": self.readout_mode,
             "frames": int(self.frames),
             "discard": int(self.discard),
             "height": int(self.height),
@@ -508,6 +533,7 @@ class DriftWorkPoint:
             "seed": self.seed,
             "note": self.note,
         }
+        return out
 
     def resolved_frames(self, plan: "DriftPlan") -> int:
         return max(2, int(self.frames or plan.sample_frames))
@@ -517,7 +543,7 @@ class DriftWorkPoint:
 
     def acquisition_key(self, plan: "DriftPlan") -> str:
         """Physical acquisition configuration (simulation hints excluded)."""
-        payload = {
+        payload: dict[str, Any] = {
             "gpol_v": float(self.gpol_v),
             "integration_us": int(self.integration_us),
             "frames": self.resolved_frames(plan),
@@ -526,6 +552,10 @@ class DriftWorkPoint:
             "width": int(self.width),
             "saturation_dn": float(self.saturation_dn),
         }
+        if int(self.frame_hz) > 0:
+            payload["frame_hz"] = int(self.frame_hz)
+        if self.readout_mode:
+            payload["readout_mode"] = str(self.readout_mode)
         return _sha(_canonical_json(payload), 16)
 
     def calibration_key(self, plan: "DriftPlan") -> str:
@@ -563,6 +593,7 @@ class DriftPlan:
     duration_s: float = 18000.0
     slot_s: float = 300.0
     preheat_s: float = 600.0
+    preheat_hold_only: bool = False
     bn_hold_s: float = 60.0
     temp_setpoint_tolerance_c: float = 0.1
     temp_stability_c: float = 0.01
@@ -735,6 +766,7 @@ class DriftPlan:
             else:  # pragma: no cover - defensive
                 values[key] = data[key]
         bool_fields = (
+            "preheat_hold_only",
             "power_allow_cache_source",
             "block_on_temp_unstable",
             "fail_fast",
@@ -804,6 +836,8 @@ class DriftPlan:
             "identity": _jsonable(self.identity),
             "notes": list(self.notes),
         }
+        if self.preheat_hold_only:
+            data["preheat_hold_only"] = True
         if include_runtime:
             data["output_dir"] = self.output_dir
         return data
@@ -1185,6 +1219,32 @@ def analyze_same_batch(
     return rows, stats
 
 
+def _nearstate_summary(report: Mapping[str, Any]) -> dict[str, Any]:
+    """JSON-safe near-state summary (no frame stack, no masks/arrays)."""
+    keep = (
+        "b_mode",
+        "total_frames",
+        "eval_frames",
+        "split_at",
+        "frame_contract",
+        "split_record",
+        "total_pixels",
+        "valid_pixels",
+        "blind_pixels",
+        "reference_meta",
+        "bill_a_temporal",
+        "bill_b_fpn_drift",
+        "combined_dn_exceedance",
+        "same_eval_comparison",
+        "diagnostics",
+        "stripe_analysis",
+        "dual_temp_mask_summary",
+        "dual_temp_cross_check",
+        "warnings",
+    )
+    return {key: report.get(key) for key in keep if key in report}
+
+
 
 
 # --------------------------------------------------------------------------- clock
@@ -1351,6 +1411,41 @@ class BatchEvidence:
             "shape": list(self.shape),
             "pixel_inverted": self.pixel_inverted,
             "mean_dn_hint": self.mean_dn_hint,
+        }
+
+
+class NearstateBatchView:
+    """Read-only view over one acquired batch; never copies/resamples the stack."""
+
+    def __init__(self, frames: Any, *, batch_ref: str, point_id: str = "", source: str = "") -> None:
+        np_mod = _require_numpy()
+        array = np_mod.asarray(frames)
+        if array.ndim != 3:
+            raise DriftBatchMismatch(f"当前批次必须是 (T,H,W)，收到 shape={array.shape}")
+        if not np_mod.issubdtype(array.dtype, np_mod.number):
+            raise DriftBatchMismatch(f"当前批次必须是数值数组，收到 dtype={array.dtype}")
+        view = array.view()
+        view.setflags(write=False)
+        self.frames = view
+        self.batch_ref = str(batch_ref)
+        self.point_id = str(point_id)
+        self.source = str(source)
+        self.frame_count = int(array.shape[0])
+        self.shape = tuple(int(value) for value in array.shape)
+        self.dtype = str(array.dtype)
+        self.units = "DN"
+        self.read_only = True
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "batch_ref": self.batch_ref,
+            "point_id": self.point_id,
+            "source": self.source,
+            "frame_count": self.frame_count,
+            "shape": list(self.shape),
+            "dtype": self.dtype,
+            "units": self.units,
+            "read_only": True,
         }
 
 
@@ -1552,6 +1647,8 @@ class DriftService:
         self._last_mean_image: Any = None
         self._last_rms_image: Any = None
         self._last_batch_ref = ""
+        self._last_extras: dict[str, Any] = {}
+        self._last_nearstate: dict[str, Any] = {}
         self._pixel_inverted: bool | None = None
         self._metrics_source = "independent_temporal_diff"
         self._consecutive_failures = 0
@@ -2341,6 +2438,34 @@ class DriftService:
                 }
         except Exception as exc:
             extras["flicker_error"] = str(exc)
+        if self.plan.capture.get("nearstate_mode") == "split_b":
+            try:
+                nearstate_report = metrics.compute_nearstate_flicker_report(
+                    frames,
+                    b_mode="split_b",
+                    blind_mask=invalid_mask,
+                    reference_meta={
+                        "batch_ref": evidence.batch_ref,
+                        "source": evidence.source,
+                        "units": {
+                            "raw_mean_dn": "DN",
+                            "k_corrected_reference_dn": "DN",
+                            "b_intercept_dn": "DN",
+                        },
+                        "mask_polarity": "stats_valid_inverted_to_blind",
+                    },
+                )
+                extras["nearstate"] = _nearstate_summary(nearstate_report)
+            except Exception as exc:
+                extras["nearstate_error"] = str(exc)
+        extras["isp_observations"] = {
+            "status": "unavailable",
+            "verified": False,
+            "shipment_standard": False,
+            "same_batch": False,
+            "batch_ref": evidence.batch_ref,
+            "note": "未提供同批 ISP 输出，不能从 NUC 统计推断画质",
+        }
         return extras
 
     def _analyze(
@@ -2364,6 +2489,7 @@ class DriftService:
                 source=evidence.source,
             )
             self._metrics_source = "drift_metrics_hook"
+            self._last_extras = {}
             return metrics, stats
         nuc: dict[str, tuple[Any, Any]] = {}
         for point in points:
@@ -2402,6 +2528,7 @@ class DriftService:
             self._metrics_source = "drift_metrics"
         else:
             self._metrics_source = "independent_temporal_diff"
+        self._last_extras = dict(extras)
         return rows, stats
 
     # -- calibration maps ----------------------------------------------------
@@ -2638,9 +2765,15 @@ class DriftService:
         if ctx is not None:
             self._ctx = ctx
         self._ensure_runtime()
+        was_idle_or_ready = self._state in {"idle", "ready"}
         issues: list[str] = []
         warnings: list[str] = []
-        self._set_state("running", phase="preflight", message="长测预检")
+        for note in self.plan.notes:
+            text = str(note or "").strip()
+            if text and text not in warnings:
+                warnings.append(text)
+        if was_idle_or_ready:
+            self._set_state("ready", phase="preflight", message="长测预检")
         hold_points = self.plan.hold_points
         if not hold_points:
             issues.append(f"hold_c={self.plan.hold_c:g}°C 没有工作点")
@@ -2677,10 +2810,26 @@ class DriftService:
             probe_error = str(exc)
             issues.append(f"输出目录不可写: {exc}")
         ok = not issues
+        preflight_log: list[str] = [f"[阻断] {item}" for item in issues] + [
+            f"[提示] {item}" for item in warnings
+        ]
+        if not preflight_log:
+            preflight_log.append("[就绪] 预检通过，无差异提示")
+        existing_messages = {
+            str(item.get("message") or "")
+            for item in (self._journal.notes if self._journal is not None else ())
+            if isinstance(item, Mapping)
+        }
+        for note in self.plan.notes:
+            text = str(note or "").strip()
+            if text and text not in existing_messages:
+                self._journal.event(text, level="warning", phase="preflight")
+                existing_messages.add(text)
         self._preflight = {
             "preflight_ok": bool(ok),
             "issues": issues,
             "warnings": warnings,
+            "log": preflight_log,
             "power_ok": bool(power.confirmed),
             "power": power.to_dict(),
             "temp_ok": bool(temp_ready),
@@ -2694,11 +2843,19 @@ class DriftService:
             "output_dir": str(self.output_dir),
             "write_probe_error": probe_error,
         }
+        summary_msg = (
+            f"预检通过（含 {len(self.plan.notes)} 条 SOP 核对提示）"
+            if ok and self.plan.notes
+            else ("预检通过" if ok else "；".join(issues))
+        )
+        if was_idle_or_ready and ok:
+            self._set_state("ready", phase="preflight_ok", message=summary_msg)
         self._journal.event(
-            "预检通过" if ok else "预检发现问题: " + "；".join(issues), level="info" if ok else "error"
+            summary_msg if ok else "预检发现问题: " + "；".join(issues),
+            level="info" if ok else "error",
         )
         self._journal.save()
-        self._message = "预检通过" if ok else "；".join(issues)
+        self._message = summary_msg
         self.publish(ctx)
         return dict(self._preflight)
 
@@ -2875,7 +3032,9 @@ class DriftService:
                     + ", ".join(gid[:8] for gid in missing_high)
                 )
         for temperature, tag, label in stages:
-            evidence_temp = self._settle_temperature(temperature, ctx, soak=soak)
+            evidence_temp = self._settle_temperature(
+                temperature, ctx, soak=soak and not self.plan.preheat_hold_only
+            )
             if not evidence_temp.stable:
                 self._fail_critical(
                     f"标定温度 {temperature:g}°C 未稳定: {evidence_temp.detail}", ctx
@@ -3006,9 +3165,13 @@ class DriftService:
                 raise
             low_stats = acquired[gid]["20"][1]
             high_stats = acquired[gid]["35"][1]
-            calibration_mask = self._calibrate_maps(
-                points[0], high_stats, low_stats, "mask-probe", bias_stats=stats
-            )[4]
+            try:
+                calibration_mask = self._calibrate_maps(
+                    points[0], high_stats, low_stats, "mask-probe", bias_stats=stats
+                )[4]
+            except DriftCalibrationError as exc:
+                self._fail_critical(f"工作点 {points[0].point_id} 两点标定失败: {exc}", ctx)
+                raise
             low_valid = low_stats.valid_mask & calibration_mask
             verify_valid = stats.valid_mask & calibration_mask
             bn_reference = self._independent_bn(
@@ -3603,6 +3766,8 @@ class DriftService:
                 row["blind"] = extras.get("blind")
                 row["flicker_org"] = extras.get("flicker_org")
                 row["flicker_nuc"] = extras.get("flicker_nuc")
+                row["nearstate"] = extras.get("nearstate")
+                row["isp_observations"] = extras.get("isp_observations")
                 for key, value in _flatten_scalar_metrics(extras).items():
                     row[f"metrics_{key}"] = value
             saturation = float(point.saturation_dn) if float(point.saturation_dn) > 0 else 0.0
@@ -3680,6 +3845,8 @@ class DriftService:
             row["blind"] = extras.get("blind")
             row["flicker_org"] = extras.get("flicker_org")
             row["flicker_nuc"] = extras.get("flicker_nuc")
+            row["nearstate"] = extras.get("nearstate")
+            row["isp_observations"] = extras.get("isp_observations")
             for key, value in _flatten_scalar_metrics(extras).items():
                 row[f"metrics_{key}"] = value
         saturation = float(point.saturation_dn) if float(point.saturation_dn) > 0 else 0.0
@@ -4007,7 +4174,7 @@ class DriftService:
 
     # -- ctx.vars publishing (zero Qt UI contract) ---------------------------
     def ui_state(self, ctx: Any = None) -> str:
-        if self._state == "idle":
+        if self._state in {"idle", "ready"}:
             return "idle"
         if self._state == "finished":
             return "finished"
@@ -4108,12 +4275,12 @@ class DriftService:
                 "drift_preflight_ok": bool(self._preflight.get("preflight_ok", False)),
                 "drift_preflight_issues": list(_as_sequence(self._preflight.get("issues"))),
                 "drift_preflight_warnings": list(_as_sequence(self._preflight.get("warnings"))),
+                "drift_preflight_log": list(
+                    _as_sequence(self._preflight.get("log"))
+                    or [f"[提示] {n}" for n in self.plan.notes if str(n).strip()]
+                ),
                 "drift_work_points": [
-                    {
-                        **point.to_dict(),
-                        "point_index": index,
-                        "group": self.plan.group_of(point),
-                    }
+                    self._ui_work_point_row(point, index)
                     for index, point in enumerate(self.plan.work_points)
                 ],
                 "drift_budget_summary": self.plan.budget_summary(),
@@ -4146,6 +4313,26 @@ class DriftService:
                     self._journal.save()
                 except Exception:
                     pass
+
+    def _ui_work_point_row(self, point: DriftWorkPoint, index: int) -> dict[str, Any]:
+        default_hz = _as_int(_as_dict(self.plan.capture).get("frame_hz"), 25)
+        resolved_hz = int(point.frame_hz) if int(point.frame_hz) > 0 else default_hz
+        rec = self.calibration_index.find(point) if self._calibration_index is not None else None
+        if rec is not None and _as_bool(rec.get("bn_passed"), False):
+            status_label = "已标定"
+        elif bool(self._preflight.get("preflight_ok", False)):
+            status_label = "已预检·待标定"
+        else:
+            status_label = "待预检确认"
+        return {
+            **point.to_dict(),
+            "frame_hz": resolved_hz,
+            "readout_mode": point.readout_mode or "IWR",
+            "source_label": "交接清单" if str(point.note).startswith("handoff:") else "配方设定",
+            "confirm_status": status_label,
+            "point_index": index,
+            "group": self.plan.group_of(point),
+        }
 
     # -- standalone verification / batch analysis ---------------------------
     def verify_bn(self, ctx: Any = None, *, point_id: str = "") -> dict[str, Any]:
@@ -4305,6 +4492,7 @@ class DriftService:
         )
         if apply_nuc:
             metrics, stats = self._analyze(evidence, points, ctx)
+            extras = dict(self._last_extras)
         else:
             metrics, stats = analyze_same_batch(
                 frames,
@@ -4314,6 +4502,10 @@ class DriftService:
                 source="session_cache",
             )
             self._metrics_source = "independent_temporal_diff"
+            extras = self._metrics_extras(
+                evidence, stats, points, valid_mask=stats.valid_mask
+            )
+            self._last_extras = dict(extras)
         return {
             "batch_ref": ref,
             "point_count": len(points),
@@ -4323,7 +4515,212 @@ class DriftService:
             "mean_dn": _median([metric.mean_dn for metric in metrics]),
             "metrics_source": self._metrics_source,
             "saturation_dn": float(points[0].saturation_dn),
+            "nearstate": extras.get("nearstate"),
+            "isp_observations": extras.get("isp_observations"),
+            "batch_alignment": {
+                "same_batch": True,
+                "batch_ref": ref,
+                "frame_count": int(stats.frame_count),
+                "shape": list(stats.shape),
+                "point_ids": [point.point_id for point in points],
+                "no_resample": True,
+            },
         }
+
+    # -- near-state / read-only batch views ---------------------------------
+    def _resolve_batch_ref(self, batch_ref: str = "") -> str:
+        ref = str(batch_ref or getattr(self.session, "_last_batch_ref", "") or self._last_batch_ref or "")
+        if not ref and self._journal is not None:
+            for row in reversed(self._journal.rows):
+                if str(row.get("status")) == "committed" and row.get("batch_ref"):
+                    ref = str(row.get("batch_ref"))
+                    break
+        if not ref:
+            raise DriftBatchMismatch("缺少当前批次引用（拒绝对缺失批次重采）")
+        return ref
+
+    def _batch_frames_for_view(self, ref: str) -> tuple[Any, str]:
+        batches = getattr(self.session, "_batches", None)
+        frames: Any = None
+        if isinstance(batches, Mapping):
+            frames = batches.get(ref)
+        if frames is None:
+            getter = getattr(self.session, "get_batch", None) or getattr(
+                self.session, "batch_frames", None
+            )
+            if callable(getter):
+                frames = getter(ref)
+        if frames is None:
+            raise DriftBatchMismatch(
+                f"批次 {ref} 不在会话缓存中；显式旧 ref 失效时绝不重采"
+            )
+        return frames, ref
+
+    def current_batch_view(self, batch_ref: str = "", point_id: str = "") -> NearstateBatchView:
+        """Read-only view over the current cached batch (never resamples)."""
+        ref = self._resolve_batch_ref(batch_ref)
+        owners = {
+            str(row["point_id"]) for row in self._journal.rows
+            if row.get("status") == "committed" and row.get("batch_ref") == ref
+        } if self._journal is not None else set()
+        if owners:
+            if not point_id and len(owners) == 1:
+                point_id = next(iter(owners))
+            if point_id not in owners:
+                raise DriftBatchMismatch(f"批次 {ref} 的工作点缺失或不匹配，拒绝套用标定")
+        elif getattr(self.session, "strict_hardware", False) or getattr(self.session, "mode", "") == "hardware":
+            raise DriftBatchMismatch(f"批次 {ref} 无已提交工作点记录")
+        frames, ref = self._batch_frames_for_view(ref)
+        source = "session_cache"
+        return NearstateBatchView(frames, batch_ref=ref, point_id=str(point_id), source=source)
+
+    def reference_images(self, point_id: str = "") -> dict[str, Any]:
+        """Return unit-tagged read-only reference images for one work point.
+
+        Distinguishes the raw mean image, the K-corrected domain reference and the
+        B intercept.  Missing calibration/reference maps fail closed (no resample).
+        """
+        point = self.plan.point_by_id(point_id) if point_id else (
+            self.plan.hold_points[0] if self.plan.hold_points else self.plan.work_points[0]
+        )
+        np_mod = _require_numpy()
+        maps = self._nuc_for(point, required=True)
+        if maps is None:
+            raise DriftCalibrationError(
+                f"工作点 {point.point_id} 缺少 K/B 标定参考，拒绝重采"
+            )
+        group_id = point.acquisition_key(self.plan)
+        low_stats = self._reference_stats("20", group_id)
+        if low_stats is None:
+            raise DriftCalibrationError(
+                f"工作点 {point.point_id} 缺少 20°C 参考均值图，拒绝重采"
+            )
+        k_map = np_mod.asarray(maps[0], dtype=np_mod.float64)
+        b_map = np_mod.asarray(maps[1], dtype=np_mod.float64)
+        raw = np_mod.asarray(low_stats.mean_image, dtype=np_mod.float64)
+        if k_map.shape != raw.shape or b_map.shape != raw.shape:
+            raise DriftCalibrationError(
+                f"工作点 {point.point_id} 参考图与 K/B 形状不一致"
+            )
+
+        def _readonly(array: Any) -> Any:
+            view = np_mod.asarray(array, dtype=np_mod.float64).copy().view()
+            view.setflags(write=False)
+            return view
+
+        k_corrected = k_map * raw
+        b_intercept = b_map
+        corrected = k_corrected + b_intercept
+        return {
+            "point_id": point.point_id,
+            "calibration_id": self._calibration_id_for(point),
+            "reference_group": "20",
+            "read_only": True,
+            "units": {
+                "raw_mean_dn": "DN",
+                "k_corrected_reference_dn": "DN",
+                "b_intercept_dn": "DN",
+                "corrected_reference_dn": "DN",
+            },
+            "formula": "corrected_reference_dn = k_corrected_reference_dn + b_intercept_dn",
+            "images": {
+                "raw_mean_dn": _readonly(raw),
+                "k_corrected_reference_dn": _readonly(k_corrected),
+                "b_intercept_dn": _readonly(b_intercept),
+                "corrected_reference_dn": _readonly(corrected),
+            },
+        }
+
+    def nearstate_report(
+        self,
+        ctx: Any = None,
+        *,
+        batch_ref: str = "",
+        point_id: str = "",
+        b_mode: str = "split_b",
+        b_frames: int = 100,
+        eval_frames: Any = None,
+        allow_partial_frames: bool = False,
+        external_b: Any = None,
+        blind_mask: Any = None,
+        threshold_factor: float = 2.0,
+        require_reference: bool = False,
+        dn_thresholds: Sequence[float] = (50.0, 70.0, 100.0),
+        mad_factors: Sequence[float] = (4.0, 5.0),
+        min_exceed_counts: Sequence[int] = (5, 10, 15, 20),
+        stripe_mask: Any = None,
+        vn_low: Any = None,
+        vn_high: Any = None,
+        dead_mask: Any = None,
+    ) -> dict[str, Any]:
+        """Near-state two-bill report on the current cached batch (never resamples)."""
+        if ctx is not None:
+            self._ctx = ctx
+        metrics = _drift_metrics_api()
+        if metrics is None:
+            raise DriftConfigError("drift_metrics 目前不可用，无法计算近态报告")
+        view = self.current_batch_view(batch_ref, point_id)
+        if not view.point_id:
+            raise DriftBatchMismatch("近态分析需要确定的工作点")
+        point = self.plan.point_by_id(view.point_id)
+        if blind_mask is None:
+            calibration_mask = self._calibration_valid_mask(point)
+            if calibration_mask is not None:
+                # calibration mask is True=valid; nearstate core expects nonzero=blind.
+                blind_mask = (~np.asarray(calibration_mask, dtype=bool)).astype(np.uint8)
+                mask_polarity = "calibration_valid_inverted_to_blind"
+            else:
+                mask_polarity = "none_all_valid"
+        else:
+            mask_polarity = "caller_nonzero_is_blind"
+        if str(b_mode).lower() == "external_b" and external_b is None:
+            raise DriftConfigError(
+                "external_b 模式必须提供外部 B 参考图；缺失引用直接失败，禁止重采"
+            )
+        reference_meta: dict[str, Any] = {
+            "batch_ref": view.batch_ref,
+            "point_id": point.point_id,
+            "source": view.source,
+            "units": {
+                "raw_mean_dn": "DN",
+                "k_corrected_reference_dn": "DN",
+                "b_intercept_dn": "DN",
+            },
+            "mask_polarity": mask_polarity,
+        }
+        if require_reference:
+            refs = self.reference_images(point.point_id)
+            reference_meta["references"] = {
+                "read_only": True,
+                "units": dict(refs["units"]),
+                "formula": refs["formula"],
+            }
+        report = metrics.compute_nearstate_flicker_report(
+            view.frames,
+            b_mode=b_mode,
+            b_frames=b_frames,
+            eval_frames=eval_frames,
+            allow_partial_frames=allow_partial_frames,
+            external_b=external_b,
+            blind_mask=blind_mask,
+            dn_thresholds=dn_thresholds,
+            mad_factors=mad_factors,
+            min_exceed_counts=min_exceed_counts,
+            threshold_factor=threshold_factor,
+            stripe_mask=stripe_mask,
+            vn_low=vn_low,
+            vn_high=vn_high,
+            dead_mask=dead_mask,
+            reference_meta=reference_meta,
+        )
+        out = dict(report)
+        out["batch_ref"] = view.batch_ref
+        out["point_id"] = point.point_id
+        out["batch_view"] = view.summary()
+        out["mask_polarity"] = mask_polarity
+        out["references"] = reference_meta.get("references")
+        self._last_nearstate = _nearstate_summary(out)
+        return out
 
     # -- run / finalize -------------------------------------------------------
     def run(
@@ -4743,11 +5140,17 @@ class DriftService:
         series = self.series()
         rows = self.ui_rows()
         merged_notes: list[str] = []
+        for item in self.plan.notes:
+            text = str(item or "").strip()
+            if text and text not in merged_notes:
+                merged_notes.append(text)
         for item in notes or ():
             if isinstance(item, Mapping):
-                merged_notes.append(str(item.get("message") or item))
+                msg_text = str(item.get("message") or item)
             else:
-                merged_notes.append(str(item))
+                msg_text = str(item)
+            if msg_text and msg_text not in merged_notes:
+                merged_notes.append(msg_text)
         for item in self._journal.notes:
             message = str(item.get("message") or "")
             if message and message not in merged_notes:

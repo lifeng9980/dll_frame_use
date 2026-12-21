@@ -459,3 +459,102 @@ def test_strict_temperature_readback_fails_closed() -> None:
     station._blackbody = {"actual_c": 0.0, "target_c": 0.0}
     evidence = hooks.read_temperature(0.0, plan, ctx)
     assert evidence is not None and evidence.actual_c == 0.0
+
+
+# --------------------------------------------------------------------------- nearstate PR4
+
+
+def test_nearstate_module_standard_exact_200_and_explore_split() -> None:
+    import numpy as np
+
+    handlers = _handlers()
+    ctx = RunContext()
+    rng = np.random.default_rng(5)
+    stack = 1000.0 + rng.normal(0.0, 1.0, size=(200, 6, 6))
+    ctx.set_var("frames", stack)
+
+    out = handlers["drift.nearstate_check"](
+        ctx,
+        {"frames_var": "frames", "b_mode": "indep_b", "b_frames": 100},
+    )
+    assert out["split_record"]["split_at"] == 100
+    assert out["split_record"]["eval_frames"] == 100
+    assert out["frame_contract"]["exact"] is True
+    assert out["b_mode"] == "indep_b"
+
+    with pytest.raises(DriftConfigError, match="精确|不足|禁止缩短"):
+        handlers["drift.nearstate_check"](
+            ctx, {"frames_var": "frames", "b_mode": "indep_b", "b_frames": 100, "eval_frames": 101}
+        )
+    ctx.set_var("frames", stack[:199])
+    with pytest.raises(DriftConfigError, match="精确|不足|禁止缩短"):
+        handlers["drift.nearstate_check"](
+            ctx, {"frames_var": "frames", "b_mode": "indep_b", "b_frames": 100}
+        )
+
+    explore = handlers["drift.nearstate_check"](
+        ctx,
+        {"frames_var": "frames", "b_mode": "indep_b", "b_frames": 100, "mode": "explore"},
+    )
+    assert explore["b_mode"] == "indep_b"
+    assert explore["split_record"]["truncated_b_frames"] == 0
+    assert explore["split_record"]["eval_frames"] == 99
+    assert explore["frame_contract"]["exact"] is False
+    assert explore["warnings"]
+    assert ctx.get_var("nearstate_split")["eval_frames"] == 99
+
+    ctx.set_var("frames", stack[:100])
+    partial = handlers["drift.nearstate_check"](
+        ctx,
+        {"frames_var": "frames", "b_mode": "indep_b", "b_frames": 100, "mode": "explore"},
+    )
+    assert partial["split_record"]["split_at"] == 98
+    assert partial["split_record"]["eval_frames"] == 2
+    assert partial["split_record"]["truncated_b_frames"] == 2
+
+
+def test_nearstate_module_external_b_missing_fails_and_present_works() -> None:
+    import numpy as np
+    from ir_test_runner import drift_metrics
+
+    handlers = _handlers()
+    ctx = RunContext()
+    rng = np.random.default_rng(8)
+    stack = 1000.0 + rng.normal(0.0, 1.0, size=(100, 5, 5))
+    base = np.full((5, 5), 1000.0)
+    base[2, 2] -= 90.0
+    ctx.update_vars({"frames": stack, "ext_b": base})
+
+    with pytest.raises(DriftConfigError, match="external_b"):
+        handlers["drift.nearstate_check"](
+            ctx, {"frames_var": "frames", "b_mode": "external_b"}
+        )
+    out = handlers["drift.nearstate_check"](
+        ctx,
+        {"frames_var": "frames", "b_mode": "external_b", "external_b_var": "ext_b"},
+    )
+    assert out["b_mode"] == "external_b"
+    assert out["bill_b_fpn_drift"]["fixed_residual_counts"]["70dn"]["net_count"] >= 1
+
+    # dual temp threshold factor cross-check is surfaced by the module
+    vn_low = np.full((5, 5), 10.0)
+    vn_high = np.full((5, 5), 10.0)
+    vn_high[1, 1] = 50.0
+    ctx.update_vars({"vn_low": vn_low, "vn_high": vn_high})
+    dual = handlers["drift.nearstate_check"](
+        ctx,
+        {
+            "frames_var": "frames", "b_mode": "external_b", "external_b_var": "ext_b",
+            "vn_low_var": "vn_low", "vn_high_var": "vn_high", "threshold_factor": 2.0,
+        },
+    )
+    assert dual["dual_temp_mask_summary"]["extra_vn_high_only_count"] == 1
+    assert dual["dual_temp_cross_check"]["threshold_factor"] == 2.0
+    strict = handlers["drift.nearstate_check"](
+        ctx,
+        {
+            "frames_var": "frames", "b_mode": "external_b", "external_b_var": "ext_b",
+            "vn_low_var": "vn_low", "vn_high_var": "vn_high", "threshold_factor": 5.0,
+        },
+    )
+    assert strict["dual_temp_cross_check"]["extra_blind_pixels"] == 0

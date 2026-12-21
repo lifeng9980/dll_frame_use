@@ -495,25 +495,25 @@ class LiveCurveCanvas(QWidget):
         cleared with :meth:`clear`; samples are paired 1:1 in the given X order (a
         non-monotonic sweep keeps its shape).
         """
-        xs = _finite_1d(x)
-        lows = _finite_1d(y_low)
-        highs = _finite_1d(y_high)
+        text = str(legend or "5%–95%")
+        handle = self._find_band(text) if replace else None
+        xs, lows, highs = (_finite_1d(values) for values in (x, y_low, y_high))
         if xs is None or lows is None or highs is None:
-            return
+            xs = lows = highs = np.empty(0)
         size = min(xs.size, lows.size, highs.size)
-        if size == 0:
-            return
         xs, lows, highs = xs[:size], lows[:size], highs[:size]
         mask = np.isfinite(xs) & np.isfinite(lows) & np.isfinite(highs)
-        if not mask.all():
-            xs, lows, highs = xs[mask], lows[mask], highs[mask]
-        if xs.size == 0:
+        if not mask.any():
+            if handle is not None:
+                self._bands.remove(handle)
+                if resetzoom:
+                    self.resetZoom()
+                else:
+                    self.update()
             return
-        # A scrambled statistic must never paint a self-intersecting polygon.
+        xs, lows, highs = xs[mask], lows[mask], highs[mask]
         low, high = np.minimum(lows, highs), np.maximum(lows, highs)
-        text = str(legend or "5%–95%")
         explicit = _color_name(color)
-        handle = self._find_band(text) if replace else None
         if handle is None:
             self._bands.append(_BandHandle(text, xs, low, high, explicit))
         else:

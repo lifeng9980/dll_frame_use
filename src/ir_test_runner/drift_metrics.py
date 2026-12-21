@@ -1777,6 +1777,7 @@ def compute_nearstate_flicker_report(
     *,
     b_mode: str = "indep_b",
     b_frames: int = 100,
+    eval_frames: Any = None,
     external_b: Any = None,
     blind_mask: Any = None,
     dn_thresholds: Sequence[float] = (50.0, 70.0, 100.0),
@@ -1784,19 +1785,31 @@ def compute_nearstate_flicker_report(
     min_exceed_counts: Sequence[int] = (5, 10, 15, 20),
     rows: Any = None,
     cols: Any = None,
+    allow_partial_frames: bool = False,
+    vn_low: Any = None,
+    vn_high: Any = None,
+    dead_mask: Any = None,
+    threshold_factor: Any = 2.0,
+    stripe_mask: Any = None,
+    reference_meta: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Decouple pure temporal flicker (**Bill A**) from FPN B-drift (**Bill B**).
 
     ``b_mode``:
-    * ``"indep_b"`` — use first ``b_frames`` mean as independent B (clamped below total
-      frames when shorter, minimum half for small stacks), evaluate remaining frames
-      (matches Paseo ``indep_B100`` finding with no slow-RTS self-cancellation);
+    * ``"indep_b"`` — use first ``b_frames`` mean as independent B.  By default
+      the standard recipe contract requires the full ``b_frames`` prefix and at
+      least 2 evaluation frames (and an exact ``b_frames + eval_frames`` total
+      when ``eval_frames`` is supplied); the prefix is never silently shortened.
+      Exploration must opt in with ``allow_partial_frames=True`` and the observed
+      split is recorded in ``split_record`` / ``frame_contract`` / ``warnings``.
     * ``"split_b"`` — use first half mean as B, evaluate second half;
     * ``"self_b"`` — subtract full-stack mean (emits a warning: can cancel 90%+ of slow RTS);
     * ``"external_b"`` — subtract caller-supplied ``external_b`` (e.g. ``prev_B`` or ``B30``).
 
     Mask convention: ``blind_mask != 0`` marks **blind** pixels excluded from ``net_*`` counts
-    while ``raw_*`` counts cover the full array (GJB 1006 dual-scope reporting).
+    while ``raw_*`` counts cover the full array (GJB 1006 dual-scope reporting).  Fixed
+    residual is reported separately and is never automatically subtracted into the blind
+    mask.  ``stripe_mask != 0`` marks stripe pixels excluded only in the comparison view.
     """
     np_mod = _req()
     raw_arr = np_mod.asarray(frames)
@@ -1810,15 +1823,45 @@ def compute_nearstate_flicker_report(
         raise DriftMetricsError(f"不支持的 b_mode: {b_mode!r}")
 
     warnings: list[str] = []
+    requested_b = _as_int(b_frames, "b_frames") if mode == "indep_b" else None
+    expected_eval = None if eval_frames is None else _as_int(eval_frames, "eval_frames")
+    if expected_eval is not None and expected_eval < 1:
+        raise DriftMetricsError("eval_frames 必须 >= 1")
+    expected_total = (
+        int(requested_b) + int(expected_eval)
+        if mode == "indep_b" and requested_b is not None and expected_eval is not None
+        else None
+    )
+    split_at = 0
     if mode == "indep_b":
+        if requested_b < 1:
+            raise DriftMetricsError("b_frames 必须 >= 1")
         if n_frames < 4:
             raise DriftMetricsError("indep_b 模式至少需要 4 帧（前段求 B，后段评估）")
-        req_b = _as_int(b_frames, "b_frames")
-        if req_b < 1:
-            raise DriftMetricsError("b_frames 必须 >= 1")
-        split_at = min(req_b, n_frames - 2)
-        if split_at != req_b:
-            warnings.append(f"总帧数 {n_frames} 不足以截取 {req_b} 帧独立 B，已按 {split_at} 帧切分")
+        if allow_partial_frames:
+            split_at = min(requested_b, n_frames - 2)
+        else:
+            if expected_total is not None and n_frames != expected_total:
+                raise DriftMetricsError(
+                    f"indep_b 标准配方要求精确 {expected_total} 帧（{requested_b}+{expected_eval}），"
+                    f"收到 {n_frames}；禁止缩短前段（探索模式请显式开启 allow_partial_frames）"
+                )
+            if n_frames < requested_b + 2:
+                raise DriftMetricsError(
+                    f"indep_b 需要完整前段 {requested_b} 帧和至少 2 帧评价，总帧数 {n_frames} 不足；"
+                    "禁止缩短前段（探索模式请显式开启 allow_partial_frames）"
+                )
+            split_at = requested_b
+        if split_at != requested_b:
+            warnings.append(
+                f"探索模式：总帧数 {n_frames} 不足以截取 {requested_b} 帧独立 B，已显式按 "
+                f"{split_at}+{n_frames - split_at} 帧切分"
+            )
+        elif allow_partial_frames and expected_total is not None and n_frames != expected_total:
+            warnings.append(
+                f"探索模式：标准要求 {expected_total} 帧，实际 {n_frames}，已显式按 "
+                f"{split_at}+{n_frames - split_at} 帧切分"
+            )
         b_map = np_mod.mean(stack[:split_at], axis=0)
         eval_stack = stack[split_at:]
     elif mode == "self_b":
@@ -1827,12 +1870,14 @@ def compute_nearstate_flicker_report(
         warnings.append("self_b 会把秒级慢 RTS 自对消（实测漏检率可达 90%），推荐使用 indep_b 或 split_b")
         b_map = np_mod.mean(stack, axis=0)
         eval_stack = stack
+        split_at = 0
     elif mode == "split_b":
         if n_frames < 4:
             raise DriftMetricsError("split_b 模式至少需要 4 帧（前半求 B，后半评估）")
         half = n_frames // 2
         b_map = np_mod.mean(stack[:half], axis=0)
         eval_stack = stack[half:]
+        split_at = half
     else:
         if external_b is None:
             raise DriftMetricsError("external_b 模式必须提供 external_b 二维基准图")
@@ -1840,6 +1885,38 @@ def compute_nearstate_flicker_report(
             raise DriftMetricsError("external_b 模式至少需要 2 帧")
         b_map = _fit_shape(external_b, rows, cols, "external_b")
         eval_stack = stack
+        split_at = 0
+
+    eval_count = int(eval_stack.shape[0])
+    exact_contract = bool(expected_total is not None and n_frames == expected_total) if mode == "indep_b" else True
+    frame_contract = {
+        "b_mode": mode,
+        "requested_b_frames": requested_b,
+        "requested_eval_frames": expected_eval,
+        "expected_total_frames": expected_total,
+        "actual_total_frames": n_frames,
+        "split_at": int(split_at),
+        "eval_frames": eval_count,
+        "allow_partial_frames": bool(allow_partial_frames),
+        "exact": exact_contract,
+    }
+    truncated_b = int(requested_b - split_at) if mode == "indep_b" and requested_b is not None else 0
+    split_record = {
+        "b_mode": mode,
+        "requested_b_frames": requested_b,
+        "split_at": int(split_at),
+        "b_frames": int(split_at),
+        "eval_frames": eval_count,
+        "truncated_b_frames": truncated_b,
+        "truncated": bool(truncated_b > 0),
+        "exact": exact_contract,
+        "allow_partial_frames": bool(allow_partial_frames),
+        "note": (
+            "标准精确帧数"
+            if exact_contract and not allow_partial_frames
+            else f"显式记录切分 {split_at}+{eval_count}（总 {n_frames} 帧）"
+        ),
+    }
 
     valid = (
         np_mod.ones((rows, cols), dtype=bool)
@@ -1866,10 +1943,41 @@ def compute_nearstate_flicker_report(
     frame_med = float(np_mod.median(centered_valid))
     abs_mad = 1.4826 * float(np_mod.median(np_mod.abs(centered_valid - frame_med)))
 
+    # Streaming per-threshold exceedance / jump statistics on the SAME eval frames.
+    dn_values = [float(_as_float(thr, "dn_threshold")) for thr in dn_thresholds]
+    min_counts = [int(_as_int(min_cnt, "min_exceed_count")) for min_cnt in min_exceed_counts]
+    diag_thr = dn_values[0] if dn_values else 50.0
+
+    def _temporal_threshold_stats(threshold: float, *, relative_to: str) -> dict[str, int]:
+        counts = np_mod.zeros((rows, cols), dtype=np_mod.int64)
+        exceed_events = 0
+        jump_events = 0
+        previous: Any = None
+        for index in range(eval_count):
+            current = np_mod.asarray(eval_stack[index], dtype=np_mod.float64)
+            residual = current - b_map if relative_to == "b" else current - eval_mean
+            exceeded = valid & (np_mod.abs(residual) > threshold)
+            counts += exceeded.astype(np_mod.int64)
+            exceed_events += int(np_mod.count_nonzero(exceeded))
+            if previous is not None:
+                jump_events += int(
+                    np_mod.count_nonzero(valid & (np_mod.abs(current - previous) > threshold))
+                )
+            previous = current
+        return {
+            "exceed_frame_count": int(exceed_events),
+            "max_exceed_frames_per_pixel": int(counts[valid].max()) if valid_count else 0,
+            "pixels_exceeding": int(np_mod.count_nonzero(counts > 0)),
+            "pixel_count_gt_min": int(
+                np_mod.count_nonzero(counts > (min_counts[0] if min_counts else 0))
+            ),
+            "jump_count": int(jump_events),
+        }
+
+    comparison_columns: list[dict[str, Any]] = []
     fixed_summary: dict[str, dict[str, int]] = {}
     dn_matrix: dict[str, dict[str, dict[str, int]]] = {}
-    for thr in dn_thresholds:
-        thr_val = _as_float(thr, "dn_threshold")
+    for thr_val in dn_values:
         key = f"{thr_val:g}dn"
         fixed_summary[key] = {
             "raw_count": int(np_mod.count_nonzero(fixed_abs > thr_val)),
@@ -1877,45 +1985,285 @@ def compute_nearstate_flicker_report(
         }
         exceed_counts = np_mod.sum(diff_b_abs > thr_val, axis=0)
         entry: dict[str, dict[str, int]] = {}
-        for min_cnt in min_exceed_counts:
-            c = int(min_cnt)
+        for c in min_counts:
             entry[f"gt_{c}"] = {
                 "raw_count": int(np_mod.count_nonzero(exceed_counts > c)),
                 "net_count": int(np_mod.count_nonzero((exceed_counts > c) & valid)),
             }
         dn_matrix[key] = entry
+        stats = _temporal_threshold_stats(thr_val, relative_to="b")
+        comparison_columns.append(
+            {
+                "kind": "fixed_dn",
+                "scope": "valid",
+                "threshold": thr_val,
+                "unit": "DN",
+                "comparator": ">",
+                "exceed_pixels": fixed_summary[key]["net_count"],
+                "raw_exceed_pixels": fixed_summary[key]["raw_count"],
+                **stats,
+                "denominator_pixels": valid_count,
+                "denominator_frames": eval_count,
+            }
+        )
+
+    # Post-blind sigma over valid pixels, applied to both full-array raw and net counts.
+    full_array_sigma = (
+        float(np_mod.std(fixed_res[valid], ddof=1)) if valid_count > 1 else 0.0
+    )
+    if full_array_sigma > 0.0:
+        sigma_stats = _temporal_threshold_stats(full_array_sigma, relative_to="b")
+        comparison_columns.append(
+            {
+                "kind": "full_array_sigma",
+                "scope": "full_array",
+                "threshold": full_array_sigma,
+                "threshold_sigma_dn": full_array_sigma,
+                "unit": "DN",
+                "comparator": ">",
+                "exceed_pixels": int(
+                    np_mod.count_nonzero((fixed_abs > full_array_sigma) & valid)
+                ),
+                "raw_exceed_pixels": int(np_mod.count_nonzero(fixed_abs > full_array_sigma)),
+                **sigma_stats,
+                "denominator_pixels": valid_count,
+                "denominator_frames": eval_count,
+            }
+        )
 
     mad_matrix: dict[str, dict[str, Any]] = {}
     for factor in mad_factors:
         fac = _as_float(factor, "mad_factor")
         thr_dn = fac * abs_mad
         key = f"{fac:g}mad"
-        exceed_counts = np_mod.sum(np_mod.abs(centered) > thr_dn, axis=0) if thr_dn > 0 else np_mod.zeros((rows, cols), dtype=np_mod.int64)
+        exceed_counts = (
+            np_mod.sum(np_mod.abs(centered) > thr_dn, axis=0)
+            if thr_dn > 0
+            else np_mod.zeros((rows, cols), dtype=np_mod.int64)
+        )
         counts_map: dict[str, dict[str, int]] = {}
-        for min_cnt in min_exceed_counts:
-            c = int(min_cnt)
+        for c in min_counts:
             counts_map[f"gt_{c}"] = {
                 "raw_count": int(np_mod.count_nonzero(exceed_counts > c)),
                 "net_count": int(np_mod.count_nonzero((exceed_counts > c) & valid)),
             }
         mad_matrix[key] = {"threshold_dn": thr_dn, "counts": counts_map}
+        mad_stats = _temporal_threshold_stats(thr_dn, relative_to="mean") if thr_dn > 0 else {
+            "exceed_frame_count": 0,
+            "max_exceed_frames_per_pixel": 0,
+            "pixels_exceeding": 0,
+            "pixel_count_gt_min": 0,
+            "jump_count": 0,
+        }
+        comparison_columns.append(
+            {
+                "kind": "mad",
+                "scope": "valid",
+                "threshold": thr_dn,
+                "mad_factor": fac,
+                "unit": "DN",
+                "comparator": ">",
+                "exceed_pixels": int(np_mod.count_nonzero((exceed_counts > 0) & valid)),
+                "raw_exceed_pixels": int(np_mod.count_nonzero(exceed_counts > 0)),
+                **mad_stats,
+                "denominator_pixels": valid_count,
+                "denominator_frames": eval_count,
+            }
+        )
 
     # Bill A vs Bill B separation summaries (pure high-noise pixels vs B-drift fixed residuals).
     high_noise_thr = 2.0 * med_std if med_std > 0.0 else 0.0
-    high_noise_net = (
-        int(np_mod.count_nonzero((pix_std > high_noise_thr) & valid))
-        if high_noise_thr > 0.0
-        else 0
-    )
+    high_noise_mask = valid & (pix_std > high_noise_thr) if high_noise_thr > 0.0 else np_mod.zeros((rows, cols), dtype=bool)
+    high_noise_net = int(np_mod.count_nonzero(high_noise_mask))
+
+    # Temporal range / consecutive jumps for fixed-offset vs slow-jump diagnostics.
+    t_min = np_mod.full((rows, cols), np_mod.inf, dtype=np_mod.float64)
+    t_max = np_mod.full((rows, cols), -np_mod.inf, dtype=np_mod.float64)
+    jump_mask = np_mod.zeros((rows, cols), dtype=bool)
+    previous: Any = None
+    for index in range(eval_count):
+        current = np_mod.asarray(eval_stack[index], dtype=np_mod.float64)
+        t_min = np_mod.minimum(t_min, current)
+        t_max = np_mod.maximum(t_max, current)
+        if previous is not None and diag_thr > 0.0:
+            jump_mask |= (np_mod.abs(current - previous) > diag_thr)
+        previous = current
+    temporal_range = t_max - t_min
+    fixed_offset_mask = valid & (fixed_abs > diag_thr)
+    slow_jump_mask = valid & (temporal_range > diag_thr)
+    temporal_anomaly_mask = valid & (high_noise_mask | (temporal_range > diag_thr) | jump_mask)
+    fixed_residual_mask = valid & (fixed_abs > diag_thr)
+    intersection_mask = temporal_anomaly_mask & fixed_residual_mask
+    same_eval_comparison = {
+        "rule": "同一评估帧分别计算时域异常与固定残差及交集",
+        "fixed_residual_pixels": int(np_mod.count_nonzero(fixed_residual_mask)),
+        "temporal_anomaly_pixels": int(np_mod.count_nonzero(temporal_anomaly_mask)),
+        "intersection_pixels": int(np_mod.count_nonzero(intersection_mask)),
+        "union_pixels": int(np_mod.count_nonzero(temporal_anomaly_mask | fixed_residual_mask)),
+        "threshold_dn": float(diag_thr),
+        "comparator": ">",
+        "denominator_pixels": valid_count,
+        "denominator_frames": eval_count,
+        "columns": comparison_columns,
+    }
+
+    # Stripe noise: keep raw result and show an exclusion comparison, never flip to blind.
+    if stripe_mask is not None:
+        provided = np_mod.asarray(stripe_mask)
+        stripe_pixels = _valid_mask(provided, rows, cols, nonzero_is_valid=True)
+        stripe_rows: list[int] = []
+        stripe_cols: list[int] = []
+        row_spread = col_spread = 0.0
+        detected = bool(np_mod.any(stripe_pixels))
+    else:
+        stripe_pixels = np_mod.zeros((rows, cols), dtype=bool)
+        row_means = []
+        for r in range(rows):
+            if bool(valid[r].any()):
+                row_means.append(float(np_mod.mean(fixed_res[r, valid[r]])))
+        col_means = []
+        for c in range(cols):
+            if bool(valid[:, c].any()):
+                col_means.append(float(np_mod.mean(fixed_res[valid[:, c], c])))
+        row_spread = (
+            float(np_mod.std(np_mod.asarray(row_means), ddof=1))
+            if len(row_means) > 1 else 0.0
+        )
+        col_spread = (
+            float(np_mod.std(np_mod.asarray(col_means), ddof=1))
+            if len(col_means) > 1 else 0.0
+        )
+        stripe_rows = []
+        stripe_cols = []
+        for r in range(rows):
+            if bool(valid[r].any()):
+                row_val = float(np_mod.mean(fixed_res[r, valid[r]]))
+                row_base = float(np_mod.median(row_means)) if row_means else 0.0
+                if abs(row_val - row_base) > diag_thr:
+                    stripe_rows.append(r)
+        for c in range(cols):
+            if bool(valid[:, c].any()):
+                col_val = float(np_mod.mean(fixed_res[valid[:, c], c]))
+                col_base = float(np_mod.median(col_means)) if col_means else 0.0
+                if abs(col_val - col_base) > diag_thr:
+                    stripe_cols.append(c)
+        for r in stripe_rows:
+            stripe_pixels[r, :] = True
+        for c in stripe_cols:
+            stripe_pixels[:, c] = True
+        stripe_strength = max(row_spread, col_spread)
+        detected = bool(
+            stripe_strength > max(2.0 * abs_mad, diag_thr) and bool(stripe_pixels.any())
+        )
+        if not detected:
+            stripe_rows = []
+            stripe_cols = []
+            stripe_pixels[:] = False
+    excluded_valid = valid & ~stripe_pixels
+    excluded_count = int(np_mod.count_nonzero(excluded_valid))
+    stripe_analysis = {
+        "detected": bool(detected),
+        "retained_as_noise": True,
+        "excluded_from_blind": False,
+        "stripe_row_count": int(len(stripe_rows)),
+        "stripe_col_count": int(len(stripe_cols)),
+        "stripe_pixels": int(np_mod.count_nonzero(stripe_pixels & valid)),
+        "stripe_strength_dn": float(max(row_spread, col_spread)),
+        "raw": {
+            "fixed_exceed_pixels": int(np_mod.count_nonzero((fixed_abs > diag_thr) & valid)),
+            "denominator_pixels": valid_count,
+        },
+        "excluded": {
+            "fixed_exceed_pixels": int(
+                np_mod.count_nonzero((fixed_abs > diag_thr) & excluded_valid)
+            ),
+            "denominator_pixels": excluded_count,
+        },
+        "mask_unchanged": True,
+        "note": "斜纹按噪声保留原始结果并给出排除对照；禁止自动并入盲元掩膜",
+    }
+
     spatial_decomp = decompose_spatial_fpn_residual(fixed_res, valid_mask=valid)
+
+    dual_temp_summary: dict[str, Any] | None = None
+    dual_cross_check: dict[str, Any] | None = None
+    if vn_low is not None or vn_high is not None:
+        if vn_low is None or vn_high is None:
+            raise DriftMetricsError("双温盲元交叉对照需要同时提供 vn_low 与 vn_high")
+        dual = build_dual_temp_blind_mask(
+            dead_mask,
+            vn_low,
+            vn_high,
+            threshold_factor=threshold_factor,
+            rows=rows,
+            cols=cols,
+        )
+        dual_temp_summary = {
+            key: value
+            for key, value in dual.items()
+            if not key.endswith("_mask")
+        }
+        single_valid = ~dual["old_blind_mask"]
+        dual_valid = dual["valid_mask"]
+        single_valid_count = int(np_mod.count_nonzero(single_valid))
+        dual_valid_count = int(np_mod.count_nonzero(dual_valid))
+        dual_cross_check = {
+            "threshold_factor": float(dual["threshold_factor"]),
+            "vn_low_threshold_dn": float(dual["vn_low_threshold"]),
+            "vn_high_threshold_dn": float(dual["vn_high_threshold"]),
+            "single_valid_pixels": single_valid_count,
+            "dual_valid_pixels": dual_valid_count,
+            "extra_blind_pixels": int(dual["dual_blind_count"] - dual["old_blind_count"]),
+            "fixed_exceed_single": int(
+                np_mod.count_nonzero(fixed_residual_mask & single_valid)
+            ),
+            "fixed_exceed_dual": int(
+                np_mod.count_nonzero(fixed_residual_mask & dual_valid)
+            ),
+            "temporal_anomaly_single": int(
+                np_mod.count_nonzero(temporal_anomaly_mask & single_valid)
+            ),
+            "temporal_anomaly_dual": int(
+                np_mod.count_nonzero(temporal_anomaly_mask & dual_valid)
+            ),
+            "denominator_pixels_single": single_valid_count,
+            "denominator_pixels_dual": dual_valid_count,
+            "note": "单温/双温掩膜与过噪系数交叉对照，仅作诊断分栏",
+        }
+
+    diagnostics = {
+        "fixed_offset": {
+            "triggered": bool(fixed_offset_mask.any()),
+            "pixel_count": int(np_mod.count_nonzero(fixed_offset_mask)),
+            "threshold_dn": float(diag_thr),
+            "comparator": ">",
+            "denominator_pixels": valid_count,
+            "note": "固定残差超阈（时域范围另栏判定）",
+        },
+        "slow_jump": {
+            "triggered": bool(slow_jump_mask.any()),
+            "pixel_count": int(np_mod.count_nonzero(slow_jump_mask)),
+            "threshold_dn": float(diag_thr),
+            "comparator": ">",
+            "denominator_pixels": valid_count,
+            "denominator_frames": eval_count,
+            "note": "评估帧时域范围/跳变超阈",
+        },
+        "blind_pixels_from_fixed_residual": 0,
+        "note": "固定残差仅作诊断，禁止自动扣作盲元",
+    }
 
     return {
         "b_mode": mode,
         "total_frames": n_frames,
-        "eval_frames": int(eval_stack.shape[0]),
+        "eval_frames": eval_count,
+        "split_at": int(split_at),
+        "frame_contract": frame_contract,
+        "split_record": split_record,
         "total_pixels": rows * cols,
         "valid_pixels": valid_count,
         "blind_pixels": rows * cols - valid_count,
+        "reference_meta": dict(reference_meta or {}),
         "bill_a_temporal": {
             "pix_std_median_dn": med_std,
             "pix_std_sigma_mad_dn": sigma_mad,
@@ -1933,9 +2281,13 @@ def compute_nearstate_flicker_report(
             "fixed_residual_counts": fixed_summary,
         },
         "combined_dn_exceedance": dn_matrix,
+        "same_eval_comparison": same_eval_comparison,
+        "diagnostics": diagnostics,
+        "stripe_analysis": stripe_analysis,
+        "dual_temp_mask_summary": dual_temp_summary,
+        "dual_temp_cross_check": dual_cross_check,
         "warnings": warnings,
     }
-
 
 def decompose_spatial_fpn_residual(
     residual_2d: Any,

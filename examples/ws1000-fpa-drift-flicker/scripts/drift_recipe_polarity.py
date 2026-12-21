@@ -28,7 +28,10 @@ import re
 from pathlib import Path
 from typing import Any, Mapping
 
-_COMMENT_RE = re.compile(r"^\s*//.*$", re.MULTILINE)
+_JSONC_RE = re.compile(
+    r'("(?:\\.|[^"\\])*")|//[^\r\n]*|/\*[\s\S]*?\*/',
+    re.MULTILINE,
+)
 
 _INVERTED = {"inverted", "invert", "reverse", "reversed", "反转", "反相", "1", "true", "yes", "on"}
 _NORMAL = {"normal", "raw", "original", "正相", "正常", "不反转", "0", "false", "no", "off"}
@@ -46,8 +49,9 @@ def _project_dir() -> Path:
 
 
 def _strip_jsonc(text: str) -> str:
-    """只移除整行 ``//`` 注释；配方里的字符串不会包含行首注释标记。"""
-    return _COMMENT_RE.sub("", text)
+    """移除行内与整行 ``//``、``/* */`` 注释及尾随逗号，保留字符串字面量。"""
+    stripped = _JSONC_RE.sub(lambda m: m.group(1) or "", text)
+    return re.sub(r",(\s*[}\]])", r"\1", stripped)
 
 
 def _load_recipe(path: Path) -> Mapping[str, Any]:

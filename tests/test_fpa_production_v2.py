@@ -1088,8 +1088,7 @@ def test_three_tab_titles_and_the_1008px_grid() -> None:
     for page in report["pages"]:
         rects = [(w["id"], w["x"], w["y"], w["w"], w["h"]) for w in page["widgets"]]
         assert min(x for _, x, _, _, _ in rects) == GRID_LEFT, page["id"]
-        expected_right = 1536 if page["id"] == "page_v2_scan" else GRID_RIGHT
-        assert max(x + w for _, x, _, w, _ in rects) == expected_right, page["id"]
+        assert max(x + w for _, x, _, w, _ in rects) == GRID_RIGHT, page["id"]
         assert max(y + h for _, _, y, _, h in rects) == GRID_BOTTOM, page["id"]
 
         for index, (first_id, ax, ay, aw, ah) in enumerate(rects):
@@ -1098,12 +1097,9 @@ def test_three_tab_titles_and_the_1008px_grid() -> None:
                 overlap = min(ax + aw, bx + bw) > max(ax, bx) and min(ay + ah, by + bh) > max(ay, by)
                 assert not overlap, (page["id"], first_id, second_id, "控件重叠")
 
-        # The scan page has an independent live-preview column, so vertical row-gap
-        # checks apply to the original 1008 px work area only.
-        layout_widgets = [
-            widget for widget in page["widgets"]
-            if page["id"] != "page_v2_scan" or widget["x"] < GRID_RIGHT
-        ]
+        if page["id"] == "page_v2_scan":
+            continue  # 独立的图像和调参列分别验证
+        layout_widgets = page["widgets"]
         bands = sorted({(w["y"], w["h"]) for w in layout_widgets})
         for (y, height), (next_y, _next_height) in zip(bands, bands[1:]):
             assert next_y - (y + height) == GRID_ROW_GAP, (page["id"], y, next_y)
@@ -1118,7 +1114,7 @@ def test_tab_one_is_the_automated_scan_and_selection_page() -> None:
     live_preview = widgets["w_v2_plot_live_fx3_scan"]
     assert live_preview["kind"] == "plot2d"
     assert live_preview["bind"]["source"] == "live"
-    assert live_preview["x"] >= GRID_RIGHT
+    assert live_preview["x"] + live_preview["w"] <= GRID_RIGHT
 
     assert widgets["w_v2_btn_scan_cmax"]["bind"]["flow_id"] == "flow_scan_cmax"
     assert widgets["w_v2_btn_scan_gpol3"]["bind"]["flow_id"] == "flow_scan_gpol3"
@@ -1137,6 +1133,8 @@ def test_tab_one_is_the_automated_scan_and_selection_page() -> None:
         "live_mean_dn",
         "live_p05_dn",
         "live_p95_dn",
+        "gpol3_invalid_reason",
+        "live_delta_dn", "live_stream_status", "live_stat_scope",
     }
     # 时序/模式与区间配置控件的绑定必须齐全
     assert widgets["w_v2_btn_apply_timing"]["bind"]["flow_id"] == "flow_apply_timing"
@@ -1845,75 +1843,32 @@ def test_configured_sweep_ranges_change_the_actual_scan_point_count() -> None:
     assert "GPOL扫描点不足" in gpol_ctx.vars["gpol3_invalid_reason"]
 
 
-def test_tab_two_lays_out_three_control_rows_without_overlap() -> None:
-    """Tab2 紧凑排布：引导条 + 主按钮行 + 时序行 + 区间行 + KPI 行 + 三条曲线 + 数据表。"""
-    report = inspect_ws_project(EXAMPLE)
-    page = report["pages"][1]
+def test_power_actions_defer_channel_to_station() -> None:
+    data = json.loads((EXAMPLE / "project.json").read_text(encoding="utf-8"))
+    outputs = [node["params"] for flow in data["flows"] for node in flow["nodes"]
+               if node["module_id"] == "power.set_output"]
+    assert len(outputs) == 4
+    assert all("channel" not in params for params in outputs)
+    assert {(p["resource_id"], p["enabled"]) for p in outputs} == {
+        (role, enabled) for role in ("res_detector_power", "res_cooler_power")
+        for enabled in (True, False)
+    }
+
+
+def test_scan_feedback_visible_beside_inputs_before_curves() -> None:
+    page = inspect_ws_project(EXAMPLE)["pages"][1]
     widgets = {widget["id"]: widget for widget in page["widgets"]}
-    rects = [(w["id"], w["x"], w["y"], w["w"], w["h"]) for w in page["widgets"]]
-
-    # 7 个行带、8 px 行距、右边界 1024、底部 680
-    left_widgets = [widget for widget in page["widgets"] if widget["x"] < GRID_RIGHT]
-    right_widgets = [widget for widget in page["widgets"] if widget["x"] >= GRID_RIGHT]
-    left_bands = sorted({(w["y"], w["h"]) for w in left_widgets})
-    right_bands = sorted({(w["y"], w["h"]) for w in right_widgets})
-    assert [band[0] for band in left_bands] == [12, 48, 96, 156, 200, 272, 500]
-    assert [band[0] for band in right_bands] == [48, 96, 168, 464, 536]
-    for bands in (left_bands, right_bands):
-        for (y, height), (next_y, _next_h) in zip(bands, bands[1:]):
-            assert next_y - (y + height) == 8
-    assert max(y + height for _i, _x, y, _w, height in rects) == 680
-    assert max(x + width for _i, x, _y, width, _h in rects) == 1536
-
-    for index, (first_id, ax, ay, aw, ah) in enumerate(rects):
-        for second_id, bx, by, bw, bh in rects[index + 1 :]:
-            overlap = min(ax + aw, bx + bw) > max(ax, bx) and min(ay + ah, by + bh) > max(ay, by)
-            assert not overlap, (first_id, second_id, "控件重叠")
-
-    # 时序行与区间行各 6 列、等宽铺满
-    for band_y, widget_ids in (
-        (96, ["w_v2_in_frame_hz", "w_v2_in_gpol_tint", "w_v2_kpi_blank_us",
-              "w_v2_btn_apply_timing", "w_v2_combo_itr_mode", "w_v2_btn_switch_itr"]),
-        (156, ["w_v2_in_gpol_start", "w_v2_in_gpol_stop", "w_v2_in_gpol_step",
-               "w_v2_in_cmax_start", "w_v2_in_cmax_stop", "w_v2_in_cmax_step"]),
-    ):
-        row = sorted((widgets[widget_id] for widget_id in widget_ids), key=lambda w: w["x"])
-        assert [w["id"] for w in row] == widget_ids
-        assert {w["y"] for w in row} == {band_y}
-        cursor = 16
-        for widget in row:
-            assert widget["x"] == cursor
-            cursor += widget["w"] + 12
-        assert cursor - 12 == 1024
-
-    # KPI 行：4 个 KPI + 每点帧数 + GPOL 输入(72) + 下发 GPOL(80)，右边界正好 1024
-    kpi_row = sorted((w for w in page["widgets"] if w["y"] == 200), key=lambda w: w["x"])
-    assert [w["id"] for w in kpi_row] == [
-        "w_v2_kpi_cmax_tint",
-        "w_v2_kpi_half_well",
-        "w_v2_kpi_gpol3",
-        "w_v2_kpi_recommended_hz",
-        "w_v2_in_scan_frames",
-        "w_v2_in_cmax_gpol_v",
-        "w_v2_btn_apply_gpol",
-    ]
-    gpol_input = widgets["w_v2_in_cmax_gpol_v"]
-    gpol_button = widgets["w_v2_btn_apply_gpol"]
-    assert (gpol_input["x"], gpol_input["w"]) == (866, 66)
-    assert (gpol_button["x"], gpol_button["w"]) == (938, 86)
-    assert gpol_input["x"] + gpol_input["w"] + 6 == gpol_button["x"]
-    assert gpol_button["x"] + gpol_button["w"] == 1024
-    assert gpol_button["bind"]["flow_id"] == "flow_apply_gpol"
-    assert gpol_input["bind"]["param_id"] == "prm_cmax_gpol_v"
-
-    # 三条曲线同排且都不被压扁
-    curves = sorted(
-        (w for w in page["widgets"] if w["kind"] == "plot1d"), key=lambda w: w["x"]
-    )
-    assert [w["id"] for w in curves] == ["w_v2_plot_gpol3", "w_v2_plot_cmax", "w_v2_plot_ptc"]
-    assert {w["y"] for w in curves} == {272}
-    assert all(w["h"] >= 200 for w in curves), "三条曲线不得被压扁"
-    assert widgets["w_v2_table_scan"]["y"] >= 480
+    live = widgets["w_v2_plot_live_fx3_scan"]
+    assert live["w"] >= 320 and live["h"] >= 200
+    for name in ("btn_apply_gpol", "btn_apply_timing", "btn_stop", "in_cmax_gpol_v"):
+        control = widgets["w_v2_" + name]
+        assert control["x"] + control["w"] <= live["x"]
+        assert control["y"] < live["y"] + live["h"]
+    assert widgets["w_v2_btn_apply_gpol"]["bind"]["flow_id"] == "flow_apply_gpol"
+    assert widgets["w_v2_in_cmax_gpol_v"]["bind"]["param_id"] == "prm_cmax_gpol_v"
+    curves = [w for w in page["widgets"] if w["kind"] == "plot1d"]
+    assert len(curves) == 3 and len({w["y"] for w in curves}) == 1
+    assert all(w["h"] >= 200 and w["y"] >= live["y"] + live["h"] for w in curves)
 
 
 # ======================================================================= offscreen previews

@@ -162,7 +162,7 @@
         {
           "id": "w_df_table_points",
           "kind": "table",
-          "title": "离散工作点（温度 / GPOL / 积分时间 / 帧数）",
+          "title": "离散工作点确认表（温度 / GPOL / 积分 / 帧频 / 模式 / 来源 / 状态）",
           "x": 16,
           "y": 228,
           "w": 1008,
@@ -173,7 +173,21 @@
               "工作点",
               "温度 (°C)",
               "GPOL (V)",
-              "积分时间 (μs)"
+              "积分时间 (μs)",
+              "帧频 (Hz)",
+              "模式",
+              "来源",
+              "状态"
+            ],
+            "fields": [
+              "point_id",
+              "temperature_c",
+              "gpol_v",
+              "integration_us",
+              "frame_hz",
+              "readout_mode",
+              "source_label",
+              "confirm_status"
             ]
           },
           "bind": {
@@ -202,7 +216,7 @@
         {
           "id": "w_df_log_preflight",
           "kind": "log",
-          "title": "预检日志",
+          "title": "预检与 SOP 核对日志",
           "x": 524,
           "y": 464,
           "w": 500,
@@ -210,7 +224,7 @@
           "parent_id": "",
           "props": {},
           "bind": {
-            "source": "drift_preflight_issues"
+            "source": "drift_preflight_log"
           }
         }
       ],
@@ -1118,6 +1132,7 @@
               "preflight_ok": "drift_preflight_ok",
               "issues": "drift_preflight_issues",
               "warnings": "drift_preflight_warnings",
+              "log": "drift_preflight_log",
               "power_ok": "drift_power_ok",
               "temp_ok": "drift_temp_ok",
               "actual_c": "drift_temp_c",
@@ -1189,6 +1204,7 @@
               "preflight_ok": "drift_preflight_ok",
               "issues": "drift_preflight_issues",
               "warnings": "drift_preflight_warnings",
+              "log": "drift_preflight_log",
               "power_ok": "drift_power_ok",
               "temp_ok": "drift_temp_ok",
               "actual_c": "drift_temp_c",
@@ -1313,6 +1329,7 @@
               "preflight_ok": "drift_preflight_ok",
               "issues": "drift_preflight_issues",
               "warnings": "drift_preflight_warnings",
+              "log": "drift_preflight_log",
               "power_ok": "drift_power_ok",
               "temp_ok": "drift_temp_ok",
               "actual_c": "drift_temp_c",
@@ -1437,6 +1454,7 @@
               "preflight_ok": "drift_preflight_ok",
               "issues": "drift_preflight_issues",
               "warnings": "drift_preflight_warnings",
+              "log": "drift_preflight_log",
               "power_ok": "drift_power_ok",
               "temp_ok": "drift_temp_ok",
               "actual_c": "drift_temp_c",
@@ -1640,6 +1658,7 @@
               "preflight_ok": "drift_preflight_ok",
               "issues": "drift_preflight_issues",
               "warnings": "drift_preflight_warnings",
+              "log": "drift_preflight_log",
               "power_ok": "drift_power_ok",
               "temp_ok": "drift_temp_ok",
               "actual_c": "drift_temp_c",

@@ -575,8 +575,13 @@ QPushButton {
 #: defaults leak through otherwise).  Again no ``url(:/...)`` references.
 _RUNNER_SHELL_LIGHT_QSS = """
 /* WS-1000 Runner shell (light request): crisp light chrome + #FFFFFF content frame */
-#UcsRunnerClass, #centralWidget, #contentWidget {
+#UcsRunnerClass, #contentWidget {
     background-color: #F3F4F6;
+}
+
+#centralWidget {
+    background-color: #F3F4F6;
+    border: 1px solid #C7C8D0;
 }
 
 #titleBar {
@@ -764,6 +769,9 @@ _RUNNER_SHELL_LIGHT_QSS = """
     selection-color: #0F172A;
 }
 
+#contentFrame QTableWidget::item { color: #0F172A; }
+#contentFrame QTableWidget::item:selected { color: #0F172A; }
+
 #contentFrame QHeaderView::section,
 #contentFrame QTableCornerButton::section {
     color: #475569;
@@ -877,8 +885,13 @@ _RUNNER_SHELL_LIGHT_QSS = """
 
 _RUNNER_SHELL_DARK_QSS = """
 /* WS-1000 Runner shell (dark request): fully dark chrome + #212228 content frame */
-#UcsRunnerClass, #centralWidget, #contentWidget, #tabWidget, #tabBar, #pageScroll {
+#UcsRunnerClass, #contentWidget, #tabWidget, #tabBar, #pageScroll {
     background-color: #252630;
+}
+
+#centralWidget {
+    background-color: #252630;
+    border: 1px solid #3F404B;
 }
 
 #titleBar {
@@ -1063,6 +1076,9 @@ _RUNNER_SHELL_DARK_QSS = """
     selection-background-color: #3B4CCA;
     selection-color: #FFFFFF;
 }
+
+#contentFrame QTableWidget::item { color: #E5E7EB; }
+#contentFrame QTableWidget::item:selected { color: #FFFFFF; }
 
 #contentFrame QHeaderView::section,
 #contentFrame QTableCornerButton::section {

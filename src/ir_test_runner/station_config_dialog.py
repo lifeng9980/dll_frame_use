@@ -50,6 +50,7 @@ from PySide6.QtWidgets import (
 
 from ir_test_runner.direct_hardware import (
     STATION_FILE_NAME,
+    _validate_power_roles,
     is_valid_station_document,
     load_station_document,
     merge_station_overrides,
@@ -194,14 +195,28 @@ def validate_station_readiness(
         findings.append(("warn", "探测器未绑定程控电源，且未勾选手动供电确认（CC 写入会被联锁拒绝）"))
     elif manual_ok and not roles.get("detector"):
         findings.append(("ok", "电源联锁：人工确认手动供电"))
+    identity_seen: dict[str, str] = {}
     for device_id, raw_cfg in devices.items():
         if not isinstance(raw_cfg, Mapping):
+            findings.append(("error", f"电源 {device_id} 配置不是对象"))
             continue
         kind = str(raw_cfg.get("kind") or "").strip().lower()
         conn = raw_cfg.get("connection")
         if not isinstance(conn, Mapping):
             findings.append(("error", f"电源 {device_id} ({kind}) 的 connection 不是对象"))
             continue
+        if kind not in {"it6332a", "udp6730", "dp100", "external-power"}:
+            findings.append(("error", f"电源 {device_id} 型号不支持或未知：{kind or '空'}"))
+            continue
+        fingerprint = json.dumps(
+            {"kind": kind, "connection": conn}, ensure_ascii=False, sort_keys=True, default=str
+        )
+        if fingerprint in identity_seen:
+            findings.append(
+                ("error", f"电源设备标识重复：{device_id} 与 {identity_seen[fingerprint]} 指向同一连接")
+            )
+        else:
+            identity_seen[fingerprint] = device_id
         if kind == "it6332a":
             visa = str(conn.get("visa") or "").strip()
             if not visa:
@@ -232,8 +247,24 @@ def validate_station_readiness(
                 findings.append(("error", f"电源 {device_id} ({kind}) 缺少 driver_config.dll_path"))
             elif drv_path and _exists(drv_path) and _exists(dll_path):
                 findings.append(("ok", f"电源 {device_id} ({kind}) 驱动路径有效"))
-        else:
-            findings.append(("warn", f"电源 {device_id} 型号未识别：{kind or '空'}"))
+
+    if roles:
+        normalized_devices: dict[str, dict[str, Any]] = {}
+        for device_id, raw_cfg in devices.items():
+            if isinstance(raw_cfg, Mapping):
+                normalized_devices[str(device_id)] = dict(raw_cfg)
+        for role_name in ("detector", "cooler"):
+            if roles.get(role_name) in (None, ""):
+                continue
+            try:
+                _validate_power_roles({role_name: roles.get(role_name)}, normalized_devices)
+            except Exception as exc:
+                findings.append(("error", f"电源 {role_name} 用途映射无效：{exc}"))
+        try:
+            _validate_power_roles(roles, normalized_devices)
+        except Exception as exc:
+            if "共用" in str(exc):
+                findings.append(("error", f"电源用途映射无效：{exc}"))
 
     # DMM
     dmm = str(overrides.get(FIELD_DMM_RESOURCE) or "").strip()
@@ -1160,10 +1191,12 @@ class StationConfigDialog(QDialog):
             device_id = combo.currentText().strip()
             return {"device_id": device_id, "channel": channel.value()} if device_id and device_id != "不绑定" else None
 
-        return devices, {
+        roles = {
             "detector": role(self.detector_power_device_combo, self.detector_power_channel),
             "cooler": role(self.cooler_power_device_combo, self.cooler_power_channel),
         }
+        _validate_power_roles(roles, devices)
+        return devices, roles
 
     def merged_station(self) -> dict[str, Any]:
         """The full station document after this dialog's edits."""

@@ -96,7 +96,20 @@ DMM_MODE_UNITS: dict[str, tuple[str, str]] = {
 #: ``cancel`` stops the active run instead of answering the pending gate.
 GATE_ACTIONS: tuple[str, ...] = ("pass", "retry", "skip", "fail", "toggle_pause", "cancel")
 # Runner-owned preview values are populated by the live-frame pump, not by a project flow.
-LIVE_FRAME_METRIC_SOURCES = frozenset({"live_mean_dn", "live_p05_dn", "live_p95_dn"})
+LIVE_FRAME_METRIC_SOURCES = frozenset(
+    {
+        "live_mean_dn",
+        "live_p05_dn",
+        "live_p95_dn",
+        "live_delta_dn",
+        "live_saturation_ratio",
+        "live_frame_no",
+        "live_frame_age_ms",
+        "live_stat_scope",
+        "live_stream_status",
+        "live_response_note",
+    }
+)
 
 #: Widget kinds that hold siblings instead of drawing content (skipped by overlap checks).
 CONTAINER_KINDS: tuple[str, ...] = ("group_box",)

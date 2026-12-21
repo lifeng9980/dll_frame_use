@@ -371,3 +371,18 @@ def test_reframe_interrogate_fixes_regression(monkeypatch) -> None:
 
     monkeypatch.setattr(QMessageBox, "question", lambda *a, **kw: QMessageBox.StandardButton.Discard)
     win.close()
+
+
+def test_hidden_flow_editor_does_not_widen_design_page() -> None:
+    app = _app()
+    window = IrTestDesignerWindow()
+    stack = window.flow_editor.parentWidget()
+    stack.setCurrentIndex(0)
+    app.processEvents()
+    before = stack.minimumSizeHint().width()
+    window.flow_editor.setMinimumWidth(before + 500)
+    app.processEvents()
+    assert stack.minimumSizeHint().width() == before
+    stack.setCurrentWidget(window.flow_editor)
+    assert stack.minimumSizeHint().width() >= before + 500
+    window.close()

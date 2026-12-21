@@ -171,6 +171,20 @@ def ws_toolbar_icon(key: str, size: int = TOOLBAR_ICON_SIZE) -> QIcon:
     return _ws_theme_icon(WS_TOOLBAR_ICONS.get(key, f"{key}.png"), fallback=key, size=size)
 
 
+class _WorkspaceStack(QStackedWidget):
+    """Only the active editor contributes to the width of the workspace."""
+
+    def minimumSizeHint(self) -> QSize:
+        page = self.currentWidget()
+        if page is None:
+            return super().minimumSizeHint()
+        return page.minimumSizeHint().expandedTo(page.minimumSize())
+
+    def sizeHint(self) -> QSize:
+        page = self.currentWidget()
+        return page.sizeHint() if page is not None else super().sizeHint()
+
+
 class QWidgetBoxView(QWidget):
     """WS-1000 `QWidgetBoxView` (控件箱, §2.2).
 
@@ -692,8 +706,22 @@ class IrTestDesignerWindow(QMainWindow):
         toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.addToolBar(Qt.ToolBarArea.TopToolBarArea, toolbar)
         toolbar.addActions([self.act_new, self.act_open, self.act_save])
-        toolbar.addSeparator()
-        toolbar.addActions([self.act_undo, self.act_redo])
+        self._toolbar_undo_sep = toolbar.addSeparator()
+        self._tb_act_undo = QAction(self.act_undo.icon(), self.act_undo.text(), self)
+        self._tb_act_undo.setToolTip(self.act_undo.toolTip())
+        self._tb_act_undo.setEnabled(self.act_undo.isEnabled())
+        self._tb_act_undo.triggered.connect(self.act_undo.trigger)
+        self.act_undo.changed.connect(
+            lambda: self._tb_act_undo.setEnabled(self.act_undo.isEnabled())
+        )
+        self._tb_act_redo = QAction(self.act_redo.icon(), self.act_redo.text(), self)
+        self._tb_act_redo.setToolTip(self.act_redo.toolTip())
+        self._tb_act_redo.setEnabled(self.act_redo.isEnabled())
+        self._tb_act_redo.triggered.connect(self.act_redo.trigger)
+        self.act_redo.changed.connect(
+            lambda: self._tb_act_redo.setEnabled(self.act_redo.isEnabled())
+        )
+        toolbar.addActions([self._tb_act_undo, self._tb_act_redo])
         toolbar.addSeparator()
         toolbar.addAction(self.act_run)
         self.toolbar = toolbar
@@ -742,7 +770,9 @@ class IrTestDesignerWindow(QMainWindow):
         self.set_mode_page(1)
 
     def _build_designer_workspace(self, parent: QWidget) -> QStackedWidget:
-        stack = QStackedWidget(parent)
+        stack = _WorkspaceStack(parent)
+        stack.currentChanged.connect(stack.updateGeometry)
+        stack.currentChanged.connect(lambda _idx=0: self._sync_toolbar_undo_visibility())
         stack.setObjectName("centerTabs")
 
         workspace = QWidget(stack)
@@ -868,6 +898,25 @@ class IrTestDesignerWindow(QMainWindow):
         self.issue_label.clicked.connect(self.show_issues_dialog)
         bar.addPermanentWidget(self.issue_label)
 
+    def _sync_toolbar_undo_visibility(self) -> None:
+        """Hide duplicate Undo/Redo buttons on ``ToolBar.Project`` while ``QActionToolBar`` is active."""
+        toolbar = getattr(self, "toolbar", None)
+        page_stack = getattr(self, "page_stack", None)
+        center_tabs = getattr(self, "center_tabs", None)
+        if toolbar is None or page_stack is None or center_tabs is None:
+            return
+        canvas_active = page_stack.currentIndex() == 1 and center_tabs.currentIndex() == 0
+        show_in_top = not canvas_active
+        sep = getattr(self, "_toolbar_undo_sep", None)
+        if sep is not None:
+            sep.setVisible(show_in_top)
+        for act in (
+            getattr(self, "_tb_act_undo", None),
+            getattr(self, "_tb_act_redo", None),
+        ):
+            if act is not None:
+                act.setVisible(show_in_top)
+
     # ------------------------------------------------------------------ 模式切换
     def set_mode_page(self, index: int) -> None:
         """`UcsDesigner::OnNaviItemClicked`: switch the stacked mode page."""
@@ -881,6 +930,7 @@ class IrTestDesignerWindow(QMainWindow):
             self.inspector._rebuild()
         elif index == 0:
             self.config_page.select_page(self.config_page.current_key)
+        self._sync_toolbar_undo_visibility()
 
     def open_config_page(self, key: str) -> QWidget:
         page = self.config_page.select_page(key)

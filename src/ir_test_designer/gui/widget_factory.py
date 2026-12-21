@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QTableWidget,
     QTableWidgetItem,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -568,6 +569,124 @@ class _ChartPreview(QFrame):
 
 
 # ---------------------------------------------------------------------- 工厂
+class TuningSpinBox(QSpinBox):
+    """Larger repeat targets, with the native editor and step/range semantics."""
+
+    def __init__(self, title: str, parent: QWidget):
+        super().__init__(parent)
+        self.setAccessibleName(title)
+        self.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._confirmed = None
+        self.caption = QLabel(title, self)
+        self.caption.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.caption.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.buttons = []
+        for name, symbol, direction in (("decrease", "−", -1), ("increase", "+", 1)):
+            button = QToolButton(self)
+            button.setObjectName(name)
+            button.setText(symbol)
+            button.setAccessibleName(("减少" if direction < 0 else "增加") + title)
+            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.setAutoRepeat(True)
+            button.setAutoRepeatDelay(400)
+            button.setAutoRepeatInterval(90)
+            button.setStyleSheet(
+                "QToolButton {background:#edf3fb; color:#234b94; border:0; border-radius:3px; font: bold 16px;}"
+                "QToolButton:hover {background:#dae8ff;} QToolButton:pressed {background:#235ce3;color:white;}"
+                "QToolButton:disabled {color:#9baac2;}"
+            )
+            button.pressed.connect(lambda step=direction: self._step(step))
+            self.buttons.append(button)
+        self.valueChanged.connect(self._sync_buttons)
+
+    def _step(self, direction: int) -> None:
+        self.setFocus(Qt.FocusReason.MouseFocusReason)
+        self.stepBy(direction)
+
+    def set_confirmed_value(self, value: int | None) -> None:
+        if self._confirmed != value:
+            self._confirmed = value
+            self._sync_buttons()
+
+    def _sync_buttons(self) -> None:
+        self.buttons[0].setEnabled(self.value() > self.minimum())
+        self.buttons[1].setEnabled(self.value() < self.maximum())
+        pending = self._confirmed is not None and self.value() != self._confirmed
+        title = self.accessibleName()
+        if pending:
+            self.caption.setText(f"{title} · 待应用")
+            self.caption.setStyleSheet("color:#a44306;background:#fff0d9;font-size:11px;border:0;padding:0")
+        else:
+            self.caption.setText(title)
+            self.caption.setStyleSheet("color:#516581;background:transparent;font-size:11px;border:0;padding:0")
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        width, height = self.width(), self.height()
+        edge = max(24, min(32, (width - 52) // 2))
+        self.caption.setGeometry(1, 1, width - 2, 16)
+        self.buttons[0].setGeometry(2, 17, edge, height - 19)
+        self.buttons[1].setGeometry(width - edge - 2, 17, edge, height - 19)
+        self.lineEdit().setGeometry(edge + 2, 16, width - 2 * edge - 4, height - 17)
+        self._sync_buttons()
+
+    def wheelEvent(self, event) -> None:
+        event.ignore()
+
+
+class ModeSelector(QComboBox):
+    """Expose a short list of exclusive modes without changing the bound values."""
+
+    def __init__(self, labels: list[str], parent: QWidget):
+        super().__init__(parent)
+        self.labels = labels
+
+    def paintEvent(self, event) -> None:
+        if self.count() != len(self.labels):
+            return super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QColor("#2563eb" if self.hasFocus() else "#becde2"))
+        painter.setBrush(QColor("#eef3fa"))
+        painter.drawRoundedRect(self.rect().adjusted(1, 1, -1, -1), 5, 5)
+        for index, label in enumerate(self.labels):
+            width = self.width() / len(self.labels)
+            area = QRectF(index * width + 4, 4, width - 8, self.height() - 8)
+            active = index == self.currentIndex()
+            if active:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor("#245adc" if self.isEnabled() else "#718096"))
+                painter.drawRoundedRect(area, 4, 4)
+            painter.setPen(QColor("#ffffff" if active else "#314465"))
+            painter.drawText(area, Qt.AlignmentFlag.AlignCenter, label)
+
+    def mousePressEvent(self, event) -> None:
+        if self.count() != len(self.labels):
+            return super().mousePressEvent(event)
+        if event.button() == Qt.MouseButton.LeftButton:
+            index = int(event.position().x() * self.count() / self.width())
+            if 0 <= index < self.count():
+                self.setCurrentIndex(index)
+                self.activated.emit(index)
+                event.accept()
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() in (Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Up, Qt.Key.Key_Down):
+            delta = 1 if event.key() in (Qt.Key.Key_Right, Qt.Key.Key_Down) else -1
+            index = self.currentIndex() + delta
+            if 0 <= index < self.count():
+                self.setCurrentIndex(index)
+                self.activated.emit(index)
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def wheelEvent(self, event) -> None:
+        event.ignore()
+
+
 def create_widget_instance(spec: WidgetSpec, parent: QWidget, *, design_mode: bool = True) -> QWidget:
     """Instantiate a PySide6 (or lazy silx) widget for a WidgetSpec."""
     kind = normalize_kind(spec.kind)
@@ -612,12 +731,14 @@ def create_widget_instance(spec: WidgetSpec, parent: QWidget, *, design_mode: bo
         w.setCursor(Qt.CursorShape.PointingHandCursor)
         return w
     if kind == "number_input":
-        w = QSpinBox(parent)
+        stepper = props.get("stepper") and spec.w >= 100 and spec.h >= 44
+        w = TuningSpinBox(title, parent) if stepper else QSpinBox(parent)
         w.setRange(int(props.get("min_val", -1_000_000)), int(props.get("max_val", 1_000_000)))
         w.setSingleStep(max(1, int(props.get("step", 1))))
         w.setValue(int(props.get("value", 0)))
         if title:
-            w.setPrefix(f"{title}: ")
+            if not stepper:
+                w.setPrefix(f"{title}: ")
             w.setToolTip(title)
         if design_mode:
             w.setStyleSheet(
@@ -638,12 +759,17 @@ def create_widget_instance(spec: WidgetSpec, parent: QWidget, *, design_mode: bo
     if kind == "text_input":
         return _create_text_input(spec, parent, title, design_mode=design_mode)
     if kind == "combo":
-        w = QComboBox(parent)
         raw_items = props.get("items") or ["选项 1", "选项 2"]
         if isinstance(raw_items, str):
             items = [s.strip() for s in raw_items.split(",") if s.strip()]
         else:
             items = [str(x) for x in raw_items]
+        segments = props.get("segments")
+        if isinstance(segments, list) and 2 <= len(segments) == len(items) <= 3:
+            w = ModeSelector([str(label) for label in segments], parent)
+            w.setAccessibleName(title)
+        else:
+            w = QComboBox(parent)
         w.addItems(items or ["选项 1", "选项 2"])
         return w
     if kind == "checkbox":
