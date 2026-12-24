@@ -12,7 +12,7 @@ Blueprint evidence (``tmp/ws1000-ui-blueprint.md`` §3、§4):
 """
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 import json
@@ -23,8 +23,10 @@ import socket
 import time
 from typing import Any, Callable
 
+from ir_test_runner.station_paths import discover_station_config
+
 from PySide6.QtCore import QSettings, QSize, Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QFont, QUndoCommand, QUndoStack
+from PySide6.QtGui import QBrush, QColor, QUndoCommand, QUndoStack
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
@@ -422,11 +424,6 @@ def params_summary(node: FlowNodeSpec) -> str:
 
 # --------------------------------------------------------------------------- 本机工位配置
 
-STATION_CONFIG_NAMES: tuple[str, ...] = ("station.local.json", "station.json")
-
-#: 与 `ir_test_runner.direct_hardware.discover_local_station` 一致的向上查找层数。
-MAX_STATION_SEARCH_PARENTS = 3
-
 #: 本机连接保存在 `QSettings("IR Test Platform", "local")`，绝不写入工程文件。
 SETTINGS_ORG = "IR Test Platform"
 SETTINGS_APPLICATION = "local"
@@ -465,58 +462,6 @@ CONNECTION_STATE_COLORS: dict[str, str] = {
 }
 
 
-def _station_candidates(folder: Path, max_parents: int) -> Iterator[Path]:
-    """Yield ``station*.json`` candidates in ``folder`` and up to ``max_parents`` parents."""
-    current = folder
-    for _ in range(max_parents + 1):
-        for name in STATION_CONFIG_NAMES:
-            yield current / name
-        parent = current.parent
-        if parent == current:
-            break
-        current = parent
-
-
-def discover_station_config(
-    *search_dirs: Path | str | None,
-    max_parents: int = MAX_STATION_SEARCH_PARENTS,
-) -> Path | None:
-    """Locate a Workbench ``station.local.json`` without hardcoding any machine path.
-
-    Search order: ``IR_STATION_CONFIG`` env var -> explicit dirs -> cwd ->
-    ``Path.home()`` and its ``.ir_workbench`` / ``.ir_station`` sub dirs.
-    Explicit dirs and the cwd are searched together with up to ``max_parents``
-    parents (the same 3-level walk as
-    ``ir_test_runner.direct_hardware.discover_local_station``), so a project nested
-    below a solution root still finds the solution's ``station.local.json``.
-    """
-    env = os.environ.get("IR_STATION_CONFIG", "").strip()
-    if env:
-        candidate = Path(env).expanduser()
-        if candidate.is_file():
-            return candidate.resolve()
-
-    walked: list[Path] = []
-    for item in search_dirs:
-        if item:
-            walked.append(Path(item))
-    walked.append(Path.cwd())
-    home = Path.home()
-    flat: list[Path] = [home / ".ir_workbench", home / ".ir_station", home]
-
-    seen: set[str] = set()
-    plan = [(folder, max_parents) for folder in walked] + [(folder, 0) for folder in flat]
-    for folder, parents in plan:
-        for candidate in _station_candidates(folder, parents):
-            key = os.path.normcase(str(candidate))
-            if key in seen:
-                continue
-            seen.add(key)
-            if candidate.is_file():
-                return candidate.resolve()
-    return None
-
-
 def load_station_config(path: Path | str) -> dict[str, Any]:
     data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
     if not isinstance(data, dict):
@@ -536,14 +481,25 @@ def describe_station_config(data: dict[str, Any]) -> list[str]:
         for device_id, info in devices.items():
             info = info if isinstance(info, dict) else {}
             kind = str(info.get("kind") or "")
-            lines.append(f"  {device_id}：类别 {RESOURCE_KIND_TO_CN.get(kind, kind or '未声明')} / 驱动 {info.get('driver') or '未声明'}")
+            model = RESOURCE_KIND_TO_CN.get(kind, kind or "未声明")
+            lines.append(f"  {device_id}：{model}")
             conn = info.get("connection") or {}
             if isinstance(conn, dict) and conn:
-                detail = "，".join(f"{k}={v}" for k, v in conn.items())
-                lines.append(f"    连接：{detail}")
+                detail = " · ".join(str(v) for v in conn.values() if isinstance(v, (str, int)) and v)
+                lines.append(f"    连接：{detail or '待设置'}")
             caps = info.get("capabilities") or []
             if caps:
                 lines.append(f"    能力：{'、'.join(str(c) for c in caps)}")
+    power = data.get("power")
+    if isinstance(power, dict):
+        for key, title in (("cooler", "制冷机"), ("detector", "探测器")):
+            binding = power.get(key)
+            if isinstance(binding, dict):
+                lines.append(f"{title}供电：{binding.get('device_id') or '未绑定'} · 通道 {binding.get('channel', '—')}")
+    for key, title in (("blackbody", "黑体"), ("dmm", "万用表")):
+        device = data.get(key)
+        if isinstance(device, dict) and device.get("enabled") is False:
+            lines.append(f"{title}：未接入")
     roles = data.get("roles") or {}
     if isinstance(roles, dict) and roles:
         lines.append("角色绑定：")
@@ -1315,6 +1271,7 @@ class CommCfgPage(QWidget):
         self._project = project
         self._project_dir: Path | None = None
         self._station_path: Path | None = None
+        self._selected_station: Path | None = None
         self._pinned: dict[str, list[str]] = {self.SERIAL_TAB: [], self.VISA_TAB: []}
         self._tcp_pinned: list[dict[str, str]] = []
         self._tcp_status: dict[str, tuple[str, str]] = {}
@@ -1425,17 +1382,19 @@ class CommCfgPage(QWidget):
         vl.setSpacing(6)
         vl.addWidget(
             _hint(
-                "本机工位配置（station.local.json）从工程目录向上 3 级自动发现，"
-                "与 ir_test_runner 的本机工位发现规则一致。",
+                "Designer 与 Runner 共用本机工位。先配置设备，再核对供电用途和采集源。",
                 host,
             )
         )
 
         row = QHBoxLayout()
         row.setSpacing(6)
-        self.btn_import = QPushButton("一键导入 station.local.json", host)
+        self.btn_import = QPushButton("重新读取工位", host)
         self.btn_import.setToolTip("导入自动发现（或手动选择）的本机工位配置文件")
         self.btn_pick = QPushButton("选择文件…", host)
+        self.btn_station = QPushButton("工位配置…", host)
+        self.btn_station.clicked.connect(self.open_station_config)
+        row.addWidget(self.btn_station)
         row.addWidget(self.btn_import)
         row.addWidget(self.btn_pick)
         row.addStretch(1)
@@ -1447,9 +1406,7 @@ class CommCfgPage(QWidget):
 
         self.report_box = QPlainTextEdit(host)
         self.report_box.setReadOnly(True)
-        mono = QFont("Consolas")
-        mono.setStyleHint(QFont.StyleHint.Monospace)
-        self.report_box.setFont(mono)
+        self.report_box.setStyleSheet("QPlainTextEdit { padding: 10px; font-size: 14px; }")
         vl.addWidget(self.report_box, 1)
 
         self.btn_import.clicked.connect(lambda: self.import_station_config())
@@ -1651,7 +1608,7 @@ class CommCfgPage(QWidget):
             table.setItem(row, 2, status_item)
 
     def _resolve_station_path(self) -> Path | None:
-        found = discover_station_config(self._project_dir)
+        found = self._selected_station or discover_station_config(self._project_dir)
         self._station_path = found
         self.path_label.setText(
             f"station.local.json：{found}" if found else "station.local.json：未找到（可手动选择文件）"
@@ -1786,6 +1743,28 @@ class CommCfgPage(QWidget):
                 lines.append(f"“绑定连接”的工位项写作：{WORKBENCH_CONNECTION_PREFIX}<设备或角色名>")
         box.setPlainText("\n".join(lines))
 
+    def open_station_config(self) -> None:
+        """Edit the local profile without creating a hardware session."""
+        from ir_test_runner.direct_hardware import load_station_document, station_snapshot
+        from ir_test_runner.station_config_dialog import StationConfigDialog
+
+        path = self._station_path
+        try:
+            document = load_station_document(path) if path else {}
+            snapshot = station_snapshot(document, path)
+        except (OSError, ValueError, RuntimeError) as exc:
+            QMessageBox.warning(self, "工位配置读取失败", str(exc))
+            return
+        dialog = StationConfigDialog(
+            snapshot, station_document=document, station_path=path,
+            session_available=False, parent=self,
+        )
+        try:
+            if dialog.exec() and dialog.saved_path:
+                self.import_station_config(dialog.saved_path)
+        finally:
+            dialog.deleteLater()
+
     def _pick_station_config(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
             self,
@@ -1811,11 +1790,11 @@ class CommCfgPage(QWidget):
             QMessageBox.warning(self, "导入失败", f"无法读取本机工位配置：\n{target}\n\n原因：{exc}")
             return False
         self._station_path = target.resolve()
+        self._selected_station = self._station_path
         self.path_label.setText(f"station.local.json：{self._station_path}")
         lines = [f"已导入：{self._station_path}", ""] + describe_station_config(data)
         self.report_box.setPlainText("\n".join(lines))
         self.station_config_changed.emit(self._station_path)
-        self.modified.emit()
         return True
 
 
@@ -3275,6 +3254,14 @@ class WsConfigPage(QWidget):
         return exact or fallback
 
     # ------------------------------------------------------------------ 子页
+    def _station_changed(self, path: Path | None) -> None:
+        resources = self._pages.get("resources")
+        if isinstance(resources, ResourcePage):
+            resources.set_station_path(path)
+            if resources.isVisible():
+                resources.refresh_address_options()
+        self.station_config_changed.emit(path)
+
     def _page(self, key: str) -> QWidget:
         cached = self._pages.get(key)
         if cached is not None:
@@ -3287,7 +3274,7 @@ class WsConfigPage(QWidget):
         elif key == "comm":
             comm = CommCfgPage(self._project, self.stack)
             comm.modified.connect(self.modified.emit)
-            comm.station_config_changed.connect(self.station_config_changed.emit)
+            comm.station_config_changed.connect(self._station_changed)
             comm.set_project_dir(self._project_dir)
             page = comm
         elif key == "proc_manage":
@@ -3311,6 +3298,7 @@ class WsConfigPage(QWidget):
             resources.modified.connect(self.modified.emit)
             resources.save_requested.connect(self.save_requested.emit)
             resources.set_project_dir(self._project_dir)
+            resources.set_station_path(self.station_path)
             page = resources
         elif key == "scripts":
             scripts = ScriptsPage(self._project, self.stack)
@@ -3424,6 +3412,7 @@ class WsConfigPage(QWidget):
         resources = self._pages.get("resources")
         if isinstance(resources, ResourcePage):
             resources.set_project_dir(self._project_dir)
+            resources.set_station_path(self.station_path)
 
     # ------------------------------------------------------------------ 便捷访问
     @property

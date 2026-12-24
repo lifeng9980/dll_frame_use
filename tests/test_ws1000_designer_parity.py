@@ -432,7 +432,7 @@ def test_property_view_matches_qpropertyview_metrics_and_groups() -> None:
         assert rows[GROUP_BASIC][:3] == ["唯一标识", "控件类型", "所属容器"]
         assert rows[GROUP_GEOMETRY] == ["X", "Y", "宽度", "高度"]
         assert rows[GROUP_BINDING] == ["绑定流程", "绑定模块"]
-        assert rows[FPA_METADATA_GROUP] == ["人工判定动作", "后台遥测动作", "运行控制动作"]
+        assert rows[FPA_METADATA_GROUP] == ["列入测试流程", "人工判定动作", "后台遥测动作", "运行控制动作"]
         # 行为保留：混合值与编辑回写仍走原撤销栈
         assert tree._editors["title"].text() == widget.title
         assert tree._editors["gate_action"].currentData() == ""
@@ -1039,3 +1039,88 @@ def test_preview_mode_blocks_palette_insert_and_undo() -> None:
     finally:
         win.dirty = False
         win.close()
+
+
+def test_designer_and_runner_controls_share_effective_rendered_appearance() -> None:
+    """比较实际渲染主色，同时验证流程树跟随 Runner 切换深浅主题。"""
+    from collections import Counter
+
+    from PySide6.QtGui import QImage
+    from PySide6.QtWidgets import QVBoxLayout
+
+    from ir_test_designer.gui.flow_panel import FlowPanel
+    from ir_test_designer.gui.widget_factory import create_widget_instance
+
+    app = _app()
+
+    def dominant_color(widget) -> int:
+        app.processEvents()
+        image = widget.grab().toImage().convertToFormat(QImage.Format.Format_ARGB32)
+        counts = Counter(pixel for pixel in image.constBits().cast("I") if pixel >> 24 == 255)
+        assert counts, widget.objectName() or type(widget).__name__
+        return counts.most_common(1)[0][0]
+
+    def host(*, runner: bool = False, content_frame: bool = False) -> tuple[QWidget, QVBoxLayout]:
+        container = QWidget()
+        if content_frame:
+            container.setObjectName("contentFrame")
+        container.setStyleSheet(
+            ws_theme.load_runner_qss(dark=False) if runner else ws_theme.load_designer_qss()
+        )
+        layout = QVBoxLayout(container)
+        container.resize(480, 420)
+        return container, layout
+
+    table_spec = WidgetSpec(id="w_table_parity", kind="table", title="表格", w=300, h=200)
+    button_spec = WidgetSpec(
+        id="w_primary_parity", kind="button", title="运行", w=120, h=36, props={"variant": "primary"}
+    )
+
+    hosts: list[QWidget] = []
+    try:
+        design_host, design_layout = host()
+        hosts.append(design_host)
+        design_table = create_widget_instance(table_spec, design_host, design_mode=True)
+        design_button = create_widget_instance(button_spec, design_host, design_mode=True)
+        design_layout.addWidget(design_table)
+        design_layout.addWidget(design_button)
+
+        runner_host, runner_layout = host(runner=True, content_frame=True)
+        hosts.append(runner_host)
+        runtime_table = create_widget_instance(table_spec, runner_host, design_mode=False)
+        runtime_button = create_widget_instance(button_spec, runner_host, design_mode=False)
+        runner_layout.addWidget(runtime_table)
+        runner_layout.addWidget(runtime_button)
+
+        flow_host, flow_layout = host(runner=True)
+        hosts.append(flow_host)
+        flow_panel = FlowPanel(new_default_project("一致性"), flow_host)
+        flow_layout.addWidget(flow_panel)
+
+        for container in hosts:
+            container.show()
+        app.processEvents()
+
+        design_header_color = dominant_color(design_table.horizontalHeader())
+        runtime_header_color = dominant_color(runtime_table.horizontalHeader())
+        flow_header_color = dominant_color(flow_panel.tree.header())
+        design_button_color = dominant_color(design_button)
+        runtime_button_color = dominant_color(runtime_button)
+        flow_button_color = dominant_color(flow_panel.open_page)
+
+        assert design_header_color == runtime_header_color == flow_header_color
+        assert design_button_color == runtime_button_color == flow_button_color
+        for header in (design_table.horizontalHeader(), runtime_table.horizontalHeader(), flow_panel.tree.header()):
+            assert header.height() >= header.fontMetrics().height()
+
+        for dark in (True, False):
+            theme = ws_theme.load_runner_qss(dark=dark)
+            runner_host.setStyleSheet(theme)
+            flow_host.setStyleSheet(theme)
+            header_color = dominant_color(runtime_table.horizontalHeader())
+            assert dominant_color(flow_panel.tree.header()) == header_color
+            assert (header_color != design_header_color) == dark
+    finally:
+        for container in hosts:
+            container.close()
+            container.deleteLater()

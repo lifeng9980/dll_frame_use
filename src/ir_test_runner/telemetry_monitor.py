@@ -366,7 +366,7 @@ class StationTelemetryMonitor:
                 self._deliver_power(payload)
             with self._lock:
                 has_error = bool(self.power_error)
-            if has_error and interval >= 0.5:
+            if has_error and not multi and interval >= 0.5:
                 consecutive_errors = min(consecutive_errors + 1, 4)
                 wait_s = min(interval * (2 ** consecutive_errors), 15.0)
             else:
@@ -374,11 +374,20 @@ class StationTelemetryMonitor:
                 wait_s = interval
             stop_event.wait(wait_s)
 
+    def _read_supply(self, params: dict[str, Any]) -> Any:
+        status = getattr(self.session, "power_status", None)
+        if callable(status) and getattr(self.session, "mode", None) == "hardware":
+            result = status(params)
+            if result.get("source") != "driver" or _finite_float(result.get("current_a")) is None:
+                raise RuntimeError("电源无实时电流回读")
+            return result
+        return self.session.power_read(RunContext(), params)
+
     def _poll_single_channel_once(self) -> dict[str, Any]:
         """One legacy detector-supply read; always returns the snapshot to deliver."""
         params = {"resource_id": self.power_resource_id}
         try:
-            result = self.session.power_read(RunContext(), dict(params))
+            result = self._read_supply(params)
             enabled_raw = _first_value(result, ("output_enabled", "enabled", "output", "on"))
             voltage = _finite_float(
                 _first_value(result, ("voltage_v", "measured_v", "voltage", "v"))
@@ -410,7 +419,7 @@ class StationTelemetryMonitor:
             if stop_event.is_set() or self._is_closed():
                 return None
             try:
-                result = self.session.power_read(RunContext(), {"resource_id": resource_id})
+                result = self._read_supply({"resource_id": resource_id})
             except Exception as exc:  # one dead channel must never kill the others
                 with self._lock:
                     self._channel_errors[prefix] = f"{type(exc).__name__}: {exc}"

@@ -348,6 +348,7 @@ class LiveCurveCanvas(QWidget):
         self._silx_btn = QPushButton("silx 分析", self)
         self._silx_btn.setToolTip("定格当前数据并在完整 silx Plot1D 窗口中缩放 / 峰值 / 导出")
         self._silx_btn.clicked.connect(self.open_silx_analysis)
+        self._analysis_tip = self._silx_btn.toolTip()
         for button in (self._clear_btn, self._auto_btn, self._silx_btn):
             button.setCursor(Qt.CursorShape.PointingHandCursor)
             button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -950,8 +951,15 @@ class LiveCurveCanvas(QWidget):
         event.accept()
 
     # ------------------------------------------------------------------ silx analysis
+    def set_analysis_busy(self, busy: bool) -> None:
+        self._silx_btn.setEnabled(not busy)
+        self._silx_btn.setText("流程中" if busy else "silx 分析")
+        self._silx_btn.setToolTip("流程结束后可打开 silx 分析" if busy else self._analysis_tip)
+
     def open_silx_analysis(self) -> QDialog | None:
         """Freeze the current data into a non-modal ``silx.gui.plot.Plot1D`` window."""
+        if not self._silx_btn.isEnabled():
+            return
         if not self.has_data():
             return None
         try:

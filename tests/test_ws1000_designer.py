@@ -493,7 +493,7 @@ def test_run_action_opens_runner_without_publish_or_preflight(monkeypatch) -> No
     seen: dict[str, object] = {}
 
     class FakeRunner(QWidget):
-        def __init__(self, project, station_path=None, parent=None) -> None:
+        def __init__(self, project, station_path=None, parent=None, project_dir=None) -> None:
             super().__init__(parent)
             seen["project"] = project
             seen["station_path"] = station_path

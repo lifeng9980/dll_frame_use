@@ -1,0 +1,1287 @@
+{
+  "project_id": "proj_fpa_bench",
+  "name": "FPA 环境实验台",
+  "schema_version": 1,
+  "description": "接入、初始化、实时调参和环境 GPOL 探索。仅在内存中计算本轮结果。",
+  "pages": [
+    {
+      "id": "page_bench",
+      "title": "接入与看图",
+      "widgets": [
+        {
+          "id": "w_connect",
+          "kind": "label",
+          "title": "工位配置选择电源与通道，核对反向设置。先开制冷机，确认稳定后开启探测器，等待串口和 FX3 就绪。",
+          "x": 16,
+          "y": 8,
+          "w": 1008,
+          "h": 32,
+          "parent_id": "",
+          "props": {
+            "role": "step-guide"
+          },
+          "bind": {}
+        },
+        {
+          "id": "w_unlock",
+          "kind": "checkbox",
+          "title": "解锁上电",
+          "x": 16,
+          "y": 50,
+          "w": 132,
+          "h": 38,
+          "parent_id": "",
+          "props": {
+            "checked": false,
+            "linkage": {
+              "when_true_enable": [
+                "w_cooler_on",
+                "w_det_on"
+              ]
+            }
+          },
+          "bind": {
+            "param_id": "prm_unlock"
+          }
+        },
+        {
+          "id": "w_cooler_on",
+          "kind": "button",
+          "title": "开制冷机",
+          "x": 154,
+          "y": 50,
+          "w": 126,
+          "h": 38,
+          "parent_id": "",
+          "props": {
+            "variant": "default"
+          },
+          "bind": {
+            "flow_id": "flow_cooler_on"
+          }
+        },
+        {
+          "id": "w_det_on",
+          "kind": "button",
+          "title": "开探测器",
+          "x": 286,
+          "y": 50,
+          "w": 126,
+          "h": 38,
+          "parent_id": "",
+          "props": {
+            "variant": "default"
+          },
+          "bind": {
+            "flow_id": "flow_det_on"
+          }
+        },
+        {
+          "id": "w_det_off",
+          "kind": "button",
+          "title": "关探测器",
+          "x": 766,
+          "y": 50,
+          "w": 126,
+          "h": 38,
+          "parent_id": "",
+          "props": {
+            "variant": "danger"
+          },
+          "bind": {
+            "flow_id": "flow_det_off"
+          }
+        },
+        {
+          "id": "w_cooler_off",
+          "kind": "button",
+          "title": "关制冷机",
+          "x": 898,
+          "y": 50,
+          "w": 126,
+          "h": 38,
+          "parent_id": "",
+          "props": {
+            "variant": "danger"
+          },
+          "bind": {
+            "flow_id": "flow_cooler_off"
+          }
+        },
+        {
+          "id": "w_init",
+          "kind": "button",
+          "title": "初始化并出图",
+          "x": 418,
+          "y": 50,
+          "w": 190,
+          "h": 38,
+          "parent_id": "",
+          "props": {
+            "variant": "primary",
+            "test_entry": true
+          },
+          "bind": {
+            "flow_id": "flow_ready_init_preview"
+          }
+        },
+        {
+          "id": "w_stop_live",
+          "kind": "button",
+          "title": "停预览",
+          "x": 616,
+          "y": 50,
+          "w": 142,
+          "h": 38,
+          "parent_id": "",
+          "props": {
+            "variant": "default"
+          },
+          "bind": {
+            "flow_id": "flow_fx3_stop"
+          }
+        },
+        {
+          "id": "w_live",
+          "kind": "plot2d",
+          "title": "实时图像",
+          "x": 16,
+          "y": 100,
+          "w": 632,
+          "h": 384,
+          "parent_id": "",
+          "props": {},
+          "bind": {
+            "source": "live"
+          }
+        },
+        {
+          "id": "w_cool",
+          "kind": "kpi",
+          "title": "制冷机电流",
+          "x": 662,
+          "y": 100,
+          "w": 176,
+          "h": 50,
+          "parent_id": "",
+          "props": {
+            "unit": "A",
+            "auto_power_monitor": true,
+            "monitor_interval_ms": 1000
+          },
+          "bind": {
+            "source": "cooler_current_a"
+          }
+        },
+        {
+          "id": "w_det",
+          "kind": "kpi",
+          "title": "探测器电流",
+          "x": 848,
+          "y": 100,
+          "w": 176,
+          "h": 50,
+          "parent_id": "",
+          "props": {
+            "unit": "A"
+          },
+          "bind": {
+            "source": "det_current_a"
+          }
+        },
+        {
+          "id": "w_hint",
+          "kind": "label",
+          "title": "候选工作点  ·  点击应用后下发",
+          "x": 662,
+          "y": 164,
+          "w": 362,
+          "h": 30,
+          "parent_id": "",
+          "props": {},
+          "bind": {}
+        },
+        {
+          "id": "w_gpol_mv",
+          "kind": "number_input",
+          "title": "GPOL (mV)",
+          "x": 662,
+          "y": 200,
+          "w": 362,
+          "h": 48,
+          "parent_id": "",
+          "props": {
+            "value": 2400,
+            "min_val": 2200,
+            "max_val": 2600,
+            "step": 50,
+            "stepper": true
+          },
+          "bind": {
+            "param_id": "prm_gpol_mv"
+          }
+        },
+        {
+          "id": "w_gpol_tint_us",
+          "kind": "number_input",
+          "title": "积分 (μs)",
+          "x": 662,
+          "y": 260,
+          "w": 178,
+          "h": 48,
+          "parent_id": "",
+          "props": {
+            "value": 5000,
+            "min_val": 100,
+            "max_val": 19500,
+            "step": 100,
+            "stepper": true
+          },
+          "bind": {
+            "param_id": "prm_gpol_tint_us"
+          }
+        },
+        {
+          "id": "w_cmax_frame_hz",
+          "kind": "number_input",
+          "title": "帧频 (Hz)",
+          "x": 848,
+          "y": 260,
+          "w": 176,
+          "h": 48,
+          "parent_id": "",
+          "props": {
+            "value": 50,
+            "min_val": 1,
+            "max_val": 100,
+            "step": 1,
+            "stepper": true
+          },
+          "bind": {
+            "param_id": "prm_cmax_frame_hz"
+          }
+        },
+        {
+          "id": "w_apply",
+          "kind": "button",
+          "title": "应用工作点",
+          "x": 662,
+          "y": 320,
+          "w": 178,
+          "h": 38,
+          "parent_id": "",
+          "props": {
+            "variant": "primary",
+            "test_entry": true
+          },
+          "bind": {
+            "flow_id": "flow_apply"
+          }
+        },
+        {
+          "id": "w_live_again",
+          "kind": "button",
+          "title": "恢复预览",
+          "x": 848,
+          "y": 320,
+          "w": 176,
+          "h": 38,
+          "parent_id": "",
+          "props": {
+            "variant": "default"
+          },
+          "bind": {
+            "flow_id": "flow_fx3_live"
+          }
+        },
+        {
+          "id": "w_gpol",
+          "kind": "kpi",
+          "title": "最近下发 GPOL",
+          "x": 662,
+          "y": 372,
+          "w": 178,
+          "h": 50,
+          "parent_id": "",
+          "props": {
+            "unit": "V"
+          },
+          "bind": {
+            "source": "gpol_applied_v"
+          }
+        },
+        {
+          "id": "w_tint",
+          "kind": "kpi",
+          "title": "最近下发积分",
+          "x": 848,
+          "y": 372,
+          "w": 176,
+          "h": 50,
+          "parent_id": "",
+          "props": {
+            "unit": "μs"
+          },
+          "bind": {
+            "source": "applied_integration_us"
+          }
+        },
+        {
+          "id": "w_freq",
+          "kind": "kpi",
+          "title": "最近下发帧频",
+          "x": 662,
+          "y": 434,
+          "w": 178,
+          "h": 50,
+          "parent_id": "",
+          "props": {
+            "unit": "Hz"
+          },
+          "bind": {
+            "source": "applied_frame_hz"
+          }
+        },
+        {
+          "id": "w_delta",
+          "kind": "kpi",
+          "title": "画面变化 ΔDN",
+          "x": 848,
+          "y": 434,
+          "w": 176,
+          "h": 50,
+          "parent_id": "",
+          "props": {
+            "unit": ""
+          },
+          "bind": {
+            "source": "live_delta_dn"
+          }
+        },
+        {
+          "id": "w_status",
+          "kind": "kpi",
+          "title": "预览状态",
+          "x": 662,
+          "y": 498,
+          "w": 362,
+          "h": 50,
+          "parent_id": "",
+          "props": {
+            "unit": ""
+          },
+          "bind": {
+            "source": "live_stream_status"
+          }
+        },
+        {
+          "id": "w_metric0",
+          "kind": "kpi",
+          "title": "画面均值",
+          "x": 16,
+          "y": 495,
+          "w": 204,
+          "h": 50,
+          "parent_id": "",
+          "props": {
+            "unit": "DN"
+          },
+          "bind": {
+            "source": "live_mean_dn"
+          }
+        },
+        {
+          "id": "w_metric1",
+          "kind": "kpi",
+          "title": "P05",
+          "x": 230,
+          "y": 495,
+          "w": 204,
+          "h": 50,
+          "parent_id": "",
+          "props": {
+            "unit": "DN"
+          },
+          "bind": {
+            "source": "live_p05_dn"
+          }
+        },
+        {
+          "id": "w_metric2",
+          "kind": "kpi",
+          "title": "P95",
+          "x": 444,
+          "y": 495,
+          "w": 204,
+          "h": 50,
+          "parent_id": "",
+          "props": {
+            "unit": "DN"
+          },
+          "bind": {
+            "source": "live_p95_dn"
+          }
+        },
+        {
+          "id": "w_next",
+          "kind": "label",
+          "title": "看图确认响应后，切换到「GPOL 扫描」",
+          "x": 662,
+          "y": 550,
+          "w": 362,
+          "h": 50,
+          "parent_id": "",
+          "props": {},
+          "bind": {}
+        },
+        {
+          "id": "w_off",
+          "kind": "label",
+          "title": "下电顺序：停预览 → 关探测器 → 确认残流和保护间隔 → 关制冷机。电流读数仅供参考。",
+          "x": 16,
+          "y": 590,
+          "w": 1008,
+          "h": 30,
+          "parent_id": "",
+          "props": {},
+          "bind": {}
+        }
+      ]
+    },
+    {
+      "id": "page_scan",
+      "title": "GPOL 扫描",
+      "widgets": [
+        {
+          "id": "w_guide",
+          "kind": "label",
+          "title": "沿用首页积分和帧频。每点丢 12 帧，仅统计本轮数据。正常完成后回到首页设定的 GPOL。",
+          "x": 16,
+          "y": 8,
+          "w": 1008,
+          "h": 32,
+          "parent_id": "",
+          "props": {
+            "role": "step-guide"
+          },
+          "bind": {}
+        },
+        {
+          "id": "w_start_mv",
+          "kind": "number_input",
+          "title": "起点 (mV)",
+          "x": 16,
+          "y": 48,
+          "w": 156,
+          "h": 48,
+          "parent_id": "",
+          "props": {
+            "value": 2200,
+            "min_val": 2200,
+            "max_val": 2600,
+            "step": 50,
+            "stepper": true
+          },
+          "bind": {
+            "param_id": "prm_start_mv"
+          }
+        },
+        {
+          "id": "w_stop_mv",
+          "kind": "number_input",
+          "title": "终点 (mV)",
+          "x": 180,
+          "y": 48,
+          "w": 156,
+          "h": 48,
+          "parent_id": "",
+          "props": {
+            "value": 2600,
+            "min_val": 2200,
+            "max_val": 2600,
+            "step": 50,
+            "stepper": true
+          },
+          "bind": {
+            "param_id": "prm_stop_mv"
+          }
+        },
+        {
+          "id": "w_step_mv",
+          "kind": "number_input",
+          "title": "步长 (mV)",
+          "x": 344,
+          "y": 48,
+          "w": 156,
+          "h": 48,
+          "parent_id": "",
+          "props": {
+            "value": 50,
+            "min_val": 10,
+            "max_val": 400,
+            "step": 10,
+            "stepper": true
+          },
+          "bind": {
+            "param_id": "prm_step_mv"
+          }
+        },
+        {
+          "id": "w_scan_frames",
+          "kind": "number_input",
+          "title": "每点帧数",
+          "x": 508,
+          "y": 48,
+          "w": 156,
+          "h": 48,
+          "parent_id": "",
+          "props": {
+            "value": 100,
+            "min_val": 2,
+            "max_val": 500,
+            "step": 10,
+            "stepper": true
+          },
+          "bind": {
+            "param_id": "prm_scan_frames"
+          }
+        },
+        {
+          "id": "w_scan",
+          "kind": "button",
+          "title": "开始扫描",
+          "x": 672,
+          "y": 53,
+          "w": 146,
+          "h": 38,
+          "parent_id": "",
+          "props": {
+            "variant": "primary",
+            "test_entry": true
+          },
+          "bind": {
+            "flow_id": "flow_scan"
+          }
+        },
+        {
+          "id": "w_pause",
+          "kind": "button",
+          "title": "暂停",
+          "x": 826,
+          "y": 53,
+          "w": 62,
+          "h": 38,
+          "parent_id": "",
+          "props": {
+            "run_control": "pause",
+            "variant": "default"
+          },
+          "bind": {}
+        },
+        {
+          "id": "w_resume",
+          "kind": "button",
+          "title": "继续",
+          "x": 894,
+          "y": 53,
+          "w": 62,
+          "h": 38,
+          "parent_id": "",
+          "props": {
+            "run_control": "resume",
+            "variant": "default"
+          },
+          "bind": {}
+        },
+        {
+          "id": "w_stop",
+          "kind": "button",
+          "title": "停止",
+          "x": 962,
+          "y": 53,
+          "w": 62,
+          "h": 38,
+          "parent_id": "",
+          "props": {
+            "run_control": "stop",
+            "variant": "danger"
+          },
+          "bind": {}
+        },
+        {
+          "id": "w_result0",
+          "kind": "kpi",
+          "title": "已完成",
+          "x": 16,
+          "y": 106,
+          "w": 196,
+          "h": 50,
+          "parent_id": "",
+          "props": {
+            "unit": "点"
+          },
+          "bind": {
+            "source": "scan_count"
+          }
+        },
+        {
+          "id": "w_result1",
+          "kind": "kpi",
+          "title": "总点数",
+          "x": 219,
+          "y": 106,
+          "w": 196,
+          "h": 50,
+          "parent_id": "",
+          "props": {
+            "unit": "点"
+          },
+          "bind": {
+            "source": "total_points"
+          }
+        },
+        {
+          "id": "w_result2",
+          "kind": "kpi",
+          "title": "最近下发 GPOL",
+          "x": 422,
+          "y": 106,
+          "w": 196,
+          "h": 50,
+          "parent_id": "",
+          "props": {
+            "unit": "V"
+          },
+          "bind": {
+            "source": "gpol_applied_v"
+          }
+        },
+        {
+          "id": "w_result3",
+          "kind": "kpi",
+          "title": "积分",
+          "x": 625,
+          "y": 106,
+          "w": 196,
+          "h": 50,
+          "parent_id": "",
+          "props": {
+            "unit": "μs"
+          },
+          "bind": {
+            "source": "applied_integration_us"
+          }
+        },
+        {
+          "id": "w_result4",
+          "kind": "kpi",
+          "title": "帧频",
+          "x": 828,
+          "y": 106,
+          "w": 196,
+          "h": 50,
+          "parent_id": "",
+          "props": {
+            "unit": "Hz"
+          },
+          "bind": {
+            "source": "applied_frame_hz"
+          }
+        },
+        {
+          "id": "w_plot0",
+          "kind": "plot1d",
+          "title": "均值与 P05–P95",
+          "x": 16,
+          "y": 168,
+          "w": 498,
+          "h": 202,
+          "parent_id": "",
+          "props": {
+            "unit": "DN",
+            "x_field": "gpol_v",
+            "y_field": "mean_dn",
+            "x_label": "GPOL (V)",
+            "y_label": "DN",
+            "band_low_field": "p05_dn",
+            "band_high_field": "p95_dn"
+          },
+          "bind": {
+            "source": "gpol_points"
+          }
+        },
+        {
+          "id": "w_plot1",
+          "kind": "plot1d",
+          "title": "时域标准差的全阵列均值",
+          "x": 526,
+          "y": 168,
+          "w": 498,
+          "h": 202,
+          "parent_id": "",
+          "props": {
+            "unit": "DN",
+            "x_field": "gpol_v",
+            "y_field": "rms_mean_dn",
+            "x_label": "GPOL (V)",
+            "y_label": "DN"
+          },
+          "bind": {
+            "source": "gpol_points"
+          }
+        },
+        {
+          "id": "w_results",
+          "kind": "table",
+          "title": "本轮工作点",
+          "x": 16,
+          "y": 380,
+          "w": 1008,
+          "h": 160,
+          "parent_id": "",
+          "props": {
+            "columns": [
+              "GPOL (V)",
+              "积分 (μs)",
+              "帧频 (Hz)",
+              "均值",
+              "P05",
+              "P95",
+              "RMS"
+            ]
+          },
+          "bind": {
+            "source": "gpol_points"
+          }
+        },
+        {
+          "id": "w_stop_hint",
+          "kind": "label",
+          "title": "停止或失败后请核对最后下发值，确认供电正常再手动恢复。",
+          "x": 16,
+          "y": 550,
+          "w": 740,
+          "h": 38,
+          "parent_id": "",
+          "props": {},
+          "bind": {}
+        },
+        {
+          "id": "w_restore",
+          "kind": "button",
+          "title": "应用首页工作点",
+          "x": 766,
+          "y": 550,
+          "w": 258,
+          "h": 38,
+          "parent_id": "",
+          "props": {
+            "variant": "default"
+          },
+          "bind": {
+            "flow_id": "flow_apply"
+          }
+        }
+      ]
+    }
+  ],
+  "flows": [
+    {
+      "id": "flow_cooler_on",
+      "name": "开启制冷机电源",
+      "group": "电源与初始化",
+      "nodes": [
+        {
+          "id": "n_v2_cooler_on",
+          "module_id": "power.set_output",
+          "name": "开启制冷机电源输出",
+          "params": {
+            "resource_id": "res_cooler_power",
+            "enabled": true,
+            "_output_to_vars": {
+              "voltage_v": "cooler_voltage_v",
+              "current_a": "cooler_current_a",
+              "power_w": "cooler_power_w"
+            }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        }
+      ]
+    },
+    {
+      "id": "flow_det_on",
+      "name": "开启探测器电源",
+      "group": "电源与初始化",
+      "nodes": [
+        {
+          "id": "n_v2_det_on",
+          "module_id": "power.set_output",
+          "name": "开启探测器电源输出",
+          "params": {
+            "resource_id": "res_detector_power",
+            "enabled": true,
+            "_output_to_vars": {
+              "voltage_v": "det_voltage_v",
+              "current_a": "det_current_a",
+              "power_w": "det_power_w"
+            }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        }
+      ]
+    },
+    {
+      "id": "flow_det_off",
+      "name": "关闭探测器电源",
+      "group": "电源与初始化",
+      "nodes": [
+        {
+          "id": "n_v2_det_off",
+          "module_id": "power.set_output",
+          "name": "关闭探测器电源输出（自动释放串口）",
+          "params": {
+            "resource_id": "res_detector_power",
+            "enabled": false,
+            "_output_to_vars": {
+              "voltage_v": "det_voltage_v",
+              "current_a": "det_current_a",
+              "power_w": "det_power_w"
+            }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        }
+      ]
+    },
+    {
+      "id": "flow_cooler_off",
+      "name": "关闭制冷机电源",
+      "group": "电源与初始化",
+      "nodes": [
+        {
+          "id": "n_v2_cooler_off",
+          "module_id": "power.set_output",
+          "name": "关闭制冷机电源输出",
+          "params": {
+            "resource_id": "res_cooler_power",
+            "enabled": false,
+            "_output_to_vars": {
+              "voltage_v": "cooler_voltage_v",
+              "current_a": "cooler_current_a",
+              "power_w": "cooler_power_w"
+            }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        }
+      ]
+    },
+    {
+      "id": "flow_fx3_live",
+      "name": "开启 FX3 实时画面",
+      "group": "电源与初始化",
+      "nodes": [
+        {
+          "id": "n_v2_fx3_open",
+          "module_id": "capture.open",
+          "name": "打开 FX3 采集流",
+          "params": {
+            "resource_id": "res_fx3"
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        }
+      ]
+    },
+    {
+      "id": "flow_fx3_stop",
+      "name": "停止 FX3 采集",
+      "group": "电源与初始化",
+      "nodes": [
+        {
+          "id": "n_v2_fx3_stop",
+          "module_id": "capture.stop",
+          "name": "停止 FX3 采集流",
+          "params": {
+            "resource_id": "res_fx3"
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        }
+      ]
+    },
+    {
+      "id": "flow_ready_init_preview",
+      "name": "校验、初始化、应用偏压并打开预览",
+      "group": "电源与初始化",
+      "nodes": [
+        {
+          "id": "init_check",
+          "module_id": "script.python",
+          "name": "校验时序与电压",
+          "params": {
+            "script_id": "scr_bench",
+            "action": "prepare",
+            "_output_to_vars": {
+              "work_v": "work_v"
+            }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        },
+        {
+          "id": "n_v2_ready_det_init",
+          "module_id": "detector.init",
+          "name": "探测器串口顺序初始化",
+          "params": {
+            "resource_id": "res_detector",
+            "integration_us": "${gpol_tint_us}",
+            "frame_hz": "${cmax_frame_hz}",
+            "_output_to_vars": {
+              "integration_us": "applied_integration_us",
+              "frame_hz": "applied_frame_hz"
+            }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        },
+        {
+          "id": "init_voltage",
+          "module_id": "detector.set_gpol",
+          "name": "下发 GPOL 偏压",
+          "params": {
+            "voltage_v": "${work_v}",
+            "_output_to_vars": {
+              "ack_ok": "gpol_ack_ok",
+              "voltage_v": "gpol_applied_v"
+            }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        },
+        {
+          "id": "n_v2_ready_fx3_open",
+          "module_id": "capture.open",
+          "name": "打开 FX3 采集流",
+          "params": {
+            "resource_id": "res_fx3"
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        }
+      ]
+    },
+    {
+      "id": "flow_apply",
+      "name": "应用首页工作点",
+      "group": "调参",
+      "nodes": [
+        {
+          "id": "apply_check",
+          "module_id": "script.python",
+          "name": "校验时序与电压",
+          "params": {
+            "script_id": "scr_bench",
+            "action": "prepare",
+            "_output_to_vars": {
+              "work_v": "work_v"
+            }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        },
+        {
+          "id": "apply_time",
+          "module_id": "detector.set_integration_time",
+          "name": "下发帧频 + 积分（空白 = 帧周期 − 积分）",
+          "params": {
+            "integration_us": "${gpol_tint_us}",
+            "frame_hz": "${cmax_frame_hz}",
+            "_output_to_vars": {
+              "ack_ok": "timing_ack_ok",
+              "integration_us": "applied_integration_us",
+              "frame_hz": "applied_frame_hz"
+            }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        },
+        {
+          "id": "apply_voltage",
+          "module_id": "detector.set_gpol",
+          "name": "下发 GPOL 偏压",
+          "params": {
+            "voltage_v": "${work_v}",
+            "_output_to_vars": {
+              "ack_ok": "gpol_ack_ok",
+              "voltage_v": "gpol_applied_v"
+            }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        }
+      ]
+    },
+    {
+      "id": "flow_scan",
+      "name": "环境 GPOL 扫描",
+      "group": "实验",
+      "nodes": [
+        {
+          "id": "scan_check",
+          "module_id": "script.python",
+          "name": "校验时序与电压",
+          "params": {
+            "script_id": "scr_bench",
+            "action": "scan",
+            "_output_to_vars": {
+              "work_v": "work_v",
+              "sweep": "sweep",
+              "total_points": "total_points",
+              "scan_count": "scan_count",
+              "gpol_points": "gpol_points"
+            }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        },
+        {
+          "id": "scan_time",
+          "module_id": "detector.set_integration_time",
+          "name": "下发帧频 + 积分（空白 = 帧周期 − 积分）",
+          "params": {
+            "integration_us": "${gpol_tint_us}",
+            "frame_hz": "${cmax_frame_hz}",
+            "_output_to_vars": {
+              "ack_ok": "timing_ack_ok",
+              "integration_us": "applied_integration_us",
+              "frame_hz": "applied_frame_hz"
+            }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        },
+        {
+          "id": "scan_loop",
+          "module_id": "flow.loop",
+          "name": "GPOL 电压扫描（可配区间，列表累加）",
+          "params": {
+            "mode": "items",
+            "items": "${sweep}",
+            "var_name": "gpol_v"
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": [
+            {
+              "id": "n_v2_gpol_set",
+              "module_id": "detector.set_gpol",
+              "name": "下发 GPOL 偏压",
+              "params": {
+                "voltage_v": "${gpol_v}",
+                "_output_to_vars": {
+                  "voltage_v": "gpol_applied_v"
+                }
+              },
+              "execution": "on_prev_success",
+              "result": "self",
+              "children": []
+            },
+            {
+              "id": "n_v2_gpol_acquire",
+              "module_id": "capture.acquire_batch",
+              "name": "采集一批 RAW",
+              "params": {
+                "resource_id": "res_fx3",
+                "frames": "${scan_frames}",
+                "discard": 12,
+                "_output_to_vars": {
+                  "batch_ref": "v2_gpol_batch"
+                }
+              },
+              "execution": "on_prev_success",
+              "result": "self",
+              "children": []
+            },
+            {
+              "id": "n_v2_gpol_stats",
+              "module_id": "analysis.frame_stats",
+              "name": "本批均值、分位数与时域标准差",
+              "params": {
+                "batch_ref": "${v2_gpol_batch}",
+                "_output_to_vars": {
+                  "mean_dn": "mean_dn",
+                  "p05_dn": "p05_dn",
+                  "p95_dn": "p95_dn",
+                  "rms_mean_dn": "rms_mean_dn"
+                }
+              },
+              "execution": "on_prev_success",
+              "result": "self",
+              "children": []
+            },
+            {
+              "id": "append",
+              "module_id": "script.python",
+              "name": "记录本点统计",
+              "params": {
+                "script_id": "scr_bench",
+                "action": "append",
+                "_output_to_vars": {
+                  "gpol_points": "gpol_points",
+                  "scan_count": "scan_count"
+                }
+              },
+              "execution": "on_prev_success",
+              "result": "self",
+              "children": []
+            }
+          ]
+        },
+        {
+          "id": "scan_return",
+          "module_id": "detector.set_gpol",
+          "name": "下发 GPOL 偏压",
+          "params": {
+            "voltage_v": "${work_v}",
+            "_output_to_vars": {
+              "ack_ok": "gpol_ack_ok",
+              "voltage_v": "gpol_applied_v"
+            }
+          },
+          "execution": "on_prev_success",
+          "result": "self",
+          "children": []
+        }
+      ]
+    }
+  ],
+  "subflows": [],
+  "scripts": [
+    {
+      "id": "scr_bench",
+      "name": "工作点校验和统计汇总",
+      "path": "scripts/bench.py",
+      "entry": "run"
+    }
+  ],
+  "resources": [
+    {
+      "id": "res_detector_power",
+      "name": "探测器电源",
+      "kind": "power_supply",
+      "role": "detector_power",
+      "params": {}
+    },
+    {
+      "id": "res_cooler_power",
+      "name": "制冷机电源",
+      "kind": "power_supply",
+      "role": "cooler_power",
+      "params": {}
+    },
+    {
+      "id": "res_detector",
+      "name": "探测器控制",
+      "kind": "detector",
+      "role": "detector_ctrl",
+      "params": {}
+    },
+    {
+      "id": "res_fx3",
+      "name": "FX3 采集卡",
+      "kind": "camera",
+      "role": "capture_source",
+      "params": {}
+    }
+  ],
+  "parameters": [
+    {
+      "id": "prm_unlock",
+      "name": "unlock",
+      "type": "bool",
+      "default": false,
+      "unit": "",
+      "description": "手动解锁电源开启按钮"
+    },
+    {
+      "id": "prm_gpol_mv",
+      "name": "gpol_mv",
+      "type": "int",
+      "default": 2400,
+      "unit": "",
+      "description": "GPOL (mV)"
+    },
+    {
+      "id": "prm_gpol_tint_us",
+      "name": "gpol_tint_us",
+      "type": "int",
+      "default": 5000,
+      "unit": "",
+      "description": "积分 (μs)"
+    },
+    {
+      "id": "prm_cmax_frame_hz",
+      "name": "cmax_frame_hz",
+      "type": "int",
+      "default": 50,
+      "unit": "",
+      "description": "帧频 (Hz)"
+    },
+    {
+      "id": "prm_start_mv",
+      "name": "start_mv",
+      "type": "int",
+      "default": 2200,
+      "unit": "",
+      "description": "起点 (mV)"
+    },
+    {
+      "id": "prm_stop_mv",
+      "name": "stop_mv",
+      "type": "int",
+      "default": 2600,
+      "unit": "",
+      "description": "终点 (mV)"
+    },
+    {
+      "id": "prm_step_mv",
+      "name": "step_mv",
+      "type": "int",
+      "default": 50,
+      "unit": "",
+      "description": "步长 (mV)"
+    },
+    {
+      "id": "prm_scan_frames",
+      "name": "scan_frames",
+      "type": "int",
+      "default": 100,
+      "unit": "",
+      "description": "每点帧数"
+    }
+  ],
+  "dut_profile": {
+    "name": "fpa_bench",
+    "detector": "TC002A",
+    "config_path": "",
+    "notes": ""
+  }
+}

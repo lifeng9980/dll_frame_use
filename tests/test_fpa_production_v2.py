@@ -1062,6 +1062,54 @@ def test_engine_conditional_gate_waits_when_rms_is_over() -> None:
     assert report.vars["passed"] is False
 
 
+def test_runner_flow_tree_tracks_room_gate_rejection(tmp_path: Path) -> None:
+    project_dir = _copy_example_project(tmp_path / "proj")
+    app = _app()
+    window = WsRunnerWindow(load_project(project_dir), simulation=True, project_dir=project_dir)
+    try:
+        window.show()
+        app.processEvents()
+        panel = window.flow_panel
+        room, steps = panel.entries["flow_room_conditional_gate"]
+        gate = steps["n_v2_room_gate"]
+        window.flow_panel_button.click()
+        panel.tree.setCurrentItem(gate)
+        panel.open_page.click()
+        assert window.tab_widget.current_index() == 2
+        assert window.last_report is None
+
+        widgets = {record.spec.id: record.widget for record in window.bound_widgets}
+        widgets["w_v2_in_rms_max"].setValue(1)
+        widgets["w_v2_btn_room_gate"].click()
+        ctx = window._ctx
+        assert ctx is not None
+        window.flow_panel_button.click()
+
+        def waiting_for_decision() -> bool:
+            app.processEvents()
+            return ctx.manual_gate.state().active and room.text(1) == "等待人工判定"
+
+        _wait_until(waiting_for_decision, message="室温条件门未进入等待人工判定状态")
+        assert panel.isVisible()
+        assert not panel.open_page.isEnabled()
+        assert steps["n_v2_room_stats"].text(1) == "已完成"
+        window.flow_panel_button.click()
+        assert widgets["w_v2_gate_fail"].isVisible()
+        widgets["w_v2_gate_fail"].click()
+        assert window.wait_for_idle()
+        assert window.last_report.state == RunnerState.FAILED
+        assert window.last_report.vars["decision"] == "fail"
+        assert gate.text(1) == "人工拒绝"
+        assert room.text(1) == "失败"
+        assert panel.open_page.isEnabled()
+    finally:
+        if window.is_running:
+            window.stop_run()
+            window.wait_for_idle()
+        window.close()
+        app.processEvents()
+
+
 def test_engine_rejects_an_unknown_flow_id() -> None:
     project = load_project(EXAMPLE)
     session = _session()

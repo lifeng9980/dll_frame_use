@@ -106,6 +106,10 @@ _DMM_MODE_UNITS: dict[str, tuple[str, str]] = {
 #: declare it: (property definition, widget kinds allowed to own it).
 _FPA_METADATA_DEFS: tuple[tuple[WidgetPropDef, frozenset[str]], ...] = (
     (
+        WidgetPropDef("test_entry", "列入测试流程", FPA_METADATA_GROUP, "bool", False),
+        frozenset({"button"}),
+    ),
+    (
         WidgetPropDef("unit", "单位", FPA_METADATA_GROUP, "str", ""),
         frozenset({"kpi", "plot1d", "number_input"}),
     ),

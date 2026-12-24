@@ -71,7 +71,7 @@ def _snapshot(**overrides: object) -> dict[str, object]:
         "cooler_power_port": "COM7",
         "detector_power_port": "DP100-SN1",
         "power_devices": {
-            "pwr_cooler": {"kind": "udp6730", "connection": {"host": "192.0.2.7", "port": 502}},
+            "pwr_cooler": {"kind": "udp6730", "connection": {"port": "mock-supply", "baud_rate": 9600}},
             "pwr_det": {
                 "kind": "dp100",
                 "connection": {
@@ -107,7 +107,7 @@ STATION_DOCUMENT: dict[str, object] = {
         "cam_1": {"kind": "camera", "location": "usb0"},
     },
     "power": {
-        "cooler": {"kind": "udp6730", "device_id": "pwr_cooler", "connection": {"host": "192.0.2.7", "port": "COM7"}},
+        "cooler": {"kind": "udp6730", "device_id": "pwr_cooler", "connection": {"port": "COM7"}},
         "detector": {
             "kind": "dp100",
             "device_id": "pwr_det",
@@ -205,14 +205,208 @@ def manual_driver(monkeypatch: pytest.MonkeyPatch) -> type[_ManualPowerDriver]:
 
 
 # ------------------------------------------------------------ resource enumeration
+def test_guided_mapping_tracks_device_identity_and_output_conflicts(tmp_path: Path) -> None:
+    dialog = _dialog(tmp_path, enumerator=lambda: {}, snapshot={
+        "power_devices": {
+            "spare": {"kind": "dp100", "connection": {}},
+            "supply": {"kind": "it6332a", "connection": {"visa": "mock"}, "label": "bench"},
+        },
+        "power_roles": {
+            "detector": {"device_id": "supply", "channel": 1},
+            "cooler": {"device_id": "supply", "channel": 2},
+        },
+    })
+    try:
+        dialog.next_btn.click()
+        assert dialog.pages.currentIndex() == 1
+        dialog.remove_power_device_btn.click()
+        table = dialog.power_devices_table
+        table.item(0, 0).setText("renamed")
+        dialog.next_btn.click()
+        assert dialog.detector_power_device_combo.currentText() == "renamed"
+        assert dialog.overrides()["power_devices"]["renamed"]["label"] == "bench"
+        assert "CH2" in dialog.routes[1].text() and "mock" in dialog.routes[1].text()
+        dialog.cooler_power_channel.setValue(1)
+        assert "不能共用" in dialog.mapping_feedback.text()
+        dialog.next_btn.click()
+        assert dialog.check_list.count() == 1
+        assert "不能共用" in dialog.check_list.itemAt(0).widget().text()
+        dialog.steps.button(1).click()
+        table.cellWidget(0, 1).setCurrentText("udp6730")
+        dialog.udp_serial.setCurrentText("mock-supply")
+        dialog.steps.button(2).click()
+        dialog.cooler_power_device_combo.setCurrentIndex(0)
+        assert not dialog.detector_power_channel.isEnabled()
+        assert "仅开关" in dialog.routes[0].text()
+        assert "mock-supply" in dialog.routes[0].text()
+        dialog.check_config_btn.click()
+        assert dialog.pages.currentIndex() == 3
+        assert "UDP6730" in dialog.review_summary.text()
+        assert dialog.saved_path is None
+    finally:
+        dialog.close()
+
+
+def test_serial_station_guide_preserves_real_endpoint_schema(tmp_path: Path) -> None:
+    session = DirectHardwareSession(None)
+    serial = {"port": "mock-power", "baud_rate": 9600, "timeout_ms": 1500}
+    session.station = {
+        "detector": {"connection": {"port": "mock-control", "baud_rate": 115200}},
+        "devices": {"cool": {"driver": "udp6730", "connection": serial}},
+        "power": {"cooler": {"device_id": "cool", "channel": 1}},
+    }
+    dialog = _dialog(tmp_path, snapshot=session.station_config_snapshot(),
+                     station_document=session.station,
+                     enumerator=lambda: {"com_ports": ["other", "mock-control", "mock-power"]})
+    try:
+        dialog._show_step(1)
+        assert dialog.udp_serial.currentText() == "mock-power"
+        assert dialog.detector_port_combo.currentText() == "mock-control"
+        dialog._add_power_device()
+        dialog._show_step(3)
+        assert "mock-power" in dialog.review_summary.text()
+        assert not any(level == "error" for level, _ in dialog.check_readiness())
+        assert set(dialog.merged_station()["devices"]) == {"cool"}
+        assert dialog.merged_station()["devices"]["cool"]["connection"] == serial
+        dialog.detector_port_combo.setCurrentText("mock-power")
+        with pytest.raises(ValueError, match="不能共用串口"):
+            dialog.merged_station()
+        dialog.detector_port_combo.clearEditText()
+        dialog.auto_fill_resources()
+        assert not dialog.detector_port_combo.currentText()
+        dialog.detector_port_combo.setCurrentText("other")
+        assert dialog.merged_station()["detector"]["connection"]["port"] == "other"
+        dialog.power_devices_table.selectRow(0)
+        dialog.power_connection_edit.setPlainText(json.dumps({"host": "unit", "tcp_port": 5026}))
+        with pytest.raises(ValueError, match="串口"):
+            dialog.merged_station()
+    finally:
+        dialog.close()
+
+
+def test_instrument_transports_round_trip_and_drop_inactive_fields(tmp_path):
+    dialog = _dialog(tmp_path, snapshot={}, station_document={}, enumerator=lambda: {})
+    try:
+        dialog._add_power_device()
+        dialog.it_mode.setCurrentIndex(1)
+        dialog.it_serial.setCurrentText("mock-it")
+        dialog.dmm_model.setCurrentIndex(dialog.dmm_model.findData("dmm6500"))
+        dialog.dmm_mode.setCurrentIndex(1)
+        dialog.dmm_serial.setCurrentText("mock-meter")
+        dialog.blackbody_driver_combo.setCurrentText("sr800n")
+        dialog.bb_serial.setCurrentText("mock-sr")
+        station = dialog.merged_station()
+        assert station["devices"]["power_1"]["connection"] == {"port": "mock-it", "baud_rate": 115200}
+        assert station["dmm"]["connection"] == {"port": "mock-meter", "baud_rate": 115200}
+        assert station["blackbody"]["connection"] == {"port": "mock-sr", "baud_rate": 115200}
+        dialog.dmm_serial.setCurrentText("mock-sr")
+        with pytest.raises(ValueError, match="不能共用串口"):
+            dialog.merged_station()
+        dialog.it_mode.setCurrentIndex(0)
+        dialog.power_visa_combo.setCurrentText("fake-visa")
+        dialog.dmm_mode.setCurrentIndex(0)
+        dialog.dmm_resource_combo.setCurrentText("fake-meter")
+        dialog.sr_link.setCurrentIndex(1)
+        dialog.blackbody_host_edit.setText("sr.example")
+        switched = merge_station_overrides(station, dialog.overrides())
+        assert switched["devices"]["power_1"]["connection"] == {"visa_resource": "fake-visa"}
+        assert switched["blackbody"]["connection"] == {"host": "sr.example", "udp_port": 5200}
+        assert switched["dmm"] == {"kind": "dmm6500", "visa_resource": "fake-meter"}
+        session = DirectHardwareSession(None)
+        session.station = switched
+        dialog.load_snapshot(session.station_config_snapshot())
+        assert dialog.sr_link.currentIndex() == 1
+        assert dialog.blackbody_host_edit.text() == "sr.example"
+        for kind in ("dcn1000", "pcn7-lt", "arui200"):
+            dialog.blackbody_driver_combo.setCurrentText(kind)
+            dialog.blackbody_host_edit.setText("unit.example")
+            conn = dialog.merged_station()["blackbody"]["connection"]
+            assert conn == {"host": "unit.example", ("tcp_port" if kind == "pcn7-lt" else "port"): 2101}
+    finally:
+        dialog.close()
+
+
+def test_optional_devices_can_be_cleared_and_never_probed(tmp_path, monkeypatch):
+    dialog = _dialog(tmp_path, enumerator=lambda: FAKE_RESOURCES)
+    try:
+        dialog.dmm_model.setCurrentIndex(0)
+        dialog.blackbody_driver_combo.setCurrentIndex(0)
+        dialog.auto_fill_resources()
+        assert dialog.dmm_mode.isHidden()
+        assert dialog.blackbody_host_edit.isHidden()
+        assert dialog.overrides()["dmm_resource"] == ""
+        assert dialog.overrides()["blackbody_host"] == ""
+        session = DirectHardwareSession(None)
+        session.station = dialog.merged_station()
+        assert session.station["blackbody"] == session.station["dmm"] == {"enabled": False}
+        dialog.load_snapshot(session.station_config_snapshot())
+        assert dialog.dmm_model.currentText() == dialog.blackbody_driver_combo.currentText() == "未接入"
+        session.mode = "hardware"
+        for attr in ("_ensure_sdk", "_ensure_dmm"):
+            monkeypatch.setattr(session, attr, lambda *_: pytest.fail("unexpected device access"))
+        for read in (session.dmm_read, session.blackbody_wait_stable):
+            with pytest.raises(RuntimeError, match="未接入"):
+                read(RunContext(), {})
+        dialog.dmm_model.setCurrentIndex(dialog.dmm_model.findData("scpi"))
+        dialog.dmm_resource_combo.setCurrentText("mock-visa")
+        assert dialog.dmm_mode.isHidden() and not dialog.dmm_resource_combo.isHidden()
+        assert dialog.merged_station()["dmm"] == {"kind": "scpi", "visa_resource": "mock-visa"}
+        dialog._show_step(1)
+        assert dialog.power_devices_table.verticalHeader().isHidden()
+        assert {dialog.power_devices_table.item(i, 2).text() for i in range(2)} == {"探测器 CH1", "制冷机 CH1"}
+    finally:
+        dialog.close()
+
+
 def test_enumerate_local_resources_degrades_gracefully() -> None:
     resources = enumerate_local_resources()
     assert set(resources) == {"com_ports", "visa_resources", "fx3_devices"}
     for key, values in resources.items():
         assert isinstance(values, list)
         assert all(isinstance(item, str) and item.strip() for item in values)
-    # FX3 is never probed (that would steal the camera), so the index fallback is offered.
-    assert resources["fx3_devices"] == ["0", "1"]
+    # Without a station SDK there is no evidence for any DirectShow source.
+    assert resources["fx3_devices"] == []
+
+
+def test_offline_refresh_keeps_saved_paths_without_reporting_them_online(tmp_path: Path) -> None:
+    session = DirectHardwareSession(None)
+    session.station = {"detector": {"connection": {"port": "mock-control"}},
+                       "capture": {"backend": "fx3", "name": "camera-path"}}
+    resources = {"com_ports": ["other"], "fx3_devices": []}
+    dialog = _dialog(tmp_path, snapshot=session.station_config_snapshot(),
+                     station_document=session.station, enumerator=lambda: resources)
+    try:
+        assert "未枚举" in dialog.discovery_hint.text()
+        resources.update(com_ports=["other", "mock-control"], fx3_devices=["camera-path"])
+        dialog.refresh_btn.click()
+        assert "新增串口 mock-control" in dialog.status_label.text()
+        assert dialog.discovery_hint.text().count("已枚举") == 2
+        resources.update(com_ports=[], fx3_devices=[])
+        assert not dialog.refresh_resources()["com_ports"]
+        assert dialog.discovery_hint.text().count("未枚举") == 2
+        assert dialog.merged_station()["capture"] == session.station["capture"]
+        dialog.fx3_device_combo.setCurrentText("replacement-path")
+        assert dialog.merged_station()["capture"]["name"] == "replacement-path"
+    finally:
+        dialog.close()
+
+
+def test_async_discovery_does_not_open_capture(tmp_path: Path, monkeypatch) -> None:
+    from PySide6.QtCore import QThreadPool
+    from ir_test_runner import hardware_drivers, station_config_dialog as config
+
+    monkeypatch.setattr(config, "resolve_sdk_dll", lambda *_: tmp_path / "fake")
+    monkeypatch.setattr(config, "enumerate_local_resources", lambda: {"com_ports": ["port-A"]})
+    monkeypatch.setattr(hardware_drivers, "list_directshow_sources", lambda _: {"usb-id": "FX3"})
+    dialog = _dialog(tmp_path, station_path=tmp_path / "mock.json", snapshot={})
+    try:
+        assert QThreadPool.globalInstance().waitForDone(3000)
+        QApplication.processEvents()
+        assert dialog.refresh_btn.isEnabled()
+        assert dialog.fx3_device_combo.itemText(0) == "usb-id"
+        assert dialog.fx3_device_combo.currentText() == ""
+    finally:
+        dialog.close()
 
 
 def test_merge_station_overrides_maps_every_field_purely() -> None:
@@ -242,7 +436,7 @@ def test_merge_station_overrides_maps_every_field_purely() -> None:
     assert merged["manual_power_confirmed"] is True
     assert merged["dmm"]["visa_resource"] == "USB0::0x05E6::0x6500::INSTR"
     assert merged["capture"]["device"] == "1"
-    assert merged["blackbody"]["connection"] == {"host": "192.168.1.9", "port": 8000}
+    assert merged["blackbody"]["connection"] == {"host": "192.168.1.9", "tcp_port": 8000}
     # No power setpoint is ever invented by the dialog mapping.
     assert "voltage_v" not in merged["power"]["detector"]
     assert "current_a" not in merged["power"]["detector"]
@@ -345,7 +539,7 @@ def test_power_devices_support_mixed_models_and_role_mapping(tmp_path: Path) -> 
         for row, (device_id, kind, connection) in enumerate(
             [
                 ("bench_it", "it6332a", {"visa": "USB0::IT6332A::INSTR"}),
-                ("cooler_udp", "udp6730", {"host": "192.0.2.5", "port": 502}),
+                ("cooler_udp", "udp6730", {"port": "mock-supply", "baud_rate": 9600}),
                 (
                     "detector_dp",
                     "dp100",
@@ -387,7 +581,7 @@ def test_power_devices_support_mixed_models_and_role_mapping(tmp_path: Path) -> 
 
 
 def test_power_configuration_rejects_invalid_role_references_and_channels() -> None:
-    devices = {"udp": {"kind": "udp6730", "connection": {"host": "192.0.2.5", "port": 502}}}
+    devices = {"udp": {"kind": "udp6730", "connection": {"port": "mock-supply", "baud_rate": 9600}}}
     with pytest.raises(ValueError, match="不存在"):
         merge_station_overrides(
             {}, {"power_devices": devices, "power_roles": {"detector": {"device_id": "missing", "channel": 1}}}
@@ -449,7 +643,7 @@ def test_power_mapping_change_releases_cached_driver_without_output_actions() ->
 
     session.apply_station_overrides(
         {
-            "power_devices": {"new": {"kind": "udp6730", "connection": {"host": "192.0.2.8", "port": 502}}},
+            "power_devices": {"new": {"kind": "udp6730", "connection": {"port": "mock-supply", "baud_rate": 9600}}},
             "power_roles": {"detector": {"device_id": "new", "channel": 1}, "cooler": None},
         }
     )
@@ -501,7 +695,7 @@ def test_apply_only_button_updates_memory_and_writes_nothing(tmp_path: Path) -> 
         assert snapshot["detector_port"] == "COM9"
         assert session.station["devices"]["det_1"]["location"] == "COM9"
         assert snapshot["dmm_resource"] == "USB0::0x05E6::0x6500::INSTR"
-        assert session.station["blackbody"]["connection"] == {"host": "192.168.1.9", "port": 8000}
+        assert session.station["blackbody"]["connection"] == {"host": "192.168.1.9", "tcp_port": 8000}
         assert snapshot["blackbody_port"] == "8000"
         # The session applied the change in memory only.
         assert session.station_path is None
@@ -706,6 +900,7 @@ def test_window_applies_a_session_only_dialog_result(monkeypatch: pytest.MonkeyP
             parent=window,
         )
         dialog.detector_port_combo.setCurrentText("COM11")
+        dialog.dmm_model.setCurrentIndex(dialog.dmm_model.findData("dmm6500"))
         dialog.dmm_resource_combo.setCurrentText("USB0::0x05E6::0x6500::INSTR")
         dialog.apply_only = True
 
@@ -721,6 +916,68 @@ def test_window_applies_a_session_only_dialog_result(monkeypatch: pytest.MonkeyP
     finally:
         window.close()
         QApplication.processEvents()
+
+
+def test_designer_station_wizard_shares_local_profile(tmp_path, monkeypatch):
+    from ir_test_designer.gui import ws_config_page as config
+    from ir_test_runner import station_config_dialog as wizard
+
+    _app()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("IR_STATION_CONFIG", raising=False)
+    monkeypatch.setattr(config, "enumerate_serial_ports", lambda: [])
+    monkeypatch.setattr(config, "enumerate_visa_resources", lambda: [])
+    monkeypatch.setattr(wizard, "enumerate_local_resources", lambda: {})
+    page = config.WsConfigPage()
+    page.set_project_dir(tmp_path)
+    comm = page.comm_page
+    resources = page.resource_page
+    target = tmp_path / "config" / "station.local.json"
+
+    def save(dialog):
+        dialog._show_step(3)
+        assert dialog.apply_only_btn.isHidden()
+        assert dialog.save_btn.text() == "保存到本机"
+        dialog.detector_port_combo.setCurrentText("mock-detector")
+        dialog.save_local()
+        return 1
+
+    monkeypatch.setattr(StationConfigDialog, "exec", save)
+    try:
+        comm.open_station_config()
+        assert page.station_path == target
+        assert resources._station_path == target
+        assert direct_hardware.discover_local_station(tmp_path) == target
+        for project in ("bench", "production", "drift"):
+            assert config.discover_station_config(tmp_path / project) == target
+        other = tmp_path / "custom.json"
+        other.write_bytes(target.read_bytes())
+        assert comm.import_station_config(other)
+        comm.refresh()
+        assert page.station_path == resources._station_path == other
+    finally:
+        page.close()
+
+
+def test_station_file_reload_rejects_unknown_output(tmp_path):
+    window = _window()
+    try:
+        first = tmp_path / "first.json"
+        second = tmp_path / "second.json"
+        data = {
+            "devices": {"supply": {"kind": "it6332a"}},
+            "power": {"detector": {"device_id": "supply", "channel": 1}},
+        }
+        first.write_text(json.dumps(data), encoding="utf-8")
+        data["power"]["detector"]["channel"] = 2
+        second.write_text(json.dumps(data), encoding="utf-8")
+        assert window.set_station_path(first)
+        original = window.session
+        assert not window.set_station_path(second)
+        assert window.session is original
+        assert window.set_station_path(first)
+    finally:
+        window.close()
 
 
 def test_window_loads_a_saved_local_station_file(tmp_path: Path) -> None:
@@ -878,7 +1135,7 @@ def test_power_migration_cleans_legacy_kind_and_connection_on_roles() -> None:
         legacy,
         {
             "power_devices": {
-                "new": {"kind": "udp6730", "connection": {"host": "192.0.2.8", "port": 502}}
+                "new": {"kind": "udp6730", "connection": {"port": "mock-supply", "baud_rate": 9600}}
             },
             "power_roles": {"detector": {"device_id": "new", "channel": 1}},
         },
@@ -898,7 +1155,7 @@ def test_station_readiness_reports_dangling_channel_shared_and_unknown_power(tmp
             "detector_port": "",
             "detector_profile": "",
             "power_devices": {
-                "udp": {"kind": "udp6730", "connection": {"host": "192.0.2.5", "port": 502}},
+                "udp": {"kind": "udp6730", "connection": {"port": "mock-supply", "baud_rate": 9600}},
                 "mystery": {"kind": "mystery", "connection": {}},
             },
             "power_roles": {

@@ -86,6 +86,12 @@ QLabel#SliderReadout {
 }
 """
 
+UI_FONT_CSS = (
+    'font-family: "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", sans-serif;'
+    " font-size: 9pt;"
+)
+
+
 _TABLE_QSS = """
 QTableWidget {
     color: #0f172a; background: #ffffff; alternate-background-color: #f8fafc;
@@ -711,7 +717,7 @@ def create_widget_instance(spec: WidgetSpec, parent: QWidget, *, design_mode: bo
         w.setCursor(Qt.CursorShape.PointingHandCursor)
         w.setMinimumHeight(24)
         if design_mode or variant != "default":
-            w.setStyleSheet(_button_style(variant))
+            w.setStyleSheet(button_style(variant))
         return w
     if kind == "switch":
         w = ModernToggleSwitch(
@@ -1006,14 +1012,15 @@ def _create_table(spec: WidgetSpec, parent: QWidget, title: str, *, design_mode:
     return table
 
 
-def _button_style(variant: str) -> str:
+def button_style(variant: str = "primary") -> str:
     """Modern rounded QSS for a button variant (primary/success/danger/default)."""
     base, hover, pressed, text = BUTTON_VARIANTS.get(variant, BUTTON_VARIANTS["primary"])
     border = "#cbd5e1" if variant == "default" else base
     return (
-        f"QPushButton {{ background: {base}; color: {text}; border: 1px solid {border};"
+        f"QPushButton {{ {UI_FONT_CSS} background: {base}; color: {text}; border: 1px solid {border};"
         " border-radius: 6px; padding: 4px 14px; font-weight: 600; }"
         f"QPushButton:hover {{ background: {hover}; }}"
         f"QPushButton:pressed {{ background: {pressed}; }}"
+        "QPushButton:focus { border: 2px solid #f59e0b; }"
         "QPushButton:disabled { background: #e2e8f0; color: #94a3b8; border: 1px solid #cbd5e1; }"
     )

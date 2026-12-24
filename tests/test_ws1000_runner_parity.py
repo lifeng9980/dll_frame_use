@@ -687,14 +687,14 @@ def test_late_power_telemetry_after_project_switch_never_pollutes_b(
     started = threading.Event()
     release = threading.Event()
 
-    def blocked_power_read(ctx, params):
+    def blocked_power_status(params):
         started.set()
         release.wait(5.0)
-        return {"output_enabled": True, "voltage_v": 7.25, "current_a": 0.5}
+        return {"source": "driver", "output_enabled": True, "voltage_v": 7.25, "current_a": 0.5}
 
     monitor = None
     try:
-        monkeypatch.setattr(window.session, "power_read", blocked_power_read)
+        monkeypatch.setattr(window.session, "power_status", blocked_power_status)
         # Simulate the bounded join timing out while the hardware read is still blocked.
         monkeypatch.setattr(telemetry_monitor_module, "_JOIN_TIMEOUT_S", 0.05)
         # Only the offscreen guard string is read here; the test app stays offscreen.

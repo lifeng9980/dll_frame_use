@@ -386,3 +386,136 @@ def test_hidden_flow_editor_does_not_widen_design_page() -> None:
     stack.setCurrentWidget(window.flow_editor)
     assert stack.minimumSizeHint().width() >= before + 500
     window.close()
+
+
+def test_preview_flow_panel_navigates_production_v2_without_executing() -> None:
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QPushButton
+
+    from ir_test_designer.core.project import load_project
+
+    app = _app()
+    project_dir = Path(__file__).resolve().parents[1] / "examples" / "ws1000-fpa-production-v2"
+    win = IrTestDesignerWindow()
+    win.open_project(project_dir)
+    logs: list[str] = []
+    win.append_log = logs.append  # type: ignore[method-assign]
+    dlg = None
+    try:
+        dlg = win.open_preview_dialog()
+        dlg.show()
+        app.processEvents()
+        assert dlg.tabs.count() == len(win.project.pages) + 1
+        assert dlg.tabs.tabText(dlg.tabs.count() - 1) == "测试流程"
+        panel = dlg.flow_panel
+        assert panel is not None and panel.entries
+
+        root, _nodes = panel.entries["flow_room_conditional_gate"]
+        target_id = root.data(0, Qt.ItemDataRole.UserRole)
+        page_index, _scroll, target = dlg._widget_locations[target_id]
+        assert isinstance(target, QPushButton)
+        clicked: list[bool] = []
+        target.clicked.connect(lambda: clicked.append(True))
+
+        panel.tree.setCurrentItem(root)
+        panel.open_page.click()
+        app.processEvents()
+        assert dlg.tabs.currentIndex() == page_index
+        assert dlg.focusWidget() is target
+        assert clicked == []
+        assert logs == []
+        assert root.text(1) == "未执行"
+
+        # QDialog 默认 Enter 不得触发预览按钮，也不得关闭/接受对话框式执行。
+        target.setFocus()
+        app.processEvents()
+        QTest.keyClick(target, Qt.Key.Key_Return)
+        QTest.keyClick(dlg, Qt.Key.Key_Return)
+        app.processEvents()
+        assert clicked == []
+        assert logs == []
+        assert dlg.isVisible()
+    finally:
+        if dlg is not None:
+            dlg.close()
+        win.dirty = False
+        win.close()
+
+
+def test_preview_flow_panel_scrolls_to_distant_entry_on_normal_project() -> None:
+    from ir_test_designer.core.project import new_default_project
+    from ir_test_designer.gui.preview_dialog import PreviewDialog
+
+    app = _app()
+    project = new_default_project("普通工程远入口")
+    project.pages.append(
+        PageSpec(
+            id="page_far",
+            title="远页",
+            widgets=[
+                WidgetSpec(
+                    id="w_far_entry",
+                    kind="button",
+                    title="远页入口",
+                    x=20,
+                    y=1400,
+                    w=160,
+                    h=40,
+                    props={"test_entry": True},
+                    bind={"flow_id": "flow_main"},
+                )
+            ],
+        )
+    )
+    dlg = PreviewDialog(project)
+    try:
+        dlg.show()
+        app.processEvents()
+        assert dlg.tabs.count() == len(project.pages) + 1
+        panel = dlg.flow_panel
+        assert panel is not None
+        root, _nodes = panel.entries["flow_main"]
+        assert root.data(0, Qt.ItemDataRole.UserRole) == "w_far_entry"
+        page_index, scroll, target = dlg._widget_locations["w_far_entry"]
+        clicked: list[bool] = []
+        target.clicked.connect(lambda: clicked.append(True))
+
+        panel.tree.setCurrentItem(root)
+        panel.open_page.click()
+        app.processEvents()
+        assert dlg.tabs.currentIndex() == page_index == 1
+        assert dlg.focusWidget() is target
+        assert scroll.verticalScrollBar().value() > 0
+        visible_rect = QRect(target.mapTo(scroll.viewport(), target.rect().topLeft()), target.size())
+        assert scroll.viewport().rect().intersects(visible_rect)
+        assert clicked == []
+    finally:
+        dlg.close()
+
+
+def test_preview_without_test_entry_keeps_original_page_count() -> None:
+    from ir_test_designer.core.project import new_default_project
+    from ir_test_designer.gui.preview_dialog import PreviewDialog
+
+    _app()
+    project = new_default_project("普通工程")
+    assert not any(
+        (widget.props or {}).get("test_entry") is True
+        for page in project.pages
+        for widget in page.widgets
+    )
+    dlg = PreviewDialog(project)
+    try:
+        dlg.show()
+        _app().processEvents()
+        assert dlg.tabs.count() == len(project.pages)
+        assert [dlg.tabs.tabText(i) for i in range(dlg.tabs.count())] == [
+            page.title for page in project.pages
+        ]
+        assert dlg.flow_panel is None
+        from ir_test_designer.core.responsive_layout import compute_page_base_size
+
+        surface = dlg.tabs.widget(0).widget()
+        assert (surface.base_width, surface.base_height) == compute_page_base_size(project.pages[0].widgets)
+    finally:
+        dlg.close()

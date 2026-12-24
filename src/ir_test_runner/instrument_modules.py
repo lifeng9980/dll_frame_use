@@ -539,11 +539,17 @@ def build_ws1000_instrument_handlers(session: Any) -> dict[str, NodeHandler]:
         tolerance = _as_float(params.get("tolerance_c"), DEFAULT_BLACKBODY_TOLERANCE_C)
         window_ms = _as_int(params.get("stable_window_ms"), DEFAULT_BLACKBODY_STABLE_WINDOW_MS)
         timeout_ms = _as_int(params.get("timeout_ms"), DEFAULT_BLACKBODY_TIMEOUT_MS)
-        sdk = _session_sdk(session)
+        python_driver = None
+        if getattr(session, "mode", None) == "hardware":
+            factory = getattr(session, "_ensure_python_blackbody", None)
+            if callable(factory):
+                python_driver = factory(params)
+        sdk = _session_sdk(session) if python_driver is None else None
 
         if operation == "set_abs_temp":
             setpoint = target if target is not None else _as_float(tracked["target_c"], DEFAULT_BLACKBODY_TARGET_C)
-            settle = _first_callable((sdk,), ("blackbody_wait_stable",))
+            settle = (python_driver.wait_stable if python_driver is not None
+                      else _first_callable((sdk,), ("blackbody_wait_stable",)))
             if settle is not None:
                 reply = _reading_dict(settle(setpoint, tolerance, window_ms, timeout_ms))
                 actual = _as_float(reply.get("actual_c"), setpoint)
@@ -553,11 +559,13 @@ def build_ws1000_instrument_handlers(session: Any) -> dict[str, NodeHandler]:
                 # Simulation: the setpoint is reached deterministically and instantly.
                 tracked.update({"target_c": setpoint, "actual_c": setpoint, "standby": False})
         elif operation == "standby":
+            if python_driver is not None:
+                raise RuntimeError("当前黑体驱动未提供待机命令")
             tracked["standby"] = True
             # A standby blackbody relaxes to ambient (the cooling loop is released).
             tracked["actual_c"] = _as_float(tracked.get("ambient_c"), DEFAULT_BLACKBODY_AMBIENT_C)
         elif operation == "read_abs_temp":
-            read_abs = _first_callable(
+            read_abs = python_driver.read_status if python_driver is not None else _first_callable(
                 (session, sdk), ("blackbody_read", "read_blackbody", "blackbody_read_temperature")
             )
             if read_abs is not None:
@@ -565,6 +573,10 @@ def build_ws1000_instrument_handlers(session: Any) -> dict[str, NodeHandler]:
                 tracked["actual_c"] = _as_float(reply.get("actual_c"), tracked["actual_c"])
                 tracked["standby"] = _as_bool(reply.get("standby"), tracked["standby"])
         elif operation == "read_ambient_temp":
+            if python_driver is not None:
+                if not hasattr(python_driver, "read_ambient_temp"):
+                    raise RuntimeError("当前黑体驱动未提供环境温度回读")
+                tracked["ambient_c"] = python_driver.read_ambient_temp()
             read_ambient = _first_callable(
                 (session, sdk), ("ambient_read", "read_ambient_temp", "blackbody_ambient")
             )

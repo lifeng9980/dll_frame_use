@@ -817,12 +817,12 @@ Set-Location <repo-root>
     "cooler_pwr": {
       "kind": "power_supply",
       "driver": "udp6730",
-      "connection": { "host": "<POWER_IP>", "port": 502 }
+      "connection": { "port": "<POWER_SERIAL_PORT>", "baud_rate": 9600 }
     },
     "bench_pwr": {
       "kind": "power_supply",
       "driver": "it6332a",
-      "connection": { "visa": "USB0::0x05E6::0x6500::<SERIAL>::INSTR" }
+      "connection": { "visa_resource": "<IT6332A_VISA_RESOURCE>" }
     }
   },
   "power": {
@@ -855,14 +855,14 @@ Set-Location <repo-root>
 | 电源 | `driver` 取值 | 通道 | 是否写设定值 | 连接字段要求 |
 |---|---|---|---|---|
 | DP100（含 external-power 桥） | `dp100` / `external-power` | 仅 1 | ❌ **从不写**（传了也被忽略） | **严格**：`connection` 必须恰好是 `{driver_path, driver_id, driver_config:{dll_path, serial, timeout_ms}}`，多一个/少一个键都报错；`serial` 只能是可打印 ASCII |
-| UDP6730 | `udp6730` | 仅 1 | ❌ **从不写**（传了也被忽略） | 原样交 SDK（常见 `host`/`port`） |
-| IT6332A | `it6332a` | 1 / 2 / 3 | ✅ 唯一支持 | 原样交 SDK（常见 `visa`）；**使能时必须同时给 `voltage_v` 与 `current_limit_a`**，只给一个会报 `it6332a requires voltage_v and current_limit_a together` |
+| UDP6730 | `udp6730` | 仅 1 | ❌ **从不写**（传了也被忽略） | 仅串口，用 `port` 和 `baud_rate`（默认 9600） |
+| IT6332A | `it6332a` | 1 / 2 / 3 | ✅ 唯一支持 | 串口用 `port` 与 `baud_rate`，VISA 用 `visa_resource`；**使能时必须同时给 `voltage_v` 与 `current_limit_a`**，只给一个会报 `it6332a requires voltage_v and current_limit_a together` |
 
 > **红线原文（`hardware_drivers` 模块文档）**：`DP100 (IR_EXTERNAL_POWER)` 与 `UDP6730` 是 output-only 桥，本模块**绝不**写电压/电流设定值，只切输出开关并读回；传入的设定值被忽略而不是应用。会话侧再叠一层：`_OUTPUT_ONLY_POWER_KINDS = {dp100, external-power, udp6730}`，即使节点参数写了 `voltage_v` 也不会下发。
 
 ### 4.4 换电源五步
 
-Runner 顶栏「工位配置…」支持新增/移除多台电源设备，并分别把设备映射到「探测器供电」和「制冷机供电」，不再按固定 COM 口配置两路电源。设备型号选择 IT6332A、UDP6730 或 DP100 后，在所选设备的连接参数框填写对应连接 JSON，通道会按型号校验。旧版 `power.detector` / `power.cooler` 内联配置会在打开弹窗时转换为可编辑设备与用途映射。弹窗枚举和保存配置不会打开电源或改变输出状态。应用新的设备连接时，Runner 只释放旧驱动的缓存通信句柄，不发送上电、断电或 V/I 设定命令。
+Runner 顶栏「工位配置…」支持新增/移除多台电源设备，并分别把设备映射到「探测器供电」和「制冷机供电」，不再按固定 COM 口配置两路电源。设备型号选择 IT6332A、UDP6730 或 DP100 后，通过型号对应的表单填写参数，必要时展开高级 JSON，通道会按型号校验。旧版 `power.detector` / `power.cooler` 内联配置会在打开弹窗时转换为可编辑设备与用途映射。弹窗枚举和保存配置不会打开电源或改变输出状态。应用新的设备连接时，Runner 只释放旧驱动的缓存通信句柄，不发送上电、断电或 V/I 设定命令。
 
 1. **备份本机工位配置**：`station.local.json` 改名留存（它不在版本库里，丢了要重配）。
 2. **改 `devices`**：新增/替换设备条目（`driver` + `connection`）。DP100 请严格按 4.3 的键集合写。

@@ -105,6 +105,7 @@ class LiveImageCanvas(QWidget):
             "QPushButton:hover { background:#3b4668; }"
         )
         self._silx_btn.clicked.connect(self.open_silx_analysis)
+        self._analysis_tip = self._silx_btn.toolTip()
         self._position_header_buttons()
 
     def _position_header_buttons(self) -> None:
@@ -220,8 +221,15 @@ class LiveImageCanvas(QWidget):
             self._convert(self._current, self._current_invert)
             self.update()
 
+    def set_analysis_busy(self, busy: bool) -> None:
+        self._silx_btn.setEnabled(not busy)
+        self._silx_btn.setText("流程中" if busy else "silx 分析")
+        self._silx_btn.setToolTip("流程结束后可打开 silx 分析" if busy else self._analysis_tip)
+
     def open_silx_analysis(self) -> None:
         """Freeze the current frame into a full-featured ``silx.gui.plot.Plot2D`` window."""
+        if not self._silx_btn.isEnabled():
+            return
         handle = self.getImage()
         if handle is None:
             return

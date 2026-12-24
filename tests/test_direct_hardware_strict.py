@@ -516,7 +516,7 @@ def _two_role_station() -> dict[str, Any]:
         "station_id": "pr1-routing",
         "devices": {
             "bench_it": {"kind": "it6332a", "connection": {"visa": "USB0::TEST::INSTR"}},
-            "det_udp": {"kind": "udp6730", "connection": {"host": "192.0.2.10", "port": 502}},
+            "det_udp": {"kind": "udp6730", "connection": {"port": "mock-power"}},
             "cool_dp": {
                 "kind": "dp100",
                 "connection": {

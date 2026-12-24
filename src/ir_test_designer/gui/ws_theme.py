@@ -758,6 +758,10 @@ _RUNNER_SHELL_LIGHT_QSS = """
     selection-color: #0F172A;
 }
 
+#contentFrame QTreeWidget::branch:closed:has-children,
+#contentFrame QTreeWidget::branch:open:has-children { image: none; }
+
+#contentFrame QTreeWidget,
 #contentFrame QTableWidget {
     color: #0F172A;
     background-color: #FFFFFF;
@@ -769,8 +773,14 @@ _RUNNER_SHELL_LIGHT_QSS = """
     selection-color: #0F172A;
 }
 
+#contentFrame QTreeWidget::item,
 #contentFrame QTableWidget::item { color: #0F172A; }
-#contentFrame QTableWidget::item:selected { color: #0F172A; }
+#contentFrame QTableWidget QHeaderView { background: #F1F5F9; }
+#contentFrame QTreeWidget::item:hover,
+#contentFrame QTreeWidget::branch:hover { background: #EFF6FF; }
+#contentFrame QTableWidget::item:selected,
+#contentFrame QTreeWidget::item:selected,
+#contentFrame QTreeWidget::branch:selected { background: #DBEAFE; color: #0F172A; }
 
 #contentFrame QHeaderView::section,
 #contentFrame QTableCornerButton::section {
@@ -1066,6 +1076,10 @@ _RUNNER_SHELL_DARK_QSS = """
     selection-color: #FFFFFF;
 }
 
+#contentFrame QTreeWidget::branch:closed:has-children,
+#contentFrame QTreeWidget::branch:open:has-children { image: none; }
+
+#contentFrame QTreeWidget,
 #contentFrame QTableWidget {
     color: #E5E7EB;
     background-color: #252630;
@@ -1077,8 +1091,14 @@ _RUNNER_SHELL_DARK_QSS = """
     selection-color: #FFFFFF;
 }
 
+#contentFrame QTreeWidget::item,
 #contentFrame QTableWidget::item { color: #E5E7EB; }
-#contentFrame QTableWidget::item:selected { color: #FFFFFF; }
+#contentFrame QTableWidget QHeaderView { background: #1F2028; }
+#contentFrame QTreeWidget::item:hover,
+#contentFrame QTreeWidget::branch:hover { background: #374151; }
+#contentFrame QTableWidget::item:selected,
+#contentFrame QTreeWidget::item:selected,
+#contentFrame QTreeWidget::branch:selected { background: #3B4CCA; color: #FFFFFF; }
 
 #contentFrame QHeaderView::section,
 #contentFrame QTableCornerButton::section {

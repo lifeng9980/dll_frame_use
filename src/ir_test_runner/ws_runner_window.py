@@ -58,13 +58,14 @@ from ir_test_designer.core.project import (
     canonical_bind_flow,
     canonical_bind_param,
 )
+from ir_test_designer.gui.flow_panel import FlowPanel
 from ir_test_designer.gui.widget_factory import create_widget_instance
 from ir_test_runner.context import RunContext
 from ir_test_runner.debug_controller import DebugController
+from ir_test_runner.station_paths import discover_station_config
 from ir_test_runner.direct_hardware import (
     DirectHardwareSession,
     create_runner_registry,
-    discover_local_station,
     node_output_to_vars,
 )
 from ir_test_runner.engine import RunReport, RunnerEngine, RunnerState
@@ -820,7 +821,7 @@ class WsRunnerWindow(QWidget):
         self.setWindowTitle(f"{project.name} - IR 测试运行器")
         self.project = project
         if station_path is None and simulation is not True:
-            station_path = discover_local_station()
+            station_path = discover_station_config(project_dir)
         self.session = DirectHardwareSession(station_path, simulation=simulation)
         self.session.map_project_resources(project)
         self.registry = create_runner_registry()
@@ -845,6 +846,10 @@ class WsRunnerWindow(QWidget):
         #: Background monitors per channel key: ``power`` (multi-channel), ``power:<prefix>``
         #: (older single-channel fallback) and ``dmm``.
         self._telemetry_monitors: dict[str, StationTelemetryMonitor] = {}
+        self._live_currents: dict[str, Any] = {}
+        self._current_timeout = QTimer(self)
+        self._current_timeout.setSingleShot(True)
+        self._current_timeout.timeout.connect(self._expire_currents)
         self._running = False
         self._thread: QThread | None = None
         self._worker: FlowWorker | None = None
@@ -992,15 +997,58 @@ class WsRunnerWindow(QWidget):
             content.deleteLater()
             raise
 
+        power_strip = None
+        if any((r.spec.props or {}).get("auto_power_monitor") is True for r in records):
+            power_strip = QLabel(tab_widget.tab_bar)
+            power_strip.setStyleSheet("color:#16869c; font-weight:600; padding:0 12px;")
+            tab_widget._bar_layout.addWidget(power_strip)
+        panel = None
+        if any((r.spec.props or {}).get("test_entry") is True for r in records):
+            panel = FlowPanel(target, tab_widget)
+            panel.hide()
+        panel_button = None
+        if panel and panel.entries:
+            panel_button = QPushButton("测试流程", tab_widget.tab_bar)
+            panel_button.setCheckable(True)
+            panel_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            tab_widget._bar_layout.addWidget(panel_button)
+            tab_widget.layout().addWidget(panel, 1)
+            panel_button.toggled.connect(self._show_flow_panel)
+            panel.navigate.connect(self._locate_test_entry)
+
         # Commit only after every page widget built successfully.
+        self.power_strip = power_strip
+        self.flow_panel = panel if panel_button is not None else None
+        self.flow_panel_button = panel_button
         self.tab_widget = tab_widget
         self.bound_widgets = records
         # A hidden page tab defers its heavy repaints; switching back flushes them once.
         tab_widget.current_changed.connect(self._on_page_changed)
         return content
 
+    def _show_flow_panel(self, visible: bool) -> None:
+        with self._commit_guard.tearing_down_scope():
+            self.tab_widget.pages.setVisible(not visible)
+            self.flow_panel.setVisible(visible)
+
+    def _locate_test_entry(self, widget_id: str) -> None:
+        if self._running or self._thread is not None:
+            return
+        record = next((r for r in self.bound_widgets if r.spec.id == widget_id), None)
+        if record is None:
+            return
+        with self._commit_guard.tearing_down_scope():
+            self.tab_widget.set_current_index(record.page_index)
+            scroll = self.tab_widget.pages.currentWidget()
+            if isinstance(scroll, QScrollArea):
+                scroll.ensureWidgetVisible(record.widget)
+            record.widget.setFocus(Qt.FocusReason.OtherFocusReason)
+        self._set_status(f"已定位到「{record.spec.title}」，请核对参数后启动。")
+
     def _on_page_changed(self, index: int) -> None:
         """Repaint the deferred controls of the tab that just became visible."""
+        if self.flow_panel_button is not None:
+            self.flow_panel_button.setChecked(False)
         self._flush_pending_renders(index)
         self._sync_fit_page_button()
 
@@ -1128,9 +1176,6 @@ class WsRunnerWindow(QWidget):
         line_edit = self.detector_port_combo.lineEdit()
         if line_edit is not None:
             line_edit.setPlaceholderText("未选串口")
-        self.detector_port_combo.setToolTip(
-            "↑↓ 浏览串口，Enter 确认，Esc 还原。点击列表项直接确认。"
-        )
         self._populate_detector_ports()
         self.detector_port_combo.about_to_show.connect(self._populate_detector_ports)
         self.detector_port_combo.activated.connect(
@@ -1885,7 +1930,7 @@ class WsRunnerWindow(QWidget):
             self._set_status("正在执行，停止后再切换工位")
             return
         if self.session.station_path is None:
-            discovered = discover_local_station()
+            discovered = discover_station_config(self.project_dir)
             if discovered is not None:
                 self.set_station_path(discovered)
                 return
@@ -1899,7 +1944,7 @@ class WsRunnerWindow(QWidget):
         if path:
             self.set_station_path(Path(path))
 
-    def set_station_path(self, station_path: Path | str | None) -> None:
+    def set_station_path(self, station_path: Path | str | None) -> bool:
         """Reload device bindings from a station profile (or return to simulation).
 
         The new session is constructed **before** the old one is touched: the strict real-mode
@@ -1909,19 +1954,28 @@ class WsRunnerWindow(QWidget):
         """
         if self._running:
             self._set_status("正在执行，停止后再切换工位")
-            return
+            return False
         try:
             new_session = DirectHardwareSession(station_path)
         except Exception as exc:  # strict real mode: no silent simulation fallback
             self._set_status(f"工位配置加载失败，已保留当前会话：{exc}", error=True, hold_s=6.0)
-            return
-        # A new session invalidates every callback/epoch of the previous station.
-        self._project_generation += 1
-        self._stop_telemetry()
+            return False
         old_session = self.session
-        self._clear_live_plots("FX3 实时图像（未取流）")
-        self.session = new_session
-        self.session.map_project_resources(self.project)
+        try:
+            new_session.map_project_resources(self.project)
+            with old_session.station_change_guard() as previous:
+                old_session.check_power_mapping_change(previous, new_session.station)
+                self._project_generation += 1
+                self._stop_telemetry()
+                self._clear_live_plots("FX3 实时图像（未取流）")
+                self.session = new_session
+                old_session.close()
+        except Exception as exc:
+            if self.session is old_session:
+                new_session.close()
+                self._set_status(f"工位未切换，保留当前会话：{exc}", error=True, hold_s=6.0)
+                return False
+            self._set_status(f"旧工位释放异常：{exc}", error=True, hold_s=6.0)
         self.session.runtime_vars["live_view_on"] = False
         self._live_response_note = (
             "仿真无响应模型：画面与 DN 仅验证界面链路，不代表探测器对 GPOL/积分时间的响应"
@@ -1937,14 +1991,13 @@ class WsRunnerWindow(QWidget):
         if hasattr(self, "station_label"):
             self.station_label.setText(self.session.describe())
         notice = self.session.load_error or "工位配置已加载"
+        if self.flow_panel is not None:
+            self.flow_panel.reset()
         self._set_status(notice, hold_s=2.5)
         self._apply_values(self._initial_values())
         self._apply_all_linkages()
         self._sync_initial_hardware_state()
-        try:  # close the replaced session only after the new one is fully live
-            old_session.close()
-        except Exception:  # pragma: no cover - a driver close error must not break the switch
-            pass
+        return True
 
     def _stop_telemetry(self, *, blocking: bool = False) -> None:
         """Stop every background telemetry monitor (project switch / close / stop action).
@@ -1955,6 +2008,8 @@ class WsRunnerWindow(QWidget):
         synchronous bounded join for ``closeEvent`` where the process must not leave a
         poll thread behind.
         """
+        self._current_timeout.stop()
+        self._live_currents.clear()
         monitors = list(self._telemetry_monitors.values())
         self._telemetry_monitors.clear()
         legacy = self.telemetry
@@ -2110,6 +2165,13 @@ class WsRunnerWindow(QWidget):
         station_port = self.detector_port()
         ports = self._available_serial_ports()
         active = str(current if current is not None else station_port or "").strip()
+        if not active:
+            hint = "未指定探测器串口"
+        elif active in ports:
+            hint = f"{active} 已枚举，尚需通过设备应答确认通信"
+        else:
+            hint = f"{active} 仅来自配置，本次未枚举到。上电后请刷新。"
+        combo.setToolTip(hint + "\n↑↓ 浏览串口，Enter 确认，Esc 还原。点击列表项直接确认。")
         if active and active not in ports:
             ports.insert(0, active)
         previous = combo.blockSignals(True)
@@ -2218,7 +2280,8 @@ class WsRunnerWindow(QWidget):
             return False
         target = Path(saved)
         try:
-            self.set_station_path(target)
+            if not self.set_station_path(target):
+                return False
         except Exception as exc:
             self._set_status(f"工位配置加载失败：{exc}", error=True)
             return False
@@ -2273,6 +2336,14 @@ class WsRunnerWindow(QWidget):
         self._stop_telemetry()
         if self.session.mode != "hardware" or os.environ.get("QT_QPA_PLATFORM", "").strip().lower() == "offscreen":
             return
+        for record in self.bound_widgets:
+            props = record.spec.props or {}
+            if props.get("auto_power_monitor") is True:
+                self._current_timeout.setInterval(4 * self._telemetry_interval_ms(props))
+                self._live_currents = {"cooler_current_a": "--", "det_current_a": "--"}
+                self._expire_currents()
+                self._start_background_telemetry(("cooler", "det"), with_dmm=False, props=props)
+                return
         det_res = next(
             (r for r in self.project.resources if r.role == "detector_power" or r.id == "res_detector_power"),
             None,
@@ -2310,6 +2381,11 @@ class WsRunnerWindow(QWidget):
         self.telemetry = monitor
         self._telemetry_monitors["power:det"] = monitor
 
+    def _expire_currents(self) -> None:
+        if self._live_currents:
+            self._live_currents = dict.fromkeys(self._live_currents, "--")
+            self._apply_values(self._live_currents, skip_live_plot1d=True)
+
     def _on_telemetry_snapshot_ready(
         self, generation: int, session: object, payload: object
     ) -> None:
@@ -2323,6 +2399,11 @@ class WsRunnerWindow(QWidget):
             return
         if not isinstance(payload, dict) or not payload:
             return
+        if self._live_currents and self._live_currents.keys() & payload.keys():
+            for key in self._live_currents:
+                if key in payload:
+                    self._live_currents[key] = payload[key]
+            self._current_timeout.start()
         self.session.runtime_vars.update(payload)
         # KPI / label / LED widgets mirror the snapshot; ``plot1d`` history is appended below.
         self._apply_values(payload, skip_live_plot1d=True)
@@ -2588,6 +2669,10 @@ class WsRunnerWindow(QWidget):
                 elif key.split("_", 1)[0] not in allowed:
                     continue
                 filtered[key] = value
+            for prefix in prefixes:
+                if payload.get(f"{prefix}_error") or payload.get("power_stale"):
+                    filtered[f"{prefix}_current_a"] = "--"
+                    filtered.pop(f"{prefix}_power_w", None)
             if filtered:
                 self._telemetry_snapshot_ready.emit(generation, session, filtered)
 
@@ -2908,6 +2993,9 @@ class WsRunnerWindow(QWidget):
             project_dir=self.project_dir,
         )
         self._running = True
+        if self.flow_panel is not None:
+            self.flow_panel.begin(flow)
+        self._set_analysis_busy(True)
         self._running_flow_name = flow.name
         self.stop_btn.setEnabled(True)
         # Polarity is locked for the whole run: flipping it mid-acquisition would mix
@@ -2927,6 +3015,8 @@ class WsRunnerWindow(QWidget):
         self._thread.start()
 
     def _on_run_finished(self, report: RunReport) -> None:
+        if self.flow_panel is not None:
+            self.flow_panel.finish(report)
         self.last_report = report
         self.last_reports.append(report)
         # Bounded history: an unattended station running all day must not grow forever.
@@ -3033,6 +3123,9 @@ class WsRunnerWindow(QWidget):
         # Idle again: the operator may flip the polarity or move the detector port.
         self._set_pixel_invert_locked(False)
         self._set_serial_controls_locked(False)
+        if self.flow_panel is not None:
+            self.flow_panel.open_page.setEnabled(True)
+        self._set_analysis_busy(False)
         self.flow_finished.emit(report)
         if self._close_requested:
             # The close was deferred until the worker really exited; now it is safe to
@@ -3144,7 +3237,15 @@ class WsRunnerWindow(QWidget):
         values.update(self._live_visible_metrics())
         return values
 
+    def _set_analysis_busy(self, busy: bool) -> None:
+        for record in self.bound_widgets:
+            setter = getattr(record.widget, "set_analysis_busy", None)
+            if callable(setter):
+                setter(busy)
+
     def _poll_live_values(self) -> None:
+        if self.flow_panel is not None and self._running and self._ctx is not None:
+            self.flow_panel.poll(self._ctx)
         values: dict[str, Any] = {param.name: param.default for param in self.project.parameters}
         values.update(self.session.runtime_vars)
         if self._ctx is not None:
@@ -3912,6 +4013,17 @@ class WsRunnerWindow(QWidget):
         return repr(value)
 
     def _apply_values(self, values: dict[str, Any], *, skip_live_plot1d: bool = False) -> None:
+        if self.power_strip is not None:
+            values = {**values, "cooler_current_a": "--", "det_current_a": "--", **self._live_currents}
+
+            def current(key: str) -> str:
+                value = values[key]
+                return f"{value:.3f} A" if isinstance(value, (float, int)) else "--"
+
+            stream = self._live_metrics.get("live_stream_status", "未取流")
+            self.power_strip.setText(
+                f"制冷机 {current('cooler_current_a')}    探测器 {current('det_current_a')}    预览 {stream}"
+            )
         # A snapshot is never an operator commit: the guard's apply scope suppresses dirty
         # marking for the whole (possibly nested) mirror pass.
         with self._commit_guard.applying_values_scope():

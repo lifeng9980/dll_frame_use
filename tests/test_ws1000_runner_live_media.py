@@ -316,6 +316,74 @@ def _kpi_text(window: WsRunnerWindow, widget_id: str) -> str:
     return record.value_label.text()
 
 
+def test_bench_current_auto_poll_and_silx_scan_guard(monkeypatch):
+    import threading
+    from ir_test_runner.telemetry_monitor import StationTelemetryMonitor
+
+    app = _app()
+    path = EXAMPLE_DIR.parent / "ws1000-fpa-bench"
+    window = WsRunnerWindow(load_project(path), simulation=True, project_dir=path)
+    calls = []
+    replies = {"res_cooler_power": 0.276, "res_detector_power": 0.241}
+
+    def read(params):
+        key = params["resource_id"]
+        calls.append(key)
+        return {"source": "driver" if key in replies else "cache",
+                "current_a": replies.get(key, 0), "output_enabled": True, "voltage_v": 12}
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.delenv("QT_QPA_PLATFORM", raising=False)
+            patch.setattr(window.session, "mode", "hardware")
+            patch.setattr(window.session, "power_status", read)
+            patch.setattr(window.session, "power_read", lambda *a: pytest.fail("legacy read"))
+            patch.setattr(StationTelemetryMonitor, "_power_loop", lambda *a: None)
+            window._sync_initial_hardware_state()
+            monitor = window._telemetry_monitors["power"]
+
+            def tick():
+                monitor._deliver_power(monitor._poll_channels_once(threading.Event()))
+                app.processEvents()
+
+            tick()
+            assert calls == list(replies)
+            window._apply_values({"cooler_current_a": 0})
+            assert _kpi_text(window, "w_cool") == "0.276 A"
+            assert "制冷机 0.276 A" in window.power_strip.text()
+            del replies["res_cooler_power"]
+            tick()
+            assert _kpi_text(window, "w_cool") == "--"
+            assert _kpi_text(window, "w_det") == "0.241 A"
+            assert "制冷机 --" in window.power_strip.text()
+            assert "探测器 0.241 A" in window.power_strip.text()
+            window._current_timeout.timeout.emit()
+            assert _kpi_text(window, "w_det") == "--"
+            window._stop_telemetry()
+        plots = [r.widget for r in window.bound_widgets if r.spec.kind in ("plot1d", "plot2d")]
+        assert len(plots) == 3
+        panel = window.flow_panel
+        assert set(panel.entries) == {"flow_ready_init_preview", "flow_apply", "flow_scan"}
+        window.flow_panel_button.click()
+        scan, steps = panel.entries["flow_scan"]
+        panel.tree.setCurrentItem(scan.child(0))
+        panel.open_page.click()
+        assert window.tab_widget.current_index() == 1
+        assert window.last_report is None
+        window.run_flow("flow_scan")
+        assert not panel.open_page.isEnabled()
+        for plot in plots:
+            assert not plot._silx_btn.isEnabled()
+            plot._silx_btn.click()
+        assert window.wait_for_idle()
+        assert panel.open_page.isEnabled()
+        assert scan.text(1) == {"COMPLETED": "已完成", "FAILED": "失败"}[window.last_report.state.value]
+        assert any(item.text(1) != "—" for item in steps.values())
+        assert all(plot._silx_btn.isEnabled() for plot in plots)
+    finally:
+        window.close()
+
+
 def test_live_kpi_follows_new_frame_after_apply_gpol_and_keeps_report_snapshot() -> None:
     """Real button: mean 1234 -> 下发 GPOL -> new frame 4321 must update the visible KPI."""
     _app()

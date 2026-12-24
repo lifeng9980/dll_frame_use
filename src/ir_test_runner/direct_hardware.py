@@ -36,6 +36,11 @@ from ir_test_designer.core.modules import (
 )
 from ir_test_runner.context import CriticalFaultError, NodeHandler, RunContext
 
+from ir_test_runner.station_paths import (
+    MAX_STATION_SEARCH_PARENTS as MAX_DISCOVERY_PARENT_LEVELS,
+    discover_station_config,
+)
+
 try:  # numpy is a declared dependency; stay importable without it.
     import numpy as np
 except Exception:  # pragma: no cover - defensive only
@@ -43,7 +48,6 @@ except Exception:  # pragma: no cover - defensive only
 
 
 STATION_FILE_NAME = "station.local.json"
-MAX_DISCOVERY_PARENT_LEVELS = 3
 SDK_DLL_NAME = "IR_station.dll"
 SDK_DLL_ENV_VAR = "IR_STATION_DLL"
 DRIVERS_MODULE_NAME = "ir_test_runner.hardware_drivers"
@@ -103,7 +107,7 @@ _OUTPUT_ONLY_POWER_KINDS = frozenset({"dp100", "external-power", "udp6730"})
 #: unreadable/missing ``device_kind``) is switched without writing setpoints.
 _SETPOINT_POWER_KINDS = frozenset({"it6332a"})
 _BLACKBODY_KINDS = frozenset({"pcn7-lt", "dcn1000"})
-_PYTHON_BLACKBODY_KINDS = frozenset({"sr800n", "arui200"})
+_PYTHON_BLACKBODY_KINDS = frozenset({"sr800n", "arui200", "dcn1000"})
 _DMM_KINDS = frozenset({"dmm6500"})
 _ERROR_BYTES = 2048
 _IR_BUSY = 9
@@ -834,6 +838,11 @@ STATION_OVERRIDE_KEYS: tuple[str, ...] = (
     "power_roles",
     "manual_power_confirmed",
     "dmm_resource",
+    "dmm_model",
+    "dmm_transport",
+    "dmm_baud_rate",
+    "blackbody_baud_rate",
+    "blackbody_transport",
     "fx3_device",
     "blackbody_driver",
     "blackbody_host",
@@ -878,16 +887,9 @@ def discover_local_station(
     *,
     max_parents: int = MAX_DISCOVERY_PARENT_LEVELS,
 ) -> Path | None:
-    """Search ``start`` and up to ``max_parents`` parents for a valid ``station.local.json``."""
-    current = Path(start).resolve() if start is not None else Path.cwd().resolve()
-    for _ in range(max_parents + 1):
-        candidate = current / STATION_FILE_NAME
-        if candidate.is_file() and is_valid_station_file(candidate):
-            return candidate
-        if current.parent == current:
-            break
-        current = current.parent
-    return None
+    """Use the same local profile priority as Designer."""
+    candidate = discover_station_config(start, max_parents=max_parents)
+    return candidate if candidate and is_valid_station_file(candidate) else None
 
 
 def _override_text(value: Any) -> str:
@@ -1000,7 +1002,10 @@ def merge_station_overrides(
 
     if "detector_port" in data:
         detector = _section_of(document, "detector")
-        _set_or_drop(detector, "location", _override_text(data.get("detector_port")))
+        if "location" in detector or not isinstance(detector.get("connection"), dict):
+            _set_or_drop(detector, "location", _override_text(data.get("detector_port")))
+        if isinstance(detector.get("connection"), dict):
+            _set_or_drop(detector["connection"], "port", _override_text(data.get("detector_port")))
         _sync_detector_device_location(document)
     if "detector_profile" in data:
         detector = _section_of(document, "detector")
@@ -1023,6 +1028,15 @@ def merge_station_overrides(
             if str(_as_dict(value).get("kind") or _as_dict(value).get("driver") or "").strip().lower()
             not in _POWER_KINDS
         }
+        # A dialog round-trip must not remap an energized station merely because
+        # its file spells the same model "driver" instead of "kind".
+        for key, config in devices.items():
+            original = _as_dict(_as_dict(document.get("devices")).get(key))
+            if "driver" in original and "kind" not in original:
+                normalized = dict(original)
+                normalized["kind"] = normalized.pop("driver")
+                if normalized == config:
+                    devices[key] = original
         document["devices"] = {**preserved_devices, **devices}
         power = _section_of(document, "power")
         for role in ("detector", "cooler"):
@@ -1043,7 +1057,8 @@ def merge_station_overrides(
             detector_power.update(detector_binding)
             for key in ("kind", "driver", "device", "connection", "device_cfg"):
                 detector_power.pop(key, None)
-            detector["power"] = detector_power
+            if "power" in detector or detector_binding != station_roles.get("detector"):
+                detector["power"] = detector_power
         else:
             detector.pop("power", None)
         _validate_detector_power_binding(document)
@@ -1052,44 +1067,112 @@ def merge_station_overrides(
         # Explicit, auditable acknowledgement: only ``True`` relaxes the CC interlock.
         document["manual_power_confirmed"] = bool(data.get("manual_power_confirmed"))
 
-    if "dmm_resource" in data:
+    if data.get("dmm_model") == "none":
+        document["dmm"] = {"enabled": False}
+    elif "dmm_resource" in data:
         dmm_resource = _override_text(data.get("dmm_resource"))
+        if data.get("dmm_model") and not dmm_resource:
+            raise ValueError("请选择万用表地址，或将万用表设为未接入")
         if dmm_resource or _as_dict(document.get("dmm")):
             dmm = _section_of(document, "dmm")
-            _set_or_drop(dmm, "visa_resource", dmm_resource)
+            if "dmm_model" in data:
+                model = data["dmm_model"]
+                if model not in ("dmm6500", "scpi"):
+                    raise ValueError("不支持的万用表类型")
+                if model == "scpi" and data.get("dmm_transport") != "visa":
+                    raise ValueError("通用 SCPI 万用表仅支持 VISA")
+                dmm.pop("enabled", None)
+                dmm.pop("driver", None)
+                dmm["kind"] = model
+            if data.get("dmm_transport") == "serial":
+                if not dmm_resource:
+                    raise ValueError("DMM6500 串口未选择")
+                dmm["transport"] = "serial"
+                dmm["connection"] = {"port": dmm_resource, "baud_rate": int(data.get("dmm_baud_rate", 115200))}
+                for key in ("visa_resource", "address", "resource"):
+                    dmm.pop(key, None)
+            else:
+                if "dmm_transport" in data:
+                    dmm.pop("connection", None)
+                    dmm.pop("transport", None)
+                _set_or_drop(dmm, "visa_resource", dmm_resource)
 
     if "fx3_device" in data:
         fx3_device = _override_text(data.get("fx3_device"))
         if fx3_device or _as_dict(document.get("capture")):
             capture = _section_of(document, "capture")
-            _set_or_drop(capture, "device", fx3_device)
+            if "name" in capture or (fx3_device and not fx3_device.isdecimal()):
+                _set_or_drop(capture, "name", fx3_device)
+                capture.pop("device", None)
+            else:
+                _set_or_drop(capture, "device", fx3_device)
 
-    if "blackbody_driver" in data or "blackbody_host" in data or "blackbody_port" in data:
+    if data.get("blackbody_driver") == "":
+        document["blackbody"] = {"enabled": False}
+    elif "blackbody_driver" in data or "blackbody_host" in data or "blackbody_port" in data:
         driver_text = _override_text(data.get("blackbody_driver")).lower()
         host_text = _override_text(data.get("blackbody_host"))
         port_text = _override_text(data.get("blackbody_port"))
         if driver_text or host_text or port_text or _as_dict(document.get("blackbody")):
             blackbody = _section_of(document, "blackbody")
+            blackbody.pop("enabled", None)
+            previous = str(blackbody.get("driver") or blackbody.get("kind") or "").lower()
+            kind = driver_text if "blackbody_driver" in data else previous
             if "blackbody_driver" in data:
                 _set_or_drop(blackbody, "driver", driver_text)
-            connection = dict(_as_dict(blackbody.get("connection")))
-            if "blackbody_host" in data:
-                _set_or_drop(connection, "host", host_text)
-                if driver_text == "sr800n" or str(blackbody.get("driver") or "").lower() == "sr800n":
-                    _set_or_drop(connection, "port", host_text)
-            if "blackbody_port" in data:
-                if port_text.isdigit():
-                    connection["port"] = int(port_text)
-                elif not (
-                    driver_text == "sr800n"
-                    or str(blackbody.get("driver") or "").lower() == "sr800n"
-                ):
-                    _set_or_drop(connection, "port", port_text)
+                if driver_text and "kind" in blackbody:
+                    blackbody["kind"] = driver_text
+            connection = dict(_as_dict(blackbody.get("connection"))) if kind == previous else {}
+            if kind == "sr800n" and data.get("blackbody_transport") == "udp":
+                if not host_text or not port_text.isdecimal() or not 1 <= int(port_text) <= 65535:
+                    raise ValueError("SR800N 请填写 UDP 主机与有效端口")
+                for key in ("port", "baud_rate", "baudrate", "tcp_port"):
+                    connection.pop(key, None)
+                connection.update(host=host_text, udp_port=int(port_text))
+            elif kind == "sr800n":
+                if not host_text:
+                    raise ValueError("SR800N 请选择串口")
+                connection.pop("host", None)
+                connection.pop("udp_port", None)
+                connection.pop("tcp_port", None)
+                _set_or_drop(connection, "port", host_text)
+                connection["baud_rate"] = int(data.get("blackbody_baud_rate", connection.get("baud_rate", 115200)))
+            else:
+                if kind in {"pcn7-lt", "dcn1000", "arui200"} and "blackbody_driver" in data and not host_text:
+                    raise ValueError("请填写黑体 TCP 主机或取消选择黑体")
+                if "blackbody_host" in data:
+                    _set_or_drop(connection, "host", host_text)
+                if "blackbody_port" in data:
+                    connection.pop("tcp_port", None)
+                    connection.pop("port", None)
+                    if port_text:
+                        if not port_text.isdecimal() or not 1 <= int(port_text) <= 65535:
+                            raise ValueError("黑体 TCP 端口无效")
+                        connection["tcp_port" if kind == "pcn7-lt" else "port"] = int(port_text)
             if connection:
                 blackbody["connection"] = connection
             else:
                 blackbody.pop("connection", None)
+    if any(k in data for k in ("dmm_transport", "blackbody_driver", "power_devices", "detector_port")):
+        _check_station_ports(document)
     return document
+
+
+def _check_station_ports(document: Mapping[str, Any]) -> None:
+    ports = {}
+    for key, section in {**_as_dict(document.get("devices")), **{
+            k: document.get(k) for k in ("detector", "blackbody", "dmm")}}.items():
+        section = _as_dict(section)
+        if key not in {"detector", "blackbody", "dmm"} and (section.get("driver") or section.get("kind")) not in {"it6332a", "udp6730"}:
+            continue
+        conn = _as_dict(section.get("connection"))
+        port = conn.get("port") or (section.get("location") if key == "detector" else "")
+        if conn.get("host") or not isinstance(port, str) or not port.strip():
+            continue
+        name = port.strip().casefold()
+        if name in ports:
+            raise ValueError(f"{key} 与 {ports[name]} 不能共用串口 {port}")
+        ports[name] = key
 
 
 def _validate_detector_power_binding(document: Mapping[str, Any]) -> None:
@@ -1210,6 +1293,31 @@ def _station_power_snapshot(
     return result_devices, result_roles
 
 
+def _power_link(kind: str, raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Station-supported transports, normalized for IR_OpenDevice."""
+    conn = dict(raw)
+    if kind == "it6332a" and any(key in conn for key in ("visa_resource", "visa", "address", "resource")):
+        if "port" in conn or "baud_rate" in conn:
+            raise ValueError("串口和 VISA 不能同时配置")
+        visa = next((conn.pop(k) for k in ("visa_resource", "visa", "address", "resource") if k in conn), "")
+        if not isinstance(visa, str) or not visa.strip():
+            raise ValueError("请填写 VISA 地址")
+        conn["visa_resource"] = visa.strip()
+        allowed = {"visa_resource", "timeout_ms"}
+    else:
+        port = conn.get("port")
+        if not isinstance(port, str) or not port.strip() or port.strip().isdigit():
+            raise ValueError("请填写电源串口" if kind == "udp6730" else "请选择串口或填写 VISA 地址")
+        conn["port"] = port.strip()
+        baud = conn.get("baud_rate", 9600 if kind == "udp6730" else 115200)
+        if type(baud) is not int or not 1200 <= baud <= 921600:
+            raise ValueError("波特率必须为 1200–921600")
+        allowed = {"port", "baud_rate", "data_bits", "parity", "stop_bits", "timeout_ms"}
+    if set(conn) - allowed:
+        raise ValueError("连接参数不匹配：" + ", ".join(sorted(set(conn) - allowed)))
+    return conn
+
+
 def _validate_power_devices(value: Any) -> dict[str, dict[str, Any]]:
     if not isinstance(value, Mapping):
         raise ValueError("电源设备必须是设备 ID 到设备配置的映射")
@@ -1237,22 +1345,11 @@ def _validate_power_devices(value: Any) -> dict[str, dict[str, Any]]:
         if not isinstance(connection, Mapping):
             raise ValueError(f"电源设备 {device_id} connection 必须是对象")
         connection = copy.deepcopy(dict(connection))
-        if kind == "it6332a":
-            visa = next(
-                (connection.get(key) for key in ("visa", "address", "resource")
-                 if isinstance(connection.get(key), str) and connection[key].strip()),
-                None,
-            )
-            if visa is None:
-                raise ValueError(f"电源设备 {device_id} 的 IT6332A connection 需要填写 VISA 地址")
-        if kind == "udp6730":
-            host = next(
-                (connection.get(key) for key in ("host", "ip", "address")
-                 if isinstance(connection.get(key), str) and connection[key].strip()),
-                None,
-            )
-            if host is None:
-                raise ValueError(f"电源设备 {device_id} 的 UDP6730 connection 需要填写主机地址")
+        if kind in {"udp6730", "it6332a"}:
+            try:
+                connection = _power_link(kind, connection)
+            except ValueError as exc:
+                raise ValueError(f"电源设备 {device_id} ({kind.upper()}) {exc}") from exc
         if kind in {"dp100", "external-power"}:
             expected = {"driver_path", "driver_id", "driver_config"}
             details = connection.get("driver_config")
@@ -1330,6 +1427,62 @@ def _validate_power_roles(value: Any, devices: Mapping[str, Any]) -> dict[str, d
         used_outputs[output_key] = role
         result[role] = {"device_id": device_id, "channel": channel}
     return result
+
+
+def station_snapshot(station: dict[str, Any], path: Path | str | None = None) -> dict[str, Any]:
+    """Build the shared editor fields without starting a device session."""
+    station_path = str(path or "")
+    detector = _as_dict(station.get("detector"))
+    power = _as_dict(station.get("power"))
+    cooler = _as_dict(power.get("cooler"))
+    detector_power = _as_dict(power.get("detector"))
+    dmm = _as_dict(station.get("dmm"))
+    capture = _as_dict(station.get("capture"))
+    blackbody = _as_dict(station.get("blackbody"))
+    blackbody_connection = _as_dict(blackbody.get("connection"))
+    power_devices, power_roles = _station_power_snapshot(station)
+    dmm_conn = _as_dict(dmm.get("connection"))
+    dmm_serial = dmm.get("transport") == "serial" or (isinstance(dmm_conn.get("port"), str) and not dmm_conn.get("host"))
+    bb_kind = _override_text(blackbody.get("driver") or blackbody.get("kind")).lower()
+
+    def _port_of(section: dict[str, Any]) -> str:
+        connection = _as_dict(section.get("connection"))
+        value = _override_text(connection.get("port"))
+        if value:
+            return value
+        return _override_text(_as_dict(connection.get("driver_config")).get("serial"))
+
+    return {
+        "station_path": station_path,
+        "detector_port": _override_text(_as_dict(detector.get("connection")).get("port") or detector.get("location")),
+        "detector_profile": _override_text(detector.get("profile")),
+        "cooler_power_port": _port_of(cooler),
+        "detector_power_port": _port_of(detector_power),
+        "power_devices": power_devices,
+        "power_roles": power_roles,
+        "manual_power_confirmed": bool(
+            _as_bool(station.get("manual_power_confirmed"), False)
+        ),
+        "dmm_model": ("none" if not dmm or dmm.get("enabled") is False else
+                      "dmm6500" if dmm_serial or str(dmm.get("kind") or dmm.get("driver") or "").lower() == "dmm6500" else "scpi"),
+        "dmm_transport": "serial" if dmm_serial else "visa",
+        "dmm_baud_rate": dmm_conn.get("baud_rate", 115200),
+        "dmm_resource": _override_text(dmm_conn.get("port")) if dmm_serial else _override_text(
+            dmm.get("visa_resource") or dmm_conn.get("visa_resource") or dmm.get("address") or dmm.get("resource")
+        ),
+        "fx3_device": _override_text(capture.get("name") or capture.get("device")),
+        "blackbody_driver": bb_kind,
+        "blackbody_transport": "udp" if "udp_port" in blackbody_connection else "serial" if bb_kind == "sr800n" else "tcp",
+        "blackbody_baud_rate": blackbody_connection.get("baud_rate", 115200),
+        "blackbody_host": _override_text(
+            blackbody_connection.get("port") if bb_kind == "sr800n" and "udp_port" not in blackbody_connection else blackbody_connection.get("host")
+        ),
+        "blackbody_port": _override_text(
+            blackbody_connection.get("udp_port", "")
+            if bb_kind == "sr800n"
+            else blackbody_connection.get("tcp_port") or blackbody_connection.get("port")
+        ),
+    }
 
 
 def resolve_station_path(candidate: Path | str | None = None) -> Path | None:
@@ -1607,12 +1760,19 @@ class _IrStationSdk:
 
     def _kind_and_connection(self, section: str, default_kind: str) -> tuple[str, dict[str, Any]]:
         data = self._section(section)
+        if section in {"blackbody", "dmm"} and data.get("enabled") is False:
+            raise RuntimeError(f"{section} 未接入")
         raw_kind = str(data.get("device") or data.get("model") or default_kind).strip().lower()
         model = str(data.get("sdk_kind") or data.get("kind") or "").strip().lower()
         kind = model if model in _SDK_DEVICE_KINDS else raw_kind
+        if section == "blackbody" and data.get("driver"):
+            kind = str(data["driver"]).strip().lower()
         if kind not in _SDK_DEVICE_KINDS:
             raise RuntimeError(f"工位 {section} 设备型号 {raw_kind or '未配置'} 不受冻结 SDK 支持")
-        return kind, _as_dict(data.get("connection"))
+        conn = dict(_as_dict(data.get("connection")))
+        if kind == "pcn7-lt" and "host" in conn and "port" in conn:
+            conn["tcp_port"] = conn.pop("port")
+        return kind, conn
 
     # -- low level ---------------------------------------------------------
     def _check(self, operation: str, status: int, err: Any) -> None:
@@ -2480,7 +2640,7 @@ class DirectHardwareSession:
         """Current station detector port (``detector.location``); ``""`` when unset."""
         with self._lock:
             section = dict(self._section("detector"))
-        return str(section.get("location") or "").strip()
+        return str(_as_dict(section.get("connection")).get("port") or section.get("location") or "").strip()
 
     def close_detector_serial(self) -> bool:
         """Release the cached detector serial session; ``False`` when none was open.
@@ -2547,48 +2707,7 @@ class DirectHardwareSession:
         with self._lock:
             station = copy.deepcopy(self.station)
             station_path = str(self.station_path) if self.station_path is not None else ""
-        detector = _as_dict(station.get("detector"))
-        power = _as_dict(station.get("power"))
-        cooler = _as_dict(power.get("cooler"))
-        detector_power = _as_dict(power.get("detector"))
-        dmm = _as_dict(station.get("dmm"))
-        capture = _as_dict(station.get("capture"))
-        blackbody = _as_dict(station.get("blackbody"))
-        blackbody_connection = _as_dict(blackbody.get("connection"))
-        power_devices, power_roles = _station_power_snapshot(station)
-
-        def _port_of(section: dict[str, Any]) -> str:
-            connection = _as_dict(section.get("connection"))
-            value = _override_text(connection.get("port"))
-            if value:
-                return value
-            return _override_text(_as_dict(connection.get("driver_config")).get("serial"))
-
-        return {
-            "station_path": station_path,
-            "detector_port": _override_text(detector.get("location")),
-            "detector_profile": _override_text(detector.get("profile")),
-            "cooler_power_port": _port_of(cooler),
-            "detector_power_port": _port_of(detector_power),
-            "power_devices": power_devices,
-            "power_roles": power_roles,
-            "manual_power_confirmed": bool(
-                _as_bool(station.get("manual_power_confirmed"), False)
-            ),
-            "dmm_resource": _override_text(
-                dmm.get("visa_resource") or dmm.get("address") or dmm.get("resource")
-            ),
-            "fx3_device": _override_text(capture.get("device")),
-            "blackbody_driver": _override_text(blackbody.get("driver")).lower(),
-            "blackbody_host": _override_text(
-                blackbody_connection.get("host") or blackbody_connection.get("port")
-            ),
-            "blackbody_port": _override_text(
-                ""
-                if _override_text(blackbody.get("driver")).lower() == "sr800n"
-                else blackbody_connection.get("port")
-            ),
-        }
+        return station_snapshot(station, station_path)
 
     @contextmanager
     def _power_operation(self, reason: str = "电源操作") -> Any:
@@ -2647,6 +2766,38 @@ class DirectHardwareSession:
                     f"电源 {device_id or '未标识'} 通道 {channel} 仍处于使能状态，拒绝重映射工位配置"
                 )
 
+    @contextmanager
+    def station_change_guard(self):
+        """Exclude detector and supply operations through the complete binding change."""
+        with self._detector_fence_cond:
+            if self._detector_power_off_fences or self._detector_active_ops:
+                raise RuntimeError("探测器操作或断电联锁正在执行，暂不能修改工位配置")
+            if self._power_active_ops > 0:
+                raise RuntimeError("电源操作正在执行，暂不能重映射工位配置")
+            self._detector_power_off_fences += 1
+            self._power_remap_fences += 1
+            previous_station = copy.deepcopy(self.station)
+        try:
+            yield previous_station
+        finally:
+            with self._detector_fence_cond:
+                self._detector_power_off_fences = max(0, self._detector_power_off_fences - 1)
+                self._power_remap_fences = max(0, self._power_remap_fences - 1)
+                self._power_cond.notify_all()
+                self._detector_fence_cond.notify_all()
+
+    def check_power_mapping_change(self, previous_station, updated_station) -> bool:
+        """Enforce the same output-state checks for file reload and live edits."""
+        old_detector_power = _as_dict(_as_dict(previous_station.get("detector")).get("power"))
+        new_detector_power = _as_dict(_as_dict(updated_station.get("detector")).get("power"))
+        power_config_changed = any(
+            previous_station.get(key) != updated_station.get(key)
+            for key in ("devices", "power")
+        ) or old_detector_power != new_detector_power
+        if power_config_changed:
+            self._power_remap_state_check(previous_station)
+        return power_config_changed
+
     def apply_station_overrides(self, overrides: Mapping[str, Any] | None) -> None:
         """Apply dialog overrides to the live station (memory only, zero Qt).
 
@@ -2658,24 +2809,9 @@ class DirectHardwareSession:
         data = {str(key): value for key, value in dict(overrides or {}).items()}
         if not data:
             return
-        with self._detector_fence_cond:
-            if self._detector_power_off_fences or self._detector_active_ops:
-                raise RuntimeError("探测器操作或断电联锁正在执行，暂不能修改工位配置")
-            if self._power_active_ops > 0:
-                raise RuntimeError("电源操作正在执行，暂不能重映射工位配置")
-            self._detector_power_off_fences += 1
-            self._power_remap_fences += 1
-            previous_station = copy.deepcopy(self.station)
-        try:
+        with self.station_change_guard() as previous_station:
             updated_station = merge_station_overrides(previous_station, data)
-            old_detector_power = _as_dict(_as_dict(previous_station.get("detector")).get("power"))
-            new_detector_power = _as_dict(_as_dict(updated_station.get("detector")).get("power"))
-            power_config_changed = any(
-                previous_station.get(key) != updated_station.get(key)
-                for key in ("devices", "power")
-            ) or old_detector_power != new_detector_power
-            if power_config_changed:
-                self._power_remap_state_check(previous_station)
+            power_config_changed = self.check_power_mapping_change(previous_station, updated_station)
             stale_power_driver = None
             with self._power_io_lock:
                 with self._lock:
@@ -2703,12 +2839,6 @@ class DirectHardwareSession:
                     self._detector_profile_checked = False
                 if "detector_port" in data:
                     self.runtime_vars["detector_port"] = _override_text(data.get("detector_port"))
-        finally:
-            with self._detector_fence_cond:
-                self._detector_power_off_fences = max(0, self._detector_power_off_fences - 1)
-                self._power_remap_fences = max(0, self._power_remap_fences - 1)
-                self._power_cond.notify_all()
-                self._detector_fence_cond.notify_all()
 
     def _release_io_handles(self) -> None:
         """Release cached detector / DMM / FX3 handles without touching any power driver."""
@@ -2966,11 +3096,15 @@ class DirectHardwareSession:
 
     def _ensure_dmm(self, params: dict[str, Any]) -> Any | None:
         """Return the cached ``VisaDmmDriver`` (auto-discovering ``USB*::INSTR``)."""
+        section = self._section("dmm")
+        if section.get("enabled") is False:
+            raise RuntimeError("万用表未接入")
         factory = _driver_class(self._drivers(), "VisaDmmDriver")
         if factory is None:
             return None
         visa = self._resolve_visa_resource(params)
-        section = self._section("dmm")
+        if section.get("kind") == "scpi" and not visa:
+            raise RuntimeError("通用 SCPI 万用表需要指定 VISA 地址")
         timeout_ms = int(_as_float(params.get("timeout_ms", section.get("timeout_ms")), 3000))
         key = (visa, timeout_ms)
         with self._lock:
@@ -3309,24 +3443,25 @@ class DirectHardwareSession:
             }
     # -- blackbody / dmm ---------------------------------------------------
     def _ensure_python_blackbody(self, params: dict[str, Any]) -> Any | None:
-        """Create/reuse a pure-Python blackbody driver for ``sr800n`` / ``arui200``."""
+        """Create a Python blackbody driver for a supported station endpoint."""
         section = dict(self._section("blackbody"))
+        if section.get("enabled") is False:
+            raise RuntimeError("黑体未接入，请在工位配置中选择黑体")
         kind = str(params.get("driver") or section.get("driver") or section.get("kind") or "").strip().lower()
         if kind not in _PYTHON_BLACKBODY_KINDS:
             return None
         connection = dict(_as_dict(section.get("connection")))
         timeout_s = max(0.2, _as_float(params.get("timeout_s") or connection.get("timeout_s"), 2.0))
         if kind == "sr800n":
-            port = str(
-                params.get("port")
-                or connection.get("port")
-                or connection.get("host")
-                or section.get("location")
-                or ""
-            ).strip()
+            udp = "udp_port" in connection
+            host = str(connection.get("host") or "").strip() if udp else ""
+            if udp and (not host or connection.get("port")):
+                raise ValueError("SR800N UDP 配置无效")
+            port = "" if udp else str(params.get("port") or connection.get("port") or section.get("location") or "").strip()
+            udp_port = int(connection.get("udp_port", 5200))
             head = int(_as_float(params.get("head") if "head" in params else connection.get("head"), -1))
             baud_rate = int(_as_float(connection.get("baud_rate") or connection.get("baudrate"), 115200))
-            key: tuple[Any, ...] = ("sr800n", port, head, baud_rate)
+            key: tuple[Any, ...] = ("sr800n", port, head, baud_rate, host, udp_port, timeout_s)
             with self._lock:
                 if self._blackbody_driver is not None and self._blackbody_key == key:
                     return self._blackbody_driver
@@ -3337,7 +3472,7 @@ class DirectHardwareSession:
             from ir_test_runner.blackbody_drivers import Sr800nBlackbodyDriver
 
             driver = Sr800nBlackbodyDriver(
-                port,
+                port, udp_host=host, udp_port=udp_port,
                 head=head,
                 baud_rate=baud_rate,
                 timeout_s=timeout_s,
@@ -3346,7 +3481,9 @@ class DirectHardwareSession:
             host = str(params.get("host") or connection.get("host") or "").strip()
             raw_port = params.get("tcp_port") or params.get("port") or connection.get("tcp_port") or connection.get("port") or 2101
             tcp_port = int(_as_float(raw_port, 2101))
-            key = ("arui200", host, tcp_port)
+            key = (kind, host, tcp_port)
+            if kind == "dcn1000":
+                key += (timeout_s, json.dumps(connection, sort_keys=True))
             with self._lock:
                 if self._blackbody_driver is not None and self._blackbody_key == key:
                     return self._blackbody_driver
@@ -3354,13 +3491,17 @@ class DirectHardwareSession:
                 self._blackbody_driver = None
                 self._blackbody_key = None
             _release_driver(previous)
-            from ir_test_runner.blackbody_drivers import Arui200BlackbodyDriver
+            from ir_test_runner.blackbody_drivers import Arui200BlackbodyDriver, Dcn1000TcpDriver
 
-            driver = Arui200BlackbodyDriver(
-                host,
-                port=tcp_port,
-                timeout_s=timeout_s,
-            )
+            if kind == "dcn1000":
+                driver = Dcn1000TcpDriver(
+                    host, port=tcp_port, timeout_s=timeout_s, head=int(connection.get("head", 0)),
+                    expected_head_serial=connection.get("expected_head_serial", ""),
+                    min_temp_c=float(connection.get("min_setpoint_c", -5)),
+                    max_temp_c=float(connection.get("max_setpoint_c", 100)),
+                )
+            else:
+                driver = Arui200BlackbodyDriver(host, port=tcp_port, timeout_s=timeout_s)
         with self._lock:
             self._blackbody_driver = driver
             self._blackbody_key = key
@@ -3422,10 +3563,23 @@ class DirectHardwareSession:
         return {}
 
     def dmm_read(self, ctx: RunContext, params: dict[str, Any]) -> dict[str, Any]:
-        """Read a DMM through ``VisaDmmDriver`` (simulation only when the session simulates)."""
+        """Read DMM6500 through the selected serial SDK or VISA transport."""
         mode = str(params.get("mode") or "dcv")
         dmm_section = self._section("dmm")
         if self.mode == "hardware":
+            if dmm_section.get("enabled") is False:
+                raise RuntimeError("万用表未接入，请在工位配置中选择万用表")
+            conn = _as_dict(dmm_section.get("connection"))
+            if dmm_section.get("transport") == "serial" or (isinstance(conn.get("port"), str) and not conn.get("host")):
+                if not conn.get("port") or conn.get("host"):
+                    raise RuntimeError("DMM6500 串口配置无效")
+                sdk = self._ensure_sdk()
+                if sdk is None:
+                    raise RuntimeError("DMM6500 串口需要工位 SDK")
+                outputs = _dmm_outputs(sdk.dmm_read(mode), mode, str(conn["port"]))
+                with self._lock:
+                    self._dmm_last = dict(outputs)
+                return outputs
             driver = self._ensure_dmm(params)
             if driver is not None:
                 visa = self._resolve_visa_resource(params)
@@ -3436,6 +3590,8 @@ class DirectHardwareSession:
                     raise RuntimeError(f"万用表读数失败 ({target}): {exc}") from exc
                 outputs = _dmm_outputs(result, mode, visa)
             else:
+                if dmm_section.get("kind") == "scpi":
+                    raise RuntimeError("通用 SCPI 万用表需要 VISA 驱动")
                 outputs = self._dmm_legacy_read(params, mode, dmm_section)
         else:
             outputs = self._simulated_dmm(params)
@@ -3540,6 +3696,26 @@ class DirectHardwareSession:
                 if self._detector_active_ops == 0:
                     self._detector_fence_cond.notify_all()
 
+    def _shared_power_gate(self, config: dict[str, Any]) -> Callable[[], bool] | None:
+        """Reuse telemetry's device handle for each detector register interlock."""
+        with self._lock:
+            driver = self._power_driver
+        power = _as_dict(config.get("power"))
+        if driver is None or self._power_legacy or not power.get("connection"):
+            return None
+        channel = _as_channel(power.get("channel"), 1)
+
+        def ready() -> bool:
+            with self._power_io_lock:
+                reading = _reading_dict(driver.read(power, channel))
+            if not reading.get("output_enabled", False):
+                raise RuntimeError(
+                    "detector supply output is not enabled; refusing to write detector registers"
+                )
+            return True
+
+        return ready
+
     def detector_init(self, ctx: RunContext, params: dict[str, Any]) -> dict[str, Any]:
         """Initialise the detector through ``DetectorDriver`` (no inline power gate)."""
         section = self._section("detector")
@@ -3558,7 +3734,7 @@ class DirectHardwareSession:
                 driver = self._ensure_detector_driver()
                 if driver is not None:
                     base = self._station_dir()
-                    config = _resolved_section(section, base, _DETECTOR_PATH_KEYS)
+                    config = self._resolved_detector_cfg(runtime=False)
                     sdk_dll = self._hardware_dll()
                     if sdk_dll is None:
                         config.setdefault("sdk_prefix", self._sdk_prefix())
@@ -3569,6 +3745,9 @@ class DirectHardwareSession:
                     if sdk_dll is not None:
                         kwargs["sdk_dll_path"] = str(sdk_dll)
                     try:
+                        gate = self._shared_power_gate(config)
+                        if gate is not None:
+                            kwargs.update(_adapt_kwargs(driver.init_detector, {"power_ready": gate}))
                         result = driver.init_detector(config, str(base) if base else "", **kwargs)
                     except Exception as exc:
                         raise RuntimeError(f"探测器初始化失败: {exc}") from exc
@@ -3602,7 +3781,7 @@ class DirectHardwareSession:
             self._require_real_hardware("探测器驱动")
         return driver
 
-    def _resolved_detector_cfg(self) -> dict[str, Any]:
+    def _resolved_detector_cfg(self, *, runtime: bool = True) -> dict[str, Any]:
         """Station ``detector`` block with its supply interlock binding attached.
 
         Workbench ``station.local.json`` (and the Stage 5 ``station.json`` layout) keeps the
@@ -3624,6 +3803,8 @@ class DirectHardwareSession:
                 )
         if self._hardware_dll() is None:
             config.setdefault("sdk_prefix", self._sdk_prefix())
+        if not runtime:
+            return config
         # Runtime CC writes target an already-booted detector; cold-boot delays
         # (e.g. station ``boot_wait_ms=4000`` + default ``serial_settle_ms=1000``)
         # belong to ``detector.init`` only, not live ``set_integration_time`` clicks.
@@ -3685,24 +3866,9 @@ class DirectHardwareSession:
                 candidates["power_ready"] = lambda: True
             if sdk_dll is not None:
                 candidates["sdk_dll_path"] = str(sdk_dll)
-            # Reuse an already-open persistent PowerDriver handle so the interlock never opens
-            # a competing second handle to DP100/UDP6730 during telemetry polling (without
-            # forcing a power-driver load that could degrade detector-only sessions).
-            with self._lock:
-                power_driver = self._power_driver
-            power_cfg = _as_dict(detector_cfg.get("power"))
-            if power_driver is not None and power_cfg.get("connection"):
-                power_channel = _as_channel(power_cfg.get("channel"), 1)
-
-                def _session_power_ready() -> bool:
-                    reading = _reading_dict(power_driver.read(power_cfg, power_channel))
-                    if not bool(reading.get("output_enabled", False)):
-                        raise RuntimeError(
-                            "detector supply output is not enabled; refusing to write detector registers"
-                        )
-                    return True
-
-                candidates["power_ready"] = _session_power_ready
+            gate = self._shared_power_gate(detector_cfg)
+            if gate is not None:
+                candidates["power_ready"] = gate
             call_kwargs = _adapt_kwargs(method, candidates)
             try:
                 detail = _reading_dict(method(**call_kwargs))

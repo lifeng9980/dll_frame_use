@@ -144,6 +144,69 @@ def test_blackbody_drivers_are_zero_qt() -> None:
 
 
 # --------------------------------------------------------------------------- SR-800N
+def test_sr800n_udp_datagram_and_station_dispatch(monkeypatch):
+    from ir_test_runner import blackbody_drivers as bb
+
+    class Datagram:
+        def settimeout(self, timeout):
+            assert timeout > 0
+        def connect(self, addr):
+            assert addr == ("unit.example", 5200)
+        def send(self, data):
+            assert data.startswith(bytes([170, 1])) and data[4] == 8
+            return len(data)
+        def recv(self, size):
+            assert size == 1025
+            return _sr800n_status_frame()
+        def close(self):
+            self.closed = True
+
+    sock = Datagram()
+    monkeypatch.setattr(bb.socket, "socket", lambda family, kind: sock)
+    session = DirectHardwareSession(None)
+    session.station = merge_station_overrides({}, {
+        "blackbody_driver": "sr800n", "blackbody_transport": "udp",
+        "blackbody_host": "unit.example", "blackbody_port": "5200"})
+    assert session.station_config_snapshot()["blackbody_transport"] == "udp"
+    driver = session._ensure_python_blackbody({})
+    assert driver.read_status()["actual_c"] == 25
+    driver.close()
+    assert sock.closed
+
+
+def test_dcn_tcp_checks_identity_head_and_setpoint_before_accepting():
+    from ir_test_runner.blackbody_drivers import Dcn1000TcpDriver
+    clock = _VirtualClock()
+    class Link:
+        def __init__(self):
+            self.sent = []
+            self.rx = bytearray()
+            self.model = b"DCN1000"
+        def sendall(self, msg):
+            self.sent.append(msg)
+            code = msg[2]
+            value = {135: self.model, 56: b"0,A", 73: b"0,0", 67: b"-5,0",
+                     66: b"100,0", 97: b"25,0", 114: b"25,0"}[code]
+            if msg[1] == 49:
+                assert msg == bytes([27]) + b"1a25.000,0\r"
+                value = bytes([6])
+            self.rx.extend(bytes([27, code]) + value + b"\r")
+        def recv(self, n):
+            b = bytes(self.rx[:n])
+            del self.rx[:n]
+            return b
+        def close(self):
+            pass
+    link = Link()
+    d = Dcn1000TcpDriver("unit.example", socket_factory=lambda *_: link,
+                         clock=clock, sleep_fn=clock.sleep)
+    assert d.wait_stable(25, window_ms=0)["stable"]
+    link.model = b"wrong"
+    with pytest.raises(ValueError, match="型号"):
+        d.set_temperature(25)
+    assert sum(m[1] == 49 for m in link.sent) == 1
+
+
 def test_sr800n_frame_roundtrip_and_rev_e_quirk() -> None:
     assert sr800n_code("temperature", -1) == 0x07D7
     assert sr800n_code("temperature", 0) == 0x07D7

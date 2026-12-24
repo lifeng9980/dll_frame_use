@@ -456,6 +456,29 @@ def _load_installed_sdk(prefix: Path | str) -> Any:
     return load_installed_sdk(prefix)
 
 
+def list_directshow_sources(sdk_path: Path) -> dict[str, str]:
+    """List DirectShow monikers only. Never construct a capture or power session."""
+    import json
+
+    abi = ctypes.CDLL(str(sdk_path))
+    query = abi.IR_ListCaptureDevices
+    query.argtypes = [ctypes.c_int32, ctypes.c_char_p, ctypes.c_int32,
+                      ctypes.POINTER(ctypes.c_int32), ctypes.c_char_p, ctypes.c_int32]
+    query.restype = ctypes.c_int32
+    data = ctypes.create_string_buffer(1024 * 1024)
+    err = ctypes.create_string_buffer(2048)
+    required = ctypes.c_int32()
+    if query(1, data, len(data), ctypes.byref(required), err, len(err)) != 0:
+        raise RuntimeError(err.value.decode("utf-8", "replace") or "DirectShow enumeration failed")
+    sources = {}
+    for row in json.loads(data.value):
+        name = str(row.get("name") or "").strip()
+        path = str(row.get("device_path") or name).strip()
+        if path:
+            sources[path] = name or path
+    return sources
+
+
 def _station_sdk(location: Path | str) -> Any:
     path = Path(location).expanduser()
     prefix = path.parent.parent if path.name.casefold() == "ir_station.dll" else path
@@ -1414,6 +1437,7 @@ class DetectorDriver:
         sdk_dll_path: Path | str | None = None,
         integration_us: int | None = None,
         frame_hz: int | None = None,
+        power_ready: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         """Run the proven multi-step detector serial init and return ACK evidence."""
         config = _mapping(detector_cfg, "detector_cfg")
@@ -1469,15 +1493,8 @@ class DetectorDriver:
             if not planned:
                 raise ValueError("detector init plan contains no register writes")
 
-            power_cfg = config.get("power")
-            if power_cfg is None:
-                def power_ready() -> bool:
-                    # No supply binding: ACK evidence only, never a claim of physical readiness.
-                    return True
-            else:
-                power_ready = owner._supply_interlock(power_cfg, sdk)
-
-            session = _detector_session(sdk, connection, profile, power_ready)
+            gate = owner._interlock_gate(config, sdk, power_ready, False)
+            session = _detector_session(sdk, connection, profile, gate)
             acks = owner._with_session(
                 session,
                 boot_wait_ms=boot_wait_ms,

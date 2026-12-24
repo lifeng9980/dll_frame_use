@@ -1774,9 +1774,12 @@ class IrTestDesignerWindow(QMainWindow):
             # 未打开过“通信配置”时也自动发现本机 station.local.json（无硬编码路径）。
             station_path = discover_station_config(self.project_dir, Path.cwd())
         try:
-            window = WsRunnerWindow(self.project, station_path=station_path, parent=None)
-        except TypeError:
-            window = WsRunnerWindow(self.project)
+            window = WsRunnerWindow(
+                self.project, station_path=station_path, project_dir=self.project_dir, parent=None
+            )
+        except RuntimeError as exc:
+            QMessageBox.warning(self, "无法启动运行器", str(exc))
+            return None
         window.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         window.show()
         self._runner_window = window

@@ -48,7 +48,7 @@ def test_station_dialog_structured_power_sync_preserves_extras(tmp_path: Path) -
         "detector_profile": "",
         "power_devices": {
             "pwr_it": {"kind": "it6332a", "connection": {"visa": "", "custom_flag": 7}},
-            "pwr_udp": {"kind": "udp6730", "connection": {"host": "10.0.0.2", "port": 502}},
+            "pwr_udp": {"kind": "udp6730", "connection": {"port": "mock-supply", "baud_rate": 9600}},
         },
         "power_roles": {"detector": {"device_id": "pwr_it", "channel": 1}},
         "manual_power_confirmed": False,
@@ -68,18 +68,17 @@ def test_station_dialog_structured_power_sync_preserves_extras(tmp_path: Path) -
     dlg.power_devices_table.selectRow(0)
     dlg.power_visa_combo.setCurrentText("USB0::0x2EC7::0x6332::SN2::INSTR")
     parsed_it = json.loads(dlg.power_connection_edit.toPlainText())
-    assert parsed_it["visa"] == "USB0::0x2EC7::0x6332::SN2::INSTR"
+    assert parsed_it["visa_resource"] == "USB0::0x2EC7::0x6332::SN2::INSTR"
     assert parsed_it["custom_flag"] == 7
 
-    # Select UDP6730 row and edit host/port via structured inputs.
     dlg.power_devices_table.selectRow(1)
-    dlg.power_host_edit.setText("192.0.2.88")
-    dlg.power_port_spin.setValue(5025)
+    dlg.udp_serial.setCurrentText("mock-other")
+    dlg.udp_baud.setValue(19200)
     parsed_udp = json.loads(dlg.power_connection_edit.toPlainText())
-    assert parsed_udp["host"] == "192.0.2.88"
-    assert parsed_udp["port"] == 5025
+    assert parsed_udp == {"port": "mock-other", "baud_rate": 19200}
 
     # Auto-fill fills only blank fields (detector_port, dmm_resource, fx3_device).
+    dlg.dmm_model.setCurrentIndex(dlg.dmm_model.findData("dmm6500"))
     dlg.detector_port_combo.setCurrentText("")
     dlg.dmm_resource_combo.setCurrentText("")
     dlg.fx3_device_combo.setCurrentText("")
@@ -99,7 +98,7 @@ def test_station_dialog_structured_power_sync_preserves_extras(tmp_path: Path) -
 def test_validate_station_readiness_is_read_only_and_explicit(tmp_path: Path) -> None:
     profile = tmp_path / "tc002a.jsonc"
     profile.write_text("{}", encoding="utf-8")
-    res = {"com_ports": ["COM3"], "visa_resources": ["USB0::DMM::INSTR"]}
+    res = {"com_ports": ["COM3", "mock-supply"], "visa_resources": ["USB0::DMM::INSTR"]}
 
     bad = validate_station_readiness(
         {
@@ -124,7 +123,7 @@ def test_validate_station_readiness_is_read_only_and_explicit(tmp_path: Path) ->
         {
             "detector_port": "COM3",
             "detector_profile": str(profile),
-            "power_devices": {"p1": {"kind": "udp6730", "connection": {"host": "10.0.0.2", "port": 502}}},
+            "power_devices": {"p1": {"kind": "udp6730", "connection": {"port": "mock-supply", "baud_rate": 9600}}},
             "power_roles": {"detector": {"device_id": "p1", "channel": 1}},
             "manual_power_confirmed": False,
             "dmm_resource": "USB0::DMM::INSTR",
