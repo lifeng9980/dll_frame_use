@@ -1,0 +1,89 @@
+{
+  "project_id": "proj_fpa_inloop",
+  "name": "FPA 单点在环环境诊断",
+  "schema_version": 1,
+  "description": "使用 run_headless.py 校验供电与 ACK，采集并生成四组趋势表。27.5 °C 仅为仿真标签。",
+  "pages": [
+    {
+      "id": "page_inloop",
+      "title": "单点诊断",
+      "widgets": [
+        {
+          "id": "guide",
+          "kind": "label",
+          "title": "请在已供电工位使用 run_headless.py 执行单点诊断。工作点为 2.40 V、5000 μs、50 Hz、16 位反向。",
+          "x": 16, "y": 8, "w": 1008, "h": 40
+        }
+      ]
+    }
+  ],
+  "flows": [
+    {
+      "id": "flow_inloop",
+      "name": "只读核对双路供电、初始化与打开 FX3",
+      "nodes": [
+        {
+          "id": "cooler",
+          "module_id": "power.read",
+          "name": "回读制冷机供电",
+          "params": {"resource_id": "res_cooler_power"}
+        },
+        {
+          "id": "detector",
+          "module_id": "power.read",
+          "name": "回读探测器供电",
+          "params": {"resource_id": "res_detector_power"}
+        },
+        {
+          "id": "init",
+          "module_id": "detector.init",
+          "name": "初始化探测器",
+          "params": {"resource_id": "res_detector", "integration_us": 5000, "frame_hz": 50}
+        },
+        {
+          "id": "gpol",
+          "module_id": "detector.set_gpol",
+          "name": "应用 GPOL 2.40 V",
+          "params": {"voltage_v": 2.4}
+        },
+        {
+          "id": "open",
+          "module_id": "capture.open",
+          "name": "打开 FX3",
+          "params": {"resource_id": "res_fx3"}
+        }
+      ]
+    },
+    {
+      "id": "flow_org",
+      "name": "代表批候选采集",
+      "nodes": [
+        {
+          "id": "org",
+          "module_id": "capture.acquire_batch",
+          "name": "丢弃 3 帧后采集 100 帧",
+          "params": {"resource_id": "res_fx3", "frames": 100, "discard": 3, "timeout_ms": 45000}
+        }
+      ]
+    },
+    {
+      "id": "flow_flicker",
+      "name": "独立闪元采集",
+      "nodes": [
+        {
+          "id": "acquire",
+          "module_id": "capture.acquire_batch",
+          "name": "丢弃 12 帧后采集 500 帧",
+          "params": {"resource_id": "res_fx3", "frames": 500, "discard": 12, "timeout_ms": 45000}
+        }
+      ]
+    }
+  ],
+  "resources": [
+    {"id": "res_cooler_power", "name": "制冷机电源", "kind": "power_supply", "role": "cooler_power"},
+    {"id": "res_detector_power", "name": "探测器电源", "kind": "power_supply", "role": "detector_power"},
+    {"id": "res_detector", "name": "探测器控制", "kind": "detector", "role": "detector_ctrl"},
+    {"id": "res_fx3", "name": "FX3 采集卡", "kind": "camera", "role": "capture_source"}
+  ],
+  "dut_profile": {"name": "fpa_inloop", "detector": "TC002A"}
+}
